@@ -12,37 +12,18 @@
 #   tla=true|false      TLC on the TLA+ safety configs (docs/verification.md)
 #   loom=true|false     the loom model tests
 #   kani=<crates>       the crates whose Kani harnesses to run (space-separated; empty: none)
-# The first four come from ci-verdict.toml, through scripts/ci/verdict.sh: a pull request runs what
-# its files need, anything else (push to main, dispatch) everything, and so does a file no rule
-# covers. Fails safe: if the plan can't be made (no binary, no download, a bad config, no base
-# commit), everything runs, with a warning.
-# Kani is the exception, read from the sources here: a PR never names a crate, a push names those its
-# last commit changed, a dispatch every crate with harnesses, and no workflow runs it.
+# All five come from ci-verdict.toml, through scripts/ci/verdict.sh: `ci-verdict plan` for the first
+# four, `ci-verdict kani` for the last (a pull request and the merge queue run none, a push the crates
+# its last commit changed, a dispatch every crate with harnesses; no workflow runs it yet). A pull
+# request runs what its files need, anything else (push to main, merge queue, dispatch) everything,
+# and so does a file no rule covers. Fails safe: if the plan can't be made (no binary, no download, a
+# bad config, no base commit), everything runs, with a warning.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 checks=(rust scripts tla loom)
 # Outside target/, which the Rust jobs' cache saves.
 export PINNED_DIR=${PINNED_DIR:-${RUNNER_TEMP:+$RUNNER_TEMP/tools}}
-
-# Every crate with Kani harnesses: what a dispatch re-checks.
-kani_crates() {
-  local dir
-  for dir in crates/*/src apps/*/src; do
-    if grep -rqsE 'cfg\(.*\bkani\b' "$dir"; then dir=${dir%/src}; echo "${dir##*/}"; fi
-  done
-}
-
-# The crates with Kani harnesses whose sources the paths on stdin change, space-separated.
-kani_of() {
-  local path kani=""
-  while IFS= read -r path; do
-    if [[ "$path" =~ ^(crates|apps)/([^/]+)/src/ ]] && grep -rqsE 'cfg\(.*\bkani\b' "${path%%/src/*}/src"; then
-      [[ " $kani " == *" ${BASH_REMATCH[2]} "* ]] || kani="${kani:+$kani }${BASH_REMATCH[2]}"
-    fi
-  done
-  echo "$kani"
-}
 
 # The plan's lines, one per check in order, or every check true when ci-verdict can't answer. Its
 # own GITHUB_OUTPUT is off: this script writes the answer once, kani included.
@@ -60,8 +41,19 @@ plan() {
   fi
 }
 
-# --no-renames: a rename is listed at its old path too (ci-verdict diffs the same way).
-changed() { git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD; }
+# The crates with Kani harnesses that ci-verdict names for these arguments, space-separated. When it
+# can't say, every crate it knows of: running more is safe.
+kani() {
+  local out
+  if out=$(GITHUB_OUTPUT='' scripts/ci/verdict.sh kani "$@" 2>/dev/null) && [[ "$out" =~ ^kani=([^$'\n']*)$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  elif out=$(GITHUB_OUTPUT='' scripts/ci/verdict.sh kani --all 2>/dev/null) && [[ "$out" =~ ^kani=([^$'\n']*)$ ]]; then
+    echo "::warning title=kani failed::ci-verdict couldn't name the Kani crates, so every one runs" >&2
+    echo "${BASH_REMATCH[1]}"
+  else
+    echo "::warning title=kani failed::ci-verdict couldn't name the Kani crates" >&2
+  fi
+}
 
 if [[ "${1:-}" == --stdin ]]; then
   paths=$(grep -v '^$' || true)
@@ -72,23 +64,22 @@ if [[ "${1:-}" == --stdin ]]; then
     echo kani=
     exit
   fi
-  printf '%s\nkani=%s\n' "$(plan --paths - <<<"$paths")" "$(kani_of <<<"$paths")"
+  printf '%s\nkani=%s\n' "$(plan --paths - <<<"$paths")" "$(kani --paths - <<<"$paths")"
   exit
 fi
 
 case "${EVENT:-}" in
-  pull_request) kani= ;;
   push)
     # A new repository's first commit has no parent: everything in it is new.
     if git rev-parse -q --verify HEAD^1 >/dev/null; then
-      kani=$(changed | kani_of) || kani=$(kani_crates | paste -sd' ' -)
+      crates=$(kani --base HEAD^1 --event push)
     else
-      kani=$(git ls-files | kani_of)
+      crates=$(git ls-files | kani --paths -)
     fi
     ;;
-  *_dispatch) kani=$(kani_crates | paste -sd' ' -) ;;
-  *) kani= ;;
+  *_dispatch) crates=$(kani --all) ;;
+  *) crates= ;;
 esac
-out=$(printf '%s\nkani=%s\n' "$(plan)" "$kani")
+out=$(printf '%s\nkani=%s\n' "$(plan)" "$crates")
 echo "$out"
 [[ -z "${GITHUB_OUTPUT:-}" ]] || echo "$out" >>"$GITHUB_OUTPUT"

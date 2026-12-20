@@ -75,19 +75,24 @@ check loom=false crates/waaagh-core/src/retry.rs docs/verification/JobLease.tla
 check loom=true crates/waaagh-core/Cargo.toml
 check kani= docs/ci.md
 
-# What each event runs, in a throwaway repository whose only Kani crate is `proved`. The fake
-# ci-verdict answers every check with $FAKE_ANSWER and says which commits it was asked about.
+# What each event runs, in a throwaway repository. The fake ci-verdict answers every check with
+# $FAKE_ANSWER and every `kani` with $FAKE_KANI, and logs each call: the rules are ci-verdict's and
+# waaagh-classify's to test, this checks which question each event asks.
 repo=$(mktemp -d)
 trap 'rm -rf "$repo"' EXIT
-mkdir -p "$repo/scripts/ci" "$repo/ci" "$repo/crates/proved/src" "$repo/apps/none/src" "$repo/.fake/bin"
+mkdir -p "$repo/scripts/ci" "$repo/ci" "$repo/.fake/bin"
 cp "$here/changes.sh" "$here/verdict.sh" "$here/pinned-binary.sh" "$here/tools.sh" "$repo/scripts/ci/"
 cat >"$repo/.fake/ci-verdict" <<'EOF'
 #!/usr/bin/env bash
+echo "$*" >>"$CALLS"
 [[ -z "${FAKE_GARBLED:-}" ]] || { echo "rust=maybe"; exit 0; }
 [[ -z "${FAKE_FAILS:-}" ]] || exit 2
-how=$2
+if [[ "$1" == kani ]]; then
+  [[ -z "${FAKE_KANI_FAILS:-}" ]] || [[ "$*" == *--all* ]] || exit 2
+  echo "kani=${FAKE_KANI:-}"
+  exit 0
+fi
 while (($#)); do [[ "$1" != --check ]] || echo "$2=${FAKE_ANSWER:-false}"; shift; done
-echo "ci-verdict: $how" >&2
 EOF
 chmod +x "$repo/.fake/ci-verdict"
 tar -czf "$repo/.fake/archive.tar.gz" -C "$repo/.fake" ci-verdict
@@ -103,41 +108,47 @@ hash=$(sum "$repo/.fake/archive.tar.gz")
 for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
   echo "${hash%% *}  ci-verdict-$t-v1.2.3.tar.gz"
 done >"$repo/ci/tools.sha256"
-echo '#[cfg(kani)] mod proofs {}' >"$repo/crates/proved/src/lib.rs"
-echo 'fn main() {}' >"$repo/apps/none/src/main.rs"
+echo 'fn main() {}' >"$repo/main.rs"
 echo '.fake/' >"$repo/.gitignore"
 commit() { git -C "$repo" add -A && git -C "$repo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -qm "$1"; }
-# Every run downloads again (a fresh PINNED_DIR), so a failing `curl` fails the plan.
+# Every run downloads again (a fresh PINNED_DIR), so a failing `curl` fails the plan. Arguments: the
+# event, what the script prints, the calls it makes besides `plan` (joined with |), and why.
 event() {
-  local want=$2 got
-  got=$(PATH="$repo/.fake/bin:$PATH" ARCHIVE="$repo/.fake/archive.tar.gz" PINNED_DIR="$(mktemp -d "$repo/.fake/tools.XXXXXX")" \
+  local got calls
+  : >"$repo/.fake/calls"
+  got=$(PATH="$repo/.fake/bin:$PATH" ARCHIVE="$repo/.fake/archive.tar.gz" CALLS="$repo/.fake/calls" PINNED_DIR="$(mktemp -d "$repo/.fake/tools.XXXXXX")" \
     GITHUB_OUTPUT='' EVENT=$1 "$repo/scripts/ci/changes.sh" 2>/dev/null | paste -sd' ' -)
-  if [[ "$got" != "$want" ]]; then
-    echo "FAIL: $1 ($3) -> $got, want $want" >&2
+  calls=$(grep -v '^plan ' "$repo/.fake/calls" | paste -sd'|' - || true)
+  if [[ "$got" != "$2" || "$calls" != "$3" ]]; then
+    echo "FAIL: $1 ($4) -> $got [$calls], want $2 [$3]" >&2
     fail=1
   fi
 }
+none="rust=false scripts=false tla=false loom=false"
+all="rust=true scripts=true tla=true loom=true"
 git -C "$repo" init -q
 commit first
-event push "rust=false scripts=false tla=false loom=false kani=proved" "a repository's first commit"
-echo '// edit' >>"$repo/crates/proved/src/lib.rs"
-commit proved
-event push "rust=false scripts=false tla=false loom=false kani=proved" "the last commit touched a Kani crate"
-FAKE_ANSWER=true event pull_request "rust=true scripts=true tla=true loom=true kani=" "a PR never runs Kani"
-echo '// edit' >>"$repo/apps/none/src/main.rs"
-commit other
-event push "rust=false scripts=false tla=false loom=false kani=" "the last commit touched no Kani crate"
-event workflow_dispatch "rust=false scripts=false tla=false loom=false kani=proved" "a dispatch runs every harness"
+FAKE_KANI=proved event push "$none kani=proved" "kani --paths -" "a repository's first commit classifies every tracked file"
+echo '// edit' >>"$repo/main.rs"
+commit second
+FAKE_KANI=proved event push "$none kani=proved" "kani --base HEAD^1 --event push" "a push asks about its last commit"
+FAKE_KANI=proved event workflow_dispatch "$none kani=proved" "kani --all" "a dispatch runs every harness"
+FAKE_KANI=proved event repository_dispatch "$none kani=proved" "kani --all" "a dispatch runs every harness"
+FAKE_ANSWER=true FAKE_KANI=proved event pull_request "$all kani=" "" "a PR never runs Kani"
+FAKE_KANI=proved event merge_group "$none kani=" "" "nor does the merge queue"
 # Fails safe: whatever goes wrong with the plan, every check runs.
-FAKE_CURL_FAILS=1 event pull_request "rust=true scripts=true tla=true loom=true kani=" "the download failed"
-FAKE_FAILS=1 event pull_request "rust=true scripts=true tla=true loom=true kani=" "ci-verdict failed"
-FAKE_GARBLED=1 event pull_request "rust=true scripts=true tla=true loom=true kani=" "ci-verdict answered nonsense"
+FAKE_CURL_FAILS=1 event pull_request "$all kani=" "" "the download failed"
+FAKE_FAILS=1 event pull_request "$all kani=" "" "ci-verdict failed"
+FAKE_GARBLED=1 event pull_request "$all kani=" "" "ci-verdict answered nonsense"
+# A push whose Kani question fails asks again for every crate; if that fails too, it names none.
+FAKE_KANI=proved FAKE_KANI_FAILS=1 event push "$none kani=proved" "kani --base HEAD^1 --event push|kani --all" "the push's Kani question failed"
+FAKE_FAILS=1 event push "$all kani=" "kani --base HEAD^1 --event push|kani --all" "ci-verdict failed on a push"
 rm "$repo/ci/tools.sha256"
-event pull_request "rust=true scripts=true tla=true loom=true kani=" "no pinned checksum"
+event pull_request "$all kani=" "" "no pinned checksum"
 # The answer goes to $GITHUB_OUTPUT once, kani included.
 out="$repo/.fake/output"
 PATH="$repo/.fake/bin:$PATH" GITHUB_OUTPUT=$out EVENT=pull_request "$repo/scripts/ci/changes.sh" >/dev/null 2>&1
-if [[ "$(paste -sd' ' - <"$out")" != "rust=true scripts=true tla=true loom=true kani=" ]]; then
+if [[ "$(paste -sd' ' - <"$out")" != "$all kani=" ]]; then
   echo "FAIL: GITHUB_OUTPUT has $(paste -sd' ' - <"$out")" >&2
   fail=1
 fi

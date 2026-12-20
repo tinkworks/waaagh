@@ -1,7 +1,8 @@
 # Which CI checks a change needs (ci-verdict, https://github.com/tinkworks/ci-verdict). A pull
 # request runs the checks its files need; a push to main and a dispatch run them all (`--all`).
-# scripts/ci/changes.sh asks it as the first step of every job (ci.yml's `check` and `policy`,
-# test.yml's `scripts`), through scripts/ci/verdict.sh, and runs everything when it can't.
+# scripts/ci/changes.sh asks it (`ci-verdict plan` and `ci-verdict kani`) as the first step of every
+# job (ci.yml's `check` and `policy`, test.yml's `plan`), through scripts/ci/verdict.sh, and runs
+# everything when it can't.
 #
 # A pattern adds a check and never takes one away. In a glob, `*` stops at `/` and `**` doesn't.
 # A changed file that no pattern covers runs every check, and so does a change to this file.
@@ -114,3 +115,10 @@ paths = [
     "crates/waaagh-core/src/quota.rs",
     "scripts/verify.sh",
 ]
+
+# The Kani harnesses, which no workflow runs yet (docs/verification.md). `ci-verdict kani` names the
+# crates (scripts/ci/changes.sh prints them as `kani=`): a push, the crates its diff changes under
+# `src/`; a dispatch, every crate with harnesses; a pull request and the merge queue, none. No path
+# re-runs them all.
+[check.kani]
+kani = true

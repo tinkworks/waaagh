@@ -12,6 +12,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The merge queue: `ci` must report there too (`ci-verdict workflows` checks that it does).
+  merge_group:
   workflow_dispatch:
 
 concurrency:
@@ -117,6 +119,10 @@ jobs:
         with:
           tool: ${{ steps.tools.outputs.list }}
       - run: scripts/ci/actionlint.sh
+      # The required check `ci` always reports: runs on pull_request and merge_group unfiltered, needs
+      # every job, and runs when one failed. The action puts the pinned release on the PATH.
+      - uses: tinkworks/ci-verdict@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
+      - run: ci-verdict workflows
       # Workflows, shell scripts, spelling, workflow security, links, and the scripts' own tests.
       - run: scripts/lint.sh --require
       - run: scripts/check-unsafe.sh
@@ -136,7 +142,8 @@ jobs:
         if: steps.changes.outputs.tla == 'true'
         run: scripts/verify.sh --require tla
 
-  # The one check to require. On main it also lists the merges this run covers.
+  # The one check to require: `ci-verdict gate`, through scripts/ci/gate.sh (which also makes a skipped
+  # job red). On main it also lists the merges this run covers.
   ci:
     if: always()
     needs: [check, policy]
@@ -150,7 +157,8 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: scripts/ci
-      - run: scripts/ci/result.sh
+      - uses: tinkworks/ci-verdict@e5913eb72458fa3765101c21ad631fafb642436c # v0.4.3
+      - run: scripts/ci/gate.sh
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}

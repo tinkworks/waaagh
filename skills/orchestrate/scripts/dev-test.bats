@@ -38,6 +38,27 @@ PROBE
   [[ "$output" != *"SIGPIPE ignored"* ]]
 }
 
+@test "--timings writes suite<TAB>seconds for the suites that passed, and none for one that failed" {
+  printf '@test "fails on purpose" {\n  false\n}\n' >"$P/bad.bats"
+  printf '@test "passes" {\n  true\n}\n' >"$P/good.bats"
+  run "$ROOT/dev/test.sh" -j 2 --timings "$P/t.tsv" "$P/bad.bats" "$P/good.bats"
+  [ "$status" -eq 1 ]
+  [ "$(wc -l <"$P/t.tsv" | tr -d ' ')" -eq 1 ]
+  [[ "$(cat "$P/t.tsv")" =~ ^good\.bats$'\t'[0-9]+$ ]]
+  # A flag with no file is a usage error.
+  run "$ROOT/dev/test.sh" --timings
+  [ "$status" -eq 2 ]
+}
+
+@test "--timings counts CPU seconds: a suite that only waits is 1, one that computes is what it used" {
+  printf '@test "waits" {\n  sleep 2\n}\n' >"$P/waits.bats"
+  printf '@test "computes" {\n  end=$((SECONDS + 3))\n  while ((SECONDS < end)); do :; done\n}\n' >"$P/computes.bats"
+  run "$ROOT/dev/test.sh" -j 2 --timings "$P/t.tsv" "$P/waits.bats" "$P/computes.bats"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(awk -F'\t' '$1 == "waits.bats" { print $2 }' "$P/t.tsv")" = 1 ]
+  [ "$(awk -F'\t' '$1 == "computes.bats" { print ($2 >= 2) }' "$P/t.tsv")" = 1 ]
+}
+
 @test "unknown options and missing suites are usage errors" {
   run "$ROOT/dev/test.sh" --no-such-option
   [ "$status" -eq 2 ]

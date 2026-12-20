@@ -5,8 +5,10 @@
 #
 # Usage: dev/coverage.sh [-j N] [FILE.bats...]
 #        dev/coverage.sh --changed [BASE] [-j N]
+#        dev/coverage.sh --changed [BASE] --list
 #        dev/coverage.sh --check FLOOR [--resultset FILE]
 #        dev/coverage.sh --shard K/N        (one suite per bashcov, so -j has no effect)
+#        dev/coverage.sh --per-suite FILE.bats...   (the same, for the suites a plan dealt: dev/shard.sh)
 #        dev/coverage.sh --merge DIR...
 #        dev/coverage.sh --weights LOG...
 #   -j N        suites to run at once (passed to dev/test.sh; default 1). Keep 1: bashcov reads
@@ -24,6 +26,8 @@
 #                --check dev/coverage-floor.tsv for those scripts only. Partial numbers as with FILE; the changed scripts are listed
 #                in coverage/changed.txt. No changed script: nothing runs, exit 0. A changed script
 #                no suite names is reported and not judged (CI's full run still measures it).
+#   --list       with --changed: run nothing; print what it would pick, one "changed SCRIPT", "unnamed
+#                SCRIPT" (a changed script no suite names) or "suite PATH" line each (dev/coverage-plan.sh)
 #   --check F    run no suites: compare an existing resultset to the floors in F (script<TAB>min%,
 #                # comments and blank lines allowed). Fails when a script is below its floor or a
 #                measured script has no row, and names each one. A row for a script that was not
@@ -39,6 +43,9 @@
 #                under a bashcov of its own and their resultsets are added up (#684: one bashcov
 #                slows as the directories it has seen pile up). Partial numbers as with FILE
 #                (subset.txt); an empty shard runs nothing and exits 0.
+#   --per-suite  with FILE: run each suite under a bashcov of its own, as --shard does, and add up the
+#                resultsets. CI's plan job deals the suites (dev/shard.sh plan, by measured seconds) and
+#                hands each shard its list, so no shard re-deals from a file that may have changed.
 #   --merge DIR  run no suites: add up the resultsets DIR/.resultset.json (one per shard) line by
 #                line into coverage/.resultset.json, with the shards' test.log files joined into
 #                coverage/test.log, and print the table as a run would. When the shards' subset.txt
@@ -71,13 +78,15 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 jobs=(-j 1)
-floor="" resultset="" suites=() changed="" base="" shard="" mode="" args=()
+floor="" resultset="" suites=() changed="" base="" shard="" mode="" args=() per_suite="" list=""
 while (($#)); do
   case "$1" in
     -j) jobs=(-j "${2:-}"); shift 2 ;;
     --shard) [[ "${2:-}" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] && ((BASH_REMATCH[1] <= BASH_REMATCH[2])) ||
         { echo "dev/coverage.sh: --shard needs K/N with 1 <= K <= N (e.g. 2/4)" >&2; exit 2; }
       shard=$2; shift 2 ;;
+    --per-suite) per_suite=yes; shift ;;
+    --list) list=yes; shift ;;
     --merge | --weights) [[ -z "$mode" ]] || { echo "dev/coverage.sh: --merge and --weights do not go together" >&2; exit 2; }
       mode=${1#--}; shift ;;
     --check) [[ -n "${2:-}" ]] || { echo "dev/coverage.sh: --check needs a floor file" >&2; exit 2; }
@@ -107,6 +116,9 @@ for s in ${args[@]+"${args[@]}"}; do
 done
 [[ -z "$shard" || ( -z "$floor$changed" && ${#suites[@]} -eq 0 ) ]] ||
   { echo "dev/coverage.sh: --shard picks the suites itself; drop --check, --changed and the suite files" >&2; exit 2; }
+[[ -z "$per_suite" || ( ${#suites[@]} -gt 0 && -z "$floor$changed$shard" ) ]] ||
+  { echo "dev/coverage.sh: --per-suite needs suite files, and goes with no --check, --changed or --shard" >&2; exit 2; }
+[[ -z "$list" || -n "$changed" ]] || { echo "dev/coverage.sh: --list goes with --changed" >&2; exit 2; }
 [[ -z "$resultset" || -n "$floor" ]] || { echo "dev/coverage.sh: --resultset needs --check" >&2; exit 2; }
 [[ -z "$floor" || ${#suites[@]} -eq 0 ]] || { echo "dev/coverage.sh: --check runs no suites; drop the suite files" >&2; exit 2; }
 [[ -z "$changed" || -z "$floor" ]] || { echo "dev/coverage.sh: --changed and --check do not go together" >&2; exit 2; }
@@ -339,16 +351,10 @@ fi
 
 # --shard K/N: deal the suites, heaviest first, to the lightest shard; run shard K's.
 if [[ -n "$shard" ]]; then
-  k=${shard%/*} n=${shard#*/} wfile=$root/dev/coverage-weights.tsv
+  k=${shard%/*} n=${shard#*/} wfile=()
+  [[ ! -f "$root/dev/coverage-weights.tsv" ]] || wfile=(--timings "$root/dev/coverage-weights.tsv")
   while IFS= read -r s; do suites+=("$root/$s"); done < <(
-    all_suites | while IFS= read -r s; do
-      w=""
-      [[ ! -f "$wfile" ]] || w=$(awk -F'\t' -v s="${s##*/}" '$1 == s && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { w = $2 } END { print w }' "$wfile")
-      [[ -n "$w" ]] || w=$(grep -c '^@test ' "$root/$s" || true)
-      printf '%s\t%s\n' "$w" "$s"
-    done | sort -t $'\t' -k1,1gr -k2,2 | awk -F'\t' -v k="$k" -v n="$n" '
-      { b = 1; for (i = 2; i <= n; i++) if (load[i] < load[b]) b = i
-        load[b] += $1; if (b == k) print $2 }')
+    "$root/dev/shard.sh" deal "$n" ${wfile[@]+"${wfile[@]}"} | awk -F'\t' -v k="$k" '$1 == k { print $3 }')
   echo "dev/coverage.sh: --shard $shard: ${#suites[@]} suite(s)" >&2
   ((${#suites[@]})) || { echo "dev/coverage.sh: shard $shard has no suite; nothing to run"; exit 0; }
 fi
@@ -404,6 +410,12 @@ if [[ -n "$changed" ]]; then
   [[ -z "$picked" || ! -f "$sdir/cli-contract.bats" ]] || picked+="$sdir/cli-contract.bats"$'\n'
   while IFS= read -r s; do [[ -z "$s" ]] || suites+=("$s"); done < <(printf '%s' "$picked" | sort -u)
   echo "dev/coverage.sh: --changed against $base: $(grep -c . <<<"$only" || true) script(s), ${#suites[@]} suite(s)" >&2
+  if [[ -n "$list" ]]; then
+    { printf '%s\n' "$only" | grep . | sed 's/^/changed /' || true
+      printf '%s' "$unnamed" | grep . | sed 's/^/unnamed /' || true
+      for s in ${suites[@]+"${suites[@]}"}; do echo "suite ${s#"$root"/}"; done; }
+    exit 0
+  fi
   if [[ -n "$unnamed" ]]; then
     printf '%s' "$unnamed" | sed 's/^/dev\/coverage.sh: not measured, no suite names it: /' >&2
     # Judge only what the run can measure.
@@ -439,7 +451,7 @@ cd "$root"
 rm -rf coverage
 rc=0
 log=$(mktemp)
-if [[ -n "$shard" ]]; then
+if [[ -n "$shard$per_suite" ]]; then
   # One bashcov per suite (#684). bashcov keeps every working directory a traced line ran in and,
   # for every later line, joins each of them to the line's script path, so a run slows as the
   # directories pile up: a suite took 3 to 10 times as long late in a shard's run as early in one
@@ -456,7 +468,7 @@ if [[ -n "$shard" ]]; then
   done
   if compgen -G "$parts/*.json" >/dev/null; then
     mkdir -p coverage
-    merge_resultsets coverage/.resultset.json "dev/coverage.sh --shard $shard" "$parts"/*.json ||
+    merge_resultsets coverage/.resultset.json "dev/coverage.sh ${shard:+--shard $shard}${per_suite:+--per-suite}" "$parts"/*.json ||
       { rm -f coverage/.resultset.json; mv "$log" coverage/test.log; log=""
         echo "dev/coverage.sh: cannot read a suite's resultset as a bashcov resultset (see coverage/test.log)" >&2; exit 4; }
   fi

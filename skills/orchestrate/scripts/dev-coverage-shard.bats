@@ -13,6 +13,7 @@ setup() {
   COV="$R/dev/coverage.sh"
   mkdir -p "$R/dev" "$R/skills/orchestrate/scripts" "$BATS_TEST_TMPDIR/bin"
   cp "$ROOT/dev/coverage.sh" "$COV"
+  cp "$ROOT/dev/shard.sh" "$R/dev/shard.sh"
   # Weights: four suites with a row, and e.bats with none, so it weighs its 3 @test lines.
   for s in a b c d; do printf '@test "x" { :; }\n' >"$R/skills/orchestrate/scripts/$s.bats"; done
   printf '@test "1" { :; }\n@test "2" { :; }\n@test "3" { :; }\n' >"$R/skills/orchestrate/scripts/e.bats"
@@ -227,20 +228,57 @@ JSON
 
 # The workflow: shard jobs, each with its own artifact, and a merge job that keeps the `coverage`
 # check name and judges the floors on the merged resultset.
-@test "coverage.yml runs one job per shard and merges them in the coverage job" {
+@test "coverage.yml plans the shards, runs one job per planned shard and merges them in the coverage job" {
   wf="$ROOT/.github/workflows/coverage.yml"
+  act="$ROOT/.github/actions/coverage-shard/action.yml"
   y=$(cat "$wf")
-  n=$(sed -n 's/.*dev\/coverage.sh --shard \${{ matrix.shard }}\/\([0-9][0-9]*\).*/\1/p' "$wf")
-  [ -n "$n" ]
-  # The list built without seq -s, which ends with a separator on macOS.
-  want=$(seq 1 "$n" | paste -sd, - | sed 's/,/, /g')
-  [[ "$y" == *"shard: [$want]"* ]] || { echo "matrix does not list shards 1..$n"; false; }
-  [[ "$y" == *"name: coverage-shard-\${{ matrix.shard }}"* ]]
-  [[ "$y" == *"pattern: coverage-shard-*"* ]]
+  # The plan job deals once (dev/coverage-plan.sh, by measured time) and every shard reads its row.
+  [[ "$y" == *"dev/coverage-plan.sh"* ]]
+  [[ "$y" == *'matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}'* ]]
+  [[ "$y" == *'suites: ${{ matrix.suites }}'* ]]
+  [[ "$y" == *'artifact: coverage-shard-${{ matrix.shard }}'* ]]
+  [[ "$y" == *"pattern: "*"coverage-shard-*"* ]]
   [[ "$y" == *"dev/coverage.sh --merge shards/*"* ]]
   [[ "$y" == *"dev/coverage.sh --check dev/coverage-floor.tsv"* ]]
   [[ "$y" == *$'\n  coverage:\n'* ]]
-  [[ "$y" == *"needs: shard"* ]]
-  [ "$(grep -c 'include-hidden-files: true' "$wf" || true)" -ge 2 ]
-  [ "$(grep -c 'timeout-minutes:' "$wf" || true)" -ge 2 ]
+  [[ "$y" == *"needs: [plan, shard, partial, shard-full]"* ]]
+  # A shard runs each suite under its own bashcov and uploads the hidden resultset.
+  grep -qF 'dev/coverage.sh --per-suite $SUITES' "$act"
+  [ "$(grep -c 'include-hidden-files: true' "$act" || true)" -ge 1 ]
+  [ "$(grep -c 'include-hidden-files: true' "$wf" || true)" -ge 1 ]
+  [ "$(grep -c 'timeout-minutes:' "$wf" || true)" -ge 4 ]
+}
+
+@test "coverage.yml fails the check unless every job that had to run succeeded, and a partial run asks for the rest" {
+  y=$(cat "$ROOT/.github/workflows/coverage.yml")
+  # A shard that did not succeed fails the check, and so does a partial judge or a second stage that did not.
+  [[ "$y" == *'if [ "$PLAN" != success ] || [ "$SHARD" != success ]'* ]]
+  [[ "$y" == *'if [ "$PARTIAL" != success ]'* ]]
+  [[ "$y" == *'if [ "$ESCALATE" = true ] && [ "$FULL" != success ]'* ]]
+  # Below a floor on partial numbers (exit 3) proves nothing: escalate. Any other failure fails.
+  [[ "$y" == *"3) "*"escalate=true"* ]]
+  [[ "$y" == *'*) exit "$rc" ;;'* ]]
+  # The whole run is what judges a push to main and what runs after an escalation.
+  [[ "$y" == *"WHOLE: \${{ needs.plan.outputs.partial != 'true' || needs.partial.outputs.escalate == 'true' }}"* ]]
+  # Only main saves timings, and only from a whole run that passed.
+  [[ "$y" == *"github.event_name == 'push' && env.WHOLE == 'true' && needs.shard.result == 'success'"* ]]
+}
+
+@test "--per-suite runs each given suite under a bashcov of its own, like a shard, and adds up the resultsets" {
+  S="$R/skills/orchestrate/scripts"
+  run "$COV" --per-suite "$S/a.bats" b.bats
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(ran | sort | tr '\n' ' ')" = "a.bats b.bats " ]
+  [ "$(grep -c '^dev/test.sh$' argv)" -eq 2 ]
+  [ "$(jq -c --arg k "$S/a.sh" '.[] | .coverage[$k].lines' "$R/coverage/.resultset.json")" = "[2,null]" ]
+  [ "$(jq -r 'keys[]' "$R/coverage/.resultset.json")" = "dev/coverage.sh --per-suite" ]
+  [ "$(sort "$R/coverage/subset.txt" | tr '\n' ' ')" = "skills/orchestrate/scripts/a.bats skills/orchestrate/scripts/b.bats " ]
+  # It needs suites, and goes with none of --shard, --check and --changed.
+  for bad in "--per-suite" "--per-suite --shard 1/2 a.bats" "--per-suite --changed a.bats" "--per-suite --check f.tsv"; do
+    # shellcheck disable=SC2086 # the words are the point
+    run "$COV" $bad
+    [ "$status" -eq 2 ] || { echo "accepted: $bad"; false; }
+  done
+  run "$COV" --list
+  [ "$status" -eq 2 ]
 }

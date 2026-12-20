@@ -2,12 +2,14 @@
 # Run the BATS suites in parallel, one bats process per file, longest files first. Prints one line
 # per file (status, seconds, tests) and the full output of every file that failed.
 #
-# Usage: dev/test.sh [-j N] [--ignore-sigpipe] [--bashcov-shellopts] [FILE.bats...]
+# Usage: dev/test.sh [-j N] [--ignore-sigpipe] [--bashcov-shellopts] [--timings OUT] [FILE.bats...]
 #   -j N                 files to run at once (default: the number of CPUs, at most 8)
 #   --ignore-sigpipe     run every suite with SIGPIPE ignored, as GitHub's runners do (#77)
 #   --bashcov-shellopts  export SHELLOPTS=errexit:errtrace:functrace:nounset:pipefail to every
 #                        suite, as bashcov does under dev/coverage.sh (without its xtrace), so every
 #                        bash a test starts inherits them: finds coverage-only failures before merge (#153)
+#   --timings OUT        write "suite<TAB>cpu-seconds" for each suite that passed to OUT: what a CI shard
+#                        hands back so the next run deals its suites by measured time (dev/shard.sh)
 #   FILE                 suites to run (default: every skills/orchestrate/scripts/*.bats). A FILE
 #                        that is not a path is looked for in skills/orchestrate/scripts/, so a bare
 #                        name such as gh-read.bats works from any directory
@@ -17,13 +19,14 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-jobs="" sigpipe=default shellopts=""
+jobs="" sigpipe=default shellopts="" timings=""
 while (($#)); do
   case "$1" in
     -j) jobs=${2:-}; shift 2 ;;
     -j*) jobs=${1#-j}; shift ;;
     --ignore-sigpipe) sigpipe=ignore; shift ;;
     --bashcov-shellopts) shellopts=errexit:errtrace:functrace:nounset:pipefail; shift ;;
+    --timings) timings=${2:-}; [[ -n "$timings" ]] || { echo "dev/test.sh: --timings needs a file" >&2; exit 2; }; shift 2 ;;
     -h | --help) awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"; exit 0 ;;
     -*) echo "dev/test.sh: unknown argument: $1" >&2; exit 2 ;;
     *) break ;;
@@ -70,6 +73,10 @@ while IFS= read -r f; do n=$((n + 1)); printf '%s\0%s\0' "$n" "$f"; done <"$work
   if [[ "$sigpipe" == ignore ]]; then trap "" PIPE; fi   # inherited by bats and the scripts
   if [[ -n "$shellopts" ]]; then set -- env SHELLOPTS="$shellopts" "$BATS"; else set -- "$BATS"; fi
   "$@" "$f" >"$work/$n.out" 2>&1 && rc=0 || rc=$?
+  # The CPU seconds of everything the suite ran (the waited-for children of this shell), rounded up.
+  times >"$work/$n.times"   # not in a pipeline: a subshell would report its own, empty, times
+  cpu=$(tail -n 1 "$work/$n.times" | LC_ALL=C awk "{ for (i = 1; i <= NF; i++) { split(\$i, a, \"m\"); t += a[1] * 60 + a[2] } printf \"%d\", t + 0.999 }")
+  printf "%s %s\n" "$n" "${cpu:-0}" >>"$work/cpu"
   printf "%s %s %s %s\n" "$rc" "$(( $(date +%s) - s ))" "$n" "$f" >>"$work/results"
 ' _ || true
 
@@ -82,6 +89,14 @@ while read -r rc secs n f; do
   printf '%-4s %4ss %4s tests  %s\n' "$status" "$secs" "$((ok + nok))" "${f#"$root"/}"
 done < <(sort -k2,2rn "$work/results")
 
+if [[ -n "$timings" ]]; then
+  # CPU seconds, not wall: a suite waits on the others for a core while four run at once, and one that
+  # starts workers of its own (lane-safety-oracle.bats) uses several; the CPU a suite needs is what
+  # a shard's wall time is made of (dev/shard.sh). A suite that took none counts 1.
+  while read -r rc secs n f; do
+    [[ "$rc" != 0 ]] || printf '%s\t%s\n' "${f##*/}" "$(awk -v n="$n" '$1 == n { print ($2 < 1 ? 1 : $2); exit }' "$work/cpu")"
+  done <"$work/results" | sort >"$timings"
+fi
 ran=$(wc -l <"$work/results" | tr -d ' ')
 if [[ "$ran" != "$(wc -l <"$work/order" | tr -d ' ')" ]]; then
   echo "dev/test.sh: only $ran of $(wc -l <"$work/order" | tr -d ' ') suites reported a result" >&2

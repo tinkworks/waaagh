@@ -1,0 +1,48 @@
+name: Coverage shard
+description: Run a list of suites, each under a bashcov of its own, and upload the resultset (dev/coverage.sh --per-suite).
+inputs:
+  suites:
+    description: The suites to run, space-separated names from the plan job (dev/shard.sh plan).
+    required: true
+  artifact:
+    description: The name to upload the shard's coverage/ directory under.
+    required: true
+runs:
+  using: composite
+  steps:
+    # bats from its pinned release (commit checked), as in test.yml.
+    - name: Install bats
+      shell: bash
+      run: |
+        git clone -q --depth 1 --branch v1.13.0 https://github.com/bats-core/bats-core.git "$RUNNER_TEMP/bats"
+        test "$(git -C "$RUNNER_TEMP/bats" rev-parse HEAD)" = 3bca150ec86275d6d9d5a4fd7d48ab8b6c6f3d87
+        sudo "$RUNNER_TEMP/bats/install.sh" /usr/local >/dev/null
+        bats --version
+    # The runner's preinstalled Ruby; bashcov pulls in simplecov.
+    - name: Install bashcov
+      shell: bash
+      run: |
+        gem install --user-install --no-document bashcov -v 4.0.2
+        echo "$(ruby -e 'print Gem.user_dir')/bin" >>"$GITHUB_PATH"
+    - name: Hostile git config (the suites must not depend on it)
+      shell: bash
+      run: |
+        git config --global commit.gpgsign true
+        git config --global gpg.program false
+    - name: Coverage (this shard's suites under bashcov)
+      shell: bash
+      env:
+        SUITES: ${{ inputs.suites }}
+      # The word splitting is the point: one word per suite.
+      # shellcheck disable=SC2086
+      run: dev/coverage.sh --per-suite $SUITES
+    # The resultset, subset.txt and test.log, for the merge (and test.log for the timings).
+    - name: Upload shard coverage
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact }}
+        path: coverage/
+        include-hidden-files: true
+        if-no-files-found: warn
+        retention-days: 7

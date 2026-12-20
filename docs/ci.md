@@ -18,12 +18,17 @@ only a push to main writes a cache.
 A pull request runs only the steps its files can affect. One list says which files need which
 check: `ci-verdict.toml`, read by the pinned [ci-verdict](https://github.com/tinkworks/ci-verdict)
 (`scripts/ci/verdict.sh`). `scripts/ci/changes.sh` asks it as the first step of `check`, `policy`
-and test.yml's `scripts`, so a docs-only change still reports green. The checks are `rust`
+and test.yml's `plan`, so a docs-only change still reports green. The checks are `rust`
 (`check`), `scripts` (the plugin's suites), `tla` and `loom`. A file no rule covers, or a change
 to `ci-verdict.toml`, runs every check. If the plan can't be made (no download, a bad config),
 `changes.sh` says so in a warning and runs everything. Main runs everything.
 
-`scripts` is required, so the job always starts and skips its steps when the plan says so. Besides
+`scripts` is required, so the job always starts, waits for `plan`, `selftest` and `checks`, and passes
+when they were skipped because the plan said so. The self-test is split over shards, one job each
+(`selftest N`): `plan` deals the suites by the seconds each took in the last run on main (saved in
+the Actions cache by `scripts`, else `dev/test-timings.tsv`), so the split stays even as suites grow,
+and `scripts` fails when a suite has no passing row in any shard's timings. `coverage.yml` splits the
+same way (`dev/coverage-plan.sh`, `dev/shard.sh`). Besides
 the plugin's own files, its suites read `README.md`, `docs/formal-verification*.md`,
 `.claude/settings.json`, `.mcp.json`, the plugin manifests, `testdata/` and some workflows: those
 are in its list too.

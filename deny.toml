@@ -31,6 +31,9 @@ allow = [
 exceptions = [
     # Mandatory dependency of redis (feature `valkey`); BSL-1.0 is OSI-approved and permissive.
     { crate = "xxhash-rust", allow = ["BSL-1.0"] },
+    # Our own CI tool (tinkworks/ci-verdict), under the license of our own crates since 0.4.3 (0.4.0 was
+    # MIT OR Apache-2.0). waaagh-classify reads ci-verdict.toml with it, as a library. Only this crate.
+    { crate = "ci-verdict", allow = ["FSL-1.1-ALv2"] },
 ]
 
 # waaagh's own crates are FSL-1.1-ALv2, which isn't in `allow`: they set `publish = false`, so they are

@@ -8,7 +8,7 @@ compiles the workspace once; more of them would each compile it again.
 | --- | --- |
 | `check` | rustfmt, clippy (default and all features), docs, every test, the data-layer tests on Postgres 17 and Valkey 8 |
 | `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, `Cargo.lock` (lock-rules), `cargo deny` (with RustSec advisories), `cargo shear`, TLC |
-| `ci` | red if either failed. The one check to require, beside the plugin's `scripts` |
+| `ci` | red if either failed, was cancelled or was skipped. The one check to require, beside the plugin's `scripts` |
 
 `deploy.yml` adds one job after CI passes on main ([hosting.md](hosting.md)).
 
@@ -17,8 +17,9 @@ only a push to main writes a cache.
 
 A pull request runs only the steps its files can affect. One list says which files need which
 check: `ci-verdict.toml`, read by the pinned [ci-verdict](https://github.com/tinkworks/ci-verdict)
-(`scripts/ci/verdict.sh`). `scripts/ci/changes.sh` asks it as the first step of `check`, `policy`
-and test.yml's `plan`, so a docs-only change still reports green. The checks are `rust`
+(`scripts/ci/verdict.sh`). `scripts/ci/changes.sh` asks it (`ci-verdict plan`, and `ci-verdict kani`
+for the crates whose Kani harnesses a push or a dispatch runs) as the first step of `check`,
+`policy` and test.yml's `plan`, so a docs-only change still reports green. The checks are `rust`
 (`check`), `scripts` (the plugin's suites), `tla` and `loom`. A file no rule covers, or a change
 to `ci-verdict.toml`, runs every check. If the plan can't be made (no download, a bad config),
 `changes.sh` says so in a warning and runs everything. Main runs everything.
@@ -32,6 +33,14 @@ same way (`dev/coverage-plan.sh`, `dev/shard.sh`). Besides
 the plugin's own files, its suites read `README.md`, `docs/formal-verification*.md`,
 `.claude/settings.json`, `.mcp.json`, the plugin manifests, `testdata/` and some workflows: those
 are in its list too.
+
+`ci` runs `ci-verdict gate` through `scripts/ci/gate.sh`: red if a job it needs failed or was
+cancelled, and, which `gate` leaves out, if one was skipped (no job here has an `if:` that may skip
+it). On a push it lists the merges the run covers. `ci.yml` also runs on `merge_group`, and `policy`
+runs `ci-verdict workflows`, which fails when the required check `ci` could stop reporting (a
+filtered trigger, a missing `needs:`, an `if:` that skips it). The action that installs ci-verdict
+for those two is pinned at the release's commit, and `ci/tools.txt` has the same version for the
+plan. `test.yml`'s `scripts` is a required check too and doesn't run on `merge_group` yet.
 
 `waaagh-classify` reads the same file with ci-verdict as a library. Its tests fail when a tracked
 file has no rule, a file with loom tests doesn't plan `loom`, or a Rust test reads a file whose

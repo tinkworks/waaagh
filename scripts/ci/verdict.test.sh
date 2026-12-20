@@ -39,6 +39,8 @@ for event in push workflow_dispatch ""; do
 done
 out=$(EVENT=push scripts/ci/verdict.sh plan --paths - --check rust) || fail "plan: $out"
 [[ "$out" == "ran plan --paths - --check rust" ]] || fail "a list of paths is planned as it is: $out"
+out=$(EVENT=push scripts/ci/verdict.sh kani --base HEAD^1 --event push) || fail "kani: $out"
+[[ "$out" == "ran kani --base HEAD^1 --event push" ]] || fail "kani is asked as it is: $out"
 ! out=$(scripts/ci/verdict.sh 2>&1) || fail "no command must fail: $out"
 ! out=$(scripts/ci/verdict.sh result 2>&1) || fail "an unknown command must fail: $out"
 

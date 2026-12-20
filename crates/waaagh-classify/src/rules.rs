@@ -2,8 +2,9 @@
 //! from (`scripts/ci/changes.sh`, through `scripts/ci/verdict.sh`), read here with ci-verdict as a
 //! library. One file holds them, so CI and this crate can't disagree.
 //!
-//! Kani is the exception: no CI job runs it (docs/verification.md), so the config has no check for
-//! it, and a crate's Kani harnesses are found from its sources here.
+//! Kani is read from the sources here, not planned: the config's `[check.kani]` only gives
+//! `ci-verdict kani` its name, and `plan` here ignores it. No CI job runs the harnesses
+//! (docs/verification.md), and `ci-verdict kani` and this module find the same crates.
 
 use ci_verdict::Config;
 use std::path::Path;
@@ -238,6 +239,16 @@ mod tests {
             assert_eq!(plan(&paths), Outcome::everything(Vec::new()), "{paths:?}");
         }
         assert!(!not_rust("new/thing.bin"), "a path without a rule is Rust");
+    }
+
+    /// `ci-verdict kani` reads its name from the config, and this module finds the crates itself, so
+    /// the check must exist and `plan` must leave its answer alone.
+    #[test]
+    fn the_config_names_the_kani_check() {
+        let config = RULES.as_ref().expect("ci-verdict.toml parses");
+        let planned = config.plan(&["docs/ci.md".to_owned()]);
+        assert!(planned.checks.contains_key("kani"), "[check.kani] with `kani = true`");
+        assert_eq!(plan(&["docs/ci.md".to_owned()]).kani, Vec::<String>::new());
     }
 
     #[test]

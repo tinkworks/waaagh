@@ -282,7 +282,7 @@ class Snap:
 # ---- audit
 
 # "Part of #3" as a statement of its own. In the middle of a sentence it can say anything ("not part of #3").
-PART = re.compile(r"(?im)(?:^[\s>*_-]*|[.!?]\s+)part of:?\s+([\w./-]*#\d+)")
+PART = re.compile(r"(?im)(?:^[\s>*_-]*|[.!?]\s+)part of:?\s+([\w./-]*#\d+)(?=\W*$|[.,;:)]|\s+and\b)")
 PART_PROSE = re.compile(r"(?i)\bpart of\s+([\w./-]*#\d+)")
 BLOCK = re.compile(r"(?i)\b(?:blocked by|depends on|waits (?:on|for)|needs|after)\s+([\w./-]*#\d+)")
 DECIDE = re.compile(r"(?i)\bowner (?:decides|picks|chooses|to decide)|needs an? (?:owner )?decision"
@@ -643,8 +643,9 @@ def check(plan, s):
         for k in ("milestone", "parent"):
             if x.get(k) and cur[k] and cur[k] != x[k] and k not in x.get("move", []):
                 bad.append(f"{ref}: its {k} is {cur[k]!r}; say \"move\": [\"{k}\"] to change it")
-        public_text(ref, repo, x.get("comment"), json.dumps(x.get("close")))
         c = x.get("close")
+        said = [e for v in (c or {}).values() for e in (v if isinstance(v, list) else [v])]
+        public_text(ref, repo, x.get("comment"), *map(str, said))
         if c:
             need = {"fixed": "pr", "duplicate": "of", "completed": None, "not_planned": None}
             if c.get("as") not in need:
@@ -654,7 +655,7 @@ def check(plan, s):
                 bad.append(f"{ref}: close needs evidence of 20 characters or more")
             if need[c["as"]] and not str(c.get(need[c["as"]], "")).isdigit():
                 bad.append(f"{ref}: close as {c['as']} needs {need[c['as']]!r}, a number in {repo}")
-            keep = set(cur["labels"]) & (KEEP_OPEN | set(s.setting(repo, "epic_labels")))
+            keep = (set(cur["labels"]) | set(x.get("add_labels", []))) & (KEEP_OPEN | set(s.setting(repo, "epic_labels")))
             if keep or "OPEN" in cur["sub_issues"].values():
                 bad.append(f"{ref}: can't close it: it has {', '.join(sorted(keep)) or 'open sub-issues'}")
     bad += [f"{r}: {n} items for one issue; merge them" for r, n in seen.items() if n > 1]

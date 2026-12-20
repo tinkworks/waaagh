@@ -62,7 +62,7 @@ write("api", "PUBLIC", [
     issue(2, "Crash on start", "Part of #1. Blocked by web#7.\n## Done when", ["bug"]),
     issue(3, "Old wait", labels=["bug", "blocked"], milestone="M1"),
     issue(4, "main is red", labels=["main-red"]),
-    issue(8, "Alone", "This is not part of #3, which is separate.\n## Done when", ["bug"], "M1"),
+    issue(8, "Alone", "Part of #3 is already fixed. This is not part of #3, which is separate.\n## Done when", ["bug"], "M1"),
     issue(5, "Format", "Two ways. The owner picks.", ["bug"], "M1", blocked=[other(2)]),
     issue(6, "Step", labels=["bug"], parent=other(1)),
 ])
@@ -188,6 +188,8 @@ id() { check "$@" | sed -n 's/.*Plan id: //p'; }
   refuses "already has this title" '{"new_issues":[{"key":"k","repo":"o/api","title":"crash on START","body":"b","why":"w"}]}'
   refuses "names the private repository o/web" '{"issues":[{"ref":"o/api#2","comment":"Like o/web#7.","why":"w"}]}'
   refuses "names the private repository o/web" '{"issues":[{"ref":"o/api#2","comment":"Same as web#7.","why":"w"}]}'
+  refuses "names the private repository o/web" '{"issues":[{"ref":"o/api#2","close":{"as":"fixed","pr":3,"evidence":"Fixed by the same change.\nweb#7 says so"},"why":"w"}]}'
+  refuses "close it: it has needs-decision" '{"issues":[{"ref":"o/api#2","add_labels":["needs-decision"],"close":{"as":"not_planned","evidence":"The upstream tool does this."},"why":"w"}]}'
   refuses "label x in o/api: names the private" '{"labels":[{"repos":["o/api"],"name":"x","color":"aabbcc","description":"see o/web"}]}'
   refuses "milestone M3 in o/api: names the private" '{"milestones":[{"repo":"o/api","title":"M3","description":"after o/web ships"}]}'
   refuses "doesn't have the label" '{"labels":[{"repos":["o/api"],"name":"x","color":"aabbcc","description":"d"}],"issues":[{"ref":"o/api#2","add_labels":["x"],"why":"w"}]}' --only issues

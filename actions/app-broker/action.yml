@@ -11,9 +11,13 @@
 #              the run must be completed, not a success, on its first attempt and not from a fork
 #              (#648: a cloud session's own rerun-failed-jobs is a 403, it has no Actions write)
 #   op=dispatch start a workflow through workflow_dispatch on a branch (#659), so a forward-fix lane
-#              can run the post-merge workflow its fix touches: the ref must be main or a work/*
-#              branch of this repository, and the workflow file must declare workflow_dispatch
-#              there and may not be the broker itself
+#              can run the post-merge workflow its fix touches (#673): only a workflow file named in
+#              the dispatch-workflows input, which the installed broker workflow sets and which is
+#              read from the default branch only (an empty list starts nothing). The ref must be
+#              the default branch or a work/* branch of this repository, the file must declare
+#              workflow_dispatch there and may not be the broker itself, and the file (and any
+#              reusable workflow or local action it calls) must be the same on the ref as on the
+#              default branch. dispatch-check.sh has the rules
 # The request comes from the triggering event (client_payload, or the dispatch inputs): op, pr, sha,
 # state, description, method; run and full for op=rerun; workflow and ref for op=dispatch. The App token is minted here, scoped to this repository and to the
 # permissions the write needs, used once and never printed or passed on. Reads use read-token.
@@ -34,6 +38,10 @@ inputs:
     required: true
   allowed-actors:
     description: Comma-separated logins that may start the broker (pass vars.APP_BROKER_ACTORS). Empty means the repository owner only.
+    required: false
+    default: ""
+  dispatch-workflows:
+    description: The workflow files op=dispatch may start, comma-separated exact file names in .github/workflows (set it in the installed broker workflow, which runs from the default branch). Empty means op=dispatch starts nothing. Never list a publishing, release or prerelease workflow. A workflow whose file, or a reusable workflow or local action it calls, differs on the branch from the default branch is not started.
     required: false
     default: ""
   read-token:
@@ -68,30 +76,17 @@ runs:
         FULL: ${{ github.event.inputs.full || github.event.client_payload.full }}
         WORKFLOW: ${{ github.event.inputs.workflow || github.event.client_payload.workflow }}
         REF: ${{ github.event.inputs.ref || github.event.client_payload.ref }}
+        DISPATCH_WORKFLOWS: ${{ inputs.dispatch-workflows }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         allowed=${ALLOWED:-$OWNER}
         case ",${allowed// /}," in *",$ACTOR,"*) ;; *) echo "::error::$ACTOR may not use the broker (allowed: $allowed)"; exit 1 ;; esac
         case "$OP" in status | merge | rerun | dispatch) ;; *) echo "::error::op must be status, merge, rerun or dispatch"; exit 1 ;; esac
         if [[ "$OP" == dispatch ]]; then
-          # The allowlist (#659): a workflow file by name, never the broker, on main or work/*.
-          [[ "$WORKFLOW" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "::error::op=dispatch needs workflow: a file name in .github/workflows"; exit 1; }
-          [[ "$WORKFLOW" != app-broker.yml && "$WORKFLOW" != app-broker.yaml ]] || { echo "::error::the broker does not dispatch itself"; exit 1; }
-          [[ "$REF" == main || ( "$REF" =~ ^work/[A-Za-z0-9._/-]+$ && "$REF" != *..* && "$REF" != */ ) ]] ||
-            { echo "::error::ref must be main or a work/* branch, not $REF"; exit 1; }
-          # The branch is this repository's (a fork's branch is never a ref here), and the file at
-          # that branch must declare workflow_dispatch: comments stripped, as a whole word.
-          gh api "repos/$GH_REPO/branches/$REF" --jq .name >/dev/null ||
-            { echo "::error::branch $REF not found in $GH_REPO"; exit 1; }
-          src=$(gh api "repos/$GH_REPO/contents/.github/workflows/$WORKFLOW?ref=$REF" --jq .content | base64 -d) ||
-            { echo "::error::.github/workflows/$WORKFLOW not found at $REF"; exit 1; }
-          sed -e 's/#.*$//' <<<"$src" | grep -Eq '(^|[^A-Za-z0-9_-])workflow_dispatch([^A-Za-z0-9_-]|$)' ||
-            { echo "::error::$WORKFLOW does not declare workflow_dispatch at $REF: nothing done"; exit 1; }
-          {
-            echo "op=$OP"
-            echo "workflow=$WORKFLOW"
-            echo "ref=$REF"
-          } >>"$GITHUB_OUTPUT"
+          # The allowlist and the checks of #659 and #673 are in dispatch-check.sh, next to this file.
+          bash "$ACTION_PATH/dispatch-check.sh"
           exit 0
         fi
         if [[ "$OP" == rerun ]]; then
@@ -211,9 +206,14 @@ runs:
       env:
         GH_TOKEN: ${{ steps.app.outputs.token }}
         GH_REPO: ${{ github.repository }}
+        READ_TOKEN: ${{ inputs.read-token }}
         WORKFLOW: ${{ steps.request.outputs.workflow }}
         REF: ${{ steps.request.outputs.ref }}
+        CHECKED_SHA: ${{ steps.request.outputs.sha }}
       run: |
         set -euo pipefail
+        # The commit that was compared is the one that runs: refuse if the branch moved since.
+        now=$(GH_TOKEN="$READ_TOKEN" gh api "repos/$GH_REPO/branches/$REF" --jq .commit.sha) || { echo "::error::cannot re-read $REF: nothing done"; exit 1; }
+        [[ "$now" == "$CHECKED_SHA" ]] || { echo "::error::$REF moved since $WORKFLOW was checked: nothing done"; exit 1; }
         gh api -X POST "repos/$GH_REPO/actions/workflows/$WORKFLOW/dispatches" -f ref="$REF" >/dev/null
         echo "dispatched $WORKFLOW on $REF"

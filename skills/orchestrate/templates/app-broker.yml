@@ -2,8 +2,8 @@
 # must never see the App's key. A session starts it (waaagh's app-broker.sh) with op=status to post
 # the `orchestrate/review` commit status on a PR's head, op=merge to merge that PR at that head
 # once the App's own `orchestrate/review` there is success, op=rerun to re-run a failed workflow
-# run once (#648), or op=dispatch to start a workflow_dispatch workflow on a work/* branch or main
-# (#659). The work is the tinkworks/waaagh
+# run once (#648), or op=dispatch to start a named workflow_dispatch workflow on a work/* branch or
+# main (#659, #673). The work is the tinkworks/waaagh
 # actions/app-broker composite action, pinned to a commit: it mints the App token from this
 # repository's GH_APP_ID / GH_APP_PRIVATE_KEY secrets, scoped to this repository and to the one
 # permission the write needs.
@@ -99,3 +99,9 @@ jobs:
           app-id: ${{ secrets.GH_APP_ID }}
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
           allowed-actors: ${{ vars.APP_BROKER_ACTORS }}
+          # op=dispatch starts only the workflow files listed here, comma-separated exact file names
+          # in .github/workflows, e.g. "lint.yml, coverage.yml". Empty starts nothing. This file runs
+          # from the default branch, which is where the list is read from. Never list a publishing,
+          # release or prerelease workflow, or one that uses a secret: the broker also refuses a
+          # workflow, or a reusable workflow or local action it calls, that the branch changed.
+          dispatch-workflows: ""

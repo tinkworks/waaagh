@@ -46,7 +46,11 @@ fix lane can run exactly the job that is red on its branch without the rest of t
 
 Local lanes and Hive workers use the same command. A cloud routine has no Actions write (GitHub
 answers 403), so it asks the App broker instead: `app-broker.sh dispatch --repo <repo> --workflow
-<workflow file> --ref <fix branch>`, then `app-broker.sh result` with the same workflow and ref. A fix is done when that job is
+<workflow file> --ref <fix branch>`, then `app-broker.sh result` with the same workflow and ref.
+The broker starts only the workflows its installed `app-broker.yml` lists, and only when the
+workflow (and any workflow or action it calls) is unchanged on the fix branch and uses no secret (traveling-mode.md,
+"Dispatch allowlist"). A fix that edits the workflow itself cannot be run this way: it is
+verified after it merges, on main. A fix is done when that job is
 green on the branch and, after the merge, on main.
 
 ## CI tiering

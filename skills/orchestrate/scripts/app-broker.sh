@@ -26,7 +26,10 @@
 #   dispatch dispatch op=dispatch: the App starts workflow FILE (a file name in .github/workflows)
 #           on BRANCH, through workflow_dispatch, so a forward-fix lane can run the post-merge
 #           workflow its fix touches on its own branch (#659). BRANCH is work/* or main; the
-#           workflow must declare workflow_dispatch at BRANCH, and may not be app-broker.yml
+#           workflow must declare workflow_dispatch at BRANCH, and may not be app-broker.yml. The
+#           broker starts only the files in the dispatch-workflows list of its installed workflow
+#           (read from the default branch; empty starts nothing), and only when FILE, and any
+#           workflow or local action it calls, is the same at BRANCH as on the default branch (#673)
 #   result  print the newest workflow_dispatch run of FILE on BRANCH:
 #           `<status> <conclusion|-> run=<id> head=<sha> at <created_at> <url>`, or `absent`
 #   check   print the newest orchestrate/review on SHA: `<state> by <login> at <time>`, or `absent`

@@ -244,13 +244,14 @@ tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
   grep -qF '.head_repository.full_name' "$a"
   grep -qF "permission-actions: \${{ (steps.request.outputs.op == 'rerun' || steps.request.outputs.op == 'dispatch') && 'write' || '' }}" "$a"
   grep -qF 'actions/runs/$RUN/rerun-failed-jobs' "$a"
-  # dispatch (#659): the same allowlist as app-broker.sh, the branch must exist here, and the file
-  # there must declare workflow_dispatch.
-  grep -qF '[[ "$WORKFLOW" != app-broker.yml && "$WORKFLOW" != app-broker.yaml ]]' "$a"
-  grep -qF '[[ "$REF" == main || ( "$REF" =~ ^work/[A-Za-z0-9._/-]+$ && "$REF" != *..* && "$REF" != */ ) ]]' "$a"
-  grep -qF 'repos/$GH_REPO/branches/$REF' "$a"
-  grep -qF 'workflow_dispatch([^A-Za-z0-9_-]|$)' "$a"
-  grep -qF 'actions/workflows/$WORKFLOW/dispatches" -f ref="$REF"' "$a"
+  # dispatch (#659, #673): the checks are in dispatch-check.sh (app-broker-dispatch.bats runs them);
+  # the list is an input, the check runs from the action's own directory, and the dispatch step
+  # refuses when the branch moved since the check.
+  grep -qF 'DISPATCH_WORKFLOWS: ${{ inputs.dispatch-workflows }}' "$a"
+  grep -qF 'bash "$ACTION_PATH/dispatch-check.sh"' "$a"
+  grep -qF 'bash "$ACTION_PATH/dispatch-run.sh"' "$a"
+  grep -qF '[[ "$now" == "$CHECKED_SHA" ]]' "$ROOT/actions/app-broker/dispatch-run.sh"
+  grep -qF 'actions/workflows/$WORKFLOW/dispatches" -f ref="refs/heads/$REF"' "$ROOT/actions/app-broker/dispatch-run.sh"
   # Every third-party step is pinned to a commit.
   [ -z "$(grep -E '^ +uses: [^.][^@]*@[^0-9a-f]' "$a")" ]
 }

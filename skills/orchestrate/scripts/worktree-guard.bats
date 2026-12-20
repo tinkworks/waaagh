@@ -299,6 +299,41 @@ allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
   done
 }
 
+# The table: commands that must pass and commands that must be refused. main's script allowed every
+# command in the first list that adds no worktree; the second list holds what it let through.
+@test "table: everyday commands that mention a worktree add pass; adds the hook must not miss are refused (#782, #783)" {
+  E=$T/elsewhere/x
+  P=(
+    "ls # git worktree add ../x" $'# git worktree add ../x\nls' $'ls\n# git worktree add $E' "git status # jj workspace add ../x" "echo ok #git worktree add ../x"
+    "echo \$# && git worktree list"
+    "find . -exec grep -l 'worktree add' {} +" "find . -path '*worktree add*'" "find . -name x -exec git grep 'worktree add' {} \;"
+    "timeout 60 git commit -m 'docs: git worktree add'" "nice -n 10 git grep 'worktree add'" "xargs git grep 'worktree add'" "sudo git log --grep='worktree add'"
+    "bash --version; git commit -m 'x: worktree add'" 'echo "$X" | sh; grep "worktree add" f' "bash scripts/t.sh 'worktree add'" "sh -c 'make test'; git commit -m 'worktree add'"
+    "echo 'git worktree add ../x'" "git commit -m 'docs: git worktree add ../x'" "grep -rn 'worktree add' ." "grep worktree add notes.md"
+    $'cat > notes.md <<EOF\ngit worktree add ../x\nEOF' $'cat > notes.md <<\'EOF\'\ngit worktree add ../x\n$(git worktree add ../y)\nEOF'
+    $'git commit -m "$(cat <<\'EOF\'\nfix: git worktree add ../x\nEOF\n)"' "git worktree list | sh -c 'wc -l'" "diff <(git worktree list) <(echo x)"
+    "git worktree add >/dev/null ~/worktrees.noindex/widget/ok" "git worktree add>/dev/null ~/worktrees.noindex/widget/ok" "git>/dev/null worktree add ~/worktrees.noindex/widget/ok"
+    "(cd $T/home/worktrees.noindex/widget && git worktree add y)" "{ cd $T/home/worktrees.noindex/widget; git worktree add y; }"
+  )
+  R=(
+    "{ cd $T/tmp; } | cat; git worktree add x" "{ cd $T/tmp; echo; } & git worktree add x" "f() { cd $T/tmp; }; git worktree add x" "echo | { cd $T/tmp; }; git worktree add x"
+    $'# <<X\ngit worktree add '"$E"$'\nX'
+    "git worktree add>/dev/null $E" "git>f worktree add $E" "git worktree add>&2 $E" "git worktree add 2>/dev/null $E"
+    "env -S 'git worktree add $E'" "env --split-string='git worktree add $E'" "trap 'git worktree add $E' EXIT" "watch 'git worktree add $E'"
+    "bash -c 'git worktree add $E'" "eval 'git worktree add $E'" "echo 'git worktree add $E' | sh" "timeout 60 git worktree add $E" "nice -n 10 git worktree add $E"
+    "xargs git worktree add $E" "sudo bash -c 'git worktree add $E'" "bash <<<'git worktree add $E'" $'bash <<EOF\ngit worktree add '"$E"$'\nEOF'
+    "ls; git worktree add $E # trailing comment" "git worktree add $E & true"
+  )
+  for c in "${P[@]}"; do
+    run guard "$c" "$T/widget"
+    [ "$status" -eq 0 ] && [ -z "$output" ] || { echo "must pass: $c => $output"; false; }
+  done
+  for c in "${R[@]}"; do
+    run guard "$c" "$T/widget"
+    denied || { echo "must be refused: $c"; false; }
+  done
+}
+
 @test "other commands, other worktree subcommands and quoted mentions pass untouched" {
   for c in "echo hi" "git worktree list" "git worktree remove ../x" "git worktree move a b" "git status" \
     "echo 'git worktree add ../x'" "grep -r 'worktree add' ." "jj workspace list" "ls /workspaces"; do

@@ -9,11 +9,11 @@
 # The rule, in full (#782, #783). Every case below is one reading of it, not a special case.
 #  1. What it reads: the command text as a shell command line. It splits it into simple commands and
 #     words as the shell would for this purpose (quotes and \ removed, ; & | ( ) and newlines end a
-#     command, a here-document body is text, not commands), drops leading assignments, redirections
+#     command, a comment and a here-document body are text, not commands), drops leading assignments, redirections
 #     (>f 2>&1 <f &>f), keywords (then do { !) and precommand modifiers (env command time ...),
 #     and reads `git [options] worktree add [options] PATH` and `jj [options] workspace add ...`.
 #  2. Where PATH lands: quotes, ~ and $HOME, git's -C DIR, `cd`/`pushd` DIR earlier in the command
-#     (a subshell, pipeline or background cd is undone), and a path through a symlink counts where
+#     (a cd in a subshell, a function body, a pipeline or the background is undone), and a path through a symlink counts where
 #     the link lands (a .claude/worktrees linked to .claude/worktrees.noindex is fine). Allowed:
 #     below a .noindex directory, the lane root (wt-root.sh path), a temp dir, "$(wt-root.sh path
 #     NAME)" and $TMPDIR/... (not when the command touches TMPDIR, nor with a .. in it).
@@ -21,14 +21,17 @@
 #     CDPATH may be set, -C "$DIR") makes a relative PATH denied; an absolute PATH is still judged.
 #  3. Fail closed: a command that contains a worktree add in a form the hook cannot fully read is
 #     refused, and the message says how to write it: as a plain command of its own, with the path
-#     spelled out under the lane root. The forms: in the body of eval, sh/bash/zsh -c ..., or a
-#     shell fed by a pipe, here-document, here-string or source /dev/stdin; in a command
-#     substitution ($( ) or backticks) or an unquoted here-document that substitutes; behind a
-#     wrapper (xargs, sudo, find -exec ... git worktree add); with a $ in the command name or the
-#     subcommand (git $X worktree add, git worktree $X ...). Text that merely names a worktree add
-#     (a commit message, echo, grep, the body of a quoted or non-shell here-document) is not one and
-#     passes. The guard reads shell command lines only: a script or interpreter that runs git (python
-#     -c, make, a script file) is out of reach.
+#     spelled out under the lane root. The forms: the body of eval, trap, watch, env -S and of
+#     sh/bash/zsh -c; the text a shell reads from a pipe (the pipeline before it), a here-document
+#     or a here-string, or source /dev/stdin; a command substitution ($( ) or backticks) or an
+#     unquoted here-document that substitutes; git or jj run by a wrapper in command position
+#     (sudo, nice, timeout, xargs, find -exec ... git worktree add); a $ in the command name or
+#     the subcommand (git $X worktree add, git worktree $X ...). Anything else that merely names a
+#     worktree add passes: a comment (an unquoted # that starts a word), a commit message, echo,
+#     grep, find or git grep arguments, a script's arguments, the body of a quoted or non-shell
+#     here-document. Out of reach, and passed: git aliases (git -c alias.w='worktree add' w),
+#     brace expansion (git worktree {add,PATH}), a function or script that runs git later, and
+#     any interpreter that runs git itself (python -c, make): the hook reads shell command lines.
 #  4. $NAME or ${NAME} (alone or before /...) is read as the literal an earlier `NAME=literal; ...`
 #     in the same command set it to (#700), when the command is a plain list (no subshell, pipe into
 #     it, compound, comment, here-document, substitution or arithmetic), NAME is not one the shell
@@ -73,8 +76,8 @@ temps=${WAAAGH_LANE_TEMP:-/tmp:/private/tmp:/var/folders${TMPDIR:+:$TMPDIR}}
 denies=""
 # Where the command has got to: cwd is only believed while cwd_ok is yes (a cd the hook cannot follow
 # makes it no), cdpath_maybe is yes when a relative `cd NAME` may land elsewhere (CDPATH, zsh's cdablevars).
-cwd0=$cwd cwd_ok=yes cdpath_maybe=no tmp_reset=no stdin_shell=no unread_done=no
-cd_stack_cwd=() cd_stack_ok=()
+cwd0=$cwd cwd_ok=yes cdpath_maybe=no tmp_reset=no unread_done=no pipe_start=0 hd_shell=no fn_pending=no
+cd_stack_cwd=() cd_stack_ok=() cd_stack_kind=() cd_stack_sub=()
 [[ -z "${CDPATH:-}" ]] || cdpath_maybe=yes
 case "$cmd" in *[Cc][Dd][Pp][Aa][Tt][Hh]* | *[Cc][Dd][Aa][Bb][Ll][Ee]*) cdpath_maybe=yes ;; esac
 # TMPDIR is trusted as the hook's own while the command only reads it; any other word that names it
@@ -368,26 +371,52 @@ cwd_move() {
   cwd=$(norm "$d"); cwd_ok=yes
 }
 
+# add_after NAME K: the words after word K (git or jj, in a), past its options, are a worktree add.
+add_after() {
+  local j=$(($2 + 1))
+  while ((j < ${#a[@]})); do
+    case "$1:${a[j]}" in
+      git:-C | git:-c | git:--git-dir | git:--work-tree | git:--namespace | git:--super-prefix | git:--config-env) j=$((j + 2)) ;;
+      jj:-R | jj:--repository | jj:--config | jj:--config-toml | jj:--config-file | jj:--at-op | jj:--at-operation | jj:--color) j=$((j + 2)) ;;
+      *:-*) j=$((j + 1)) ;;
+      *) break ;;
+    esac
+  done
+  [[ "${a[j]:-}" == worktree && "${a[j+1]:-}" == add || "${a[j]:-}" == workspace && "${a[j+1]:-}" == add ]]
+}
+# feed_shell: a shell reads its script from stdin. What the pipeline so far, and the here-document or
+# here-string of this line, feed it is a body: a worktree add in it is unreadable.
+feed_shell() {
+  check_text "text fed to a shell by a pipe, here-document or here-string" "${cmd:pipe_start:i-pipe_start}"
+  ((${#hd_delim[@]})) && hd_shell=yes
+  return 0
+}
 # scan_other WORD...: a simple command that is not git or jj itself (its prefix already dropped):
-# a worktree add inside it that the hook cannot read is refused (the fail-closed rule).
+# a worktree add inside it that the hook cannot read is refused (the fail-closed rule). Only the
+# command word counts, and, after a wrapper (sudo, timeout, xargs, find ...), the words after it.
 scan_other() {
   local -a a=("$@")
-  local k m b nargs
-  # Cheap exit: a command with no "work" in it and no shell or source in its words cannot hide one.
-  case " $* " in *work* | *sh* | *eval* | *' source '* | *' . '*) ;; *) return 0 ;; esac
+  local k m b wrap=no c_opt nargs
+  # Cheap exit: a command with no "work" in it and no shell, eval, trap or watch in its words cannot hide one.
+  case " $* " in *work* | *sh* | *eval* | *trap* | *watch* | *' source '* | *' . '*) ;; *) return 0 ;; esac
   case "${a[0]##*/}" in echo | printf | grep | egrep | fgrep | rg | ag | cat | man | which | type | whereis | help) return 0 ;; esac
   case "${a[0]}" in *'$'* | *'`'*) has_add "${a[*]}" && unread "a command name built with \$ or a substitution"; return 0 ;; esac
+  case "${a[0]##*/}" in sudo | doas | nice | ionice | timeout | xargs | stdbuf | setsid | chroot | find) wrap=yes ;; esac
   for ((k = 0; k < ${#a[@]}; k++)); do
+    if ((k > 0)) && [[ "$wrap" == no ]]; then break; fi
     b=${a[k]##*/}
     case "$b" in
-      eval | sh | bash | zsh | dash | ksh | ash | csh | tcsh | fish | source | .)
-        has_add "${a[*]:k+1}" && unread "the body of $b"
-        nargs=0
+      eval | trap | watch) has_add "${a[*]:k+1}" && unread "the body of $b" ;;
+      sh | bash | zsh | dash | ksh | ash | csh | tcsh | fish)
+        c_opt=no nargs=0
         for ((m = k + 1; m < ${#a[@]}; m++)); do
-          case "${a[m]}" in -*) ;; /dev/* | /proc/*) [[ "$b" == source || "$b" == . ]] && stdin_shell=yes; nargs=$((nargs + 1)) ;; *) nargs=$((nargs + 1)) ;; esac
+          case "${a[m]}" in --*) ;; -*c*) c_opt=yes ;; -*) ;; *) nargs=$((nargs + 1)) ;; esac
         done
-        case "$b" in eval | source | .) ;; *) ((nargs)) || stdin_shell=yes ;; esac ;;
-      git | jj) ((k)) && has_add "${a[*]:k+1}" && unread "run through ${a[0]}" ;;
+        if [[ "$c_opt" == yes ]]; then has_add "${a[*]:k+1}" && unread "the body of $b"
+        elif ((nargs == 0)); then feed_shell; fi ;;
+      source | .)
+        ((k == 0)) && case "${a[1]:-}" in /dev/* | /proc/*) feed_shell ;; esac ;;
+      git | jj) ((k)) && add_after "$b" "$k" && unread "run through ${a[0]}" ;;
     esac
   done
   return 0
@@ -401,10 +430,10 @@ analyze() {
   # Redirections are not words of the command: >f 2>&1 <f &>f, and > f with its target next.
   for ((k = 0; k < ${#words[@]}; k++)); do
     a=${words[k]}
-    if ((wqs[k] < 0)); then case "$a" in *[\<\>]*)
-      if [[ "$a" =~ $re_redir_only ]]; then k=$((k + 1)); continue; fi
-      [[ "$a" =~ $re_redir ]] && continue ;; esac
-    fi
+    case "$a" in *[\<\>]*)
+      # The operator must be unquoted; a quote may start in the target (<<<'x').
+      if [[ "$a" =~ $re_redir_only ]] && ((wqs[k] < 0)); then k=$((k + 1)); continue; fi
+      if [[ "$a" =~ $re_redir ]] && ((wqs[k] < 0 || wqs[k] >= ${#BASH_REMATCH[0]})); then continue; fi ;; esac
     cl+=("$a")
   done
   set -- ${cl[@]+"${cl[@]}"}
@@ -416,6 +445,7 @@ analyze() {
       env | exec | command | builtin | nohup | time)
         nm=$1; shift
         while [[ "${1:-}" == -* ]]; do
+          case "$nm$1" in env-S* | env--split-string*) has_add "$*" && unread "env -S" ;; esac
           case "$nm$1" in env-u | env-C | env-S | exec-a) shift ;; esac
           shift
         done ;;
@@ -505,26 +535,45 @@ done
 flush_word() { if [[ "$inword" == yes ]]; then words+=("$w"); wqs+=("$qstart"); w="" inword=no qstart=-1; fi; }
 flush_cmd() {
   flush_word
+  local top
   if ((${#words[@]})); then
     wt_cmd=no
     before_cwd=$cwd before_ok=$cwd_ok
+    # { opens a group: one in a pipeline, or a function body, runs in a subshell. Its end restores.
+    if [[ "${words[0]}" == '{' ]] && ((wqs[0] < 0)); then
+      cd_stack_cwd+=("$cwd"); cd_stack_ok+=("$cwd_ok"); cd_stack_kind+=(brace)
+      if [[ "$prev_sep" == '|' || "$fn_pending" == yes ]]; then cd_stack_sub+=(yes); else cd_stack_sub+=(no); fi
+    fi
     analyze
     # A cd in a pipeline or in the background runs in a subshell: it does not move this shell.
     if [[ "$1" == '|' || "$1" == '&' || "$prev_sep" == '|' ]]; then cwd=$before_cwd cwd_ok=$before_ok; fi
     track "$1"
+    if [[ "${words[0]}" == '}' && ${#words[@]} -eq 1 ]] && ((${#cd_stack_cwd[@]})); then
+      top=$((${#cd_stack_cwd[@]} - 1))
+      if [[ "${cd_stack_kind[top]}" == brace ]]; then
+        if [[ "${cd_stack_sub[top]}" == yes || "$1" == '|' || "$1" == '&' ]]; then cwd=${cd_stack_cwd[top]} cwd_ok=${cd_stack_ok[top]}; fi
+        unset "cd_stack_cwd[$top]" "cd_stack_ok[$top]" "cd_stack_kind[$top]" "cd_stack_sub[$top]"
+      fi
+    fi
+    fn_pending=no
   fi
   case "$1" in
-    '(') cd_stack_cwd+=("$cwd"); cd_stack_ok+=("$cwd_ok") ;;
+    '(') ((${#words[@]} == 1)) && fn_pending=yes
+      cd_stack_cwd+=("$cwd"); cd_stack_ok+=("$cwd_ok"); cd_stack_kind+=(paren); cd_stack_sub+=(yes) ;;
     ')') if ((${#cd_stack_cwd[@]})); then
         top=$((${#cd_stack_cwd[@]} - 1))
-        cwd=${cd_stack_cwd[top]} cwd_ok=${cd_stack_ok[top]}
-        unset "cd_stack_cwd[$top]" "cd_stack_ok[$top]"
+        if [[ "${cd_stack_kind[top]}" == paren ]]; then
+          cwd=${cd_stack_cwd[top]} cwd_ok=${cd_stack_ok[top]}
+          unset "cd_stack_cwd[$top]" "cd_stack_ok[$top]" "cd_stack_kind[$top]" "cd_stack_sub[$top]"
+        fi
       fi ;;
   esac
   # A subshell, (( )) or a function definition: what it runs is not modelled (#700).
   case "$1" in '(' | ')') off ;; esac
   # A line that ends in && || or | continues on the next: it keeps that separator (#700).
   if ((${#words[@]})) || [[ "$1" != nl ]]; then prev_sep=$1; fi
+  # The next pipeline starts after this separator, unless this one pipes on.
+  [[ "$1" == '|' ]] || pipe_start=$((i + 1))
   words=() wqs=()
 }
 # Here-documents: heredoc_peek POS records the delimiter that starts at POS (after <<); at the end of
@@ -565,11 +614,15 @@ heredoc_bodies() {
       j=$((j + len + 1))
     done
     ((e >= 0)) || break
-    if [[ "${hd_quoted[h]}" == no && "$body" == *['$`']* ]]; then check_text "an unquoted here-document that substitutes" "$body"; fi
+    if [[ "$hd_shell" == yes ]]; then check_text "a here-document fed to a shell" "$body"
+    elif [[ "${hd_quoted[h]}" == no && "$body" == *['$`']* ]]; then check_text "an unquoted here-document that substitutes" "$body"; fi
     i=$((e - 1)) start=$((e + 1))
   done
-  hd_delim=() hd_quoted=() hd_tabs=()
+  hd_delim=() hd_quoted=() hd_tabs=() hd_shell=no
 }
+# redir_break: a redirection operator starts here, so a word glued to it ends (git worktree add>f x),
+# unless the word is only a file descriptor number or the operator so far (2>&1, >>f).
+redir_break() { [[ "$w" =~ ^[0-9]*$ || "$w" =~ ^[\<\>\&]+$ ]] || flush_word; }
 quoted() { ((qstart >= 0)) || qstart=${#w}; }
 # dollar: append the $ at i, as $ when a name, { or ( follows it, else as $\.
 dollar() { case "${cmd:i+1:1}" in [A-Za-z_\{\(]) w+='$' ;; *) w+='$\' ;; esac; }
@@ -597,9 +650,19 @@ while ((i < n)); do
         inword=yes
       fi ;;   # \<newline> continues the line
     ' ' | $'\t') flush_word ;;
+    '#')
+      # An unquoted # that starts a word is a comment to the end of the line.
+      if [[ "$inword" == yes ]]; then w+=$c
+      else
+        rest=${cmd:i}
+        case "$rest" in *$'\n'*) rest=${rest%%$'\n'*}; i=$((i + ${#rest} - 1)) ;; *) i=$((n - 1)) ;; esac
+      fi ;;
+    '>') redir_break; w+=$c; inword=yes ;;
     '&')
       # >&2, 2>&1 and &>f are redirections, not a separator (an unquoted > or < just before, or a > after).
-      if { ((qstart < 0)) && [[ "$w" == *[\<\>] ]]; } || [[ "${cmd:i+1:1}" == '>' ]]; then w+=$c; inword=yes
+      if { ((qstart < 0)) && [[ "$w" == *[\<\>] ]]; } || [[ "${cmd:i+1:1}" == '>' ]]; then
+        { ((qstart < 0)) && [[ "$w" == *[\<\>] ]]; } || redir_break
+        w+=$c; inword=yes
       elif [[ "${cmd:i+1:1}" == '&' ]]; then i=$((i + 1)); flush_cmd '&&'
       else flush_cmd '&'; fi ;;
     ';' | '|' | '(' | ')' | $'\n')
@@ -610,6 +673,7 @@ while ((i < n)); do
       if [[ "$c" == $'\n' ]] && ((${#hd_delim[@]})); then heredoc_bodies; fi ;;
     '<')
       # << starts a here-document (its body is text up to the delimiter line); <<< a here-string.
+      redir_break
       if [[ "${cmd:i+1:1}" == '<' ]]; then
         if [[ "${cmd:i+2:1}" == '<' ]]; then w+='<<<'; i=$((i + 2))
         else heredoc_peek $((i + 2)); w+='<<'; i=$((i + 1)); fi
@@ -643,7 +707,6 @@ while ((i < n)); do
   i=$((i + 1))
 done
 flush_cmd end
-[[ "$stdin_shell" == no ]] || check_text "text fed to a shell by a pipe, here-document or here-string" "$cmd"
 
 [[ -n "$denies" ]] || exit 0
 reason="worktree-guard: $denies. WAAAGH_WORKTREE_GUARD=off turns this check off."

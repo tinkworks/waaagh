@@ -238,14 +238,33 @@ App) on any other target repository; the store does not need it. The scripts kno
   file missing on either side, or a call that cannot be resolved is a refusal. It covers the file
   and every reusable workflow (`uses: ./.github/workflows/x.yml`) and local action (`uses: ./dir`,
   the whole directory) it calls from this repository, to a depth of 5; a call to this repository by
-  name or one built from an expression is refused. The condition to relax this later is that the
-  App's key lives only in the `app-broker` environment (#673), so a workflow run on a branch cannot
-  read it. Limits: the broker does not compare what a workflow's steps run from the checkout (a
-  script, a file it reads), the YAML is scanned as text for `uses:`, and the branch can move
-  between the check and the call (the dispatch step re-reads the head just before and refuses if it
-  moved, which narrows the window). A fix to a post-merge workflow itself therefore cannot be run
-  on its branch: it is verified after it merges. An installed broker that moves its pin must add
-  `dispatch-workflows:` to its `app-broker.yml`; until it does, `dispatch` starts nothing.
+  name is refused. The files are parsed as YAML with `yq` (v4, preinstalled on GitHub's Ubuntu
+  runners; without it every dispatch is refused), and every `uses` key in them is read whatever
+  its spelling. A `uses` whose value is not plainly `./path`, `docker://...` or
+  `owner/repo[/path]@ref` is refused, not skipped. The condition to relax the changed-copy rule
+  later is that the App's key lives only in the `app-broker` environment (#673), so a workflow run
+  on a branch cannot read it.
+  **List only workflows with no secret and no write permission.** An unchanged workflow still
+  runs the branch's own scripts and files (a `run: ./script.sh`, a Makefile, a test), so a branch can
+  make a listed workflow run any code it likes with that workflow's token and every secret its
+  steps get. The broker therefore also refuses a workflow (and any reusable workflow or action it
+  calls) that has a `secrets` key (`secrets: inherit` or a map), reads the `secrets` context in an
+  expression or an `if`, has any write permission (`write-all`, or a `write` value, `id-token`
+  included), or leaves a job without declared permissions (set `permissions:` at the top or on
+  each job). That enforces the issue's "refuse a workflow that references secrets" for the scanned
+  files. It cannot see a secret that the branch's scripts read some other way, or a token that
+  the repository's settings make writable, which is why the list stays short and by hand.
+  Other limits: the scripts and files a workflow runs from the checkout are not compared, and the
+  branch can move between the check and the call.
+  The call names the branch as `refs/heads/<branch>`, never the bare name, which could also be a
+  tag of the same name. Before the call the head is read again and must still be the commit that
+  was compared; after it, the started run's `head_sha` must be that commit, or the run is
+  cancelled and the step fails (a run that does not appear in a minute also fails the step, since
+  nothing then says what it runs). The concurrency group of the broker workflow is the ref, so two
+  dispatches on one branch queue; it is not a safety check. A fix to a post-merge workflow itself
+  therefore cannot be run on its branch: it is verified after it merges. An installed broker that
+  moves its pin must add `dispatch-workflows:` to its `app-broker.yml`; until it does, `dispatch`
+  starts nothing.
 - **The call.** The broker then calls `POST /repos/{repo}/statuses/{sha}`,
   `PUT /repos/{repo}/pulls/{pr}/merge` with `sha`, or
   `POST /repos/{repo}/actions/runs/{run}/rerun-failed-jobs` (`/rerun` with `full`), or

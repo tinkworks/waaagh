@@ -85,7 +85,7 @@ permissions:
   statuses: read
 
 concurrency:
-  group: app-broker-${{ github.event.inputs.pr || github.event.client_payload.pr || ((github.event.inputs.run || github.event.client_payload.run) && format('run-{0}', github.event.inputs.run || github.event.client_payload.run)) || format('dispatch-{0}-{1}', github.event.inputs.workflow || github.event.client_payload.workflow, github.event.inputs.ref || github.event.client_payload.ref) }}
+  group: app-broker-${{ github.event.inputs.pr || github.event.client_payload.pr || ((github.event.inputs.run || github.event.client_payload.run) && format('run-{0}', github.event.inputs.run || github.event.client_payload.run)) || format('dispatch-{0}', github.event.inputs.ref || github.event.client_payload.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -102,6 +102,8 @@ jobs:
           # op=dispatch starts only the workflow files listed here, comma-separated exact file names
           # in .github/workflows, e.g. "lint.yml, coverage.yml". Empty starts nothing. This file runs
           # from the default branch, which is where the list is read from. Never list a publishing,
-          # release or prerelease workflow, or one that uses a secret: the broker also refuses a
-          # workflow, or a reusable workflow or local action it calls, that the branch changed.
+          # release or prerelease workflow, and none that uses a secret or can write: an unchanged
+          # workflow still runs the branch's own scripts with its token and secrets. The broker
+          # refuses one that reads secrets or can write, and one that the branch changed (or a
+          # reusable workflow or local action it calls).
           dispatch-workflows: ""

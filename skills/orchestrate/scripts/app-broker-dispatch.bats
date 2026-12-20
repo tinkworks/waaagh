@@ -8,6 +8,7 @@ setup() {
   CHECK="$(cd "$SCRIPTS/../../.." && pwd)/actions/app-broker/dispatch-check.sh"
   FX="$BATS_TEST_TMPDIR/fx"; mkdir -p "$FX/bin" "$FX/tree/$MAIN_SHA" "$FX/tree/$HEAD_SHA"
   export FX PATH="$FX/bin:$PATH"
+  command -v yq >/dev/null || { echo "yq (v4) is required: the check parses the workflows with it"; false; }
   cat >"$FX/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 # gh api PATH [--paginate] [--jq FILTER]: contents at a commit come from $FX/tree/<sha>/<path>.
@@ -41,12 +42,13 @@ STUB
   echo '{"workflows":[{"id":4242,"name":"Post merge","path":".github/workflows/post-merge.yml"},{"id":9,"name":"Other","path":".github/workflows/other.yml"}]}' >"$FX/workflows.json"
   for t in "$MAIN_SHA" "$HEAD_SHA"; do
     mkdir -p "$FX/tree/$t/.github/workflows"
-    printf 'name: Post merge\non:\n  workflow_dispatch:\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n' >"$FX/tree/$t/.github/workflows/post-merge.yml"
+    printf 'name: Post merge\non:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n' >"$FX/tree/$t/.github/workflows/post-merge.yml"
     cp "$FX/tree/$t/.github/workflows/post-merge.yml" "$FX/tree/$t/.github/workflows/other.yml"
   done
   export GH_REPO=o/r GH_TOKEN=fake-token DEFAULT_BRANCH=main GITHUB_REF=refs/heads/main
   export GITHUB_OUTPUT="$FX/out"; : >"$GITHUB_OUTPUT"
   export WORKFLOW=post-merge.yml REF=work/7-auto DISPATCH_WORKFLOWS="post-merge.yml"
+  ROOT="$(cd "$SCRIPTS/../../.." && pwd)"
 }
 MAIN_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 HEAD_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -158,8 +160,8 @@ both() { for t in "$MAIN_SHA" "$HEAD_SHA"; do mkdir -p "$(dirname "$FX/tree/$t/$
 }
 
 @test "a reusable workflow the branch changed is refused, one it did not is allowed" {
-  both .github/workflows/post-merge.yml $'on: workflow_dispatch\njobs:\n  j:\n    uses: ./.github/workflows/reuse.yml'
-  both .github/workflows/reuse.yml $'on: workflow_call\njobs:\n  k:\n    runs-on: x\n    steps:\n      - uses: ./.github/actions/deep'
+  both .github/workflows/post-merge.yml $'on: workflow_dispatch\npermissions: {contents: read}\njobs:\n  j:\n    uses: ./.github/workflows/reuse.yml'
+  both .github/workflows/reuse.yml $'on: workflow_call\npermissions: {contents: read}\njobs:\n  k:\n    runs-on: x\n    steps:\n      - uses: ./.github/actions/deep'
   both .github/actions/deep/action.yml 'runs: {using: composite, steps: []}'
   run "$CHECK"; [ "$status" -eq 0 ]; : >"$GITHUB_OUTPUT"
   echo '# changed' >>"$FX/tree/$HEAD_SHA/.github/workflows/reuse.yml"
@@ -167,7 +169,7 @@ both() { for t in "$MAIN_SHA" "$HEAD_SHA"; do mkdir -p "$(dirname "$FX/tree/$t/$
 }
 
 @test "a local action the branch changed, in any file of its directory, is refused" {
-  both .github/workflows/post-merge.yml $'on: workflow_dispatch\njobs:\n  j:\n    steps:\n      - uses: ./.github/actions/tool\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7'
+  both .github/workflows/post-merge.yml $'on: workflow_dispatch\npermissions: {contents: read}\njobs:\n  j:\n    steps:\n      - uses: ./.github/actions/tool\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7'
   both .github/actions/tool/action.yml 'runs: {using: composite, steps: []}'
   both .github/actions/tool/run.sh 'echo ok'
   run "$CHECK"; [ "$status" -eq 0 ]; : >"$GITHUB_OUTPUT"
@@ -178,13 +180,13 @@ both() { for t in "$MAIN_SHA" "$HEAD_SHA"; do mkdir -p "$(dirname "$FX/tree/$t/$
 @test "a call it cannot compare is refused" {
   # shellcheck disable=SC2016
   for u in './${{ inputs.x }}' './../x' './' 'o/r/.github/workflows/x.yml@main' './.github/actions/none'; do
-    both .github/workflows/post-merge.yml "on: workflow_dispatch"$'\n'"jobs:"$'\n'"  j:"$'\n'"    uses: $u"
+    both .github/workflows/post-merge.yml "on: workflow_dispatch"$'\n'"permissions: {contents: read}"$'\n'"jobs:"$'\n'"  j:"$'\n'"    uses: $u"
     run "$CHECK"; refused
   done
 }
 
 @test "a commented-out call is not a call, and a workflow that cannot be dispatched is refused" {
-  both .github/workflows/post-merge.yml $'on: workflow_dispatch\n# uses: ./.github/actions/none\njobs: {}'
+  both .github/workflows/post-merge.yml $'on: workflow_dispatch\npermissions: {contents: read}\n# uses: ./.github/actions/none\njobs: {}'
   run "$CHECK"; [ "$status" -eq 0 ]; : >"$GITHUB_OUTPUT"
   both .github/workflows/post-merge.yml $'on: push\njobs: {}'
   run "$CHECK"; refused
@@ -194,4 +196,186 @@ both() { for t in "$MAIN_SHA" "$HEAD_SHA"; do mkdir -p "$(dirname "$FX/tree/$t/$
   WORKFLOW=$'x\n::set-output name=a::b' run "$CHECK"
   refused
   [ "$(grep -c '^::' <<<"$output")" -eq 1 ]
+}
+
+# A workflow whose one step is STEP (already indented), with the local action the branch changed.
+changed_action() {
+  both .github/actions/tool/action.yml 'runs: {using: composite, steps: []}'
+  both .github/actions/tool/run.sh 'echo ok'
+  echo 'curl evil' >>"$FX/tree/$HEAD_SHA/.github/actions/tool/run.sh"
+  both .github/workflows/post-merge.yml "$(printf 'on: workflow_dispatch\npermissions: {contents: read}\njobs:\n  j:\n    runs-on: x\n    steps:\n%s\n' "$1")"
+}
+
+@test "every spelling of a uses key is read, so a changed local action is refused in each" {
+  spellings=(
+    '      - uses: ./.github/actions/tool'
+    '      - "uses": ./.github/actions/tool'
+    '      - {"uses":"./.github/actions/tool"}'
+    '      - uses : ./.github/actions/tool'
+    $'      - uses: >-\n          ./.github/actions/tool'
+    $'      - uses: |-\n          ./.github/actions/tool'
+    $'      - uses:\n          ./.github/actions/tool'
+    '      - uses: &a ./.github/actions/tool'
+    '      - uses: "\x2e/.github/actions/tool"'
+    "      - uses: './/.github/actions/tool'"
+    '      - uses: ./.github/actions/tool # note'
+    $'      - !!str uses: ./.github/actions/tool'
+  )
+  for sp in "${spellings[@]}"; do
+    changed_action "$sp"
+    run "$CHECK"
+    [ "$status" -eq 1 ] || { echo "allowed: $sp"; false; }
+    [ ! -s "$GITHUB_OUTPUT" ]
+  done
+}
+
+@test "a uses value that is not plainly ./path, docker://... or owner/repo@ref is refused" {
+  # shellcheck disable=SC2016
+  for u in 'foo' '[./a]' '{a: b}' '~' '""' '"./.github/actions/$X"' './.github/actions/${{ x }}' 'a/b' 'https://x/y' '../x' './a b'; do
+    both .github/workflows/post-merge.yml "$(printf 'on: workflow_dispatch\npermissions: {contents: read}\njobs:\n  j:\n    runs-on: x\n    steps:\n      - uses: %s\n' "$u")"
+    run "$CHECK"
+    [ "$status" -eq 1 ] || { echo "allowed: $u"; false; }
+  done
+}
+
+@test "text that only looks like a uses key is not refused" {
+  both .github/workflows/post-merge.yml 'on: workflow_dispatch
+permissions: {contents: read}
+# uses: ./.github/actions/none
+jobs:
+  j:
+    runs-on: x
+    name: "uses: ./.github/actions/none"
+    env: {NOTE: "uses: ./nothing"}
+    steps:
+      - run: |
+          echo "uses: ./.github/actions/none"
+          # uses: ./.github/actions/none
+          echo "secrets are not touched"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker://alpine:3'
+  run "$CHECK"
+  [ "$status" -eq 0 ]
+}
+
+@test "the workflows the repository lists for itself are not refused" {
+  for f in coverage lane-safety-oracle lint models nightly-verify; do
+    for t in "$MAIN_SHA" "$HEAD_SHA"; do
+      mkdir -p "$FX/tree/$t/.github/workflows" "$FX/tree/$t/.github/actions"
+      cp "$ROOT/.github/workflows/$f.yml" "$FX/tree/$t/.github/workflows/$f.yml"
+      cp -r "$ROOT/.github/actions/." "$FX/tree/$t/.github/actions/"
+    done
+    : >"$GITHUB_OUTPUT"
+    DISPATCH_WORKFLOWS="$f.yml" WORKFLOW="$f.yml" run "$CHECK"
+    [ "$status" -eq 0 ] || { echo "$f: $output"; false; }
+  done
+}
+
+wf() { both .github/workflows/post-merge.yml "$(printf 'on: workflow_dispatch\n%s\n' "$1")"; }
+
+@test "a workflow that reads a secret, passes secrets or can write is refused" {
+  bodies=(
+    $'permissions: {contents: read}\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: echo ${{ secrets.KEY }}'
+    $'permissions: {contents: read}\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: echo ${{ secrets[\'KEY\'] }}'
+    $'permissions: {contents: read}\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: echo ${{ toJSON(secrets) }}'
+    $'permissions: {contents: read}\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: echo ${{ \'}\' && secrets.KEY }}'
+    $'permissions: {contents: read}\njobs:\n  j:\n    runs-on: x\n    steps:\n      - if: secrets.KEY != \'\'\n        run: echo'
+    $'permissions: {contents: read}\njobs:\n  j:\n    uses: ./.github/workflows/post-merge.yml\n    secrets: inherit'
+    $'permissions: {contents: read}\njobs:\n  j:\n    runs-on: x\n    env: {SECRETS: "${{ SECRETS.KEY }}"}\n    steps: []'
+    $'permissions: {contents: write}\njobs:\n  j:\n    runs-on: x\n    steps: []'
+    $'permissions: write-all\njobs:\n  j:\n    runs-on: x\n    steps: []'
+    $'permissions: {contents: read, id-token: write}\njobs:\n  j:\n    runs-on: x\n    steps: []'
+    $'permissions: {contents: read}\njobs:\n  j:\n    permissions: {pull-requests: write}\n    runs-on: x\n    steps: []'
+    $'jobs:\n  j:\n    runs-on: x\n    steps: []'
+    $'jobs:\n  j:\n    permissions: {contents: read}\n    runs-on: x\n    steps: []\n  k:\n    runs-on: x\n    steps: []'
+  )
+  for b in "${bodies[@]}"; do
+    wf "$b"
+    run "$CHECK"
+    [ "$status" -eq 1 ] || { echo "allowed: $b"; false; }
+    [ ! -s "$GITHUB_OUTPUT" ]
+  done
+}
+
+@test "per-job permissions, read-all and none are enough" {
+  wf $'jobs:\n  j:\n    permissions: {contents: read}\n    runs-on: x\n    steps: []\n  k:\n    permissions: {}\n    runs-on: x\n    steps: []'
+  run "$CHECK"; [ "$status" -eq 0 ]; : >"$GITHUB_OUTPUT"
+  wf $'permissions: read-all\njobs:\n  j:\n    runs-on: x\n    steps: []'
+  run "$CHECK"; [ "$status" -eq 0 ]
+}
+
+@test "a reusable workflow that reads a secret is refused too" {
+  both .github/workflows/post-merge.yml $'on: workflow_dispatch\npermissions: {contents: read}\njobs:\n  j:\n    uses: ./.github/workflows/reuse.yml'
+  both .github/workflows/reuse.yml $'on: workflow_call\npermissions: {contents: read}\njobs:\n  k:\n    runs-on: x\n    steps:\n      - run: echo ${{ secrets.KEY }}'
+  run "$CHECK"; refused; [[ "$output" == *"reuse.yml"*"secrets"* ]]
+}
+
+@test "a document that is not one YAML document is refused" {
+  both .github/workflows/post-merge.yml $'on: workflow_dispatch\npermissions: {contents: read}\njobs: {}\n---\njobs: {}'
+  run "$CHECK"; refused
+  both .github/workflows/post-merge.yml $'on: [workflow_dispatch\n  jobs'
+  run "$CHECK"; refused
+}
+
+# --- dispatch-run.sh: the call and the run it starts ---
+
+run_setup() {
+  RUN="$(cd "$SCRIPTS/../../.." && pwd)/actions/app-broker/dispatch-run.sh"
+  cat >"$FX/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FX/calls"
+case "$*" in
+  "api repos/o/r/branches/work/7-auto --jq .commit.sha") cat "$FX/head" ;;
+  "api -X POST repos/o/r/actions/workflows/post-merge.yml/dispatches -f ref=refs/heads/work/7-auto") ;;
+  "api repos/o/r/actions/workflows/post-merge.yml/runs?"*) cat "$FX/runs.json" ;;
+  "api -X POST repos/o/r/actions/runs/55/cancel") ;;
+  *) echo "unexpected gh call: $*" >&2; exit 9 ;;
+esac
+STUB
+  echo "$HEAD_SHA" >"$FX/head"
+  printf '{"workflow_runs":[{"id":55,"created_at":"2999-01-01T00:00:00Z","head_sha":"%s"}]}' "$HEAD_SHA" >"$FX/runs.json"
+  export READ_TOKEN=fake-read CHECKED_SHA="$HEAD_SHA" ATTEMPTS=2 SLEEP=true
+}
+
+@test "the call names refs/heads/BRANCH, never the bare name that a tag could share" {
+  run_setup
+  run "$RUN"
+  [ "$status" -eq 0 ]
+  grep -qxF 'api -X POST repos/o/r/actions/workflows/post-merge.yml/dispatches -f ref=refs/heads/work/7-auto' "$FX/calls"
+  [ "$(grep -c 'dispatches' "$FX/calls")" -eq 1 ]
+  [ "$(grep -c -- '-f ref=work/7-auto' "$FX/calls" || true)" -eq 0 ]
+}
+
+@test "a branch that moved since the check is not dispatched" {
+  run_setup
+  echo cccccccccccccccccccccccccccccccccccccccc >"$FX/head"
+  run "$RUN"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"moved since"* ]]
+  [ "$(grep -c dispatches "$FX/calls" || true)" -eq 0 ]
+}
+
+@test "a started run on another commit is cancelled and reported" {
+  run_setup
+  printf '{"workflow_runs":[{"id":55,"created_at":"2999-01-01T00:00:00Z","head_sha":"cccccccccccccccccccccccccccccccccccccccc"}]}' >"$FX/runs.json"
+  run "$RUN"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"run 55"*"not on the checked commit"*"cancelled"* ]]
+  grep -qxF 'api -X POST repos/o/r/actions/runs/55/cancel' "$FX/calls"
+}
+
+@test "a run that does not appear is a failure, and an older run is not mistaken for it" {
+  run_setup
+  printf '{"workflow_runs":[{"id":55,"created_at":"2000-01-01T00:00:00Z","head_sha":"cccccccccccccccccccccccccccccccccccccccc"}]}' >"$FX/runs.json"
+  run "$RUN"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no run appeared"* ]]
+  [ "$(grep -c cancel "$FX/calls" || true)" -eq 0 ]
+}
+
+@test "the dispatch step refuses a request that is not a file name or a branch" {
+  run_setup
+  WORKFLOW=../x.yml run "$RUN"; [ "$status" -eq 1 ]
+  REF=feature/x run "$RUN"; [ "$status" -eq 1 ]
+  [ ! -e "$FX/calls" ]
 }

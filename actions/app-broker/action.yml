@@ -17,7 +17,8 @@
 #              the default branch or a work/* branch of this repository, the file must declare
 #              workflow_dispatch there and may not be the broker itself, and the file (and any
 #              reusable workflow or local action it calls) must be the same on the ref as on the
-#              default branch. dispatch-check.sh has the rules
+#              default branch, and may use no secret or write permission. The call names refs/heads/<ref> and
+#              the started run's commit is checked. dispatch-check.sh and dispatch-run.sh have the rules
 # The request comes from the triggering event (client_payload, or the dispatch inputs): op, pr, sha,
 # state, description, method; run and full for op=rerun; workflow and ref for op=dispatch. The App token is minted here, scoped to this repository and to the
 # permissions the write needs, used once and never printed or passed on. Reads use read-token.
@@ -41,7 +42,7 @@ inputs:
     required: false
     default: ""
   dispatch-workflows:
-    description: The workflow files op=dispatch may start, comma-separated exact file names in .github/workflows (set it in the installed broker workflow, which runs from the default branch). Empty means op=dispatch starts nothing. Never list a publishing, release or prerelease workflow. A workflow whose file, or a reusable workflow or local action it calls, differs on the branch from the default branch is not started.
+    description: The workflow files op=dispatch may start, comma-separated exact file names in .github/workflows (set it in the installed broker workflow, which runs from the default branch). Empty means op=dispatch starts nothing. List only workflows with no secret and no write permission, never a publishing, release or prerelease one; an unchanged workflow still runs the branch's own scripts. A workflow that reads secrets or can write is refused. A workflow whose file, or a reusable workflow or local action it calls, differs on the branch from the default branch is not started.
     required: false
     default: ""
   read-token:
@@ -210,10 +211,8 @@ runs:
         WORKFLOW: ${{ steps.request.outputs.workflow }}
         REF: ${{ steps.request.outputs.ref }}
         CHECKED_SHA: ${{ steps.request.outputs.sha }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        # The commit that was compared is the one that runs: refuse if the branch moved since.
-        now=$(GH_TOKEN="$READ_TOKEN" gh api "repos/$GH_REPO/branches/$REF" --jq .commit.sha) || { echo "::error::cannot re-read $REF: nothing done"; exit 1; }
-        [[ "$now" == "$CHECKED_SHA" ]] || { echo "::error::$REF moved since $WORKFLOW was checked: nothing done"; exit 1; }
-        gh api -X POST "repos/$GH_REPO/actions/workflows/$WORKFLOW/dispatches" -f ref="$REF" >/dev/null
-        echo "dispatched $WORKFLOW on $REF"
+        # Re-reads the head, calls with refs/heads/REF and checks the started run's commit (#673).
+        bash "$ACTION_PATH/dispatch-run.sh"

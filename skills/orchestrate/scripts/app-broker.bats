@@ -249,8 +249,9 @@ tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
   # refuses when the branch moved since the check.
   grep -qF 'DISPATCH_WORKFLOWS: ${{ inputs.dispatch-workflows }}' "$a"
   grep -qF 'bash "$ACTION_PATH/dispatch-check.sh"' "$a"
-  grep -qF '[[ "$now" == "$CHECKED_SHA" ]]' "$a"
-  grep -qF 'actions/workflows/$WORKFLOW/dispatches" -f ref="$REF"' "$a"
+  grep -qF 'bash "$ACTION_PATH/dispatch-run.sh"' "$a"
+  grep -qF '[[ "$now" == "$CHECKED_SHA" ]]' "$ROOT/actions/app-broker/dispatch-run.sh"
+  grep -qF 'actions/workflows/$WORKFLOW/dispatches" -f ref="refs/heads/$REF"' "$ROOT/actions/app-broker/dispatch-run.sh"
   # Every third-party step is pinned to a commit.
   [ -z "$(grep -E '^ +uses: [^.][^@]*@[^0-9a-f]' "$a")" ]
 }

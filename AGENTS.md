@@ -46,8 +46,10 @@ In this order, each its own pull request:
   fake clock only); a bug they find gets a named regression test (docs/development.md).
   TLA+, loom, Kani: docs/verification.md.
 - Data-layer behavior is checked against the real server, not only the fake: write the test once
-  as `*_on_test_backend`, opening its store through `test_database()`. Passing on the fake but
-  failing on Postgres is a bug.
+  as `*_on_test_backend`, opening its store through `test_database()` (the fake; with feature
+  `postgres`, pgmem or a throwaway Postgres database when `WAAAGH_TEST_DATABASE_URL` is set). Passing
+  on the fake but failing on Postgres is a bug; a check skipped for a gap in the fake or pgmem cites
+  its issue.
 - A migration must leave the version before it working: deploys roll back, migrations don't.
 - Tests leave nothing behind and read nothing from the host. Files go in an
   `waaagh_testkit::Scratch`; a child that may start its own uses `waaagh_testkit::spawn_group`. CI runs
@@ -84,7 +86,8 @@ cargo lint                   # clippy --all-targets -D warnings
 cargo fmt --all
 cargo deny check             # dependency policy (make tools installs it)
 scripts/prepush.sh           # CI's commands for what changed (hook: make hooks)
-# On real servers: WAAAGH_TEST_DATABASE_URL and WAAAGH_TEST_VALKEY_URL set, as CI's `check` does
+# With feature `postgres` the `*_on_test_backend` tests run on pgmem, no Docker. On real servers:
+# WAAAGH_TEST_DATABASE_URL and WAAAGH_TEST_VALKEY_URL set, as CI's `check` does
 cargo nextest run -p waaagh --features postgres,valkey --test e2e -E 'test(/postgres|valkey|on_test_backend/)'
 ```
 

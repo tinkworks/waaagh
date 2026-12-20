@@ -38,7 +38,7 @@ PROBE
   [[ "$output" != *"SIGPIPE ignored"* ]]
 }
 
-@test "--timings writes suite<TAB>seconds for the suites that passed, and none for one that failed" {
+@test "--timings writes suite<TAB>cpu-seconds for the suites that passed, and none for one that failed" {
   printf '@test "fails on purpose" {\n  false\n}\n' >"$P/bad.bats"
   printf '@test "passes" {\n  true\n}\n' >"$P/good.bats"
   run "$ROOT/dev/test.sh" -j 2 --timings "$P/t.tsv" "$P/bad.bats" "$P/good.bats"

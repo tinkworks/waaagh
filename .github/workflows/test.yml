@@ -264,12 +264,13 @@ jobs:
         run: |
           dev/shard.sh merge dev/test-timings.tsv timings/*/*.tsv >"$RUNNER_TEMP/timings.tsv"
           {
-            echo '### Self-test seconds by shard'
+            echo '### Self-test CPU-seconds by shard'
             echo
-            echo '| Shard | Suites | Seconds |'
+            echo '| Shard | Suites | CPU-seconds |'
             echo '|---|---|---|'
             for f in timings/*/*.tsv; do
-              echo "| ${f#timings/timings-} | $(grep -c . "$f") | $(awk -F'\t' '{ s += $2 } END { print s + 0 }' "$f") |"
+              n=${f##*/}; n=${n#timings-}
+              echo "| ${n%.tsv} | $(grep -c . "$f") | $(awk -F'\t' '{ s += $2 } END { print s + 0 }' "$f") |"
             done
           } >>"$GITHUB_STEP_SUMMARY"
       # Only main saves, and only after a full pass: the next run's plan reads it.

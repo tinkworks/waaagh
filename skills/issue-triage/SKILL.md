@@ -44,10 +44,11 @@ user's account. A yes covers the plan you showed and nothing added later.
    The first fragment wins, so `mechanical.json` goes last. Settle each `CONFLICT` line in the
    fragments, then merge again.
 7. **Check.** `python3 -I "$T" apply "$STATE/plans/<date>.json" --snapshot "$OUT"` writes nothing. It
-   prints every action and the plan's id, or the problems (below).
+   prints every action, with the full text of what would be posted, and the plan's id, or the problems
+   (below).
 8. **Show it and ask once.** New labels and milestones, decisions, comments, closes and new issues in
    full. Other changes as counts per repository, with a few examples. Take out what the user rejects,
-   then check again: the id changes with the plan.
+   then check again: the id changes with the plan and with the snapshot, and an old yes doesn't carry over.
 9. **Apply.** The same command with `--yes <plan id>`, in the background when it is long: a write takes
    about 1.2 seconds. `--only issues` (or any of `labels,milestones,new,issues,comments,closes`) does
    part of it, with an id of its own. Exit 75 is a rate limit: run the same command later. Finished
@@ -56,10 +57,12 @@ user's account. A yes covers the plan you showed and nothing added later.
     snapshot's date as the next `--since`.
 
 `apply` refuses a plan that uses a label or milestone that doesn't exist, touches a bot's label or
-issue, replaces a milestone or parent without `"move": true`, makes a cycle, gives a parent more than
-100 sub-issues, repeats a title, marks an issue `cloud-ready` that can't start, or names a private
-repository of the snapshot in a public one. It writes nothing from a snapshot older than 24 hours. When
-it writes, it reads each issue again and leaves closed issues and newly set milestones alone.
+issue, replaces a milestone or parent that `move` doesn't name, makes a cycle, gives a parent more than
+100 sub-issues, repeats a title, leaves `cloud-ready` on an issue that can't start, closes an epic or an
+issue that waits for the owner, or writes the name of a private repository of the snapshot (`owner/name`
+or `name#N`) into a public one. It writes nothing from a snapshot older than 24 hours, and only one run
+of a plan goes at a time. It does only the actions that the check printed. It reads each issue again
+first, and skips what a person has changed since the snapshot.
 
 ## What to look for
 
@@ -88,9 +91,10 @@ Done-when item against the code on the default branch, through one verifier suba
 - **Partly done:** say in a comment what is left, or leave it.
 - **Duplicate:** quote the sentence in each issue that shows the same defect.
 
-The orchestrate skill's `issue-close.sh` does these closes. It refuses epics and issues with
-`needs-decision`, and for `completed` it follows the campaign's close policy. List what it refuses for
-the user.
+The orchestrate skill's `issue-close.sh` does these closes, and for `completed` it follows the
+campaign's close policy. `triage.py` does a `not_planned` close itself, with the reason as a comment,
+because `issue-close.sh` has no such reason. Neither closes an epic, or an issue with `pinned`,
+`needs-human` or `needs-decision`: list those for the user.
 
 ## New issues
 
@@ -136,6 +140,7 @@ Optional, as JSON. `repos` overrides the rest for one repository. The defaults a
 }
 ```
 
-A list replaces the default list. `bot_labels` are never added or removed; issues with a `skip_labels`
+A list replaces the default list. `bot_labels` are never added or removed, and may have wildcards
+(`hive-*`); issues with a `skip_labels`
 label aren't triaged. The audit asks for a type, priority, size, area or milestone only where the
 repository has such labels or an open milestone.

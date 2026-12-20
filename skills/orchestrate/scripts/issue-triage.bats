@@ -10,7 +10,8 @@ setup() {
   cd "$BATS_TEST_TMPDIR" || return
   mkdir bin fix
   export GH_LOG="$BATS_TEST_TMPDIR/gh.log" FIX="$BATS_TEST_TMPDIR/fix"
-  export TRIAGE_PACER=off TRIAGE_PAUSE=0 FAIL_ON=- LIMIT_ON=- CLOSED=- PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  export TRIAGE_PACER=off TRIAGE_PAUSE=0 FAIL_ON=- LIMIT_ON=- CLOSED=- MOVED=- PARENT=1 PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  export LABELS="[{\"name\":\"bug\"}]"
   : >"$GH_LOG"
   cat >bin/gh <<'GH'
 #!/usr/bin/env bash
@@ -24,20 +25,23 @@ case "$all" in
   "repo list "*) echo '[{"nameWithOwner":"o/api"},{"nameWithOwner":"o/web"}]' ;;
   *graphql*name=api*) cat "$FIX/api.json" ;;
   *graphql*name=web*) cat "$FIX/web.json" ;;
+  *"/comments?"*) cat "$FIX/comments.json" ;;
+  *"/sub_issues?"* | *"/blocked_by?"*) cat "$FIX/links.json" ;;
   *"/labels?"*) cat "$FIX/labels.json" ;;
   *"/milestones?"*) echo '[{"title":"M1","number":1,"state":"open","description":null},{"title":"Old","number":2,"state":"closed","description":null}]' ;;
-  *"/comments?"*) cat "$FIX/comments.json" ;;
   *"POST repos/o/api/issues "*) echo '{"number":90}' ;;
   *"/comments "*) echo '{"html_url":"https://example.com/c"}' ;;
+  *"/parent "*) echo "{\"number\":$PARENT,\"repository_url\":\"https://api.github.com/repos/o/api\"}" ;;
   *"-X GET repos/"*"/issues/"*)
-    n=${all##*/issues/}; n=${n%% *}
+    n=${all##*/issues/}; n=${n%% *}; repo=${all#*repos/}; repo=${repo%%/issues*}
     state=open; [[ "$n" != "$CLOSED" ]] || state=closed
-    echo "{\"id\":$((1000 + n)),\"state\":\"$state\",\"labels\":[{\"name\":\"bug\"}],\"milestone\":null}" ;;
+    [[ "$n" != "$MOVED" ]] || repo=o/elsewhere
+    echo "{\"id\":$((1000 + n)),\"state\":\"$state\",\"labels\":$LABELS,\"milestone\":null,\"repository_url\":\"https://api.github.com/repos/$repo\"}" ;;
   *) echo '{}' ;;
 esac
 GH
   chmod +x bin/gh
-  echo '[]' >fix/comments.json
+  echo "[]" | tee fix/comments.json >fix/links.json
   "$PY" -I - "$FIX" <<'PY'
 import json, sys
 def conn(nodes): return {"totalCount": len(nodes), "nodes": nodes}
@@ -58,6 +62,7 @@ write("api", "PUBLIC", [
     issue(2, "Crash on start", "Part of #1. Blocked by web#7.\n## Done when", ["bug"]),
     issue(3, "Old wait", labels=["bug", "blocked"], milestone="M1"),
     issue(4, "main is red", labels=["main-red"]),
+    issue(8, "Alone", "This is not part of #3, which is separate.\n## Done when", ["bug"], "M1"),
     issue(5, "Format", "Two ways. The owner picks.", ["bug"], "M1", blocked=[other(2)]),
     issue(6, "Step", labels=["bug"], parent=other(1)),
 ])
@@ -83,7 +88,7 @@ id() { check "$@" | sed -n 's/.*Plan id: //p'; }
 @test "snapshot and audit: finds the gaps across two repositories" {
   run "$PY" -I "$T" snapshot out 'o/*'
   [ "$status" -eq 0 ]
-  [[ "$output" == *"7 open issues in 2 repositories"* ]]
+  [[ "$output" == *"8 open issues in 2 repositories"* ]]
   run "$PY" -I "$T" audit out
   [ "$status" -eq 0 ]
   [[ "$output" == *"1 belong to a bot"* ]]
@@ -93,6 +98,7 @@ id() { check "$@" | sed -n 's/.*Plan id: //p'; }
   [[ "$audit" == *"'blocked' with no open blocker (1)"* ]]
   [[ "$audit" == *"same title as another open issue (2)"* ]]
   [[ "$audit" == *"decision lead, no 'needs-decision' (1)"* ]]
+  [[ "$audit" == *"'part of' within a sentence (1)"*"- o/api#8 Alone: o/api#3"* ]]
   [[ "$audit" != *"o/api#4"* ]]
   jq -e '.issues == [
     {"ref":"o/api#2","why":"the body says '"'Part of o/api#1'"'","parent":"o/api#1"},
@@ -107,7 +113,7 @@ id() { check "$@" | sed -n 's/.*Plan id: //p'; }
   jq '.data.repository.issues.totalCount = 60' fix/api.json >fix/x && mv fix/x fix/api.json
   run "$PY" -I "$T" snapshot out o/api
   [ "$status" -eq 4 ]
-  [[ "$output" == *"read 6 of 60"* ]]
+  [[ "$output" == *"read 7 of 60"* ]]
   [ ! -e out/snapshot.json ]
 }
 
@@ -132,6 +138,14 @@ id() { check "$@" | sed -n 's/.*Plan id: //p'; }
   [ "$status" -eq 3 ]
   [[ "$output" == *"CONFLICT o/api#2 milestone: kept 'M1', dropped 'M2'"* ]]
   jq -e '.issues == [{"ref":"o/api#2","add_labels":["blocked","bug"],"milestone":"M1","why":"a; b"}]' plan.json
+  # A move that one fragment names doesn't cover what another one replaces.
+  snap
+  echo '{"milestones":[{"repo":"o/api","title":"M2"}],"issues":[{"ref":"o/api#6","milestone":"M2","move":["milestone"],"why":"a"}]}' >a.json
+  echo '{"issues":[{"ref":"o/api#6","parent":"#3","why":"b"}]}' >b.json
+  "$PY" -I "$T" merge plan.json a.json b.json
+  run check
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"its parent is 'o/api#1'"* ]]
 }
 
 @test "apply: without --yes it asks GitHub nothing" {
@@ -147,26 +161,36 @@ id() { check "$@" | sed -n 's/.*Plan id: //p'; }
   snap
   refuses() { # refuses EXPECTED PLAN
     printf '%s\n' "$2" >plan.json
-    run check --yes x
+    run check --yes x "${@:3}"
     [ "$status" -eq 3 ] && [[ "$output" == *"$1"* ]] || { echo "wanted: $1"; echo "$output"; return 1; }
   }
   refuses "no 'why'" '{"issues":[{"ref":"o/api#2"}]}'
+  refuses "unknown field 'issue'" '{"issue":[]}'
+  refuses "add_labels needs a list" '{"issues":[{"ref":"o/api#2","add_labels":"bug","why":"w"}]}'
   refuses "unknown field 'label'" '{"issues":[{"ref":"o/api#2","label":["bug"],"why":"w"}]}'
-  refuses "new_issues[0]: no title" '{"new_issues":[{"key":"k","body":"b","why":"w"}]}'
+  refuses "new_issues[0] k: no title" '{"new_issues":[{"key":"k","body":"b","why":"w"}]}'
   refuses "not an open issue in the snapshot" '{"issues":[{"ref":"o/api#99","why":"w"}]}'
   refuses "a bot opens and closes this issue" '{"issues":[{"ref":"o/api#4","why":"w"}]}'
   refuses "belongs to a bot" '{"issues":[{"ref":"o/api#2","add_labels":["main-red"],"why":"w"}]}'
   refuses "label 'nope' doesn't exist" '{"issues":[{"ref":"o/api#2","add_labels":["nope"],"why":"w"}]}'
   refuses "no open milestone 'Old'" '{"issues":[{"ref":"o/api#2","milestone":"Old","why":"w"}]}'
-  refuses 'say "move": true' '{"milestones":[{"repo":"o/api","title":"M2"}],"issues":[{"ref":"o/api#3","milestone":"M2","why":"w"}]}'
+  refuses 'say "move": ["milestone"]' '{"milestones":[{"repo":"o/api","title":"M2"}],"issues":[{"ref":"o/api#3","milestone":"M2","why":"w"}]}'
   refuses "2 items for one issue" '{"issues":[{"ref":"o/api#2","why":"w"},{"ref":"api#2","why":"w"}]}'
   refuses "blocked-by cycle" '{"issues":[{"ref":"o/api#2","blocked_by":["#5"],"why":"w"}]}'
   refuses "parent cycle" '{"issues":[{"ref":"o/api#1","parent":"#6","why":"w"}]}'
   refuses "can't start" '{"issues":[{"ref":"o/api#5","add_labels":["cloud-ready"],"why":"w"}]}'
+  refuses "new:k: 'cloud-ready'" '{"new_issues":[{"key":"k","repo":"o/api","title":"t","body":"b","labels":["cloud-ready"],"blocked_by":["#2"],"why":"w"}]}'
+  refuses "o/api#6: 'cloud-ready'" '{"issues":[{"ref":"o/api#6","add_labels":["cloud-ready"],"why":"w"},{"ref":"o/api#2","blocks":["#6"],"why":"w"}]}'
+  refuses "can't close it: it has epic" '{"issues":[{"ref":"o/api#1","close":{"as":"not_planned","evidence":"The upstream tool does this."},"why":"w"}]}'
+  refuses "outside the snapshot" '{"issues":[{"ref":"o/api#2","blocks":["o/other#1"],"why":"w"}]}'
   refuses "evidence of 20" '{"issues":[{"ref":"o/api#2","close":{"as":"fixed","pr":3,"evidence":"done"},"why":"w"}]}'
   refuses "needs 'pr'" '{"issues":[{"ref":"o/api#2","close":{"as":"fixed","evidence":"src/a.rs:10 no longer crashes"},"why":"w"}]}'
   refuses "already has this title" '{"new_issues":[{"key":"k","repo":"o/api","title":"crash on START","body":"b","why":"w"}]}'
   refuses "names the private repository o/web" '{"issues":[{"ref":"o/api#2","comment":"Like o/web#7.","why":"w"}]}'
+  refuses "names the private repository o/web" '{"issues":[{"ref":"o/api#2","comment":"Same as web#7.","why":"w"}]}'
+  refuses "label x in o/api: names the private" '{"labels":[{"repos":["o/api"],"name":"x","color":"aabbcc","description":"see o/web"}]}'
+  refuses "milestone M3 in o/api: names the private" '{"milestones":[{"repo":"o/api","title":"M3","description":"after o/web ships"}]}'
+  refuses "doesn't have the label" '{"labels":[{"repos":["o/api"],"name":"x","color":"aabbcc","description":"d"}],"issues":[{"ref":"o/api#2","add_labels":["x"],"why":"w"}]}' --only issues
   [ ! -s "$GH_LOG" ]
 }
 
@@ -191,6 +215,73 @@ id() { check "$@" | sed -n 's/.*Plan id: //p'; }
   [ "$status" -eq 3 ]
   [[ "$output" == *"for another plan"* ]]
   [ ! -s "$GH_LOG" ]
+}
+
+@test "apply: a yes doesn't carry over to another snapshot" {
+  "$PY" -I "$T" snapshot out o/api >/dev/null
+  echo '{"labels":[{"repos":["*"],"name":"x","color":"aabbcc","description":"d"}]}' >plan.json
+  old=$(id)
+  snap
+  run check --yes "$old"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"for another plan, snapshot or --only"* ]]
+  [ ! -s "$GH_LOG" ]
+}
+
+@test "apply: doesn't undo what a person changed since the snapshot" {
+  snap
+  # Issue 2 had the label bug and no milestone; issue 3 had blocked and M1.
+  echo '{"issues":[{"ref":"o/api#2","add_labels":["bug"],"remove_labels":["epic"],"why":"w"},{"ref":"o/api#3","milestone":"M1","why":"w"}]}' >plan.json
+  run check
+  [[ "$output" == *"0 action(s)"* ]]
+  LABELS='[{"name":"epic"}]' run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"0 action(s)"* ]]
+  log=$(cat "$GH_LOG")
+  [[ "$log" != *POST* && "$log" != *PATCH* && "$log" != *DELETE* ]]
+}
+
+@test "apply: a parent is replaced only when it is still the one the plan saw" {
+  snap
+  echo '{"issues":[{"ref":"o/api#6","parent":"#3","move":["parent"],"why":"w"}]}' >plan.json
+  run check
+  [[ "$output" == *"WOULD o/api#6 parent o/api#3 (was o/api#1)"* ]]
+  PARENT=5 run check --yes "$(id)"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"its parent changed since the snapshot"* ]]
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  log=$(cat "$GH_LOG")
+  [[ "$log" == *'issues/3/sub_issues --input - {"sub_issue_id": 1006, "replace_parent": true}'* ]]
+}
+
+@test "apply: one run of a plan at a time" {
+  snap
+  echo '{"issues":[{"ref":"o/api#2","comment":"Hello.","why":"w"}]}' >plan.json
+  yes=$(id)
+  mkfifo hold
+  "$PY" -I -c 'import fcntl
+f = open("plan.json.applied.jsonl", "a"); fcntl.flock(f, fcntl.LOCK_EX); open("held2", "w").write("x"); open("hold").read()' 3>&- &
+  holder=$!
+  until [ -s held2 ]; do sleep 0.05; done
+  run check --yes "$yes"
+  : >hold
+  wait "$holder"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"another run is applying this plan"* ]]
+  [ ! -s "$GH_LOG" ]
+  run check --yes "$yes"
+  [ "$status" -eq 0 ]
+}
+
+@test "apply: an issue that moved to another repository is an error" {
+  snap
+  echo '{"issues":[{"ref":"o/api#2","comment":"Hello.","why":"w"}]}' >plan.json
+  MOVED=2 run check --yes "$(id)"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"o/api#2 moved to another repository"* ]]
+  log=$(cat "$GH_LOG")
+  [[ "$log" != *POST* ]]
 }
 
 @test "apply: a snapshot older than 24 hours writes nothing" {
@@ -225,6 +316,8 @@ J
   [[ "$output" == *"0 action(s)"* ]]
   log=$(cat "$GH_LOG")
   [[ "$log" != *POST* ]]
+  run check
+  [[ "$output" == *"DONE  new issue k in o/api"*"0 action(s); nothing written"* ]]
 }
 
 @test "apply: a rate limit exits 75 and the rerun goes on where it stopped" {

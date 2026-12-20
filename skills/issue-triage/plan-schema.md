@@ -47,8 +47,9 @@ Every issue and new issue has a `why`: one sentence that a reader can check agai
 
 - `repos: ["*"]` is every repository in the snapshot. A label that a repository already has is left as
   it is.
-- `milestone` and `parent` fill a gap. To replace one, add `"move": true` and say why.
+- `milestone` and `parent` fill a gap. To replace one, name it, `"move": ["parent"]`, and say why.
 - `repo` of a new issue can be left out when the snapshot has one repository.
+- `parent` and `blocks` change the other issue, so it must be in a repository of the snapshot.
 - `close` needs evidence of 20 characters or more, which is posted. Pull request and issue numbers are
   in the same repository:
   - `{"as": "fixed", "pr": 45, "evidence": "src/x.rs:120 now …"}`

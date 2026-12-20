@@ -462,7 +462,12 @@ if [[ -n "$shard$per_suite" ]]; then
   i=0
   for s in "${suites[@]}"; do
     i=$((i + 1))
-    "$bashcov" --root "$root" -- dev/test.sh ${jobs[@]+"${jobs[@]}"} "$s" >>"$log" 2>&1 || rc=$?
+    t0=$SECONDS suite_rc=0
+    "$bashcov" --root "$root" -- dev/test.sh ${jobs[@]+"${jobs[@]}"} "$s" >>"$log" 2>&1 || suite_rc=$?
+    # Whole seconds with bashcov's own start and merge, which test.log's per-suite line leaves out: what a
+    # shard's wall time is made of, and the next plan's weights (coverage/timings.tsv, dev/shard.sh merge).
+    ((suite_rc != 0)) || printf '%s\t%s\n' "${s##*/}" "$((SECONDS - t0 > 0 ? SECONDS - t0 : 1))" >>"$parts/timings.tsv"
+    rc=$((rc | suite_rc))
     [[ ! -f coverage/.resultset.json ]] || mv coverage/.resultset.json "$parts/$i.json"
     rm -rf coverage
   done
@@ -472,6 +477,8 @@ if [[ -n "$shard$per_suite" ]]; then
       { rm -f coverage/.resultset.json; mv "$log" coverage/test.log; log=""
         echo "dev/coverage.sh: cannot read a suite's resultset as a bashcov resultset (see coverage/test.log)" >&2; exit 4; }
   fi
+  mkdir -p coverage
+  [[ ! -f "$parts/timings.tsv" ]] || mv "$parts/timings.tsv" coverage/timings.tsv
   rm -rf "$parts"
   parts=""
 else

@@ -273,6 +273,8 @@ JSON
   [ "$(jq -c --arg k "$S/a.sh" '.[] | .coverage[$k].lines' "$R/coverage/.resultset.json")" = "[2,null]" ]
   [ "$(jq -r 'keys[]' "$R/coverage/.resultset.json")" = "dev/coverage.sh --per-suite" ]
   [ "$(sort "$R/coverage/subset.txt" | tr '\n' ' ')" = "skills/orchestrate/scripts/a.bats skills/orchestrate/scripts/b.bats " ]
+  # Each suite's whole seconds, bashcov's own start and merge included, for the next plan.
+  [[ "$(sort "$R/coverage/timings.tsv")" =~ ^a\.bats$'\t'[1-9][0-9]*$'\n'b\.bats$'\t'[1-9][0-9]*$ ]]
   # It needs suites, and goes with none of --shard, --check and --changed.
   for bad in "--per-suite" "--per-suite --shard 1/2 a.bats" "--per-suite --changed a.bats" "--per-suite --check f.tsv"; do
     # shellcheck disable=SC2086 # the words are the point

@@ -53,7 +53,8 @@ PROBE
 @test "--timings counts CPU seconds: a suite that only waits is 1, one that computes is what it used" {
   printf '@test "waits" {\n  sleep 2\n}\n' >"$P/waits.bats"
   printf '@test "computes" {\n  end=$((SECONDS + 3))\n  while ((SECONDS < end)); do :; done\n}\n' >"$P/computes.bats"
-  run "$ROOT/dev/test.sh" -j 2 --timings "$P/t.tsv" "$P/waits.bats" "$P/computes.bats"
+  # Without bashcov's SHELLOPTS: under its xtrace a busy loop mostly waits for the trace reader.
+  run env -u SHELLOPTS "$ROOT/dev/test.sh" -j 2 --timings "$P/t.tsv" "$P/waits.bats" "$P/computes.bats"
   [ "$status" -eq 0 ] || { echo "$output"; false; }
   [ "$(awk -F'\t' '$1 == "waits.bats" { print $2 }' "$P/t.tsv")" = 1 ]
   [ "$(awk -F'\t' '$1 == "computes.bats" { print ($2 >= 2) }' "$P/t.tsv")" = 1 ]

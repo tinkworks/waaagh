@@ -1,0 +1,281 @@
+#!/usr/bin/env bats
+# skills/issue-triage/scripts/triage.py against a stubbed gh. (Its suite is here because
+# dev/test.sh and the CI shards read this directory.)
+
+setup() {
+  load test_helper
+  # The interpreter itself: a pyenv shim is a bash script that fails under an exported nounset.
+  PY=$(env -u SHELLOPTS python3 -c "import sys; print(sys.executable)")
+  T="$BATS_TEST_DIRNAME/../../issue-triage/scripts/triage.py"
+  cd "$BATS_TEST_TMPDIR" || return
+  mkdir bin fix
+  export GH_LOG="$BATS_TEST_TMPDIR/gh.log" FIX="$BATS_TEST_TMPDIR/fix"
+  export TRIAGE_PACER=off TRIAGE_PAUSE=0 FAIL_ON=- LIMIT_ON=- CLOSED=- PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  : >"$GH_LOG"
+  cat >bin/gh <<'GH'
+#!/usr/bin/env bash
+in=""
+[[ " $* " != *" --input "* ]] || in=$(cat)
+all=$(printf '%s ' "$@" | tr '\n' ' ')
+printf '%s%s\n' "$all" "$in" >>"$GH_LOG"
+if [[ "$all" == *"$LIMIT_ON"* && "$LIMIT_ON" != - ]]; then echo "API rate limit exceeded" >&2; exit 1; fi
+if [[ "$all" == *"$FAIL_ON"* && "$FAIL_ON" != - ]]; then echo "HTTP 500" >&2; exit 1; fi
+case "$all" in
+  "repo list "*) echo '[{"nameWithOwner":"o/api"},{"nameWithOwner":"o/web"}]' ;;
+  *graphql*name=api*) cat "$FIX/api.json" ;;
+  *graphql*name=web*) cat "$FIX/web.json" ;;
+  *"/labels?"*) cat "$FIX/labels.json" ;;
+  *"/milestones?"*) echo '[{"title":"M1","number":1,"state":"open","description":null},{"title":"Old","number":2,"state":"closed","description":null}]' ;;
+  *"/comments?"*) cat "$FIX/comments.json" ;;
+  *"POST repos/o/api/issues "*) echo '{"number":90}' ;;
+  *"/comments "*) echo '{"html_url":"https://example.com/c"}' ;;
+  *"-X GET repos/"*"/issues/"*)
+    n=${all##*/issues/}; n=${n%% *}
+    state=open; [[ "$n" != "$CLOSED" ]] || state=closed
+    echo "{\"id\":$((1000 + n)),\"state\":\"$state\",\"labels\":[{\"name\":\"bug\"}],\"milestone\":null}" ;;
+  *) echo '{}' ;;
+esac
+GH
+  chmod +x bin/gh
+  echo '[]' >fix/comments.json
+  "$PY" -I - "$FIX" <<'PY'
+import json, sys
+def conn(nodes): return {"totalCount": len(nodes), "nodes": nodes}
+def other(n, repo="o/api", state="OPEN"): return {"number": n, "state": state, "title": "t", "repository": {"nameWithOwner": repo}}
+def issue(n, title, body="## Done when", labels=(), milestone=None, parent=None, subs=(), blocked=()):
+    return {"number": n, "title": title, "body": body, "createdAt": "2026-01-0%dT00:00:00Z" % min(n, 9),
+            "updatedAt": "2026-01-09T00:00:00Z", "author": {"login": "a"},
+            "labels": conn([{"name": x} for x in labels]), "milestone": {"title": milestone} if milestone else None,
+            "comments": conn([]), "parent": parent, "subIssues": conn(list(subs)), "blockedBy": conn(list(blocked)),
+            "closedByPullRequestsReferences": {"nodes": []}}
+def write(name, visibility, issues):
+    json.dump({"data": {"repository": {"nameWithOwner": "o/" + name, "visibility": visibility,
+               "defaultBranchRef": {"name": "main"},
+               "issues": {**conn(issues), "pageInfo": {"hasNextPage": False, "endCursor": None}}}}},
+              open(f"{sys.argv[1]}/{name}.json", "w"))
+write("api", "PUBLIC", [
+    issue(1, "Epic", labels=["epic"], milestone="M1", subs=[other(6)]),
+    issue(2, "Crash on start", "Part of #1. Blocked by web#7.\n## Done when", ["bug"]),
+    issue(3, "Old wait", labels=["bug", "blocked"], milestone="M1"),
+    issue(4, "main is red", labels=["main-red"]),
+    issue(5, "Format", "Two ways. The owner picks.", ["bug"], "M1", blocked=[other(2)]),
+    issue(6, "Step", labels=["bug"], parent=other(1)),
+])
+write("web", "PRIVATE", [issue(7, "Crash on start", labels=["bug"], milestone="M1")])
+json.dump([{"name": x, "description": None} for x in ("bug", "enhancement", "blocked", "epic", "main-red",
+           "needs-decision", "cloud-ready")], open(f"{sys.argv[1]}/labels.json", "w"))
+PY
+}
+
+snap() { "$PY" -I "$T" snapshot out o/api o/web >/dev/null && : >"$GH_LOG"; }
+check() { "$PY" -I "$T" apply plan.json --snapshot out "$@"; }
+id() { check "$@" | sed -n 's/.*Plan id: //p'; }
+
+@test "the header is the help, and an unknown flag exits 2 before any GitHub call" {
+  run "$PY" -I "$T" --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Usage: triage.py snapshot"* ]]
+  run "$PY" -I "$T" snapshot out o/api --nope
+  [ "$status" -eq 2 ]
+  [ ! -s "$GH_LOG" ]
+}
+
+@test "snapshot and audit: finds the gaps across two repositories" {
+  run "$PY" -I "$T" snapshot out 'o/*'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"7 open issues in 2 repositories"* ]]
+  run "$PY" -I "$T" audit out
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1 belong to a bot"* ]]
+  audit=$(cat out/audit.md)
+  [[ "$audit" == *"## 'Part of' without a sub-issue link (1)"*"- o/api#2"* ]]
+  [[ "$audit" == *"names a blocker that isn't linked (1)"*"o/api#2 Crash on start: o/web#7"* ]]
+  [[ "$audit" == *"'blocked' with no open blocker (1)"* ]]
+  [[ "$audit" == *"same title as another open issue (2)"* ]]
+  [[ "$audit" == *"decision lead, no 'needs-decision' (1)"* ]]
+  [[ "$audit" != *"o/api#4"* ]]
+  jq -e '.issues == [
+    {"ref":"o/api#2","why":"the body says '"'Part of o/api#1'"'","parent":"o/api#1"},
+    {"ref":"o/api#5","why":"blocked by o/api#2, which is open","add_labels":["blocked"]},
+    {"ref":"o/api#6","why":"o/api#1 above it is in this milestone","milestone":"M1"}]' out/mechanical.json
+  # What the audit proposes is a plan that apply accepts.
+  "$PY" -I "$T" merge plan.json out/mechanical.json
+  check
+}
+
+@test "snapshot: a partial read is an error, not a small tracker" {
+  jq '.data.repository.issues.totalCount = 60' fix/api.json >fix/x && mv fix/x fix/api.json
+  run "$PY" -I "$T" snapshot out o/api
+  [ "$status" -eq 4 ]
+  [[ "$output" == *"read 6 of 60"* ]]
+  [ ! -e out/snapshot.json ]
+}
+
+@test "snapshot: --checkout reads commits of the default branch, from a clone of that repository only" {
+  git init -q --bare o/api.git
+  git clone -q o/api.git clone 2>/dev/null
+  git -C clone commit -q --allow-empty -m "Fix the wait (#3)"
+  git -C clone push -q origin HEAD:main
+  "$PY" -I "$T" snapshot out o/api --checkout o/api="$PWD/clone"
+  "$PY" -I "$T" audit out >/dev/null
+  audit=$(cat out/audit.md)
+  [[ "$audit" == *"done lead: a merged change names it (1)"*"o/api#3 Old wait: "*"Fix the wait (#3)"* ]]
+  run "$PY" -I "$T" snapshot out o/web --checkout o/web="$PWD/clone"
+  [ "$status" -eq 4 ]
+  [[ "$output" == *"not of o/web"* ]]
+}
+
+@test "merge: the first fragment wins and a disagreement exits 3" {
+  echo '{"issues":[{"ref":"o/api#2","add_labels":["bug"],"milestone":"M1","why":"a"}]}' >a.json
+  echo '{"issues":[{"ref":"o/api#2","add_labels":["blocked"],"milestone":"M2","why":"b"}]}' >b.json
+  run "$PY" -I "$T" merge plan.json a.json b.json
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"CONFLICT o/api#2 milestone: kept 'M1', dropped 'M2'"* ]]
+  jq -e '.issues == [{"ref":"o/api#2","add_labels":["blocked","bug"],"milestone":"M1","why":"a; b"}]' plan.json
+}
+
+@test "apply: without --yes it asks GitHub nothing" {
+  snap
+  echo '{"issues":[{"ref":"api#2","add_labels":["blocked"],"blocked_by":["web#7"],"why":"w"}]}' >plan.json
+  run check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WOULD o/api#2 +blocked"*"WOULD o/api#2 blocked by o/web#7"*"2 action(s); nothing written. Plan id: "* ]]
+  [ ! -s "$GH_LOG" ]
+}
+
+@test "apply: refuses a bad plan and names the problem" {
+  snap
+  refuses() { # refuses EXPECTED PLAN
+    printf '%s\n' "$2" >plan.json
+    run check --yes x
+    [ "$status" -eq 3 ] && [[ "$output" == *"$1"* ]] || { echo "wanted: $1"; echo "$output"; return 1; }
+  }
+  refuses "no 'why'" '{"issues":[{"ref":"o/api#2"}]}'
+  refuses "unknown field 'label'" '{"issues":[{"ref":"o/api#2","label":["bug"],"why":"w"}]}'
+  refuses "new_issues[0]: no title" '{"new_issues":[{"key":"k","body":"b","why":"w"}]}'
+  refuses "not an open issue in the snapshot" '{"issues":[{"ref":"o/api#99","why":"w"}]}'
+  refuses "a bot opens and closes this issue" '{"issues":[{"ref":"o/api#4","why":"w"}]}'
+  refuses "belongs to a bot" '{"issues":[{"ref":"o/api#2","add_labels":["main-red"],"why":"w"}]}'
+  refuses "label 'nope' doesn't exist" '{"issues":[{"ref":"o/api#2","add_labels":["nope"],"why":"w"}]}'
+  refuses "no open milestone 'Old'" '{"issues":[{"ref":"o/api#2","milestone":"Old","why":"w"}]}'
+  refuses 'say "move": true' '{"milestones":[{"repo":"o/api","title":"M2"}],"issues":[{"ref":"o/api#3","milestone":"M2","why":"w"}]}'
+  refuses "2 items for one issue" '{"issues":[{"ref":"o/api#2","why":"w"},{"ref":"api#2","why":"w"}]}'
+  refuses "blocked-by cycle" '{"issues":[{"ref":"o/api#2","blocked_by":["#5"],"why":"w"}]}'
+  refuses "parent cycle" '{"issues":[{"ref":"o/api#1","parent":"#6","why":"w"}]}'
+  refuses "can't start" '{"issues":[{"ref":"o/api#5","add_labels":["cloud-ready"],"why":"w"}]}'
+  refuses "evidence of 20" '{"issues":[{"ref":"o/api#2","close":{"as":"fixed","pr":3,"evidence":"done"},"why":"w"}]}'
+  refuses "needs 'pr'" '{"issues":[{"ref":"o/api#2","close":{"as":"fixed","evidence":"src/a.rs:10 no longer crashes"},"why":"w"}]}'
+  refuses "already has this title" '{"new_issues":[{"key":"k","repo":"o/api","title":"crash on START","body":"b","why":"w"}]}'
+  refuses "names the private repository o/web" '{"issues":[{"ref":"o/api#2","comment":"Like o/web#7.","why":"w"}]}'
+  [ ! -s "$GH_LOG" ]
+}
+
+@test "apply: a parent with 100 sub-issues takes no more, closed ones included" {
+  snap
+  jq '.issues["o/api#1"].sub_issues = ([range(100; 200) | {"o/api#\(.)": "CLOSED"}] | add)' out/snapshot.json >x && mv x out/snapshot.json
+  echo '{"issues":[{"ref":"o/api#2","parent":"#1","why":"w"}]}' >plan.json
+  run check
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"would have 101 sub-issues"* ]]
+}
+
+@test "apply: --yes takes only this plan's id, and that id covers --only" {
+  snap
+  echo '{"issues":[{"ref":"o/api#2","milestone":"M1","comment":"Hello.","why":"w"}]}' >plan.json
+  all=$(id) part=$(id --only issues)
+  [ "$all" != "$part" ]
+  run check --yes "$all" --only issues
+  [ "$status" -eq 3 ]
+  echo '{"issues":[{"ref":"o/api#2","milestone":"M1","comment":"Changed.","why":"w"}]}' >plan.json
+  run check --yes "$all"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"for another plan"* ]]
+  [ ! -s "$GH_LOG" ]
+}
+
+@test "apply: a snapshot older than 24 hours writes nothing" {
+  snap
+  echo '{"issues":[{"ref":"o/api#2","milestone":"M1","why":"w"}]}' >plan.json
+  jq '.taken = "2020-01-01T00:00:00+00:00"' out/snapshot.json >x && mv x out/snapshot.json
+  run check --yes "$(id)"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"older than 24 hours"* ]]
+  [ ! -s "$GH_LOG" ]
+}
+
+@test "apply: writes new issues, links and labels, and a rerun writes nothing again" {
+  snap
+  cat >plan.json <<'J'
+{"labels":[{"repos":["*"],"name":"needs-plan","color":"aabbcc","description":"d"}],
+ "new_issues":[{"key":"k","repo":"o/api","title":"decision: format","body":"b","labels":["needs-decision"],"milestone":"M1","blocks":["o/web#7"],"why":"w"}],
+ "issues":[{"ref":"o/api#2","add_labels":["bug","needs-plan"],"parent":"#1","blocked_by":["new:k"],"comment":"Hello.","why":"w"}]}
+J
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  log=$(cat "$GH_LOG")
+  [[ "$log" == *'POST repos/o/web/labels --input - {"name": "needs-plan"'* ]]
+  [[ "$log" == *'POST repos/o/api/issues --input - {"title": "decision: format", "body": "b", "labels": ["needs-decision"], "milestone": 1}'* ]]
+  [[ "$log" == *'POST repos/o/web/issues/7/dependencies/blocked_by --input - {"issue_id": 1090}'* ]]
+  [[ "$log" == *'POST repos/o/api/issues/2/labels --input - {"labels": ["needs-plan"]}'* ]]
+  [[ "$log" == *'POST repos/o/api/issues/1/sub_issues --input - {"sub_issue_id": 1002}'* ]]
+  [[ "$log" == *'POST repos/o/api/issues/2/dependencies/blocked_by --input - {"issue_id": 1090}'* ]]
+  : >"$GH_LOG"
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"0 action(s)"* ]]
+  log=$(cat "$GH_LOG")
+  [[ "$log" != *POST* ]]
+}
+
+@test "apply: a rate limit exits 75 and the rerun goes on where it stopped" {
+  snap
+  echo '{"issues":[{"ref":"o/api#2","add_labels":["blocked"],"comment":"Hello.","why":"w"}]}' >plan.json
+  LIMIT_ON="POST repos/o/api/issues/2/comments" run check --yes "$(id)"
+  [ "$status" -eq 75 ]
+  : >"$GH_LOG"
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1 action(s)"* ]]
+  log=$(cat "$GH_LOG")
+  [[ "$log" == *"POST repos/o/api/issues/2/comments"* && "$log" != *"POST repos/o/api/issues/2/labels"* ]]
+}
+
+@test "apply: a comment whose answer was lost isn't posted twice" {
+  snap
+  echo '{"issues":[{"ref":"o/api#2","comment":"Hello.","why":"w"}]}' >plan.json
+  FAIL_ON="POST repos/o/api/issues/2/comments" run check --yes "$(id)"
+  [ "$status" -eq 1 ]
+  echo '[{"body":"Hello.","html_url":"https://example.com/c"}]' >fix/comments.json
+  : >"$GH_LOG"
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  log=$(cat "$GH_LOG")
+  [[ "$log" != *POST* ]]
+}
+
+@test "apply: an issue that closed since the snapshot is left alone" {
+  snap
+  echo '{"issues":[{"ref":"o/api#2","add_labels":["blocked"],"why":"w"}]}' >plan.json
+  CLOSED=2 run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"skip o/api#2: closed since the snapshot"* ]]
+  log=$(cat "$GH_LOG")
+  [[ "$log" != *POST* ]]
+}
+
+@test "apply: closes go through issue-close.sh, and not_planned posts its reason first" {
+  snap
+  mkdir orch
+  printf '#!/usr/bin/env bash\nprintf "%%s " "$@" >>"$GH_LOG"; echo >>"$GH_LOG"\n' >orch/issue-close.sh
+  chmod +x orch/issue-close.sh
+  export TRIAGE_ORCHESTRATE="$PWD/orch"
+  cat >plan.json <<'J'
+{"issues":[{"ref":"o/api#2","close":{"as":"fixed","pr":9,"evidence":"src/a.rs:10 no longer crashes"},"why":"w"},
+ {"ref":"o/api#3","close":{"as":"not_planned","evidence":"The upstream tool does this now."},"why":"w"}]}
+J
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  log=$(cat "$GH_LOG")
+  [[ "$log" == *"--repo o/api --issue 2 --as fixed --evidence src/a.rs:10 no longer crashes --pr 9"* ]]
+  [[ "$log" == *'issues/3/comments --input - {"body": "The upstream tool does this now."}'*'PATCH repos/o/api/issues/3 --input - {"state": "closed", "state_reason": "not_planned"}'* ]]
+}

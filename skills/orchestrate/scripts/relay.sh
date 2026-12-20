@@ -60,15 +60,19 @@
 # State: <state dir>/relay.tsv (id, peer, state, sent_at, updated_at, ref, summary, evidence,
 #        and for Hive or a decision: intent, resends), <state dir>/relay/<id>.txt (the body as sent),
 #        <state dir>/relay.log (every transition), <state dir>/relay-hive-dups.tsv (duplicates seen).
+#        A new id is above every id in relay.tsv, relay/ and decisions.md, so a lost relay.tsv never
+#        gives an id out twice. Commands that write hold one lock with decision.sh (_ledger_lock.sh).
 # Exit: 0 ok | 2 usage | 3 refused (unknown id, backward move, done without evidence, a reply
 #       naming an id sent to another peer, a queue to an idle worker, a second resend, a guard)
 #       | 4 check found overdue messages | 5 reply had no ACK/DONE line for an open message of
-#       that peer | 6 hive-ack found a cursor jump
+#       that peer | 6 hive-ack found a cursor jump | 7 another run holds the lock (nothing written)
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_ledger_lock.sh
+source "$here/_ledger_lock.sh"
 orch_gh_priority normal
 
 usage() { orch_usage >&2; exit 2; }
@@ -189,9 +193,20 @@ transition() {
   echo "$1 $2"
 }
 
+# used_ids: every message id this state dir still shows: the ledger, the saved bodies, and the
+# questions in decisions.md (a copy of the state may have only that one).
+used_ids() {
+  local f
+  cut -f1 "$ledger"
+  for f in "$state"/relay/r*.txt; do f=${f##*/}; echo "${f%.txt}"; done
+  [[ ! -f "$state/decisions.md" ]] ||
+    { grep -oE ' — (sent|not delivered) \([0-9-]+, r[0-9]+\)' "$state/decisions.md" || true; } | sed 's/.*, //; s/)$//'
+}
+
 send() {
   local n body
-  n=$(awk -F'\t' '$1 ~ /^r[0-9]+$/ { v = substr($1, 2) + 0; if (v > m) m = v } END { print m + 1 }' "$ledger")
+  # More than 9 digits is a damaged line, not an id.
+  n=$(used_ids | awk '/^r[0-9]+$/ && length($0) <= 10 { v = substr($0, 2) + 0; if (v > m) m = v } END { print m + 1 }')
   id="r$n"
   [[ -n "$date" ]] || date=$(orch_iso "$now" | cut -c1-10)
   body=""
@@ -208,6 +223,7 @@ send() {
   fi
   mkdir -p "$state/relay"
   printf '%s\n' "$body" >"$state/relay/$id.txt"
+  end_line "$ledger"
   printf '%s\t%s\tqueued\t%s\t%s\t%s\t%s\t%s\n' "$id" "$to" "$now" "$now" "${ref:+#$ref}" \
     "$(flat "${quote:+owner: }$text" 120)" "${intent:+$'\t'$intent$'\t'0}" >>"$ledger"
   log "$id" ">queued" "$to" "$text"
@@ -464,12 +480,12 @@ check() {
 }
 
 case "$cmd" in
-  send) send ;;
-  mark) transition "$id" "$new" "$evidence" "$note" ;;
-  reply) reply ;;
+  send) ledger_locked "$state" send ;;
+  mark) ledger_locked "$state" transition "$id" "$new" "$evidence" "$note" ;;
+  reply) ledger_locked "$state" reply ;;
   say) say ;;
   status) status ;;
   check) check ;;
-  resend) resend ;;
-  hive-ack) hive_ack ;;
+  resend) ledger_locked "$state" resend ;;
+  hive-ack) ledger_locked "$state" hive_ack ;;
 esac

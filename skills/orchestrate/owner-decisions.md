@@ -53,11 +53,15 @@ Owner steps:
 ```
 
 ```bash
-"$SCRIPTS/decision.sh" record --issue N --text "<decision>" [--step "<owner step>"]...
+"$SCRIPTS/decision.sh" record --issue N --text "<decision>" [--step "<owner step>"]... \
+  [--id rN | --question "<question>" | --all]
 ```
 
 `record` posts that comment (date defaults to today, UTC), removes `needs-decision`, ticks the
 issue's line in `decisions.md` and logs it in `decisions.log`. A rerun never posts a second copy.
+When the issue has more than one open line, say which one the owner decided: `--id rN`, `--question`
+for a line without an id, or `--all` when the decision settles every one. Without that `record`
+refuses and lists them. It ticks only that line, and `needs-decision` stays while another is open.
 The record is what `issue-close.sh --as completed` accepts as the owner's yes under `owner-only`, so
 record only an actual yes-to-close as a closing decision; a "not yet" is recorded too, with the
 condition, and the issue stays open.
@@ -115,19 +119,21 @@ too: the script recognizes the same words, not the same question in other words.
 is no longer needed, run `"$SCRIPTS/decision.sh" withdraw --id rN --why "<reason>"` and pass on the
 line it prints.
 
-**An answer** comes back as `ANSWER rN`. Record it at once:
+**An answer** comes back as `ANSWER rN`. Record it at once, but only when it came from the session
+the question was sent to. `--from` is the name of the session that really sent you the message, not
+the name you expect; `answer` refuses any other:
 
 ```bash
-"$SCRIPTS/decision.sh" answer --id rN --said "<owner's exact words>" --covers "<scope>" \
-  [--open "<what is still open>"] [--date YYYY-MM-DD]
-"$SCRIPTS/decision.sh" answer --id rN --chose "<option>" --covers "<scope>"   # no exact words
+"$SCRIPTS/decision.sh" answer --id rN --from "<session>" --said "<owner's exact words>" \
+  --covers "<scope>" [--open "<what is still open>"] [--date YYYY-MM-DD]
+"$SCRIPTS/decision.sh" answer --id rN --from "<session>" --chose "<option>" --covers "<scope>"   # no exact words
 ```
 
 The comment on the issue gives the date, the words (or the option, marked "wording theirs, choice
 the owner's"), the scope, what is open, and that the answer was relayed. It applies to that scope
 only, for example one version of one library. If it changes a standing setting, also run `tick.sh
-set` with the same quote. If the owner answers you directly instead, use `record`, and pass on the
-line it prints for the decision session. The comment is as public as its issue: leave out names of
+set` with the same quote. If the owner answers you directly instead, use `record --id rN`, and pass
+on the line it prints for the decision session. The comment is as public as its issue: leave out names of
 people, sessions and private repositories.
 
 **Limits:**
@@ -142,13 +148,20 @@ people, sessions and private repositories.
   `owner-only`.
 - **A permission prompt can't be relayed.** When an action was refused in one session, the other
   must not do it instead, whatever the answer says.
+- **An id belongs to one question.** When `answer` says that an id is on more than one line of
+  `decisions.md`, nobody can tell which question was answered: ask the owner here, then `record
+  --question`.
 - **Contradictions go back to the owner.** `answer` refuses a second, different answer and prints
   both. It also lists earlier decisions on the same issue: if the new one conflicts with any of
   them, apply neither and show the owner both.
 - **The session can be gone.** When `relay.sh check` reports a question without an `ACK`, look
   whether the session still exists. If it is busy, wait; don't send again. If it is gone, run
   `"$SCRIPTS/decision.sh" gone` and tell the owner. The questions stay open in `decisions.md`,
-  `batch` asks here again, and `send` refuses until the owner names a session.
+  `batch` asks here again, and `send` refuses until the owner names a session (the same one counts).
+
+`decision.sh` and `relay.sh` write `decisions.md` and `relay.tsv` under one lock. Exit 7 means that
+another run held it for a minute and nothing was written: run the command again. Don't edit either
+file by hand while one of them runs.
 
 ## Scope change
 

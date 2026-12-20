@@ -110,7 +110,9 @@ Write short, plain sentences, the result first: `## What`, `## Why`, `## Done wh
 
 Ask one at a time, the one that unblocks the most first, with the recommended option first. Read the
 issue's newest comments before: it may be settled. If the user named another session for decisions,
-send them there instead. Record the answer with orchestrate's `decision.sh record`.
+send them there instead (orchestrate's `decision.sh send`). Record what the user said to you with
+`decision.sh record`, and an answer that another session passed on with `decision.sh answer`: that
+one is not the owner's yes to close an issue.
 
 ## Rules
 

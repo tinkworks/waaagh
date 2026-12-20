@@ -87,7 +87,8 @@ and `hive-guard launch --conflict <409 answer>` check a resume or a relaunch bef
 
 - **Forward owner instructions verbatim**, as a dated quote, then add the concrete plan (`send
   --owner-quote`). Peers act on the owner's words, not a paraphrase that lost a condition.
-- **Record every owner decision** on the issue it decides (`decision.sh record`) and move its route
+- **Record every owner decision** on the issue it decides (`decision.sh record`; `decision.sh answer`
+  when the decision session passed it on) and move its route
   label in the same step: `needs-decision` off, then `issue-route.sh set` to `cloud-ready` or
   `needs-local:<type>`, or the `blocked` label when the decision is "not yet". A decision that lives only in a relay is lost at the next
   compaction.

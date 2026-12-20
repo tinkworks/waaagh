@@ -16,13 +16,13 @@
 # sees that. Nor when a changed script no suite names, or the suites that name them weigh more than
 # half of the whole run (the second stage would then cost more than it saves).
 # --rev REV: the base of the change (a pull request: HEAD^1, of its merge commit); none: a push to
-# main or a dispatch, which is always whole. --target: seconds of bashcov per shard (default 180), --max: shards at most (default 16).
+# main or a dispatch, which is always whole. --target: seconds of bashcov per shard (default 120), --max: shards at most (default 24).
 # Needs: git, jq. Exit: 0 | 2 usage
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-rev="" target=150 max=16 timings=()
+rev="" target=120 max=24 timings=()
 while (($#)); do
   case "$1" in
     --rev) rev=${2:?--rev needs a revision}; shift 2 ;;

@@ -474,14 +474,14 @@ wrap() { printf '%s' "${1//@/$2}"; }
   mkdir -p "$L"
   local -a BODY=('cd D' '{ cd D; }' '( cd D )' 'if true; then cd D; fi' 'if false; then cd D; fi' 'for i in 1; do cd D; done' 'while true; do cd D; break; done'
     'until false; do cd D; break; done' 'case x in x) cd D;; esac' 'case x in y) cd D;; esac' 'f() { cd D; }' 'f() { cd D; }; f' 'function f { cd D; }'
-    'function f { cd D; }; f' 'function f() { cd D; }' 'function f() { cd D; }; f' '{ { cd D; }; }' '{ ( cd D ); }' '( { cd D; } )' 'if true; then { cd D; }; fi' 'for i in 1; do (cd D); done')
+    'function f { cd D; }; f' 'function f() { cd D; }' 'function f() { cd D; }; f' $'function f\n{ cd D; }' $'function f\n{ cd D; }; f' $'f()\n{ cd D; }' $'f()\n{ cd D; }; f' '{ { cd D; }; }' '{ ( cd D ); }' '( { cd D; } )' 'if true; then { cd D; }; fi' 'for i in 1; do (cd D); done')
   local -a CONN=('BODY; TAIL' 'BODY | cat; TAIL' 'BODY & TAIL' 'false && BODY; TAIL' 'true && BODY; TAIL' 'false || BODY; TAIL' 'true || BODY; TAIL'
-    'BODY && true; TAIL' 'BODY || true; TAIL' 'BODY && TAIL' 'time BODY; TAIL' '! BODY; TAIL')
+    'BODY && true; TAIL' 'BODY || true; TAIL' 'BODY && TAIL' 'time BODY; TAIL' '! BODY; TAIL' 'time -p BODY; TAIL' 'time -p BODY | cat; TAIL' 'time -- BODY; TAIL' 'time -p -- BODY & TAIL')
   local body conn form real start dir moved
   for body in "${BODY[@]}"; do
     for conn in "${CONN[@]}"; do
       # time and ! in front only of a command or a compound, not of a function definition.
-      case "$conn:$body" in 'time BODY'*:f* | 'time BODY'*:function* | '! BODY'*:f* | '! BODY'*:function*) continue ;; esac
+      case "$conn:$body" in 'time '*:f* | 'time '*:function* | '! BODY'*:f* | '! BODY'*:function*) continue ;; esac
       for setting in out-in in-out; do
         if [[ "$setting" == out-in ]]; then start=$O dir=$L; else start=$L dir=$O; fi
         form=${conn//BODY/${body//D/$dir}}

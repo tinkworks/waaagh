@@ -252,13 +252,19 @@ dev/lane-safety-mutants.sh --max 10   # weakened copies of lane-safety.sh's refu
 dev/coverage.sh skills/orchestrate/scripts/job-log.bats   # only these suites: partial numbers, said so
 dev/coverage.sh --changed   # only the suites naming scripts changed vs origin/main, then their floors (a lane's check: seconds to a few minutes; a full run is ~20 min)
 dev/coverage.sh --check dev/coverage-floor.tsv   # floors vs the last run; CI runs them on main and on PRs that change scripts (coverage.yml)
-dev/coverage.sh --shard 2/4  # one shard of the suites, balanced by dev/coverage-weights.tsv; CI runs 4 and merges them
-dev/coverage.sh --merge DIR...   # add up shard resultsets into coverage/ and print the table; --weights LOG... refreshes the weights
+dev/coverage.sh --shard 2/4  # one shard of the suites, balanced by dev/coverage-weights.tsv; CI deals the shards itself (dev/coverage-plan.sh) and merges them
+dev/coverage.sh --merge DIR...   # add up shard resultsets into coverage/ and print the table; the weights are refreshed from the shards' timings.tsv with `dev/shard.sh merge`
+dev/shard.sh deal 4 --timings dev/test-timings.tsv   # how N shards split the suites by measured seconds (plan: the CI matrix; merge, missing: how a run refreshes and checks them)
 claude --plugin-dir .
 ```
 
 Every suite isolates its state under `$BATS_TEST_TMPDIR`, so suites can run in parallel; CI runs
-`dev/test.sh -j "$(nproc)" --bashcov-shellopts`. The pre-push hook (`dev/githooks/pre-push`, #642) runs
+`dev/test.sh -j "$(nproc)" --bashcov-shellopts` on each of a dozen shards (#112): the plan job of
+`test.yml` deals the suites by the seconds each took in the last run on main (saved in the Actions
+cache; `dev/test-timings.tsv` until there is one), so the split stays even as suites grow, and the
+`scripts` check fails when a suite has no passing row. `coverage.yml` splits the same way by bashcov
+seconds, and on a pull request that only changes covered scripts runs just the suites that reach
+them, judges just those scripts, and runs every suite when one is below its floor. The pre-push hook (`dev/githooks/pre-push`, #642) runs
 `dev/pre-push.sh` on the pushed range: shellcheck on the changed scripts, the stale-model guard (a
 `model-unaffected: <reason>` line in a commit message counts), the configurations of the affected
 models measured at 30 s or less, the changed scripts' own suites (`X.sh` to `X*.bats`) and, when

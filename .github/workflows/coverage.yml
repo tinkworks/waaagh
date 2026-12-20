@@ -9,19 +9,27 @@ name: Coverage
 #
 # One run of every suite under bashcov passed 30 minutes at about 940 tests (#287), and bashcov
 # cannot run suites in parallel on one runner (#194). So the suites are split into shards (#295):
-# each `shard` job runs bashcov at -j 1 on its share (dev/coverage.sh --shard K/N, balanced by
-# dev/coverage-weights.tsv; a new suite lands in some shard by itself) and uploads its resultset.
-# The `coverage` job (the check name branch protection knows) merges them, prints the table and
-# judges the floors on the merged numbers. To add a shard, add it to the matrix and raise N in the
-# --shard line together. bashcov is one Ruby process that reads every traced line, and it is the
-# bottleneck: at 4 shards it sat at 100% CPU and a shard of about 600 weighed seconds took 28
-# minutes, so there were 6; at 6 the heaviest shard grew from 19 to over 30 minutes in a day as
-# suites grew (#592), so there are 8. Much of that growth was bashcov's, not the suites' (#684): one
-# bashcov keeps every working directory a traced line ran in and, for each later line, joins every
-# one of them to the line's script path, so a suite ran 3 to 10 times slower late in a shard's run
-# than early in one (merge-sensitive.bats: 50 s in run 49033963803, 448 s in run 49109253598, both
-# shard 1's test.log). --shard now runs each suite under a bashcov of its own and adds up their
-# resultsets.
+# each `shard` job runs bashcov at -j 1 on its share and uploads its resultset. The `coverage` job
+# (the check name branch protection knows) merges them, prints the table and judges the floors on
+# the merged numbers. bashcov is one Ruby process that reads every traced line, and it is the
+# bottleneck. It also slows as it runs (#684): one bashcov keeps every working directory a traced
+# line ran in and, for each later line, joins every one of them to the line's script path, so a
+# suite ran 3 to 10 times slower late in a shard's run than early in one (merge-sensitive.bats: 50 s
+# in run 49033963803, 448 s in run 49109253598, both shard 1's test.log). So each suite runs under a
+# bashcov of its own (--per-suite) and their resultsets are added up.
+#
+# The split is by measured time (#112), not by a count in this file. The `plan` job reads the
+# seconds each suite took in the last run on main (the `coverage` job saves them in the Actions cache),
+# else dev/coverage-weights.tsv, and deals the suites to as many shards as they need for about 120
+# s each (dev/coverage-plan.sh, dev/shard.sh): the split stays even as suites grow, and a new suite
+# lands in some shard by itself. The plan hands each shard its suites, so a file that changed between
+# the shards' starts cannot make two shards deal differently.
+#
+# Every run measures every suite and judges every floor. A pull request could run only the suites
+# that reach the scripts it changes, but a change can lower a script it calls (a.sh stops calling
+# `helper.sh deep`: the lines only that call reached go unhit, and helper.sh is not in the change),
+# so only a whole run sees it. A shard that did not run leaves its suites out of the merge, which
+# names them, and the `coverage` job fails: a skipped shard is never counted as covered.
 on:
   push:
     branches: [main]
@@ -31,6 +39,7 @@ on:
       - 'bin/**'
       - 'dev/**'
       - '.github/workflows/coverage.yml'
+      - '.github/actions/coverage-shard/**'
   workflow_dispatch:
 
 permissions:
@@ -42,54 +51,57 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      # The seconds each suite took under bashcov in the last whole run on main; none yet: the
+      # committed dev/coverage-weights.tsv deals.
+      - name: Restore the last run's timings
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/timings.tsv
+          key: coverage-timings-none
+          restore-keys: coverage-timings-
+      - id: plan
+        run: |
+          args=()
+          if [ -f "$RUNNER_TEMP/timings.tsv" ]; then args=(--timings "$RUNNER_TEMP/timings.tsv"); fi
+          dev/coverage-plan.sh "${args[@]}" --timings dev/coverage-weights.tsv
+
   shard:
+    needs: plan
     name: coverage shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # bats from its pinned release (commit checked), as in test.yml.
-      - name: Install bats
-        run: |
-          git clone -q --depth 1 --branch v1.13.0 https://github.com/bats-core/bats-core.git "$RUNNER_TEMP/bats"
-          test "$(git -C "$RUNNER_TEMP/bats" rev-parse HEAD)" = 3bca150ec86275d6d9d5a4fd7d48ab8b6c6f3d87
-          sudo "$RUNNER_TEMP/bats/install.sh" /usr/local >/dev/null
-          bats --version
-      # The runner's preinstalled Ruby; bashcov pulls in simplecov.
-      - name: Install bashcov
-        run: |
-          gem install --user-install --no-document bashcov -v 4.0.2
-          echo "$(ruby -e 'print Gem.user_dir')/bin" >>"$GITHUB_PATH"
-      - name: Hostile git config (the suites must not depend on it)
-        run: |
-          git config --global commit.gpgsign true
-          git config --global gpg.program false
-      - name: Coverage (this shard's suites under bashcov)
-        run: dev/coverage.sh --shard ${{ matrix.shard }}/8
-      # The resultset, subset.txt and test.log, for the merge (and test.log for --weights).
-      - name: Upload shard coverage
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-shard-${{ matrix.shard }}
-          path: coverage/
-          include-hidden-files: true
-          if-no-files-found: warn
-          retention-days: 7
+          fetch-depth: 2
+      - uses: ./.github/actions/coverage-shard
+        with:
+          suites: ${{ matrix.suites }}
+          artifact: coverage-shard-${{ matrix.shard }}
 
   coverage:
-    needs: shard
+    needs: [plan, shard]
     # Merge whatever the shards wrote even when one failed, so the table still prints; the last step
-    # fails this check whenever a shard did not succeed.
+    # fails this check whenever a job that had to run did not succeed.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
       # One directory per shard: shards/coverage-shard-K/.resultset.json.
       - name: Download shard coverage
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -109,8 +121,23 @@ jobs:
           path: coverage/
           include-hidden-files: true
           if-no-files-found: warn
-      - name: Every shard succeeded
-        if: ${{ !cancelled() && needs.shard.result != 'success' }}
+      # What each suite took under bashcov, for the next plan: only main saves, and only a run that passed.
+      - name: Refresh the timings
+        if: ${{ github.event_name == 'push' && needs.shard.result == 'success' }}
         run: |
-          echo "a coverage shard did not succeed (${{ needs.shard.result }}): see its job log" >&2
-          exit 1
+          dev/shard.sh merge dev/coverage-weights.tsv shards/*/timings.tsv >"$RUNNER_TEMP/timings.tsv"
+          dev/shard.sh missing "$RUNNER_TEMP/timings.tsv" || echo "(the suites above have no timing row yet)"
+      - name: Save the timings for the next run
+        if: ${{ github.event_name == 'push' && needs.shard.result == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/timings.tsv
+          key: coverage-timings-${{ github.run_id }}
+      - name: Every job that had to run succeeded
+        if: ${{ !cancelled() }}
+        env:
+          PLAN: ${{ needs.plan.result }}
+          SHARD: ${{ needs.shard.result }}
+        run: |
+          echo "plan=$PLAN shard=$SHARD"
+          if [ "$PLAN" != success ] || [ "$SHARD" != success ]; then echo "::error::a coverage job did not succeed: see its log"; exit 1; fi

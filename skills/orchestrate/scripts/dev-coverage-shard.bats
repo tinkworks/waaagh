@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# dev/coverage.sh --shard, --merge and --weights (#295): CI splits the coverage run into shards that
+# dev/coverage.sh --shard, --merge and --per-suite (#295): CI splits the coverage run into shards that
 # each run bashcov on their own runner, then merges their resultsets and checks the floors on the
 # merged one. A copy of the script runs in a repo root of its own against a bashcov stub that
 # records the suites it was asked to run, and the merge reads small synthetic resultsets: no real
@@ -13,6 +13,7 @@ setup() {
   COV="$R/dev/coverage.sh"
   mkdir -p "$R/dev" "$R/skills/orchestrate/scripts" "$BATS_TEST_TMPDIR/bin"
   cp "$ROOT/dev/coverage.sh" "$COV"
+  cp "$ROOT/dev/shard.sh" "$R/dev/shard.sh"
   # Weights: four suites with a row, and e.bats with none, so it weighs its 3 @test lines.
   for s in a b c d; do printf '@test "x" { :; }\n' >"$R/skills/orchestrate/scripts/$s.bats"; done
   printf '@test "1" { :; }\n@test "2" { :; }\n@test "3" { :; }\n' >"$R/skills/orchestrate/scripts/e.bats"
@@ -204,18 +205,6 @@ JSON
   [ "$status" -eq 2 ]
   run "$COV" --merge e1 --check f.tsv
   [ "$status" -eq 2 ]
-  run "$COV" --merge e1 --weights x
-  [ "$status" -eq 2 ]
-}
-
-@test "--weights prints suite<TAB>seconds from test.log lines, the last line for a suite winning" {
-  printf 'noise\nok     74s    6 tests  skills/orchestrate/scripts/b.bats\nFAIL    9s    2 tests  /x/skills/orchestrate/scripts/a.bats\n' >l1.log
-  printf 'ok     70s    6 tests  skills/orchestrate/scripts/b.bats\n904/904 tests passed in 111 files, 994s wall, -j 1\n' >l2.log
-  run "$COV" --weights l1.log l2.log
-  [ "$status" -eq 0 ]
-  [ "$(grep -v '^#' <<<"$output")" = "$(printf 'a.bats\t9\nb.bats\t70')" ]
-  run "$COV" --weights nope.log
-  [ "$status" -eq 2 ]
 }
 
 @test "the repo's weights file is well formed" {
@@ -227,20 +216,54 @@ JSON
 
 # The workflow: shard jobs, each with its own artifact, and a merge job that keeps the `coverage`
 # check name and judges the floors on the merged resultset.
-@test "coverage.yml runs one job per shard and merges them in the coverage job" {
+@test "coverage.yml plans the shards, runs one job per planned shard and merges them in the coverage job" {
   wf="$ROOT/.github/workflows/coverage.yml"
+  act="$ROOT/.github/actions/coverage-shard/action.yml"
   y=$(cat "$wf")
-  n=$(sed -n 's/.*dev\/coverage.sh --shard \${{ matrix.shard }}\/\([0-9][0-9]*\).*/\1/p' "$wf")
-  [ -n "$n" ]
-  # The list built without seq -s, which ends with a separator on macOS.
-  want=$(seq 1 "$n" | paste -sd, - | sed 's/,/, /g')
-  [[ "$y" == *"shard: [$want]"* ]] || { echo "matrix does not list shards 1..$n"; false; }
-  [[ "$y" == *"name: coverage-shard-\${{ matrix.shard }}"* ]]
-  [[ "$y" == *"pattern: coverage-shard-*"* ]]
+  # The plan job deals once (dev/coverage-plan.sh, by measured time) and every shard reads its row.
+  [[ "$y" == *"dev/coverage-plan.sh"* ]]
+  [[ "$y" == *'matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}'* ]]
+  [[ "$y" == *'suites: ${{ matrix.suites }}'* ]]
+  [[ "$y" == *'artifact: coverage-shard-${{ matrix.shard }}'* ]]
+  [[ "$y" == *"pattern: "*"coverage-shard-*"* ]]
   [[ "$y" == *"dev/coverage.sh --merge shards/*"* ]]
   [[ "$y" == *"dev/coverage.sh --check dev/coverage-floor.tsv"* ]]
   [[ "$y" == *$'\n  coverage:\n'* ]]
-  [[ "$y" == *"needs: shard"* ]]
-  [ "$(grep -c 'include-hidden-files: true' "$wf" || true)" -ge 2 ]
-  [ "$(grep -c 'timeout-minutes:' "$wf" || true)" -ge 2 ]
+  [[ "$y" == *"needs: [plan, shard]"* ]]
+  # A shard runs each suite under its own bashcov and uploads the hidden resultset.
+  grep -qF 'dev/coverage.sh --per-suite $SUITES' "$act"
+  [ "$(grep -c 'include-hidden-files: true' "$act" || true)" -ge 1 ]
+  [ "$(grep -c 'include-hidden-files: true' "$wf" || true)" -ge 1 ]
+  [ "$(grep -c 'timeout-minutes:' "$wf" || true)" -ge 3 ]
+}
+
+@test "coverage.yml fails the check unless every job succeeded, and runs every suite on every change" {
+  y=$(cat "$ROOT/.github/workflows/coverage.yml")
+  # A shard that did not succeed fails the check.
+  [[ "$y" == *'if [ "$PLAN" != success ] || [ "$SHARD" != success ]'* ]]
+  # No partial path: a change can lower a script it calls, which a partial run would not judge.
+  [[ "$y" != *partial* && "$y" != *escalate* && "$y" != *shard-full* && "$y" != *"--rev"* ]]
+  # Only main saves timings, and only from a run that passed.
+  [[ "$y" == *"github.event_name == 'push' && needs.shard.result == 'success'"* ]]
+}
+
+@test "--per-suite runs each given suite under a bashcov of its own, like a shard, and adds up the resultsets" {
+  S="$R/skills/orchestrate/scripts"
+  run "$COV" --per-suite "$S/a.bats" b.bats
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(ran | sort | tr '\n' ' ')" = "a.bats b.bats " ]
+  [ "$(grep -c '^dev/test.sh$' argv)" -eq 2 ]
+  [ "$(jq -c --arg k "$S/a.sh" '.[] | .coverage[$k].lines' "$R/coverage/.resultset.json")" = "[2,null]" ]
+  [ "$(jq -r 'keys[]' "$R/coverage/.resultset.json")" = "dev/coverage.sh --per-suite" ]
+  [ "$(sort "$R/coverage/subset.txt" | tr '\n' ' ')" = "skills/orchestrate/scripts/a.bats skills/orchestrate/scripts/b.bats " ]
+  # Each suite's whole seconds, bashcov's own start and merge included, for the next plan.
+  [[ "$(sort "$R/coverage/timings.tsv")" =~ ^a\.bats$'\t'[1-9][0-9]*$'\n'b\.bats$'\t'[1-9][0-9]*$ ]]
+  # It needs suites, and goes with none of --shard, --check and --changed.
+  for bad in "--per-suite" "--per-suite --shard 1/2 a.bats" "--per-suite --changed a.bats" "--per-suite --check f.tsv"; do
+    # shellcheck disable=SC2086 # the words are the point
+    run "$COV" $bad
+    [ "$status" -eq 2 ] || { echo "accepted: $bad"; false; }
+  done
+  run "$COV" --list
+  [ "$status" -eq 2 ]
 }

@@ -26,7 +26,8 @@
 #                row is appended as soon as it is decided, so a run cut off still leaves its findings.
 #   --gate CMD   the gate, run by bash -c from the repository root with LANE_SAFETY set to the
 #                mutated copy; exit 0 means it passed (the mutant survived). Default: the
-#                deterministic contract suites (lane-safety, -gaps, -litvar, -quiet .bats) in a copy
+#                deterministic contract suites (lane-safety, -gaps, -litvar, -quiet .bats, and the numbered parts
+#                a suite was split into for CI shards, #112) in a copy
 #                of skills/, hooks/ and README.md, with bats --abort. Switch to the corpus replay
 #                (dev/lane-safety-corpus.sh, #639) with --gate once it exists.
 #   --target F   the script to mutate (default skills/orchestrate/scripts/lane-safety.sh); a target
@@ -156,7 +157,13 @@ fi
 
 # The gate. The default mirrors skills/, hooks/ and README.md so the suites find the mutant where
 # they look for lane-safety.sh; a custom gate gets the mutant in a directory of its own.
-default_suites=(lane-safety.bats lane-safety-gaps.bats lane-safety-litvar.bats lane-safety-quiet.bats)
+# A suite split into parts for CI's shards (lane-safety-gaps-2.bats ...) is still one suite here: a
+# mutant that only a test in a part kills would otherwise survive.
+default_suites=()
+for b in lane-safety lane-safety-gaps lane-safety-litvar lane-safety-quiet; do
+  default_suites+=("$b.bats")
+  for f in "$root/skills/orchestrate/scripts/$b"-[0-9]*.bats; do [[ ! -f "$f" ]] || default_suites+=("${f##*/}"); done
+done
 if [[ -z "$gate" ]]; then
   command -v bats >/dev/null 2>&1 || die "bats not found (the default gate runs the lane-safety suites)"
   mkdir -p "$work/tree"

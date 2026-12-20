@@ -56,8 +56,8 @@ jobs:
           path: ${{ runner.temp }}/timings.tsv
           key: test-timings-none
           restore-keys: test-timings-
-      # About 220 CPU-seconds of suites per shard: a shard runs them four at a time on four cores,
-      # so about 55 s of tests.
+      # About 200 CPU-seconds of suites per shard: a shard runs them four at a time on four cores,
+      # so about 50 s of tests, and a minute with its set-up.
       - id: shards
         env:
           SCRIPTS: ${{ steps.plan.outputs.scripts }}
@@ -70,7 +70,7 @@ jobs:
           fi
           args=()
           if [ -f "$RUNNER_TEMP/timings.tsv" ]; then args=(--timings "$RUNNER_TEMP/timings.tsv"); fi
-          matrix=$(dev/shard.sh plan 220 "${args[@]}" --timings dev/test-timings.tsv 2>"$RUNNER_TEMP/shards.txt")
+          matrix=$(dev/shard.sh plan 200 "${args[@]}" --timings dev/test-timings.tsv 2>"$RUNNER_TEMP/shards.txt")
           cat "$RUNNER_TEMP/shards.txt"
           echo "matrix=$matrix" >>"$GITHUB_OUTPUT"
           grep '^shards=' "$RUNNER_TEMP/shards.txt" >>"$GITHUB_OUTPUT"

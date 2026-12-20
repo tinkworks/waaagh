@@ -33,7 +33,7 @@ results, not this repository's (their timings are in those issues):
 ## Placement
 
 No check gets a job of its own. Each is a step inside a job that already runs, gated on the paths
-it checks (`scripts/ci/changes.sh` prints `tla` and `loom` beside `rust`). Nothing is scheduled, so
+it checks (`scripts/ci/changes.sh` prints `tla`, `loom` and `kani` beside `rust`). Nothing is scheduled, so
 run the slow configurations by hand when you change what they check:
 
 | Check | Job in `ci.yml` | Runs on a PR when | Pushes to main | By hand |

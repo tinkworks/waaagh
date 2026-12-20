@@ -3,6 +3,7 @@
 # on PRs that change scripts (#157): a PR that adds branches to a script must cover them, or it goes red.
 # Set at the credited % (dev/coverage.sh, #147) rounded down, minus 1. Raise a floor in the PR that adds the tests.
 skills/orchestrate/scripts/_build_dirs.sh	94
+skills/orchestrate/scripts/_ledger_lock.sh	99
 skills/orchestrate/scripts/_lib.sh	94
 skills/orchestrate/scripts/_slots.sh	99
 skills/orchestrate/scripts/app-broker.sh	85

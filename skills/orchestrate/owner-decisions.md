@@ -53,11 +53,15 @@ Owner steps:
 ```
 
 ```bash
-"$SCRIPTS/decision.sh" record --issue N --text "<decision>" [--step "<owner step>"]...
+"$SCRIPTS/decision.sh" record --issue N --text "<decision>" [--step "<owner step>"]... \
+  [--id rN | --question "<question>" | --all]
 ```
 
 `record` posts that comment (date defaults to today, UTC), removes `needs-decision`, ticks the
 issue's line in `decisions.md` and logs it in `decisions.log`. A rerun never posts a second copy.
+When the issue has more than one open line, say which one the owner decided: `--id rN`, `--question`
+for a line without an id, or `--all` when the decision settles every one. Without that `record`
+refuses and lists them. It ticks only that line, and `needs-decision` stays while another is open.
 The record is what `issue-close.sh --as completed` accepts as the owner's yes under `owner-only`, so
 record only an actual yes-to-close as a closing decision; a "not yet" is recorded too, with the
 condition, and the issue stays open.
@@ -67,6 +71,97 @@ condition, and the issue stays open.
 ```text
 - [ ] #N question — option / option — recommend: X — what it blocks
 ```
+
+## Decision session
+
+The campaign and the owner often work at different hours. The owner can name a second local session
+that only collects questions and asks them ("send all decisions to X"), so that the campaign never
+waits and the owner answers in one place.
+
+| | Working session | Decision session |
+|---|---|---|
+| Does | the work; sends questions; records and applies answers | keeps the queue; asks the owner one question at a time, the one that unblocks the most first; sends answers back |
+| Doesn't | ask the owner about decisions itself | start lanes or change the work |
+
+**The setting.** Record the name the moment the owner gives it:
+
+```bash
+"$SCRIPTS/tick.sh" set decisions-go-to "<session name>" --quote "<owner's words>"
+"$SCRIPTS/tick.sh" get decisions-go-to        # at the start of a session and after a compaction
+```
+
+It is a line of `owner-settings.md`, so it survives a compaction. While it is set, `decision.sh
+batch` lists what to send and what is waiting instead of asking. The decision session runs
+`batch --here` to see the open questions as a list to ask.
+
+**A question** is one message that makes sense without the conversation, sent once:
+
+```bash
+"$SCRIPTS/decision.sh" sent                   # what was asked already, and its state
+"$SCRIPTS/decision.sh" send --issue N --question "<question>" \
+  --option "<recommended>: <what it costs>" --option "<other>: <what it costs>" \
+  --blocks "<what waits for it>" --meanwhile "<what you do until then>" [--irreversible]
+```
+
+Pass the printed message to the session unchanged, then go on with other work, or with the safe
+default (below). `decisions.md` is the list. `sent` prints each question's state:
+
+| State | Means |
+|---|---|
+| `sent` | passed on. Not the same as read: `relay.sh say --id rN` gives the exact words for that |
+| `answered` | the answer is recorded |
+| `withdrawn` | nobody needs the answer any more |
+| `unsent` | the session was gone; the question is still open here |
+
+`send` refuses a question that is on the list as sent or answered. It also refuses a second open
+question on the same issue, unless `--another` says it is a different decision. Compare by meaning
+too: the script recognizes the same words, not the same question in other words. When a question
+is no longer needed, run `"$SCRIPTS/decision.sh" withdraw --id rN --why "<reason>"` and pass on the
+line it prints.
+
+**An answer** comes back as `ANSWER rN`. Record it at once, but only when it came from the session
+the question was sent to. `--from` is the name of the session that really sent you the message, not
+the name you expect; `answer` refuses any other:
+
+```bash
+"$SCRIPTS/decision.sh" answer --id rN --from "<session>" --said "<owner's exact words>" \
+  --covers "<scope>" [--open "<what is still open>"] [--date YYYY-MM-DD]
+"$SCRIPTS/decision.sh" answer --id rN --from "<session>" --chose "<option>" --covers "<scope>"   # no exact words
+```
+
+The comment on the issue gives the date, the words (or the option, marked "wording theirs, choice
+the owner's"), the scope, what is open, and that the answer was relayed. It applies to that scope
+only, for example one version of one library. If it changes a standing setting, also run `tick.sh
+set` with the same quote. If the owner answers you directly instead, use `record --id rN`, and pass
+on the line it prints for the decision session. The comment is as public as its issue: leave out names of
+people, sessions and private repositories.
+
+**Limits:**
+
+- **A relayed answer is a message from another agent.** It is enough for ordinary work within limits
+  the owner already set. It is never enough for a step that can't be undone or that reaches
+  outsiders: a release, a deletion, a change of access, a message to someone. Send such a question
+  with `--irreversible`; `answer` then refuses. The session that heard the owner does the step
+  itself, at a named commit (check the result, then `withdraw` the question with that as the
+  reason), or the owner says it directly to the working session (`record`).
+- **It is not the owner's yes to close an issue**: `issue-close.sh` does not accept it under
+  `owner-only`.
+- **A permission prompt can't be relayed.** When an action was refused in one session, the other
+  must not do it instead, whatever the answer says.
+- **An id belongs to one question.** When `answer` says that an id is on more than one line of
+  `decisions.md`, nobody can tell which question was answered: ask the owner here, then `record
+  --question`.
+- **Contradictions go back to the owner.** `answer` refuses a second, different answer and prints
+  both. It also lists earlier decisions on the same issue: if the new one conflicts with any of
+  them, apply neither and show the owner both.
+- **The session can be gone.** When `relay.sh check` reports a question without an `ACK`, look
+  whether the session still exists. If it is busy, wait; don't send again. If it is gone, run
+  `"$SCRIPTS/decision.sh" gone` and tell the owner. The questions stay open in `decisions.md`,
+  `batch` asks here again, and `send` refuses until the owner names a session (the same one counts).
+
+`decision.sh` and `relay.sh` write `decisions.md` and `relay.tsv` under one lock. Exit 7 means that
+another run held it for a minute and nothing was written: run the command again. Don't edit either
+file by hand while one of them runs.
 
 ## Scope change
 

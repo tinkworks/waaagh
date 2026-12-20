@@ -153,6 +153,8 @@ case "$cmd" in
       i > 0 && tolower(substr($0, 1, i - 1)) == k { if (!done) { print new; done = 1 } next }
       { print }
       END { if (!done) print new }' "$settings" | atomic_put "$settings"
+    # Naming the decision session again ends "gone" (decision.sh), also with the same words that day.
+    [[ "$key" != decisions-go-to ]] || rm -f "$state/decision-session-gone"
     echo "$entry" ;;
   get)
     key=$(printf '%s' "${args[0]}" | tr '[:upper:]' '[:lower:]')

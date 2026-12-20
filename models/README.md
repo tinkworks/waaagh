@@ -43,6 +43,7 @@ updated with it.
 | `lane-claim.sh` | `.lanes.flock` (flock), then `.lanes.lock` (mkdir, owner pid and start) | `lane-claim-lock/` |
 | `hold.sh` | `holds.flock` (flock), then `holds.lock` (mkdir, owner pid and start) | `hold-lock/` |
 | `shared-build.sh` | `<key>.flock` (flock), then `<key>.lock` (mkdir, owner pid and start) | `shared-build-lock/` |
+| `_ledger_lock.sh` (`decision.sh`, `relay.sh`) | `<state dir>/ledger-lock/`, by `_slots.sh`'s `slot_lock` | `slots-lock/`: the same lock |
 | `_slots.sh` | `POOL/.lock.flock` (flock, fd 8), then `POOL/.lock` (mkdir, pid and start), and the slot dirs | `slots-lock/` |
 | `pr-merge.sh` | `sensitive.flock` (flock, only to take, judge, break and release), then `locks/sensitive-*` (mkdir, pr, pattern and at; TTL) | `merge-sensitive-lock/` |
 | `gh-budget.sh` | `gh-budget/lock` | none: best effort by design (below) |

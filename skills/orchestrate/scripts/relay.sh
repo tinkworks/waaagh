@@ -12,6 +12,10 @@
 #             "hive_message_session {to, text, intent}" for the orchestrator to call; relay.sh
 #             never calls Hive. queue with --state idle or completed is refused (exit 3): that
 #             worker takes no other turn, so it never reads a queued message.
+#   send --to PEER --intent decision --text QUESTION [send options]
+#             an owner decision for the decision session (decision.sh send calls this): the reply
+#             contract is "ACK <id>" and "ANSWER <id>" with the owner's words, scope and what is
+#             open. Once acknowledged it is never overdue: the owner answers when it suits them.
 #   resend --id ID   the resend-once rule for a queued Hive message past its window: prints the
 #             call again with a "same as before; ignore duplicates" note and restarts the window;
 #             a second resend is refused (exit 3): tell the owner the worker may be stuck.
@@ -54,17 +58,21 @@
 #             240), one line each. A queued Hive message is timed from its last send and ends in
 #             a 7th field: "resend-once: ..." or, once resent, "resent-once: tell the owner ..."
 # State: <state dir>/relay.tsv (id, peer, state, sent_at, updated_at, ref, summary, evidence,
-#        and for Hive: intent, resends), <state dir>/relay/<id>.txt (the body as sent),
+#        and for Hive or a decision: intent, resends), <state dir>/relay/<id>.txt (the body as sent),
 #        <state dir>/relay.log (every transition), <state dir>/relay-hive-dups.tsv (duplicates seen).
+#        A new id is above every id in relay.tsv, relay/ and decisions.md, so a lost relay.tsv never
+#        gives an id out twice. Commands that write hold one lock with decision.sh (_ledger_lock.sh).
 # Exit: 0 ok | 2 usage | 3 refused (unknown id, backward move, done without evidence, a reply
 #       naming an id sent to another peer, a queue to an idle worker, a second resend, a guard)
 #       | 4 check found overdue messages | 5 reply had no ACK/DONE line for an open message of
-#       that peer | 6 hive-ack found a cursor jump
+#       that peer | 6 hive-ack found a cursor jump | 7 another run holds the lock (nothing written)
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_ledger_lock.sh
+source "$here/_ledger_lock.sh"
 orch_gh_priority normal
 
 usage() { orch_usage >&2; exit 2; }
@@ -106,8 +114,9 @@ while (($#)); do
 done
 peer_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]*$ ]]; }
 case "$cmd" in
-  send) [[ -n "$text" && -z "$hive$intent$new" ]] || [[ -n "$text" && -z "$to" ]] || usage
+  send) [[ "$intent" == decision && -z "$hive" ]] || [[ -n "$text" && -z "$hive$intent$new" ]] || [[ -n "$text" && -z "$to" ]] || usage
     if [[ -n "$hive" ]]; then peer_ok "$hive" && [[ "$intent" == steer || "$intent" == queue ]] || usage; to="hive:$hive"; fi
+    [[ -n "$text" ]] || usage
     peer_ok "$to" && [[ -z "$new" || "$new" =~ ^[a-z_-]+$ ]] || usage
     [[ -z "$date" || "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || usage
     [[ -z "$ref" || "$ref" =~ ^[0-9]+$ ]] || usage ;;
@@ -184,9 +193,20 @@ transition() {
   echo "$1 $2"
 }
 
+# used_ids: every message id this state dir still shows: the ledger, the saved bodies, and the
+# questions in decisions.md (a copy of the state may have only that one).
+used_ids() {
+  local f
+  cut -f1 "$ledger"
+  for f in "$state"/relay/r*.txt; do f=${f##*/}; echo "${f%.txt}"; done
+  [[ ! -f "$state/decisions.md" ]] ||
+    { grep -oE ' — (sent|not delivered) \([0-9-]+, r[0-9]+\)' "$state/decisions.md" || true; } | sed 's/.*, //; s/)$//'
+}
+
 send() {
   local n body
-  n=$(awk -F'\t' '$1 ~ /^r[0-9]+$/ { v = substr($1, 2) + 0; if (v > m) m = v } END { print m + 1 }' "$ledger")
+  # More than 9 digits is a damaged line, not an id.
+  n=$(used_ids | awk '/^r[0-9]+$/ && length($0) <= 10 { v = substr($0, 2) + 0; if (v > m) m = v } END { print m + 1 }')
   id="r$n"
   [[ -n "$date" ]] || date=$(orch_iso "$now" | cut -c1-10)
   body=""
@@ -196,11 +216,16 @@ send() {
     body+=$'\n'
   fi
   body+="$text"$'\n\n'
-  body+="Reply \"ACK $id\" when you take this on and \"DONE $id <evidence: PR, comment or commit URL>\" when it is finished. [relay $id]"
+  if [[ "$intent" == decision ]]; then
+    body+="Reply \"ACK $id\" when this is in your queue. Ask the owner one question at a time, first the one that unblocks the most, when it suits them, and start no other work. Then reply \"ANSWER $id\" with the date, the owner's exact words (or the option they chose, marked \"wording mine, choice theirs\"), what it covers and what is still open. [relay $id]"
+  else
+    body+="Reply \"ACK $id\" when you take this on and \"DONE $id <evidence: PR, comment or commit URL>\" when it is finished. [relay $id]"
+  fi
   mkdir -p "$state/relay"
   printf '%s\n' "$body" >"$state/relay/$id.txt"
+  end_line "$ledger"
   printf '%s\t%s\tqueued\t%s\t%s\t%s\t%s\t%s\n' "$id" "$to" "$now" "$now" "${ref:+#$ref}" \
-    "$(flat "${quote:+owner: }$text" 120)" "${hive:+$'\t'$intent$'\t'0}" >>"$ledger"
+    "$(flat "${quote:+owner: }$text" 120)" "${intent:+$'\t'$intent$'\t'0}" >>"$ledger"
   log "$id" ">queued" "$to" "$text"
   echo "$id"
   if [[ -n "$hive" ]]; then hive_call "$hive" "$body" "$intent"; else printf '%s\n' "$body"; fi
@@ -449,18 +474,18 @@ check() {
       next
     }
     ($3 == "queued" || $3 == "delivered") && now - $4 > a * 60 { print "overdue-ack", $1, $2, $3, int((now - $4) / 60) "m", $7 }
-    $3 == "acked" && now - $5 > d * 60 { print "overdue-done", $1, $2, $3, int((now - $5) / 60) "m", $7 }' "$ledger")
+    $3 == "acked" && $9 != "decision" && now - $5 > d * 60 { print "overdue-done", $1, $2, $3, int((now - $5) / 60) "m", $7 }' "$ledger")
   if [[ -n "$out" ]]; then printf '%s\n' "$out"; return 4; fi
   echo "no overdue messages"
 }
 
 case "$cmd" in
-  send) send ;;
-  mark) transition "$id" "$new" "$evidence" "$note" ;;
-  reply) reply ;;
+  send) ledger_locked "$state" send ;;
+  mark) ledger_locked "$state" transition "$id" "$new" "$evidence" "$note" ;;
+  reply) ledger_locked "$state" reply ;;
   say) say ;;
   status) status ;;
   check) check ;;
-  resend) resend ;;
-  hive-ack) hive_ack ;;
+  resend) ledger_locked "$state" resend ;;
+  hive-ack) ledger_locked "$state" hive_ack ;;
 esac

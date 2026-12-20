@@ -6,33 +6,45 @@
 #
 # Usage: worktree-guard.sh < payload.json      (payload: {"tool_input":{"command"},"cwd"})
 #
-# The rule, in full (#782, #783). Every case below is one reading of it, not a special case.
-#  1. What it reads: the command text as a shell command line. It splits it into simple commands and
-#     words as the shell would for this purpose (quotes and \ removed, ; & | ( ) and newlines end a
-#     command, a comment and a here-document body are text, not commands), drops leading assignments, redirections
-#     (>f 2>&1 <f &>f), keywords (then do { !) and precommand modifiers (env command time ...),
-#     and reads `git [options] worktree add [options] PATH` and `jj [options] workspace add ...`.
-#  2. Where PATH lands: quotes, ~ and $HOME, git's -C DIR, `cd`/`pushd` DIR earlier in the command
-#     (a cd in a subshell, a function body, a pipeline or the background is undone), and a path through a symlink counts where
-#     the link lands (a .claude/worktrees linked to .claude/worktrees.noindex is fine). Allowed:
-#     below a .noindex directory, the lane root (wt-root.sh path), a temp dir, "$(wt-root.sh path
-#     NAME)" and $TMPDIR/... (not when the command touches TMPDIR, nor with a .. in it).
-#     A cwd the hook cannot follow (cd to a $ path, ~user, - or after popd, a bare name while
-#     CDPATH may be set, -C "$DIR") makes a relative PATH denied; an absolute PATH is still judged.
-#  3. Fail closed: a command that contains a worktree add in a form the hook cannot fully read is
-#     refused, and the message says how to write it: as a plain command of its own, with the path
-#     spelled out under the lane root. The forms: the body of eval, trap, watch, env -S and of
-#     sh/bash/zsh -c; the text a shell reads from a pipe (the pipeline before it), a here-document
-#     or a here-string, or source /dev/stdin; a command substitution ($( ) or backticks) or an
-#     unquoted here-document that substitutes; git or jj run by a wrapper in command position
-#     (sudo, nice, timeout, xargs, find -exec ... git worktree add); a $ in the command name or
-#     the subcommand (git $X worktree add, git worktree $X ...). Anything else that merely names a
-#     worktree add passes: a comment (an unquoted # that starts a word), a commit message, echo,
-#     grep, find or git grep arguments, a script's arguments, the body of a quoted or non-shell
-#     here-document. Out of reach, and passed: git aliases (git -c alias.w='worktree add' w),
-#     brace expansion (git worktree {add,PATH}), a function or script that runs git later, and
-#     any interpreter that runs git itself (python -c, make): the hook reads shell command lines.
-#  4. $NAME or ${NAME} (alone or before /...) is read as the literal an earlier `NAME=literal; ...`
+# The rule, in full (#782, #783). Every case is one reading of it, not a special case; the table
+# test in worktree-guard.bats crosses it with every way of running a command.
+#  1. Words. The command is split into simple commands and words as the shell would for this
+#     purpose (quotes and \ removed; ; & | ( ) and newlines end a command; a comment and a
+#     here-document body are text). Leading assignments, redirections (>f 2>&1 <f &>f, also glued to
+#     a word), keywords (then do { !) and modifiers (env command time nohup exec builtin) are
+#     dropped. What is left is judged by its command word:
+#       read    git [options] worktree add [options] PATH and jj [options] workspace add PATH, also
+#               after a wrapper (sudo doas nice ionice timeout gtimeout xargs stdbuf setsid chroot
+#               find caffeinate arch flock script coproc), and inside a LITERAL body: sh/bash/zsh
+#               ... -c BODY and eval WORDS are read by a run of this script on the body, with the
+#               same cwd and the variables known so far, so its paths are judged like any other;
+#       refused a worktree add in a form it cannot fully read, with a message that says how to write
+#               it: as a plain command, with the path spelled out under the lane root. The forms: a
+#               body that is itself unreadable (built from a variable or substitution, nested more
+#               than 3 deep); the body of trap, watch and env -S; the text a shell reads from a
+#               pipe (the pipeline before it), a here-document or here-string, or source
+#               /dev/stdin; a command substitution ($( ) or backticks) or an unquoted here-document
+#               that substitutes; a $ in the command name or subcommand next to the words worktree
+#               add (git $X worktree add, git worktree $X ..., $G worktree add);
+#       passed  everything else, however it names a worktree add: a comment, a commit message, echo,
+#               grep, rg, find or git grep arguments, a script's arguments (bash t.sh 'worktree
+#               add', "$S/x.sh" --note 'git worktree add'), a quoted or non-shell here-document.
+#     Out of reach, and passed: git aliases (git -c alias.w='worktree add' w), brace expansion (git
+#     worktree {add,PATH}), a function or script that runs git later, and any interpreter that runs
+#     git itself (python -c, make).
+#  2. Where PATH lands. The directory is KNOWN from the start (the payload's cwd), after `cd`/`pushd`
+#     to a literal absolute or relative directory (~ and $HOME too) run by this shell, and by git's
+#     -C DIR. It is UNKNOWN from a cd to a $ path, ~user, - or a bare name while CDPATH may be set,
+#     after popd, from a cd inside if, for, while, until, case or select (it may not run, or run
+#     many times), and for git -C "$DIR". A cd in a ( ) subshell, a function body, a pipeline, the
+#     background, or a { } group that is piped or run in the background, is undone at its end. A
+#     relative PATH with an unknown directory is refused; an absolute PATH is judged as ever.
+#     PATH is read through quotes, ~, $HOME, a path through a symlink counts where it lands (a
+#     .claude/worktrees linked to .claude/worktrees.noindex is fine), and `for NAME in LITERAL...`
+#     judges PATH for each value. Allowed: below a .noindex directory, the lane root (wt-root.sh
+#     path), a temp dir, "$(wt-root.sh path NAME)" and $TMPDIR/... (not when the command touches
+#     TMPDIR, nor with a .. in it).
+#  3. $NAME or ${NAME} (alone or before /...) is read as the literal an earlier `NAME=literal; ...`
 #     in the same command set it to (#700), when the command is a plain list (no subshell, pipe into
 #     it, compound, comment, here-document, substitution or arithmetic), NAME is not one the shell
 #     sets itself, nothing in between names it, and every other simple command in it is one the hook
@@ -54,30 +66,37 @@ case "${1:-}" in -h | --help) awk 'NR == 1 { next } /^#/ { print; next } { exit 
 # Read the payload first, whatever is decided: a hook that exits unread breaks its writer's pipe.
 payload=""
 IFS= read -r -d '' payload || true
-case "${WAAAGH_WORKTREE_GUARD:-auto}" in
-  off) exit 0 ;;
-  on) ;;
-  *) case "${OSTYPE:-}" in darwin*) ;; *) exit 0 ;; esac ;;
-esac
-# Only "worktree"/"workspace" then a space or a JSON escape (\t, \n) and later "add": a cwd such as
-# ~/workspaces/app does not cost a jq call.
-case "$payload" in *worktree[\ \\]*add* | *workspace[\ \\]*add* | *worktree[\ \\]*'$'* | *workspace[\ \\]*'$'*) ;; *) exit 0 ;; esac
-
 # This script's directory with no subshell or dirname process (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
-command -v jq >/dev/null 2>&1 || exit 0
-# One jq: the cwd and the command, each ended by a NUL (a command may hold newlines).
+# Inner run (WAAAGH_GUARD_INNER=depth): this script judging the literal body of a `bash -c` or eval
+# that the outer run found, as text on stdin, with the outer cwd and facts in WAAAGH_GUARD_*. It
+# prints the denials, no JSON.
+inner=${WAAAGH_GUARD_INNER:-}
 cwd="" cmd=""
-{ IFS= read -r -d '' cwd && IFS= read -r -d '' cmd; } < <(jq -j '((.cwd // "") | strings) + "\u0000" + ((.tool_input.command // "") | strings) + "\u0000"' <<<"$payload" 2>/dev/null)
-[[ -n "$cmd" ]] || exit 0
-[[ -n "$cwd" && -d "$cwd" ]] || cwd=$PWD
+if [[ -n "$inner" ]]; then
+  cmd=$payload cwd=${WAAAGH_GUARD_CWD:-$PWD}
+else
+  case "${WAAAGH_WORKTREE_GUARD:-auto}" in
+    off) exit 0 ;;
+    on) ;;
+    *) case "${OSTYPE:-}" in darwin*) ;; *) exit 0 ;; esac ;;
+  esac
+  # Only "worktree"/"workspace" then a space or a JSON escape (\t, \n) and later "add": a cwd such as
+  # ~/workspaces/app does not cost a jq call.
+  case "$payload" in *worktree[\ \\]*add* | *workspace[\ \\]*add* | *worktree[\ \\]*'$'* | *workspace[\ \\]*'$'*) ;; *) exit 0 ;; esac
+  command -v jq >/dev/null 2>&1 || exit 0
+  # One jq: the cwd and the command, each ended by a NUL (a command may hold newlines).
+  { IFS= read -r -d '' cwd && IFS= read -r -d '' cmd; } < <(jq -j '((.cwd // "") | strings) + "\u0000" + ((.tool_input.command // "") | strings) + "\u0000"' <<<"$payload" 2>/dev/null)
+  [[ -n "$cmd" ]] || exit 0
+  [[ -n "$cwd" && -d "$cwd" ]] || cwd=$PWD
+fi
 
 temps=${WAAAGH_LANE_TEMP:-/tmp:/private/tmp:/var/folders${TMPDIR:+:$TMPDIR}}
 denies=""
 # Where the command has got to: cwd is only believed while cwd_ok is yes (a cd the hook cannot follow
 # makes it no), cdpath_maybe is yes when a relative `cd NAME` may land elsewhere (CDPATH, zsh's cdablevars).
-cwd0=$cwd cwd_ok=yes cdpath_maybe=no tmp_reset=no unread_done=no pipe_start=0 hd_shell=no fn_pending=no
-cd_stack_cwd=() cd_stack_ok=() cd_stack_kind=() cd_stack_sub=()
+cwd0=$cwd cwd_ok=${WAAAGH_GUARD_CWD_OK:-yes} cdpath_maybe=${WAAAGH_GUARD_CDPATH:-no} tmp_reset=${WAAAGH_GUARD_TMP:-no} unread_done=no pipe_start=0 hd_shell=no fn_pending=no
+cd_stack_cwd=() cd_stack_ok=() cd_stack_kind=() cd_stack_sub=() kw_depth=0 loop_name="" loop_vals=() loop_off=no
 [[ -z "${CDPATH:-}" ]] || cdpath_maybe=yes
 case "$cmd" in *[Cc][Dd][Pp][Aa][Tt][Hh]* | *[Cc][Dd][Aa][Bb][Ll][Ee]*) cdpath_maybe=yes ;; esac
 # TMPDIR is trusted as the hook's own while the command only reads it; any other word that names it
@@ -356,6 +375,8 @@ cwd_move() {
   local c=${1##*/} d
   shift
   while [[ "${1:-}" == -[LPe@] || "${1:-}" == -- ]]; do shift; done
+  # A cd inside if, for, while, until, case or select may not run, or run many times: not believed.
+  ((kw_depth == 0)) || { cwd_ok=no; return 0; }
   [[ "$c" != popd ]] || { cwd_ok=no; return 0; }
   (($# <= 1)) || { cwd_ok=no; return 0; }
   if (($# == 0)); then [[ "$c" == cd ]] && d=${HOME:-} || d=""; else d=$1; fi
@@ -371,19 +392,6 @@ cwd_move() {
   cwd=$(norm "$d"); cwd_ok=yes
 }
 
-# add_after NAME K: the words after word K (git or jj, in a), past its options, are a worktree add.
-add_after() {
-  local j=$(($2 + 1))
-  while ((j < ${#a[@]})); do
-    case "$1:${a[j]}" in
-      git:-C | git:-c | git:--git-dir | git:--work-tree | git:--namespace | git:--super-prefix | git:--config-env) j=$((j + 2)) ;;
-      jj:-R | jj:--repository | jj:--config | jj:--config-toml | jj:--config-file | jj:--at-op | jj:--at-operation | jj:--color) j=$((j + 2)) ;;
-      *:-*) j=$((j + 1)) ;;
-      *) break ;;
-    esac
-  done
-  [[ "${a[j]:-}" == worktree && "${a[j+1]:-}" == add || "${a[j]:-}" == workspace && "${a[j+1]:-}" == add ]]
-}
 # feed_shell: a shell reads its script from stdin. What the pipeline so far, and the here-document or
 # here-string of this line, feed it is a body: a worktree add in it is unreadable.
 feed_shell() {
@@ -391,32 +399,60 @@ feed_shell() {
   ((${#hd_delim[@]})) && hd_shell=yes
   return 0
 }
+# read_body WHAT TEXT: TEXT is a literal body that a shell runs (a -c argument, eval's words): judge it
+# with a run of this script on it, same cwd and the variables known so far. A body that cannot be read
+# (built from a variable, a substitution ...) is refused by that run like any other command.
+read_body() {
+  local body=${2//'$\'/'$'} d=${WAAAGH_GUARD_INNER:-0} out="" k vars=""
+  has_add "$body" || return 0
+  if ((d >= 3)); then unread "$1, nested too deep"; return 0; fi
+  if [[ "$straight" == yes ]]; then
+    for ((k = 0; k < ${#var_names[@]}; k++)); do [[ -n "${var_vals[k]}" ]] && vars+="${var_names[k]}=${var_vals[k]}; "; done
+  fi
+  out=$(WAAAGH_GUARD_INNER=$((d + 1)) WAAAGH_GUARD_CWD=$cwd WAAAGH_GUARD_CWD_OK=$cwd_ok WAAAGH_GUARD_CDPATH=$cdpath_maybe \
+    WAAAGH_GUARD_TMP=$tmp_reset "${BASH:-bash}" "$0" <<<"$vars$body")
+  [[ -z "$out" ]] || denies="${denies:+$denies; }$out"
+  return 0
+}
+# pair_in WORD...: two of the words in a row are worktree add (or workspace add).
+pair_in() {
+  while (($# > 1)); do
+    case "$1" in worktree | workspace) [[ "$2" == add ]] && return 0 ;; esac
+    shift
+  done
+  return 1
+}
 # scan_other WORD...: a simple command that is not git or jj itself (its prefix already dropped):
 # a worktree add inside it that the hook cannot read is refused (the fail-closed rule). Only the
 # command word counts, and, after a wrapper (sudo, timeout, xargs, find ...), the words after it.
 scan_other() {
   local -a a=("$@")
-  local k m b wrap=no c_opt nargs
+  local k m b wrap=no c_opt nargs cidx=0
   # Cheap exit: a command with no "work" in it and no shell, eval, trap or watch in its words cannot hide one.
   case " $* " in *work* | *sh* | *eval* | *trap* | *watch* | *' source '* | *' . '*) ;; *) return 0 ;; esac
   case "${a[0]##*/}" in echo | printf | grep | egrep | fgrep | rg | ag | cat | man | which | type | whereis | help) return 0 ;; esac
-  case "${a[0]}" in *'$'* | *'`'*) has_add "${a[*]}" && unread "a command name built with \$ or a substitution"; return 0 ;; esac
-  case "${a[0]##*/}" in sudo | doas | nice | ionice | timeout | xargs | stdbuf | setsid | chroot | find) wrap=yes ;; esac
+  case "${a[0]}" in *'$'* | *'`'*) pair_in "${a[@]}" && unread "a command name built with \$ or a substitution"; return 0 ;; esac
+  case "${a[0]##*/}" in sudo | doas | nice | ionice | timeout | gtimeout | xargs | stdbuf | setsid | chroot | find | caffeinate | arch | flock | script | coproc) wrap=yes ;; esac
   for ((k = 0; k < ${#a[@]}; k++)); do
     if ((k > 0)) && [[ "$wrap" == no ]]; then break; fi
     b=${a[k]##*/}
     case "$b" in
-      eval | trap | watch) has_add "${a[*]:k+1}" && unread "the body of $b" ;;
+      eval) read_body "the body of eval" "${a[*]:k+1}" ;;
+      trap | watch) has_add "${a[*]:k+1}" && unread "the body of $b" ;;
       sh | bash | zsh | dash | ksh | ash | csh | tcsh | fish)
         c_opt=no nargs=0
         for ((m = k + 1; m < ${#a[@]}; m++)); do
-          case "${a[m]}" in --*) ;; -*c*) c_opt=yes ;; -*) ;; *) nargs=$((nargs + 1)) ;; esac
+          case "${a[m]}" in --*) ;; -*c*) c_opt=yes cidx=$m ;; -*) ;; *) nargs=$((nargs + 1)) ;; esac
         done
-        if [[ "$c_opt" == yes ]]; then has_add "${a[*]:k+1}" && unread "the body of $b"
+        if [[ "$c_opt" == yes ]]; then
+          for ((m = cidx + 1; m < ${#a[@]}; m++)); do
+            case "${a[m]}" in -*) ;; *) break ;; esac
+          done
+          read_body "the body of $b" "${a[m]:-}"
         elif ((nargs == 0)); then feed_shell; fi ;;
       source | .)
         ((k == 0)) && case "${a[1]:-}" in /dev/* | /proc/*) feed_shell ;; esac ;;
-      git | jj) ((k)) && add_after "$b" "$k" && unread "run through ${a[0]}" ;;
+      git | jj) ((k)) && run_cmd "${a[@]:k}" ;;
     esac
   done
   return 0
@@ -424,9 +460,8 @@ scan_other() {
 
 # analyze: one simple command (the globals words and wqs).
 analyze() {
-  local base="" k a nm
+  local k a nm
   local -a cl=()
-  [[ "$cwd_ok" == no ]] || base=$cwd
   # Redirections are not words of the command: >f 2>&1 <f &>f, and > f with its target next.
   for ((k = 0; k < ${#words[@]}; k++)); do
     a=${words[k]}
@@ -453,6 +488,12 @@ analyze() {
     esac
   done
   (($#)) || return 0
+  run_cmd "$@"
+}
+# run_cmd WORD...: one simple command, its prefix dropped, the first word its name.
+run_cmd() {
+  local base=""
+  [[ "$cwd_ok" == no ]] || base=$cwd
   case "${1##*/}" in
     cd | pushd | popd) cwd_move "$@"; return 0 ;;
     git)
@@ -486,7 +527,7 @@ analyze() {
           *) break ;;
         esac
       done
-      (($#)) && judge "git worktree add" "$1" "$base"
+      (($#)) && judge_each "git worktree add" "$1" "$base"
       ;;
     jj)
       shift
@@ -511,7 +552,7 @@ analyze() {
           *) break ;;
         esac
       done
-      (($#)) && judge "jj workspace add" "$1" "$base"
+      (($#)) && judge_each "jj workspace add" "$1" "$base"
       ;;
     *) scan_other "$@" ;;
   esac
@@ -533,6 +574,65 @@ while [[ "$straight" == yes && "$rest" == *'${'* ]]; do
   [[ "$rest" =~ $re_brace ]] || straight=no
 done
 flush_word() { if [[ "$inword" == yes ]]; then words+=("$w"); wqs+=("$qstart"); w="" inword=no qstart=-1; fi; }
+# open_frames: the words of this command that open a group or compound command: each { (one in a
+# pipeline, or a function body, runs in a subshell: its end restores the directory) and an if, for,
+# while, until, case or select (a cd inside it makes the directory unknown). A for over literal words
+# names its variable's values (loop_name, loop_vals) while it runs.
+open_frames() {
+  local k=0
+  while ((k < ${#words[@]})); do
+    ((wqs[k] < 0)) || break
+    case "${words[k]}" in
+      '{')
+        cd_stack_cwd+=("$cwd"); cd_stack_ok+=("$cwd_ok"); cd_stack_kind+=(brace)
+        if [[ "$prev_sep" == '|' || "$fn_pending" == yes ]]; then cd_stack_sub+=(yes); else cd_stack_sub+=(no); fi ;;
+      then | do | else | elif | '!') ;;
+      if | for | while | until | case | select)
+        cd_stack_cwd+=("$cwd"); cd_stack_ok+=("$cwd_ok"); cd_stack_kind+=(kw); cd_stack_sub+=(no)
+        kw_depth=$((kw_depth + 1))
+        if [[ "${words[k]}" == for ]]; then for_vars "$k"; fi
+        break ;;
+      *) break ;;
+    esac
+    k=$((k + 1))
+  done
+}
+# for_vars K: word K is for. `for NAME in LITERAL...` in a plain list names NAME's values; any other
+# for, or one inside another, leaves no variable known.
+for_vars() {
+  local k=$(($1 + 1)) v
+  if [[ -n "$loop_name" ]] || ((kw_depth > 1)); then loop_name="" loop_off=yes; return 0; fi
+  [[ "$loop_off" == no && "$straight" == yes && "${words[k]:-}" =~ $re_name && "${words[k+1]:-}" == in ]] || return 0
+  loop_vals=()
+  for ((k += 2; k < ${#words[@]}; k++)); do
+    v=${words[k]}
+    literal "$v" || { loop_vals=(); return 0; }
+    loop_vals+=("$v")
+  done
+  ((${#loop_vals[@]})) && loop_name=${words[$1+1]}
+  return 0
+}
+# judge_each KIND RAW BASE: judge, once for each value of a loop variable RAW uses.
+judge_each() {
+  local v r
+  if [[ -n "$loop_name" && "$2" == *'$'* ]]; then
+    for v in "${loop_vals[@]}"; do
+      r=$(subst "$2" "$loop_name" "$v")
+      judge "$1" "$r" "$3"
+    done
+  else judge "$1" "$2" "$3"; fi
+}
+# subst RAW NAME VALUE: RAW with $NAME and ${NAME} replaced by VALUE.
+subst() {
+  local rest=$1 out="" pat='$'$2
+  while [[ "$rest" == *"$pat"* ]]; do
+    out+=${rest%%"$pat"*}; rest=${rest#*"$pat"}
+    case "$rest" in [A-Za-z0-9_]*) out+=$pat ;; *) out+=$3 ;; esac
+  done
+  rest=$out$rest out="" pat='${'$2'}'
+  while [[ "$rest" == *"$pat"* ]]; do out+=${rest%%"$pat"*}$3; rest=${rest#*"$pat"}; done
+  printf '%s' "$out$rest"
+}
 flush_cmd() {
   flush_word
   local top
@@ -540,20 +640,22 @@ flush_cmd() {
     wt_cmd=no
     before_cwd=$cwd before_ok=$cwd_ok
     # { opens a group: one in a pipeline, or a function body, runs in a subshell. Its end restores.
-    if [[ "${words[0]}" == '{' ]] && ((wqs[0] < 0)); then
-      cd_stack_cwd+=("$cwd"); cd_stack_ok+=("$cwd_ok"); cd_stack_kind+=(brace)
-      if [[ "$prev_sep" == '|' || "$fn_pending" == yes ]]; then cd_stack_sub+=(yes); else cd_stack_sub+=(no); fi
-    fi
+    open_frames
     analyze
     # A cd in a pipeline or in the background runs in a subshell: it does not move this shell.
     if [[ "$1" == '|' || "$1" == '&' || "$prev_sep" == '|' ]]; then cwd=$before_cwd cwd_ok=$before_ok; fi
     track "$1"
-    if [[ "${words[0]}" == '}' && ${#words[@]} -eq 1 ]] && ((${#cd_stack_cwd[@]})); then
+    if ((${#cd_stack_cwd[@]})) && ((wqs[0] < 0)); then
       top=$((${#cd_stack_cwd[@]} - 1))
-      if [[ "${cd_stack_kind[top]}" == brace ]]; then
-        if [[ "${cd_stack_sub[top]}" == yes || "$1" == '|' || "$1" == '&' ]]; then cwd=${cd_stack_cwd[top]} cwd_ok=${cd_stack_ok[top]}; fi
-        unset "cd_stack_cwd[$top]" "cd_stack_ok[$top]" "cd_stack_kind[$top]" "cd_stack_sub[$top]"
-      fi
+      case "${words[0]}:${cd_stack_kind[top]}" in
+        '}:brace')
+          if [[ "${cd_stack_sub[top]}" == yes || "$1" == '|' || "$1" == '&' ]]; then cwd=${cd_stack_cwd[top]} cwd_ok=${cd_stack_ok[top]}; fi
+          unset "cd_stack_cwd[$top]" "cd_stack_ok[$top]" "cd_stack_kind[$top]" "cd_stack_sub[$top]" ;;
+        fi:kw | done:kw | esac:kw)
+          kw_depth=$((kw_depth - 1))
+          unset "cd_stack_cwd[$top]" "cd_stack_ok[$top]" "cd_stack_kind[$top]" "cd_stack_sub[$top]"
+          ((kw_depth > 0)) || loop_name="" ;;
+      esac
     fi
     fn_pending=no
   fi
@@ -637,7 +739,11 @@ while ((i < n)); do
     elif [[ "$c" == '$' ]]; then
       [[ "${cmd:i+1:1}" == '(' ]] && { straight=no; sub_check "$i"; }
       dollar
-    elif [[ "$c" == '`' && "$q" == '"' ]]; then sub_check "$i"; w+=$c
+    elif [[ "$c" == '`' && "$q" == '"' ]]; then
+      # A backtick substitution inside double quotes: its region ends at the next backtick.
+      sub_check "$i"
+      rest=${cmd:i+1}
+      case "$rest" in *'`'*) rest=${rest%%\`*}; w+=${cmd:i:${#rest}+2}; i=$((i + ${#rest} + 1)) ;; *) w+=$c ;; esac
     else w+=$c; fi
     i=$((i + 1)); continue
   fi
@@ -708,6 +814,7 @@ while ((i < n)); do
 done
 flush_cmd end
 
+if [[ -n "$inner" ]]; then printf '%s' "$denies"; exit 0; fi
 [[ -n "$denies" ]] || exit 0
 reason="worktree-guard: $denies. WAAAGH_WORKTREE_GUARD=off turns this check off."
 reason=${reason//\\/\\\\}; reason=${reason//\"/\\\"}; reason=${reason//$'\n'/ }

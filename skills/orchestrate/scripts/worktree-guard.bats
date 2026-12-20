@@ -16,7 +16,7 @@ setup() {
 }
 
 # guard COMMAND [CWD]: the hook's answer to a Bash call.
-guard() { jq -n --arg c "$1" --arg d "${2:-$T/widget}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' | "$SCRIPTS/worktree-guard.sh"; }
+guard() { jq -n --arg c "$1" --arg d "${2:-$T/widget}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' | "${WG_SCRIPT:-$SCRIPTS/worktree-guard.sh}"; }
 denied() { [ "$status" -eq 0 ] && [[ "$(jq -r .hookSpecificOutput.permissionDecision <<<"$output")" == deny ]]; }
 reason() { jq -r .hookSpecificOutput.permissionDecisionReason <<<"$output"; }
 allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
@@ -269,8 +269,8 @@ allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
     denied
     [[ "$(reason)" == *"$E is outside"* || "$(reason)" == *"cannot read"*"write it as a plain command of its own"* ]]
   done
-  run guard "eval 'git worktree add $E'"
-  [[ "$(reason)" == "worktree-guard: a worktree add the hook cannot read (the body of eval): write it as a plain command of its own, git worktree add PATH (or jj workspace add PATH), with PATH spelled out under the lane root ($T/home/worktrees.noindex/widget/NAME, from \"\$(wt-root.sh path NAME)\") or a temp dir. WAAAGH_WORKTREE_GUARD=off turns this check off." ]]
+  run guard "trap 'git worktree add $E' EXIT"
+  [[ "$(reason)" == "worktree-guard: a worktree add the hook cannot read (the body of trap): write it as a plain command of its own, git worktree add PATH (or jj workspace add PATH), with PATH spelled out under the lane root ($T/home/worktrees.noindex/widget/NAME, from \"\$(wt-root.sh path NAME)\") or a temp dir. WAAAGH_WORKTREE_GUARD=off turns this check off." ]]
 }
 
 @test "a reassigned TMPDIR, or a .. in the path, is no longer the hook's temp dir (#783)" {
@@ -299,39 +299,94 @@ allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
   done
 }
 
-# The table: commands that must pass and commands that must be refused. main's script allowed every
-# command in the first list that adds no worktree; the second list holds what it let through.
-@test "table: everyday commands that mention a worktree add pass; adds the hook must not miss are refused (#782, #783)" {
-  E=$T/elsewhere/x
-  P=(
-    "ls # git worktree add ../x" $'# git worktree add ../x\nls' $'ls\n# git worktree add $E' "git status # jj workspace add ../x" "echo ok #git worktree add ../x"
-    "echo \$# && git worktree list"
-    "find . -exec grep -l 'worktree add' {} +" "find . -path '*worktree add*'" "find . -name x -exec git grep 'worktree add' {} \;"
-    "timeout 60 git commit -m 'docs: git worktree add'" "nice -n 10 git grep 'worktree add'" "xargs git grep 'worktree add'" "sudo git log --grep='worktree add'"
-    "bash --version; git commit -m 'x: worktree add'" 'echo "$X" | sh; grep "worktree add" f' "bash scripts/t.sh 'worktree add'" "sh -c 'make test'; git commit -m 'worktree add'"
-    "echo 'git worktree add ../x'" "git commit -m 'docs: git worktree add ../x'" "grep -rn 'worktree add' ." "grep worktree add notes.md"
-    $'cat > notes.md <<EOF\ngit worktree add ../x\nEOF' $'cat > notes.md <<\'EOF\'\ngit worktree add ../x\n$(git worktree add ../y)\nEOF'
-    $'git commit -m "$(cat <<\'EOF\'\nfix: git worktree add ../x\nEOF\n)"' "git worktree list | sh -c 'wc -l'" "diff <(git worktree list) <(echo x)"
-    "git worktree add >/dev/null ~/worktrees.noindex/widget/ok" "git worktree add>/dev/null ~/worktrees.noindex/widget/ok" "git>/dev/null worktree add ~/worktrees.noindex/widget/ok"
-    "(cd $T/home/worktrees.noindex/widget && git worktree add y)" "{ cd $T/home/worktrees.noindex/widget; git worktree add y; }"
-  )
-  R=(
-    "{ cd $T/tmp; } | cat; git worktree add x" "{ cd $T/tmp; echo; } & git worktree add x" "f() { cd $T/tmp; }; git worktree add x" "echo | { cd $T/tmp; }; git worktree add x"
-    $'# <<X\ngit worktree add '"$E"$'\nX'
-    "git worktree add>/dev/null $E" "git>f worktree add $E" "git worktree add>&2 $E" "git worktree add 2>/dev/null $E"
-    "env -S 'git worktree add $E'" "env --split-string='git worktree add $E'" "trap 'git worktree add $E' EXIT" "watch 'git worktree add $E'"
-    "bash -c 'git worktree add $E'" "eval 'git worktree add $E'" "echo 'git worktree add $E' | sh" "timeout 60 git worktree add $E" "nice -n 10 git worktree add $E"
-    "xargs git worktree add $E" "sudo bash -c 'git worktree add $E'" "bash <<<'git worktree add $E'" $'bash <<EOF\ngit worktree add '"$E"$'\nEOF'
-    "ls; git worktree add $E # trailing comment" "git worktree add $E & true"
-  )
-  for c in "${P[@]}"; do
-    run guard "$c" "$T/widget"
-    [ "$status" -eq 0 ] && [ -z "$output" ] || { echo "must pass: $c => $output"; false; }
+# The table. Rows cross each way of running a command (WRAP: plain, bash -c, a subshell, a group, each
+# compound, a wrapper ...) with each path (good and bad, absolute and relative, a variable) and with a
+# mention that adds nothing. A good path (under the lane root or a temp dir) must be allowed wherever
+# main's script allowed it; a bad one must be refused wherever main refused it. WG_REPORT=1 prints
+# "verdict<TAB>expected<TAB>command" for every row instead of failing, to compare with another script
+# (WG_SCRIPT=...), as the pull request did against main's.
+check() {
+  local got=weird
+  run guard "$3" "$2"
+  if denied; then got=deny; elif allowed; then got=allow; fi
+  if [[ -n "${WG_REPORT:-}" ]]; then printf '%s\t%s\t%s\n' "$got" "$1" "$3" >&3; return 0; fi
+  [[ "$got" == "$1" ]] || { echo "want $1, got $got: $3"; false; }
+}
+# wrap TEMPLATE COMMAND: TEMPLATE with its @ replaced by COMMAND.
+wrap() { printf '%s' "${1//@/$2}"; }
+
+@test "table: every way of running a command, crossed with good, bad, relative and variable paths and mentions (#782, #783)" {
+  L=$T/home/worktrees.noindex/widget E=$T/elsewhere/x
+  mkdir -p "$L"
+  # Work with any command, quotes and $ included.
+  ALL=('@' '(@)' '{ @; }' '{ { @; }; }' 'if true; then @; fi' 'for i in 1; do @; done' 'while true; do @; break; done' 'case x in x) @;; esac'
+    '@ | cat' '@ &' 'f() { @; }; f' '2>&1 </dev/null @' 'env A=1 @' 'sudo @' 'timeout 5 @' 'xargs @'
+    "bash -c '@'" "sh -c '@'" "eval '@'" "sudo bash -c '@'" "{ bash -c '@'; }")
+  # Only for a command with no quote and no $.
+  NOQ=('sh -c "@"' "bash -c \"bash -c '@'\"" 'eval "@"')
+  local t c
+  for t in "${ALL[@]}" "${NOQ[@]}"; do
+    check allow "$T/widget" "$(wrap "$t" "git worktree add $L/a -b a")"
+    check deny "$T/widget" "$(wrap "$t" "git worktree add $E")"
+    check allow "$L" "$(wrap "$t" "git worktree add a")"
+    check deny "$T/widget" "$(wrap "$t" "git worktree add y")"
+    check allow "$T/widget" "$(wrap "$t" "jj workspace add $L/c")"
+    check deny "$T/widget" "$(wrap "$t" "jj workspace add $E")"
+    check allow "$T/widget" "$(wrap "$t" "grep -rn worktree\ add .")"
   done
-  for c in "${R[@]}"; do
-    run guard "$c" "$T/widget"
-    denied || { echo "must be refused: $c"; false; }
+  for t in "${ALL[@]}"; do
+    check deny "$T/widget" "$(wrap "$t" 'git worktree add "$X/a"')"
+    check deny "$T/widget" "$(wrap "$t" 'git worktree add $X')"
+    check allow "$T/widget" "$(wrap "$t" 'rg "worktree add" f')"
+    check allow "$T/widget" "$(wrap "$t" 'git commit -m "docs: git worktree add"')"
   done
+  # A literal assignment in the same body or list is read as its value.
+  for t in '@' "bash -c '@'" "sh -c '@'" "eval '@'"; do
+    check allow "$T/widget" "$(wrap "$t" "W=$L/d; git -C $T/widget worktree add \$W -b d")"
+    check deny "$T/widget" "$(wrap "$t" "W=$E; git -C $T/widget worktree add \$W -b d")"
+  done
+}
+
+@test "table: a cd inside a compound, group, subshell or pipe is not believed; shapes of real commands; corpus commands before an add (#782, #783)" {
+  L=$T/home/worktrees.noindex/widget E=$T/elsewhere/x
+  mkdir -p "$L"
+  local c
+  # A cd inside a compound command, a group or a subshell, or behind a pipe or &, is not believed: a
+  # relative path is refused, an absolute one is judged. D is a temp dir, where a believed cd would allow.
+  D=$T/tmp
+  for c in "if true; then cd $D; fi" "if [ -d $D ]; then cd $D; fi" "for i in 1; do cd $D; done" "for i in 1; do cd $D; done | cat" "for i in 1; do cd $D; done &" \
+    "while true; do cd $D; break; done" "until false; do cd $D; break; done" "case x in x) cd $D;; esac" "{ { cd $D; }; } | cat" "{ cd $D; } 2>/dev/null | cat" \
+    "{ cd $D; echo; } &" "(cd $D)" "(cd $D; true)" "cd $D | cat" "cd $D &" "f() { cd $D; }" "{ cd $D; } 2>/dev/null | cat" "echo | { cd $D; }"; do
+    check deny "$T/widget" "$c; git worktree add y"
+    check deny "$T/widget" "$c; git worktree add $E"
+    check allow "$T/widget" "$c; git worktree add $L/e"
+  done
+  # A cd that does run here is believed, also at the start of a group that is not piped.
+  check allow "$T/widget" "cd $L && git worktree add a"
+  check allow "$T/widget" "{ cd $L; git worktree add a; }"
+  check allow "$T/widget" "cd $T && cd $L && bash -c 'git worktree add a'"
+  check deny "$T/widget" "cd $T && bash -c 'git worktree add widget-x'"
+  check deny "$T/widget" "cd \"\$D\" && bash -c 'git worktree add x'"
+  # Shapes of the commands sessions run, and a loop over literal words.
+  check allow "$T/widget" "bash -c 'cd $T/widget && git worktree add $L/x -b x origin/main'"
+  check allow "$T/widget" "bash -c 'W=$L/x; git -C $T/widget worktree add \"\$W\" -b x'"
+  check allow "$T/widget" "git fetch -q origin; git worktree add $L/x -b x origin/main"
+  check allow "$T/widget" "mkdir -p $L && git -C $T/widget worktree add $L/y 2>&1 | tail -3"
+  check allow "$T/widget" "for l in a b; do git -C $T/widget worktree add ~/worktrees.noindex/widget/\$l; done"
+  check deny "$T/widget" "for l in a b; do git -C $T/widget worktree add $T/elsewhere/\$l; done"
+  check deny "$T/widget" 'for l in $LIST; do git worktree add ~/worktrees.noindex/widget/$l; done'
+  check allow "$T/widget" '"$SCRIPTS/x.sh" --note "git worktree add"'
+  check allow "$T/widget" "\$SCRIPTS/x.sh --note 'git worktree add'"
+  check deny "$T/widget" "\$G worktree add y"
+  for c in flock gtimeout arch script coproc caffeinate; do
+    check allow "$T/widget" "$c git worktree add $L/w"
+    check deny "$T/widget" "$c git worktree add $E"
+  done
+  # Everyday commands of the lane-safety corpus, run before an add under the lane root.
+  CORPUS="$SCRIPTS/../../../testdata/lane-safety/corpus.tsv"
+  while IFS= read -r c; do
+    check allow "$T/widget" "$c; git worktree add $L/z"
+  done < <(grep -v '^#' "$CORPUS" | cut -f1 | sort -u)
 }
 
 @test "other commands, other worktree subcommands and quoted mentions pass untouched" {

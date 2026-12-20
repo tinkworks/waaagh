@@ -68,6 +68,8 @@
 #   object with permissionDecision deny and the reason.
 # Exit: 0 always (a malformed payload is allowed: lane-safety.sh judges it), 2 an unknown argument.
 set -uo pipefail
+# The tests run it with errexit in SHELLOPTS (bashcov): a function that returns 1 is an answer here, never a reason to stop.
+set +e
 case "${1:-}" in -h | --help) awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"; exit 0 ;; esac
 (($# == 0)) || { echo "worktree-guard.sh: unknown argument: $1 (usage: worktree-guard.sh < payload.json)" >&2; exit 2; }
 # Read the payload first, whatever is decided: a hook that exits unread breaks its writer's pipe.

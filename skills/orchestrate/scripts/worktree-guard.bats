@@ -497,6 +497,17 @@ wrap() { printf '%s' "${1//@/$2}"; }
   run_checks
 }
 
+@test "the hook gives the same answers under errexit, nounset and pipefail in SHELLOPTS (what the coverage run sets)" {
+  L=$T/home/worktrees.noindex/widget E=$T/elsewhere/x
+  mkdir -p "$L"
+  for c in "bash -c 'git worktree add $E'" "W=$E; git worktree add \"\$W\"" "for l in a b; do git worktree add $T/elsewhere/\$l; done" "false || cd $L; git worktree add y"; do
+    run bash -c 'jq -n --arg c "$1" --arg d "$2" "{tool_input: {command: \$c}, cwd: \$d}" | env SHELLOPTS=errexit:errtrace:functrace:nounset:pipefail "$3"' _ "$c" "$T/widget" "${WG_SCRIPT:-$SCRIPTS/worktree-guard.sh}"
+    denied
+  done
+  run bash -c 'jq -n --arg c "$1" --arg d "$2" "{tool_input: {command: \$c}, cwd: \$d}" | env SHELLOPTS=errexit:errtrace:functrace:nounset:pipefail "$3"' _ "mkdir -p $L; for l in a; do git worktree add $L/\$l; done; bash -c 'git worktree add $L/b'; bash --version; git worktree add $L/c" "$T/widget" "${WG_SCRIPT:-$SCRIPTS/worktree-guard.sh}"
+  allowed
+}
+
 @test "other commands, other worktree subcommands and quoted mentions pass untouched" {
   for c in "echo hi" "git worktree list" "git worktree remove ../x" "git worktree move a b" "git status" \
     "echo 'git worktree add ../x'" "grep -r 'worktree add' ." "jj workspace list" "ls /workspaces"; do

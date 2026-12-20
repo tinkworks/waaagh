@@ -61,6 +61,13 @@ The template runs these; waaagh doesn't. The right column is how to do it by han
 | Kani | no crate has harnesses, and no job would run them | `scripts/verify.sh kani` |
 | Self-hosted runners | waaagh has none | |
 
+With `--features postgres` and no `WAAAGH_TEST_DATABASE_URL`, the `*_on_test_backend` tests and the
+`PgStore` contract suite run against an embedded pgmem server, so `cargo nextest run -p waaagh
+--features postgres --test e2e` exercises the real SQL without Docker. pgmem is a model, not
+Postgres: `check`, which sets the URL, still runs them on Postgres 17. A check pgmem can't pass is
+skipped on pgmem only, citing its pgmem issue; none is skipped today. TLS to Postgres stays on a real
+server.
+
 ## Main is red
 
 The `ci` job's summary lists the merges the run covers. Run the failed step locally at each one,

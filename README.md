@@ -48,6 +48,7 @@ marketplaces do not auto-update by default; turn it on under `/plugin` → Marke
 | `skills/orchestrate/scripts/` | The scripts below, with stubbed-`gh` self-tests |
 | `skills/travel-routines-create/`, `-refine/`, `-teardown/` | Skills to set up, change and remove a repository's four traveling-mode cloud routines (`skills/orchestrate/routines.md`) |
 | `skills/orchestrate/briefs/` | The implement, repair and review briefs `cloud-dispatch.sh briefs install` writes into a repository for cloud routines and Hive workers, versioned (`versions.tsv`) and capped in size |
+| `skills/issue-triage/` | Triage for the open issues of one repository, several or a whole owner: `scripts/triage.py` takes a snapshot, audits it, merges plan fragments, and applies exactly the plan the user approved (tests: `skills/orchestrate/scripts/issue-triage.bats`) |
 | `skills/hive-cloud-agent/` | Hive (hive.codes) workers as a cloud engine beside local lanes and cloud routines: setup of the `hive` MCP server, launching a worker on one issue with a self-contained brief and the learnings Brains, lane claims, handoff, investigations and scheduled jobs |
 | `skills/manage-hive-worker/` | Running Hive workers: a cheap triage loop (`hive_workers`, `hive_follow` digests), what each worker state needs, surfacing questions verbatim, steering with confirmed delivery, cancel, takeover and hand-back |
 | `skills/organize-hive-worker/` | Naming Hive workers by one convention and sorting them into sidebar sections, pins and archives, with a propose-then-apply bulk pass (most of it is UI-only) |

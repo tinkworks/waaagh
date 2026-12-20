@@ -305,12 +305,28 @@ allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
 # main's script allowed it; a bad one must be refused wherever main refused it. WG_REPORT=1 prints
 # "verdict<TAB>expected<TAB>command" for every row instead of failing, to compare with another script
 # (WG_SCRIPT=...), as the pull request did against main's.
+# Rows are queued by check EXPECT CWD COMMAND and run together, eight at a time, by run_checks.
+ROWS=0
 check() {
-  local got=weird
-  run guard "$3" "$2"
-  if denied; then got=deny; elif allowed; then got=allow; fi
-  if [[ -n "${WG_REPORT:-}" ]]; then printf '%s\t%s\t%s\n' "$got" "$1" "$3" >&3; return 0; fi
-  [[ "$got" == "$1" ]] || { echo "want $1, got $got: $3"; false; }
+  ROWS=$((ROWS + 1))
+  mkdir -p "$T/rows"
+  printf '%s' "$1" >"$T/rows/$ROWS.exp"; printf '%s' "$2" >"$T/rows/$ROWS.cwd"; printf '%s' "$3" >"$T/rows/$ROWS.cmd"
+}
+run_checks() {
+  local n got bad="" cmd
+  cat >"$T/row.sh" <<ROW
+#!/usr/bin/env bash
+jq -n --arg c "\$(cat "\$1.cmd")" --arg d "\$(cat "\$1.cwd")" '{tool_name: "Bash", tool_input: {command: \$c}, cwd: \$d}' | "${WG_SCRIPT:-$SCRIPTS/worktree-guard.sh}" >"\$1.out"
+ROW
+  seq 1 "$ROWS" | xargs -P 8 -I{} bash "$T/row.sh" "$T/rows/{}"
+  for ((n = 1; n <= ROWS; n++)); do
+    got=$(<"$T/rows/$n.out") cmd=$(<"$T/rows/$n.cmd")
+    case "$got" in "") got=allow ;; *'"permissionDecision":"deny"'*) got=deny ;; *) got=weird ;; esac
+    if [[ -n "${WG_REPORT:-}" ]]; then printf '%s\t%s\t%s\n' "$got" "$(<"$T/rows/$n.exp")" "$cmd" >&3
+    elif [[ "$got" != "$(<"$T/rows/$n.exp")" ]]; then bad+="want $(<"$T/rows/$n.exp"), got $got: $cmd"$'\n'; fi
+  done
+  rm -rf "$T/rows"; ROWS=0
+  [[ -z "$bad" ]] || { printf '%s' "$bad"; false; }
 }
 # wrap TEMPLATE COMMAND: TEMPLATE with its @ replaced by COMMAND.
 wrap() { printf '%s' "${1//@/$2}"; }
@@ -345,6 +361,7 @@ wrap() { printf '%s' "${1//@/$2}"; }
     check allow "$T/widget" "$(wrap "$t" "W=$L/d; git -C $T/widget worktree add \$W -b d")"
     check deny "$T/widget" "$(wrap "$t" "W=$E; git -C $T/widget worktree add \$W -b d")"
   done
+  run_checks
 }
 
 @test "table: a cd inside a compound, group, subshell or pipe is not believed; shapes of real commands; corpus commands before an add (#782, #783)" {
@@ -387,6 +404,97 @@ wrap() { printf '%s' "${1//@/$2}"; }
   while IFS= read -r c; do
     check allow "$T/widget" "$c; git worktree add $L/z"
   done < <(grep -v '^#' "$CORPUS" | cut -f1 | sort -u)
+  run_checks
+}
+
+@test "round 3: a group, function or conditional cd is not believed; a loop variable set again is not its list; known variables in -C; mentions pass (#782, #783)" {
+  L=$T/home/worktrees.noindex/widget E=$T/elsewhere/x
+  mkdir -p "$L"
+  local c
+  for c in 'time { cd D; } | cat' 'time { cd D; } &' 'time if false; then cd D; fi' 'time for i in 1; do cd D; done | cat' '! { cd D; } | cat' \
+    'function f() { cd D; }' 'function f { cd D; }' 'f() { cd D; }' 'function f () { cd D; }' 'false && { cd D; }' 'true && { cd D; }' 'false || { cd D; }' \
+    '[[ -d /q ]] && { cd D; } || true' '[ -d D ] && cd D' 'false || cd D' 'true && cd D' 'false && cd D || true' 'time cd D | cat'; do
+    check deny "$T/widget" "${c//D/$T/tmp}; git worktree add y"
+    check deny "$T/widget" "${c//D/$T/tmp}; git worktree add $E"
+    check allow "$T/widget" "${c//D/$T/tmp}; git worktree add $L/ok"
+  done
+  # A cd that certainly runs is believed.
+  check allow "$T/widget" "cd $L && git worktree add a"
+  check allow "$T/widget" "true; cd $L; git worktree add a"
+  check allow "$T/widget" "true && cd $T && cd $L && git worktree add a"
+  check allow "$T/widget" "time cd $L; git worktree add a"
+  # A loop variable named in the loop's body, or set by a command the hook does not know, is not its list.
+  for c in 'x=/elsewhere' 'read x' 'eval x=/elsewhere' 'export x=/elsewhere' 'unset x' 'printf -v x %s /elsewhere' 'declare x=/elsewhere' 'source f' 'x+=/y' 'read -r x < f'; do
+    check deny "$T/widget" "for x in $L/a; do $c; git worktree add \$x; done"
+    check deny "$T/widget" "for x in $L/a $L/b; do git worktree add \$x/ok; $c; git worktree add \$x/ok; done"
+  done
+  check allow "$T/widget" "for x in $L/a $L/b; do echo \$x; mkdir -p \$x; git worktree add \$x; done"
+  check deny "$T/widget" "for x in $E; do git worktree add \$x; done"
+  # A known $NAME in git -C does not turn the known variables off.
+  check allow "$T/widget" "R=$T/widget; git -C \$R fetch -q origin; for l in a b; do git -C \$R worktree add $L/work-\$l -b w; done"
+  check allow "$T/widget" "R=$T/widget; W=$L/w; git -C \$R fetch -q origin; git -C \$R worktree add \$W"
+  check deny "$T/widget" "R=$T/widget; W=$E; git -C \$R fetch -q origin; git -C \$R worktree add \$W"
+  check allow "$T/widget" "bash -c 'R=$T/widget; W=$L/w; git -C \$R fetch -q origin; git worktree add \$W'"
+  check deny "$T/widget" "bash -c 'R=$T/widget; W=$E; git -C \$R fetch -q origin; git worktree add \$W'"
+  check allow "$T/widget" "R=$L; git -C \$R worktree add a"
+  check deny "$T/widget" "R=$T; git -C \$R worktree add widget-y"
+  check deny "$T/widget" 'git -C "$UNKNOWN" worktree add y'
+  # A variable that is not exported is not in a bash -c body.
+  check deny "$T/widget" "W=$L; bash -c 'git worktree add \$W/x'"
+  # Only mentions of an add: these pass.
+  check allow "$T/widget" $'git commit -F - <<X\nworktree add: ${v} and $HOME\nX'
+  check allow "$T/widget" $'cat <<X\nworktree add: $(date) done\nX'
+  check allow "$T/widget" 'git $OPTS log -S"worktree add"'
+  check allow "$T/widget" "git \$A commit -m 'worktree add'"
+  check allow "$T/widget" 'git show "$S:worktree add"'
+  check allow "$T/widget" "bash ./x.sh -c 'git worktree add ../x'"
+  check allow "$T/widget" "bash x.sh --flag -c 'git worktree add ../x'"
+  check allow "$T/widget" "diff <(git worktree list) <(echo worktree add)"
+  check allow "$T/widget" 'echo x >|f; git worktree list'
+  check allow "$T/widget" "env -i FOO=1 git log --grep='worktree add'"
+  # A worktree add in a form the hook can read is judged; one it cannot is refused.
+  for c in "bash -c 'git worktree add $E' _ -c x" "bash -o pipefail -c 'git worktree add $E'" "bash -lc 'git worktree add $E'" "\$SHELL -c 'git worktree add $E'" \
+    "flock f -c 'git worktree add $E'" "script -qc 'git worktree add $E' /dev/null" "eval git 'worktree' add $E" "eval git \"worktree\" add $E" \
+    "git worktree add>|f $E" "git worktree add >| f $E" "env -iS 'git worktree add $E'" "env -S 'git worktree add $E'" "env --chdir=/tmp git worktree add y" \
+    "env -C /tmp git worktree add y" "env --chdir /tmp git worktree add y" "bash <(echo 'git worktree add $E')" "source <(echo 'git worktree add $E')" \
+    ". <(echo 'git worktree add $E')" "cat <(git worktree add $E)"; do
+    check deny "$T/widget" "$c"
+  done
+  check allow "$T/widget" "env --chdir=$L git worktree add $L/ok"
+  run_checks
+}
+
+# What bash does to the directory (found by running each form) against what the hook believes. D is
+# where the form cd's. In the first setting the shell starts outside the lane and D is the lane root:
+# when the cd does not run, `git worktree add y` lands outside, and the hook must refuse. In the
+# second it starts in the lane and D is outside: when the cd runs, the hook must refuse. When the hook
+# cannot tell it refuses, and that is not checked here (the believed shapes are in the tables above).
+@test "table: a cd in every compound form, with time, !, a pipe, &&, || and &, is believed only where bash runs it in this shell (#782, #783)" {
+  L=$T/home/worktrees.noindex/widget O=$T/widget
+  mkdir -p "$L"
+  local -a BODY=('cd D' '{ cd D; }' '( cd D )' 'if true; then cd D; fi' 'if false; then cd D; fi' 'for i in 1; do cd D; done' 'while true; do cd D; break; done'
+    'until false; do cd D; break; done' 'case x in x) cd D;; esac' 'case x in y) cd D;; esac' 'f() { cd D; }' 'f() { cd D; }; f' 'function f { cd D; }'
+    'function f { cd D; }; f' 'function f() { cd D; }' 'function f() { cd D; }; f' '{ { cd D; }; }' '{ ( cd D ); }' '( { cd D; } )' 'if true; then { cd D; }; fi' 'for i in 1; do (cd D); done')
+  local -a CONN=('BODY; TAIL' 'BODY | cat; TAIL' 'BODY & TAIL' 'false && BODY; TAIL' 'true && BODY; TAIL' 'false || BODY; TAIL' 'true || BODY; TAIL'
+    'BODY && true; TAIL' 'BODY || true; TAIL' 'BODY && TAIL' 'time BODY; TAIL' '! BODY; TAIL')
+  local body conn form real start dir moved
+  for body in "${BODY[@]}"; do
+    for conn in "${CONN[@]}"; do
+      # time and ! in front only of a command or a compound, not of a function definition.
+      case "$conn:$body" in 'time BODY'*:f* | 'time BODY'*:function* | '! BODY'*:f* | '! BODY'*:function*) continue ;; esac
+      for setting in out-in in-out; do
+        if [[ "$setting" == out-in ]]; then start=$O dir=$L; else start=$L dir=$O; fi
+        form=${conn//BODY/${body//D/$dir}}
+        real=$(cd "$start" && bash -c "${form//TAIL/pwd -P}" 2>/dev/null | tail -1) || true
+        moved=no; [[ "$real" == "$dir" ]] && moved=yes
+        # out-in: refuse unless the cd ran here. in-out: refuse when it ran here.
+        if [[ "$setting" == out-in && "$moved" == no ]] || [[ "$setting" == in-out && "$moved" == yes ]]; then
+          check deny "$start" "${form//TAIL/git worktree add y}"
+        fi
+      done
+    done
+  done
+  run_checks
 }
 
 @test "other commands, other worktree subcommands and quoted mentions pass untouched" {

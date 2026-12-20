@@ -25,16 +25,11 @@ name: Coverage
 # lands in some shard by itself. The plan hands each shard its suites, so a file that changed between
 # the shards' starts cannot make two shards deal differently.
 #
-# A pull request does not always need every suite. A script's coverage is what every suite that runs
-# it hits, so the suites that reach the changed scripts give a lower bound on the whole run's numbers
-# for those scripts: when it holds their floors, the whole run would too. So when a change touches only
-# covered scripts (and prose), each of which a suite names, and those suites weigh less than half of
-# all, the first stage runs only them and `partial` judges only the changed scripts; below a floor, it
-# proves nothing and the second stage (`shard-full`) runs every suite. Anything else a change touches
-# (a suite, a helper, dev/, this file) can lower the coverage of a script it doesn't name, and runs
-# every suite at once. Pushes to main and dispatches always do. A shard that did not run leaves its
-# suites out of the merge, which names them, and the `coverage` job fails: a skipped shard is never
-# counted as covered.
+# Every run measures every suite and judges every floor. A pull request could run only the suites
+# that reach the scripts it changes, but a change can lower a script it calls (a.sh stops calling
+# `helper.sh deep`: the lines only that call reached go unhit, and helper.sh is not in the change),
+# so only a whole run sees it. A shard that did not run leaves its suites out of the merge, which
+# names them, and the `coverage` job fails: a skipped shard is never counted as covered.
 on:
   push:
     branches: [main]
@@ -60,10 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      partial: ${{ steps.plan.outputs.partial }}
-      changed: ${{ steps.plan.outputs.changed }}
       matrix: ${{ steps.plan.outputs.matrix }}
-      full: ${{ steps.plan.outputs.full }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,12 +69,9 @@ jobs:
           key: coverage-timings-none
           restore-keys: coverage-timings-
       - id: plan
-        env:
-          EVENT: ${{ github.event_name }}
         run: |
           args=()
           if [ -f "$RUNNER_TEMP/timings.tsv" ]; then args=(--timings "$RUNNER_TEMP/timings.tsv"); fi
-          if [ "$EVENT" = pull_request ]; then args+=(--rev HEAD^1); fi
           dev/coverage-plan.sh "${args[@]}" --timings dev/coverage-weights.tsv
 
   shard:
@@ -102,104 +91,44 @@ jobs:
           suites: ${{ matrix.suites }}
           artifact: coverage-shard-${{ matrix.shard }}
 
-  # A partial plan's judge: the changed scripts, on the partial numbers. It passes when they hold
-  # their floors; below one it asks for every suite (escalate) and fails only on a failed suite.
-  partial:
-    needs: [plan, shard]
-    name: coverage partial
-    if: ${{ !cancelled() && needs.plan.outputs.partial == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      escalate: ${{ steps.judge.outputs.escalate }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-      - name: Download shard coverage
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: coverage-shard-*
-          path: shards
-      - id: judge
-        env:
-          CHANGED: ${{ needs.plan.outputs.changed }}
-          SHARD: ${{ needs.shard.result }}
-        run: |
-          if [ "$SHARD" != success ]; then echo "::error::a coverage shard did not succeed ($SHARD): see its job log"; exit 1; fi
-          dev/coverage.sh --merge shards/*
-          # shellcheck disable=SC2086 # one word per changed script
-          printf '%s\n' $CHANGED >coverage/changed.txt
-          rc=0
-          dev/coverage.sh --check dev/coverage-floor.tsv || rc=$?
-          case $rc in
-            0) echo "escalate=false" >>"$GITHUB_OUTPUT" ;;
-            3) echo "::notice::a changed script reads below its floor on the suites that reach it, which proves nothing: running every suite"
-               echo "escalate=true" >>"$GITHUB_OUTPUT" ;;
-            *) exit "$rc" ;;
-          esac
-
-  shard-full:
-    needs: [plan, partial]
-    name: coverage full shard ${{ matrix.shard }}
-    if: ${{ !cancelled() && needs.partial.outputs.escalate == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.full) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-      - uses: ./.github/actions/coverage-shard
-        with:
-          suites: ${{ matrix.suites }}
-          artifact: coverage-full-${{ matrix.shard }}
-
   coverage:
-    needs: [plan, shard, partial, shard-full]
+    needs: [plan, shard]
     # Merge whatever the shards wrote even when one failed, so the table still prints; the last step
     # fails this check whenever a job that had to run did not succeed.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      WHOLE: ${{ needs.plan.outputs.partial != 'true' || needs.partial.outputs.escalate == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      # One directory per shard: shards/coverage-shard-K/.resultset.json (full: coverage-full-K).
+      # One directory per shard: shards/coverage-shard-K/.resultset.json.
       - name: Download shard coverage
-        if: ${{ env.WHOLE == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ${{ needs.partial.outputs.escalate == 'true' && 'coverage-full-*' || 'coverage-shard-*' }}
+          pattern: coverage-shard-*
           path: shards
       - name: Merge the shards
-        if: ${{ env.WHOLE == 'true' }}
         run: dev/coverage.sh --merge shards/*
       - name: Coverage floors
-        if: ${{ env.WHOLE == 'true' && !cancelled() && hashFiles('coverage/.resultset.json') != '' }}
+        if: ${{ !cancelled() && hashFiles('coverage/.resultset.json') != '' }}
         run: dev/coverage.sh --check dev/coverage-floor.tsv
       - name: Upload coverage
-        if: ${{ env.WHOLE == 'true' && !cancelled() }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
           path: coverage/
           include-hidden-files: true
           if-no-files-found: warn
-      # What each suite took under bashcov, for the next plan: only main saves, and only a whole run
-      # that passed (a partial run measures a few suites).
+      # What each suite took under bashcov, for the next plan: only main saves, and only a run that passed.
       - name: Refresh the timings
-        if: ${{ github.event_name == 'push' && env.WHOLE == 'true' && needs.shard.result == 'success' }}
+        if: ${{ github.event_name == 'push' && needs.shard.result == 'success' }}
         run: |
           dev/shard.sh merge dev/coverage-weights.tsv shards/*/timings.tsv >"$RUNNER_TEMP/timings.tsv"
           dev/shard.sh missing "$RUNNER_TEMP/timings.tsv" || echo "(the suites above have no timing row yet)"
       - name: Save the timings for the next run
-        if: ${{ github.event_name == 'push' && env.WHOLE == 'true' && needs.shard.result == 'success' }}
+        if: ${{ github.event_name == 'push' && needs.shard.result == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/timings.tsv
@@ -208,15 +137,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           PLAN: ${{ needs.plan.result }}
-          PARTIAL_PLAN: ${{ needs.plan.outputs.partial }}
           SHARD: ${{ needs.shard.result }}
-          PARTIAL: ${{ needs.partial.result }}
-          ESCALATE: ${{ needs.partial.outputs.escalate }}
-          FULL: ${{ needs.shard-full.result }}
         run: |
-          echo "plan=$PLAN partial-plan=$PARTIAL_PLAN shard=$SHARD partial=$PARTIAL escalate=$ESCALATE full=$FULL"
+          echo "plan=$PLAN shard=$SHARD"
           if [ "$PLAN" != success ] || [ "$SHARD" != success ]; then echo "::error::a coverage job did not succeed: see its log"; exit 1; fi
-          if [ "$PARTIAL_PLAN" = true ]; then
-            if [ "$PARTIAL" != success ]; then echo "::error::the partial judge did not succeed"; exit 1; fi
-            if [ "$ESCALATE" = true ] && [ "$FULL" != success ]; then echo "::error::a full shard did not succeed ($FULL)"; exit 1; fi
-          fi

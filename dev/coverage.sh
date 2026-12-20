@@ -10,7 +10,6 @@
 #        dev/coverage.sh --shard K/N        (one suite per bashcov, so -j has no effect)
 #        dev/coverage.sh --per-suite FILE.bats...   (the same, for the suites a plan dealt: dev/shard.sh)
 #        dev/coverage.sh --merge DIR...
-#        dev/coverage.sh --weights LOG...
 #   -j N        suites to run at once (passed to dev/test.sh; default 1). Keep 1: bashcov reads
 #                every trace line through one ruby process, and more suites at once are slower, not
 #                faster (#194: the same 18 suites took 2.5 min at -j 1 and 9.7 min at -j 4)
@@ -27,7 +26,7 @@
 #                in coverage/changed.txt. No changed script: nothing runs, exit 0. A changed script
 #                no suite names is reported and not judged (CI's full run still measures it).
 #   --list       with --changed: run nothing; print what it would pick, one "changed SCRIPT", "unnamed
-#                SCRIPT" (a changed script no suite names) or "suite PATH" line each (dev/coverage-plan.sh)
+#                SCRIPT" (a changed script no suite names) or "suite PATH" line each
 #   --check F    run no suites: compare an existing resultset to the floors in F (script<TAB>min%,
 #                # comments and blank lines allowed). Fails when a script is below its floor or a
 #                measured script has no row, and names each one. A row for a script that was not
@@ -52,9 +51,6 @@
 #                files together list every suite (or a DIR has none: a full run), the result is
 #                whole and gets no subset.txt; otherwise subset.txt lists the suites that ran. A DIR
 #                with no resultset (its shard failed) is named on stderr and skipped
-#   --weights L  run no suites: print a weights table (suite<TAB>seconds, by name) from the
-#                per-suite lines of test.log files L (the last line for a suite wins), to refresh
-#                dev/coverage-weights.tsv from a CI run's shard logs
 # Env: GITHUB_STEP_SUMMARY  when set, the table (or the check's findings) is appended to it as Markdown.
 # Needs: bashcov (gem install bashcov; not for --check), jq. Off PATH, it is looked for in gem's
 # EXECUTABLE DIRECTORY, then in `gem environment gemdir`/bin, and the one used is named on stderr.
@@ -87,8 +83,7 @@ while (($#)); do
       shard=$2; shift 2 ;;
     --per-suite) per_suite=yes; shift ;;
     --list) list=yes; shift ;;
-    --merge | --weights) [[ -z "$mode" ]] || { echo "dev/coverage.sh: --merge and --weights do not go together" >&2; exit 2; }
-      mode=${1#--}; shift ;;
+    --merge) mode=merge; shift ;;
     --check) [[ -n "${2:-}" ]] || { echo "dev/coverage.sh: --check needs a floor file" >&2; exit 2; }
       floor=$2; shift 2 ;;
     --resultset) [[ -n "${2:-}" ]] || { echo "dev/coverage.sh: --resultset needs a file" >&2; exit 2; }
@@ -102,9 +97,9 @@ while (($#)); do
   esac
 done
 if [[ -n "$mode" ]]; then
-  # --merge and --weights run nothing and take no other flag.
-  [[ -z "$floor$resultset$changed$shard" ]] || { echo "dev/coverage.sh: --$mode takes no other flag" >&2; exit 2; }
-  ((${#args[@]})) || { echo "dev/coverage.sh: --$mode needs at least one $([[ $mode == merge ]] && echo DIR || echo LOG)" >&2; exit 2; }
+  # --merge runs nothing and takes no other flag.
+  [[ -z "$floor$resultset$changed$shard" ]] || { echo "dev/coverage.sh: --merge takes no other flag" >&2; exit 2; }
+  ((${#args[@]})) || { echo "dev/coverage.sh: --merge needs at least one DIR" >&2; exit 2; }
 fi
 for s in ${args[@]+"${args[@]}"}; do
   [[ -z "$mode" ]] || break
@@ -307,16 +302,6 @@ report() {
 
 # The suites of this tree, repo-relative, one per line.
 all_suites() { local s; for s in "$root"/skills/orchestrate/scripts/*.bats; do [[ ! -f "$s" ]] || echo "${s#"$root"/}"; done; }
-
-# --weights: suite<TAB>seconds from dev/test.sh's per-suite lines ("ok   12s   8 tests  path").
-if [[ "$mode" == weights ]]; then
-  for l in "${args[@]}"; do [[ -f "$l" ]] || { echo "dev/coverage.sh: no such log: $l" >&2; exit 2; }; done
-  echo "# suite<TAB>seconds under bashcov at -j 1 (dev/coverage.sh --weights); a suite with no row weighs its @test count"
-  awk '($1 == "ok" || $1 == "FAIL") && $2 ~ /^[0-9]+s$/ && $4 == "tests" && $5 ~ /\.bats$/ {
-      s = $5; sub(".*/", "", s); w[s] = $2 + 0 }
-    END { for (s in w) print s "\t" w[s] }' "${args[@]}" | sort
-  exit 0
-fi
 
 # --merge: one resultset from the shards', line counts added up, keyed under this root.
 if [[ "$mode" == merge ]]; then

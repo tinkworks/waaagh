@@ -5,7 +5,7 @@ name: Test
 # 4-vCPU runner; `checks` is ShellCheck, the manifests and the spectra contract; `scripts`, the check
 # branch protection requires, passes when all of them did and every suite reported a pass.
 #
-# The self-test is CPU-bound: its suites add up to about 2,500 CPU-seconds (#112), which on one
+# The self-test is CPU-bound: its suites add up to 2,107 CPU-seconds (dev/test-timings.tsv, #112), which on one
 # 4-vCPU runner is the 450 to 620 s the single job took, whatever the order. Shards are the only way
 # to a short run; the suites' own work is the hook and scripts under test, which they must start.
 # The timings that balance the shards are the suite<TAB>cpu-seconds rows of the last run on main (the
@@ -57,7 +57,7 @@ jobs:
           key: test-timings-none
           restore-keys: test-timings-
       # About 200 CPU-seconds of suites per shard: a shard runs them four at a time on four cores,
-      # so about 50 s of tests, and a minute with its set-up.
+      # so about 50 s of tests. With its set-up a shard took 53 to 96 s on this pull request's run (median 66 s).
       - id: shards
         env:
           SCRIPTS: ${{ steps.plan.outputs.scripts }}

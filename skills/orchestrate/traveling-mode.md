@@ -260,8 +260,14 @@ App) on any other target repository; the store does not need it. The scripts kno
   tag of the same name. Before the call the head is read again and must still be the commit that
   was compared; after it, the started run's `head_sha` must be that commit, or the run is
   cancelled and the step fails (a run that does not appear in a minute also fails the step, since
-  nothing then says what it runs). The concurrency group of the broker workflow is the ref, so two
-  dispatches on one branch queue; it is not a safety check. A fix to a post-merge workflow itself
+  nothing then says what it runs; the run is the newest one with an id above those before the
+  call, so a run somebody else starts on the same workflow and ref in that minute can be taken for
+  it). The concurrency group of the broker workflow is the workflow text of the request and the
+  ref, with `cancel-in-progress: false`: GitHub keeps one pending run per group and a newer one
+  replaces it, so two dispatches of the same workflow on one branch in quick succession can lose
+  the first, while dispatches of different workflows do not affect each other. It is not a safety
+  check. A directory of 1000 entries or more cannot be listed whole and is refused. The default
+  branch counts under whatever name it has. A fix to a post-merge workflow itself
   therefore cannot be run on its branch: it is verified after it merges. An installed broker that
   moves its pin must add `dispatch-workflows:` to its `app-broker.yml`; until it does, `dispatch`
   starts nothing.

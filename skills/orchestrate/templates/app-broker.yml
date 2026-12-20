@@ -85,7 +85,7 @@ permissions:
   statuses: read
 
 concurrency:
-  group: app-broker-${{ github.event.inputs.pr || github.event.client_payload.pr || ((github.event.inputs.run || github.event.client_payload.run) && format('run-{0}', github.event.inputs.run || github.event.client_payload.run)) || format('dispatch-{0}', github.event.inputs.ref || github.event.client_payload.ref) }}
+  group: app-broker-${{ github.event.inputs.pr || github.event.client_payload.pr || ((github.event.inputs.run || github.event.client_payload.run) && format('run-{0}', github.event.inputs.run || github.event.client_payload.run)) || format('dispatch-{0}-{1}', github.event.inputs.workflow || github.event.client_payload.workflow, github.event.inputs.ref || github.event.client_payload.ref) }}
   cancel-in-progress: false
 
 jobs:

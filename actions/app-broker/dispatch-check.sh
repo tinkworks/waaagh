@@ -9,7 +9,7 @@
 #   2. The request names the workflow by file name, numeric id or display name; an id or a display
 #      name is resolved to its file through the API, then the file is compared with the list
 #      exactly (case included). A path, or anything with `..`, is refused.
-#   3. REF is the default branch or a work/* branch of this repository.
+#   3. REF is the default branch (whatever its name) or a work/* branch of this repository.
 #   4. At the commit REF points to now, the workflow's file, and every reusable workflow and local
 #      action it calls from this repository (followed to a depth of 5), has the content it has on
 #      the default branch: a branch that changes a named workflow is never run, so it cannot be
@@ -19,7 +19,8 @@
 #      ./path, docker://... or owner/repo@ref: an unchanged workflow still runs the branch's own
 #      scripts with its token and secrets, so only a workflow with neither may be listed.
 # Not covered: a script the workflow's steps run from the checkout, or a file it reads there, is not
-# a `uses:` and so is not compared; the branch can move
+# a `uses:` and so is not compared; a directory of 1000 entries or more cannot be listed whole and
+# is refused; the branch can move
 # between this check and the call (the dispatch step re-reads its head just before and refuses if
 # it moved, which narrows the window and does not close it).
 # Environment: GH_TOKEN (read), GH_REPO, WORKFLOW, REF, DISPATCH_WORKFLOWS, DEFAULT_BRANCH,
@@ -70,14 +71,15 @@ found=""
 for e in "${list[@]}"; do [[ "$e" == "$file" ]] && found=1; done
 [[ -n "$found" ]] || refuse "$file is not in the list"
 
-[[ "${REF:-}" == "$DEFAULT_BRANCH" || "${REF:-}" == main || ( "${REF:-}" =~ ^work/[A-Za-z0-9._/-]+$ && "${REF:-}" != *..* && "${REF:-}" != */ ) ]] ||
-  refuse "$file: ref must be main or a work/* branch, not $(safe "${REF:-}")"
+[[ "${REF:-}" == "$DEFAULT_BRANCH" || ( "${REF:-}" =~ ^work/[A-Za-z0-9._/-]+$ && "${REF:-}" != *..* && "${REF:-}" != */ ) ]] ||
+  refuse "$file: ref must be the default branch ($DEFAULT_BRANCH) or a work/* branch, not $(safe "${REF:-}")"
 head=$(gh_ "repos/$GH_REPO/branches/$REF" --jq .commit.sha 2>/dev/null) || refuse "$file: branch $(safe "$REF") not found in this repository"
 base=$(gh_ "repos/$GH_REPO/branches/$DEFAULT_BRANCH" --jq .commit.sha 2>/dev/null) || refuse "$file: cannot read $DEFAULT_BRANCH"
 [[ "$head" =~ ^[0-9a-f]{40}$ && "$base" =~ ^[0-9a-f]{40}$ ]] || refuse "$file: cannot resolve the commits to compare"
 
 # An object id of a file, or of a directory's listing, at a commit; empty and failing if it is missing.
-object() { gh_ "repos/$GH_REPO/contents/$1?ref=$2" --jq 'if type == "array" then [.[] | [.path, .sha]] | tostring else .sha end' 2>/dev/null; }
+# A listing of 1000 entries or more may be cut short by the API, so it is an error (fail closed).
+object() { gh_ "repos/$GH_REPO/contents/$1?ref=$2" --jq 'if type == "array" then (if length >= 1000 then error("directory too large to compare") else [.[] | [.path, .sha]] | tostring end) else .sha end' 2>/dev/null; }
 same() { # file|dir path
   local b h
   b=$(object "$1" "$base") && [[ -n "$b" ]] || refuse "$file: $1 is not on $DEFAULT_BRANCH, so it cannot be compared"

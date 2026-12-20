@@ -326,15 +326,18 @@ run_setup() {
 printf '%s\n' "$*" >>"$FX/calls"
 case "$*" in
   "api repos/o/r/branches/work/7-auto --jq .commit.sha") cat "$FX/head" ;;
-  "api -X POST repos/o/r/actions/workflows/post-merge.yml/dispatches -f ref=refs/heads/work/7-auto") ;;
-  "api repos/o/r/actions/workflows/post-merge.yml/runs?"*) cat "$FX/runs.json" ;;
+  "api -X POST repos/o/r/actions/workflows/post-merge.yml/dispatches -f ref=refs/heads/work/7-auto") touch "$FX/dispatched" ;;
+  "api repos/o/r/actions/workflows/post-merge.yml/runs?"*)
+    src="$FX/runs-before.json"; [[ ! -e "$FX/dispatched" ]] || src="$FX/runs.json"
+    if [[ "$*" == *" --jq "* ]]; then all="$*"; jq -r "${all#* --jq }" "$src"; else cat "$src"; fi ;;
   "api -X POST repos/o/r/actions/runs/55/cancel") ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
   echo "$HEAD_SHA" >"$FX/head"
-  printf '{"workflow_runs":[{"id":55,"created_at":"2999-01-01T00:00:00Z","head_sha":"%s"}]}' "$HEAD_SHA" >"$FX/runs.json"
-  export READ_TOKEN=fake-read CHECKED_SHA="$HEAD_SHA" ATTEMPTS=2 SLEEP=true
+  echo '{"workflow_runs":[{"id":50,"head_sha":"cccccccccccccccccccccccccccccccccccccccc"}]}' >"$FX/runs-before.json"
+  printf '{"workflow_runs":[{"id":55,"head_sha":"%s"},{"id":50,"head_sha":"cccccccccccccccccccccccccccccccccccccccc"}]}' "$HEAD_SHA" >"$FX/runs.json"
+  export DEFAULT_BRANCH=main READ_TOKEN=fake-read CHECKED_SHA="$HEAD_SHA" ATTEMPTS=2 SLEEP=true
 }
 
 @test "the call names refs/heads/BRANCH, never the bare name that a tag could share" {
@@ -357,16 +360,16 @@ STUB
 
 @test "a started run on another commit is cancelled and reported" {
   run_setup
-  printf '{"workflow_runs":[{"id":55,"created_at":"2999-01-01T00:00:00Z","head_sha":"cccccccccccccccccccccccccccccccccccccccc"}]}' >"$FX/runs.json"
+  printf '{"workflow_runs":[{"id":55,"head_sha":"cccccccccccccccccccccccccccccccccccccccc"}]}' >"$FX/runs.json"
   run "$RUN"
   [ "$status" -eq 1 ]
   [[ "$output" == *"run 55"*"not on the checked commit"*"cancelled"* ]]
   grep -qxF 'api -X POST repos/o/r/actions/runs/55/cancel' "$FX/calls"
 }
 
-@test "a run that does not appear is a failure, and an older run is not mistaken for it" {
+@test "a run that does not appear is a failure, and a run from before the call is not mistaken for it" {
   run_setup
-  printf '{"workflow_runs":[{"id":55,"created_at":"2000-01-01T00:00:00Z","head_sha":"cccccccccccccccccccccccccccccccccccccccc"}]}' >"$FX/runs.json"
+  cp "$FX/runs-before.json" "$FX/runs.json"
   run "$RUN"
   [ "$status" -eq 1 ]
   [[ "$output" == *"no run appeared"* ]]
@@ -378,4 +381,21 @@ STUB
   WORKFLOW=../x.yml run "$RUN"; [ "$status" -eq 1 ]
   REF=feature/x run "$RUN"; [ "$status" -eq 1 ]
   [ ! -e "$FX/calls" ]
+}
+
+@test "the default branch is the one branch besides work/*, under whatever name it has" {
+  printf 'trunk %s\nmain %s\n' "$MAIN_SHA" "$MAIN_SHA" >"$FX/heads"
+  DEFAULT_BRANCH=trunk GITHUB_REF=refs/heads/trunk REF=trunk run "$CHECK"; [ "$status" -eq 0 ]; : >"$GITHUB_OUTPUT"
+  DEFAULT_BRANCH=trunk GITHUB_REF=refs/heads/trunk REF=main run "$CHECK"; refused
+  run_setup; rm -f "$FX/calls"
+  DEFAULT_BRANCH=trunk REF=main run "$RUN"; [ "$status" -eq 1 ]
+  [ ! -e "$FX/calls" ]
+}
+
+# The concurrency group of a dispatch names the workflow and the ref, in the workflow and its template.
+@test "the broker workflow's concurrency group keeps the workflow in a dispatch's group" {
+  for f in "$ROOT/.github/workflows/app-broker.yml" "$ROOT/skills/orchestrate/templates/app-broker.yml"; do
+    g=$(grep -F '  group: app-broker-' "$f")
+    [[ "$g" == *"format('dispatch-{0}-{1}', github.event.inputs.workflow || github.event.client_payload.workflow, github.event.inputs.ref || github.event.client_payload.ref)"* ]] || { echo "$f: $g"; false; }
+  done
 }

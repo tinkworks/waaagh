@@ -212,6 +212,7 @@ runs:
         REF: ${{ steps.request.outputs.ref }}
         CHECKED_SHA: ${{ steps.request.outputs.sha }}
         ACTION_PATH: ${{ github.action_path }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
         set -euo pipefail
         # Re-reads the head, calls with refs/heads/REF and checks the started run's commit (#673).

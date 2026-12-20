@@ -412,7 +412,8 @@ the index plus their role's entries. Rules: `learnings.md`.
 a red main is one lane's `main-red` issue while every other PR keeps merging, and a release is cut
 from a verified-green SHA, never by freezing merges.
 
-Start by reading memory and `"$SCRIPTS/campaign.sh" status`, then `"$SCRIPTS/loops.sh" status`:
+Start by reading memory, the owner's settings (`"$SCRIPTS/tick.sh" list`) and
+`"$SCRIPTS/campaign.sh" status`, then `"$SCRIPTS/loops.sh" status`:
 how long ago each campaign loop last passed. A loop left by an earlier session that is `stale`,
 `dead` or `ended` (exit 3) is restarted in this session from `<state dir>/bin/`; `script=missing`
 (exit 4) means it ran from a scratchpad, so `loops.sh install` it first. On macOS, once per
@@ -869,7 +870,9 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
   not stop other lanes for them; surface the queue at the next natural checkpoint, and at once if
   it blocks most of the ranked plan, as one batched question (`decision.sh batch`), or one by one
   when the owner asks for that. Record each answer on its issue and collect the owner-only steps;
-  the campaign's close policy decides what may then close (`owner-decisions.md`).
+  the campaign's close policy decides what may then close (`owner-decisions.md`). When the owner
+  named a session for decisions (`tick.sh get decisions-go-to`), send each question there once
+  (`decision.sh send`) and go on; never ask here. A relayed answer allows no step that can't be undone.
 - **Never block on a question with a safe default.** A blocking question stops every
   session-driven tick until it is answered. When "carry on" is safe, state the default, take it and
   queue the question (`decision.sh default`); block only when no safe default exists, one question

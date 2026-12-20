@@ -218,8 +218,59 @@ App) on any other target repository; the store does not need it. The scripts kno
   - for `rerun` (#648), the run is completed, concluded `failure`, `cancelled` or `timed_out`, is
     on its first attempt (a run is re-run once: a second failure is a real red), and is not from a
     fork;
-  - for `dispatch` (#659), `ref` is `main` or a `work/*` branch of this repository, `workflow` is
-    not the broker itself, and the file at `ref` declares `workflow_dispatch`.
+  - for `dispatch` (#659, #673), see "Dispatch allowlist" below: `workflow` is a file the installed
+    broker names, `ref` is `main` or a `work/*` branch of this repository, `workflow` is not the
+    broker itself, the file at `ref` declares `workflow_dispatch`, and that file is unchanged on `ref`.
+- **Dispatch allowlist (#673).** Owner decision 2026-12-20: `dispatch` starts only named workflows.
+  The `dispatch-workflows` input of the action is a comma-separated list of exact file names in
+  `.github/workflows`, set in the installed `app-broker.yml`, which runs from the default branch
+  (a run on any other ref is refused), so the list is never read from the branch or the request.
+  An empty or missing list starts nothing. An entry is a file name only: no glob, path, display name
+  or numeric id, and a bad entry makes the whole list unusable. A request may name the workflow by
+  file name, numeric id or display name; an id or a name is resolved to its file through the API
+  and then compared with the list exactly, case included; a path or `..` is refused. A refusal
+  exits non-zero and names the workflow and the list, never a secret. List no publishing, release
+  or prerelease workflow and none that uses a secret.
+  Owner decision 2026-12-20 (never, for now): the broker refuses when the workflow's file on the
+  branch differs from the default branch's, for every listed workflow, so a branch cannot change a
+  named workflow and leak a key. The comparison is of Git object ids at the commit the branch
+  points to when the check runs, and it fails closed: a file or branch that cannot be read, a
+  file missing on either side, or a call that cannot be resolved is a refusal. It covers the file
+  and every reusable workflow (`uses: ./.github/workflows/x.yml`) and local action (`uses: ./dir`,
+  the whole directory) it calls from this repository, to a depth of 5; a call to this repository by
+  name is refused. The files are parsed as YAML with `yq` (v4, preinstalled on GitHub's Ubuntu
+  runners; without it every dispatch is refused), and every `uses` key in them is read whatever
+  its spelling. A `uses` whose value is not plainly `./path`, `docker://...` or
+  `owner/repo[/path]@ref` is refused, not skipped. The condition to relax the changed-copy rule
+  later is that the App's key lives only in the `app-broker` environment (#673), so a workflow run
+  on a branch cannot read it.
+  **List only workflows with no secret and no write permission.** An unchanged workflow still
+  runs the branch's own scripts and files (a `run: ./script.sh`, a Makefile, a test), so a branch can
+  make a listed workflow run any code it likes with that workflow's token and every secret its
+  steps get. The broker therefore also refuses a workflow (and any reusable workflow or action it
+  calls) that has a `secrets` key (`secrets: inherit` or a map), reads the `secrets` context in an
+  expression or an `if`, has any write permission (`write-all`, or a `write` value, `id-token`
+  included), or leaves a job without declared permissions (set `permissions:` at the top or on
+  each job). That enforces the issue's "refuse a workflow that references secrets" for the scanned
+  files. It cannot see a secret that the branch's scripts read some other way, or a token that
+  the repository's settings make writable, which is why the list stays short and by hand.
+  Other limits: the scripts and files a workflow runs from the checkout are not compared, and the
+  branch can move between the check and the call.
+  The call names the branch as `refs/heads/<branch>`, never the bare name, which could also be a
+  tag of the same name. Before the call the head is read again and must still be the commit that
+  was compared; after it, the started run's `head_sha` must be that commit, or the run is
+  cancelled and the step fails (a run that does not appear in a minute also fails the step, since
+  nothing then says what it runs; the run is the newest one with an id above those before the
+  call, so a run somebody else starts on the same workflow and ref in that minute can be taken for
+  it). The concurrency group of the broker workflow is the workflow text of the request and the
+  ref, with `cancel-in-progress: false`: GitHub keeps one pending run per group and a newer one
+  replaces it, so two dispatches of the same workflow on one branch in quick succession can lose
+  the first, while dispatches of different workflows do not affect each other. It is not a safety
+  check. A directory of 1000 entries or more cannot be listed whole and is refused. The default
+  branch counts under whatever name it has. A fix to a post-merge workflow itself
+  therefore cannot be run on its branch: it is verified after it merges. An installed broker that
+  moves its pin must add `dispatch-workflows:` to its `app-broker.yml`; until it does, `dispatch`
+  starts nothing.
 - **The call.** The broker then calls `POST /repos/{repo}/statuses/{sha}`,
   `PUT /repos/{repo}/pulls/{pr}/merge` with `sha`, or
   `POST /repos/{repo}/actions/runs/{run}/rerun-failed-jobs` (`/rerun` with `full`), or

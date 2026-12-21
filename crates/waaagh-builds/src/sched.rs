@@ -247,7 +247,9 @@ pub struct Grant {
 pub struct Observation {
     /// Busy cores host-wide.
     pub host_busy: f64,
-    pub mem_available_mb: u64,
+    /// Memory that can be handed out without swapping, in MB; `None` when it could not be read:
+    /// unknown, not zero, and admission then goes on CPU alone (section 4, Admission).
+    pub mem_available_mb: Option<u64>,
     /// Free and total bytes per volume.
     pub disk: BTreeMap<String, (u64, u64)>,
     pub grants: BTreeMap<GrantId, GrantObservation>,
@@ -320,15 +322,15 @@ pub struct State {
     grants: BTreeMap<GrantId, Held>,
     /// In arrival order.
     waiters: Vec<Waiter>,
-    /// External load at each sample of the window.
-    e_samples: VecDeque<(Instant, f64)>,
+    /// External load and host-wide busy cores at each sample of the window.
+    e_samples: VecDeque<(Instant, f64, f64)>,
     /// A full window was seen since this daemon started.
     e_ready: bool,
     first_sample: Option<Instant>,
     over_since: Option<Instant>,
     halted: bool,
     last_start: Option<Instant>,
-    mem_available_mb: u64,
+    mem_available_mb: Option<u64>,
     disk: BTreeMap<String, (u64, u64)>,
 }
 
@@ -353,7 +355,7 @@ impl State {
             over_since: None,
             halted: false,
             last_start: None,
-            mem_available_mb: 0,
+            mem_available_mb: None,
             disk: BTreeMap::new(),
         }
     }
@@ -395,7 +397,20 @@ impl State {
         if self.e_samples.is_empty() {
             return 0.0;
         }
-        self.e_samples.iter().map(|(_, e)| e).sum::<f64>() / self.e_samples.len() as f64
+        self.e_samples.iter().map(|(_, e, _)| e).sum::<f64>() / self.e_samples.len() as f64
+    }
+
+    /// Host-wide busy cores, averaged over the window; `None` before any sample.
+    pub fn host_busy(&self) -> Option<f64> {
+        if self.e_samples.is_empty() {
+            return None;
+        }
+        Some(self.e_samples.iter().map(|(_, _, b)| b).sum::<f64>() / self.e_samples.len() as f64)
+    }
+
+    /// Available memory at the last sample, in MB; `None` when unknown or before any sample.
+    pub fn mem_available_mb(&self) -> Option<u64> {
+        self.mem_available_mb
     }
 
     /// A request: a new waiter at the back, or, when a disconnected waiter of the same `(lane, key)`
@@ -532,8 +547,8 @@ impl State {
             }
         }
         let live: f64 = self.grants.values().map(|g| g.live).sum();
-        self.e_samples.push_back((now, sub_f(obs.host_busy, live)));
-        while self.e_samples.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) >= self.cfg.e_window) {
+        self.e_samples.push_back((now, sub_f(obs.host_busy, live), obs.host_busy.max(0.0)));
+        while self.e_samples.front().is_some_and(|(t, _, _)| now.saturating_duration_since(*t) >= self.cfg.e_window) {
             self.e_samples.pop_front();
         }
         if now.saturating_duration_since(first) >= self.cfg.e_window {
@@ -765,9 +780,12 @@ impl State {
         room.saturating_sub(claims)
     }
 
-    fn mem_free_mb(&self) -> i128 {
+    /// `mem_free = available − Σ max(0, g.peak − g.rss) − floor_mem`; `None` while available
+    /// memory is unknown.
+    fn mem_free_mb(&self) -> Option<i128> {
+        let available = self.mem_available_mb?;
         let held: u64 = self.grants.values().map(|g| g.spec.peak_mb.saturating_sub(g.rss_mb)).sum();
-        i128::from(self.mem_available_mb) - i128::from(held) - i128::from(self.cfg.floor_mem_mb)
+        Some(i128::from(available) - i128::from(held) - i128::from(self.cfg.floor_mem_mb))
     }
 }
 
@@ -789,7 +807,7 @@ fn put_back(read: &[(GrantId, u32)]) -> Vec<TokenMove> {
 ///   if w.alone: if no grants and E < 1: grant(w, B) else draining = true; stop
 ///   if w.serial_key held, or any of w.resources held: skip
 ///   if not disk_ok(w): skip
-///   if mem_free < w.peak: skip
+///   if mem_free < w.peak: skip         (memory unknown: no memory check)
 ///   if grants and now − last_start < 2 s: stop
 ///   n = min(w.cores_max, free)
 ///   if n < w.cores_min (or fewer tokens can be had):
@@ -885,7 +903,9 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
             say(w, "disk: below the free-space floor".into());
             continue;
         }
-        if mem_free < i128::from(w.spec.peak_mb) {
+        if let Some(mem_free) = mem_free
+            && mem_free < i128::from(w.spec.peak_mb)
+        {
             say(w, format!("memory: {} MB free beside the floor, needs {}", mem_free.max(0), w.spec.peak_mb));
             continue;
         }
@@ -1012,7 +1032,7 @@ mod tests {
     }
 
     fn obs(busy: f64) -> Observation {
-        Observation { host_busy: busy, mem_available_mb: 64_000, ..Observation::default() }
+        Observation { host_busy: busy, mem_available_mb: Some(64_000), ..Observation::default() }
     }
 
     /// A daemon past its first 10 s window, on an idle 16-core host.
@@ -1172,11 +1192,37 @@ mod tests {
         let (_, why) = admit_explained(&s, clock.now());
         assert!(why[&id].starts_with("memory"), "{}", why[&id]);
         let mut o = obs(0.0);
-        o.mem_available_mb = 100_000;
+        o.mem_available_mb = Some(100_000);
         o.disk.insert("/".into(), (50_000_000_000, 1_000_000_000_000));
         s.observe(clock.now(), &o);
         let (_, why) = admit_explained(&s, clock.now());
         assert!(why[&id].starts_with("disk"), "{}", why[&id]);
+    }
+
+    /// Memory the host could not read is unknown, not zero: the waiter goes on CPU alone. Known
+    /// and short, it holds; known and enough, it goes (the owner's decision of 2026-12-21).
+    #[test]
+    fn unknown_memory_admits_on_cpu_alone_and_known_memory_holds_or_admits() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let mut w = spec("a", "k");
+        w.peak_mb = 60_000;
+        let id = s.request(w, clock.now());
+        let (granted, why) = admit_explained(&s, clock.now());
+        assert!(granted.is_empty() && why[&id].starts_with("memory"), "{why:?}");
+        let mut o = obs(0.0);
+        o.mem_available_mb = None;
+        s.observe(clock.now(), &o);
+        assert_eq!(s.mem_available_mb(), None);
+        let (granted, _) = admit_explained(&s, clock.now());
+        assert_eq!(granted.iter().map(|g| &g.waiter).collect::<Vec<_>>(), [&id]);
+        o.mem_available_mb = Some(60_000 + 8192);
+        s.observe(clock.now(), &o);
+        assert_eq!(admit_explained(&s, clock.now()).0.len(), 1, "exactly the peak beside the floor");
+        o.mem_available_mb = Some(60_000 + 8191);
+        s.observe(clock.now(), &o);
+        let (granted, why) = admit_explained(&s, clock.now());
+        assert!(granted.is_empty() && why[&id].starts_with("memory: 59999 MB"), "{why:?}");
     }
 
     #[test]

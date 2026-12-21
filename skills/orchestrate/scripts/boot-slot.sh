@@ -100,7 +100,12 @@ over_limit() {
   read -r booted recent window < <(awk -F'\t' '$1 == "devices" { print $2, $3, $4 }' <<<"$rows") || true
   own=$(awk -F'\t' '$1 == "devices-root" { n += $3 } END { print n + 0 }' <<<"$rows")
   if [[ -z "${booted:-}" && $said_old == no ]]; then
-    echo "boot-slot: spectra reports no device counts (update it for kaeawc/spectra#602); gating on the load alone" >&2; said_old=yes
+    if grep -q $'^source\tbuild-daemon' <<<"$rows"; then
+      echo "boot-slot: the build daemon answered the host load (ORCHESTRATE_BUILD_DAEMON=1) and counts no devices; gating on the load alone" >&2
+    else
+      echo "boot-slot: spectra reports no device counts (update it for kaeawc/spectra#602); gating on the load alone" >&2
+    fi
+    said_old=yes
   fi
   if ((own > 0)) && [[ $said_own == no ]]; then
     echo "boot-slot: this lane already has $own device(s) booted: keep one booted device per lane; shut it down before booting another" >&2; said_own=yes

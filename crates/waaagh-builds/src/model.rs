@@ -227,9 +227,9 @@ impl World {
         let clock = Fake::default();
         let mut state = State::new(Config::new(B), "a1");
         // The daemon's first full window.
-        state.observe(clock.now(), &Observation { mem_available_mb: 1 << 20, ..Observation::default() });
+        state.observe(clock.now(), &Observation { mem_available_mb: Some(1 << 20), ..Observation::default() });
         clock.advance(Duration::from_secs(10));
-        state.observe(clock.now(), &Observation { mem_available_mb: 1 << 20, ..Observation::default() });
+        state.observe(clock.now(), &Observation { mem_available_mb: Some(1 << 20), ..Observation::default() });
         World {
             clock,
             state,
@@ -473,7 +473,7 @@ impl World {
             }
         }
         // Builds work; finished ones send `end`; killed ones lose their group after a while.
-        let mut obs = Observation { host_busy: f64::from(self.external), mem_available_mb: 1 << 20, ..Observation::default() };
+        let mut obs = Observation { host_busy: f64::from(self.external), mem_available_mb: Some(1 << 20), ..Observation::default() };
         let mut ends = Vec::new();
         for (id, b) in &mut self.builds {
             let live = b.step();

@@ -40,6 +40,7 @@ clap.workspace = true
 http.workspace = true
 kae-spectra-host.workspace = true
 kae-spectra-proc.workspace = true
+kae-spectra-sys.workspace = true
 rustix.workspace = true
 waaagh-builds.workspace = true
 waaagh-client.workspace = true

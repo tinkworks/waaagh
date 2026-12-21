@@ -1,7 +1,8 @@
 //! `waaagh build serve`: the daemon (docs/build-scheduler.md, sections 1, 2, 4 and 5).
 //!
 //! One instance per state directory: it holds `flock(LOCK_EX|LOCK_NB)` on `build-daemon/lock` for its whole
-//! life, and only the holder removes a stale socket and binds. Its state is in memory; only history
+//! life, and only the holder removes a stale socket and binds. Started by launchd (macOS, socket
+//! activation), it takes launchd's listening socket instead and leaves that socket in place. Its state is in memory; only history
 //! is written (`build-daemon/history.jsonl`). Once a tick (1 s), idle or not, it samples the process table
 //! and the host's busy cores, frees what ended, moves idle jobserver tokens and admits waiters.
 //! Connections are read by their own tasks; every decision is made on this task, one event at a time.
@@ -31,9 +32,8 @@ use super::sys;
 /// A request without `wait_s` waits this long, the CLI's default (section 2).
 pub(super) const DEFAULT_WAIT: Duration = Duration::from_mins(9);
 
-/// No source of available memory is settled for the daemon (none of `rustix`, `kae-spectra-proc` or
-/// `kae-spectra-host` reads it), so memory admission sees this much and never holds a build back.
-const MEM_UNKNOWN_MB: u64 = u64::MAX >> 2;
+/// The `Sockets` entry of the daemon's launchd job whose listening socket it takes (section 1).
+pub(super) const LAUNCHD_SOCKET: &str = "Listeners";
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -47,6 +47,10 @@ pub(crate) struct Args {
     /// volume: for tests, which read nothing from the host.
     #[arg(long, hide = true)]
     disk_from: Option<PathBuf>,
+    /// Read available memory in MB from this file instead of the host (`unknown` or anything that
+    /// isn't a number: memory unknown): for tests.
+    #[arg(long, hide = true)]
+    memory_from: Option<PathBuf>,
     /// Exit when stdin reaches end of file: for tests, which hold its other end, so a test the
     /// runner kills takes its daemon with it.
     #[arg(long, hide = true)]
@@ -112,6 +116,23 @@ impl Busy {
     }
 }
 
+/// Where available memory comes from.
+enum Memory {
+    Host,
+    File(PathBuf),
+}
+
+impl Memory {
+    /// Available memory in MB, `None` when unknown: `kae-spectra-host` couldn't read a count it is
+    /// made of (owner's decision of 2026-12-21), and admission then goes on CPU alone.
+    fn available_mb(&self) -> Option<u64> {
+        match self {
+            Memory::File(p) => std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok(),
+            Memory::Host => kae_spectra_host::memory().ok()?.available.map(|b| b >> 20),
+        }
+    }
+}
+
 /// One connection's sender and what it asked for.
 struct Peer {
     tx: mpsc::UnboundedSender<ServerMsg>,
@@ -144,6 +165,7 @@ struct Daemon {
     js: PathBuf,
     sampler: GroupSampler,
     busy: Busy,
+    memory: Memory,
     disk_from: Option<PathBuf>,
     peers: HashMap<u64, Peer>,
     owner: BTreeMap<GrantId, u64>,
@@ -169,14 +191,10 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         return Ok(0);
     }
     make_private_dir(&paths.js)?;
-    // Only the lock's holder removes a socket: binding is never the lock (section 1).
-    match std::fs::remove_file(&paths.sock) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let listener = UnixListener::bind(&paths.sock)?;
-    std::fs::set_permissions(&paths.sock, std::fs::Permissions::from_mode(0o600))?;
+    let (listener, launchd) = match launchd_listener()? {
+        Some(l) => (l, true),
+        None => (bind(&paths.sock)?, false),
+    };
 
     let cpus = match args.cores {
         Some(n) => n,
@@ -204,6 +222,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         js: paths.js.clone(),
         sampler: GroupSampler::default(),
         busy: args.busy_from.clone().map_or(Busy::Host(None), Busy::File),
+        memory: args.memory_from.clone().map_or(Memory::Host, Memory::File),
         disk_from: args.disk_from.clone(),
         peers: HashMap::new(),
         owner: BTreeMap::new(),
@@ -217,7 +236,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         exit_when_idle: false,
         exit: false,
     };
-    tracing::info!(boot = %boot, cores = cpus, sock = %paths.sock.display(), "build.serve.started");
+    tracing::info!(boot = %boot, cores = cpus, sock = %paths.sock.display(), launchd, "build.serve.started");
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
     let accept = tokio::spawn(accept_loop(listener, ev_tx));
@@ -251,12 +270,48 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
     // Let the writers flush what was just answered (the `shutdown` reply among it).
     d.peers.clear();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // The socket goes while the lock is still held. The FIFOs stay: wrappers hold them open, and
+    // The socket goes while the lock is still held, unless launchd made it: launchd keeps it and
+    // starts the next daemon on its next connection. The FIFOs stay: wrappers hold them open, and
     // the next daemon adopts their builds (section 5).
-    let _ = std::fs::remove_file(&paths.sock);
+    if !launchd {
+        let _ = std::fs::remove_file(&paths.sock);
+    }
     drop(lock);
     tracing::info!(boot = %boot, "build.serve.stopped");
     Ok(0)
+}
+
+/// The listening socket launchd made for this job, when launchd started the daemon; `None` when it
+/// didn't (a shell, a test, Linux), and the daemon binds its own.
+fn launchd_listener() -> anyhow::Result<Option<UnixListener>> {
+    use kae_spectra_sys::LaunchError;
+    match kae_spectra_sys::launch_activate_socket(LAUNCHD_SOCKET) {
+        Ok(fds) => {
+            let n = fds.len();
+            let Some(fd) = fds.into_iter().next() else { anyhow::bail!("launchd gave no socket for {LAUNCHD_SOCKET}") };
+            if n > 1 {
+                tracing::warn!(sockets = n, "build.serve.launchd_extra_sockets");
+            }
+            let l = std::os::unix::net::UnixListener::from(fd);
+            l.set_nonblocking(true)?;
+            Ok(Some(UnixListener::from_std(l)?))
+        }
+        Err(e) if LaunchError::of(&e) == Some(LaunchError::NotLaunchedByLaunchd) || e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Binds the daemon's own socket at `sock`, this user's only. Only the lock's holder removes one
+/// left there: binding is never the lock (section 1).
+fn bind(sock: &Path) -> anyhow::Result<UnixListener> {
+    match std::fs::remove_file(sock) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let listener = UnixListener::bind(sock)?;
+    std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 fn make_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -425,6 +480,10 @@ impl Daemon {
                         entries: self.state.entries(now),
                         budget: self.state.cfg.budget(),
                         free: self.state.free_cores(now),
+                        cpus: self.state.cfg.cpus,
+                        load1: kae_spectra_host::load_average().ok().map(|l| l.one),
+                        host_busy: self.state.host_busy(),
+                        mem_available_mb: self.state.mem_available_mb(),
                         daemon_cpu_ms: cpu,
                         daemon_rss_mb: rss,
                     },
@@ -696,7 +755,7 @@ impl Daemon {
             Ok(table) => self.sampler.observe(now, table),
             Err(e) => tracing::debug!(error = %e, "build.sample.process_table"),
         }
-        let mut obs = Observation { mem_available_mb: MEM_UNKNOWN_MB, ..Observation::default() };
+        let mut obs = Observation { mem_available_mb: self.memory.available_mb(), ..Observation::default() };
         for g in self.state.grants() {
             let fifo_bytes = self.fifos.get(&g.id).map(Fifo::len);
             let Some(pgid) = g.pgid else {
@@ -790,7 +849,7 @@ impl Daemon {
                     self.put_back(&made.put_back);
                     let cores = self.state.grant(&made.id).map_or(0, sched::Held::allot);
                     let path = fifo.as_ref().map(|f| f.path().display().to_string());
-                    if let Some(mut f) = fifo {
+                    if let Some(f) = fifo {
                         f.give(cores.saturating_sub(1));
                         self.fifos.insert(made.id.clone(), f);
                     }

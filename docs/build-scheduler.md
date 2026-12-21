@@ -42,7 +42,9 @@ for slow signals, not the process source.**
   socket are traits, so the rules run as model tests on a fake clock and a fake process table.
 - No `unsafe` of ours (section 8, 2026-12-21): the process table from `kae-spectra-proc`
   (`proc_listallpids`/`proc_pidinfo` and `mach_timebase_info` on macOS), host CPU load from
-  `kae-spectra-host`, a new repository, tinkworks/kae-spectra-host, for macOS and Linux, and `mkfifo`, `killpg`, `statvfs` and `flock` through `rustix`.
+  `kae-spectra-host`, a new repository, tinkworks/kae-spectra-host, for macOS and Linux, with available
+  memory, the jobserver FIFOs and launchd socket activation from `kae-spectra-sys`
+  (tinkworks/kae-spectra-sys, its one module of FFI), and `killpg`, `statvfs` and `flock` through `rustix`.
   `waaagh-builds` takes all of them as plain values (a process table, busy cores, free disk), so it
   depends on none but `kae-spectra-proc`'s types.
 - `apps/waaagh/src/cmd/build.rs`: `waaagh build serve` (the daemon) and the client commands.
@@ -247,7 +249,7 @@ claim(g) = g.allot                                   if g.kind is test, g.age < 
          = max(g.tokens_in_use, ceil(g.live) + 1)    a jobserver grant otherwise
 E        = max(0, host_busy − Σ g.live)  averaged over 10 s
 free     = B − E − Σ claim(g)
-mem_free = available − Σ max(0, g.peak − g.rss) − floor_mem       (floor_mem: 8 GB, host-load's)
+mem_free = available − Σ max(0, g.peak − g.rss) − floor_mem       (floor_mem: 8 GB, host-load's; available unknown: no memory check)
 disk_ok(w) = free_disk(volume of w.serial_key) ≥ disk_floor        (section 6)
 
 order waiters by (priority, est_time(w) ascending, arrival)
@@ -434,14 +436,28 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
 ### Milestone 1 as built
 
 - Start on demand: `waaagh build run` exits 69 when no daemon answers, and the scripts fall back to
-  their slots; `waaagh build serve` starts one. launchd socket activation needs `launch_activate_socket`,
-  a C call, so it waits for a decision on that FFI.
-- `mkfifo`: rustix has none on Apple targets (`mkfifoat` and `mknodat` are compiled out there), so
-  macOS runs `/usr/bin/mkfifo -m 600` and checks the result with `fstat`; Linux uses rustix.
+  their slots; `waaagh build serve` starts one (Linux, tests, and macOS without an agent). Started
+  by launchd, the daemon takes the listening socket of its job's `Sockets` entry `Listeners`
+  (`kae-spectra-sys`'s `launch_activate_socket`) instead of binding one, and leaves it in place when it
+  stops, so the next connection starts it again; `NotLaunchedByLaunchd` means it binds its own. The
+  ignored e2e test `a_launchd_agent_starts_the_daemon_on_its_first_connection` checks it with a
+  throwaway agent (`WAAAGH_LIVE_LAUNCHD=1 cargo nextest run -p waaagh --run-ignored only -E
+  'test(=build::a_launchd_agent_starts_the_daemon_on_its_first_connection)'`; label
+  `com.github.tinkworks.waaagh.test.<pid>`, plist in the test's scratch directory, booted out and
+  deleted however the test ends). Installing the agent itself, on first use, is not built: its label,
+  where its plist lives, one agent per state directory or one per user, and how it is removed are
+  for the owner.
+- The jobserver FIFOs come from `kae-spectra-sys` (section 8, 2026-12-21): `create_fifo_in` makes a
+  new grant's in `js/` and opens both its ends, `open_fifo_in` opens one an earlier daemon left
+  (adopt), each with the directory as a descriptor and the name apart. Both refuse a directory that
+  isn't this user's alone, so `js/` is 0700 inside the 0700 `build-daemon/`, and check with `fstat`
+  that what they opened is one FIFO of this user's with one link and mode 0600 at most.
 - A FIFO's byte count: macOS's `FIONREAD` reads 0 on an `O_RDWR` descriptor and the count on an
-  `O_RDONLY` one, so the daemon holds one of each per grant. The wrapper holds the FIFO open
-  read-write, so its bytes outlive a daemon restart.
-- Memory admission is off: no source of available memory is settled, so the daemon reports it unknown.
+  `O_RDONLY` one, so the daemon counts on the read-only end (`Fifo::waiting`). The wrapper holds both
+  ends too, opened the same way, so the bytes outlive a daemon restart.
+- Memory admission: available memory from `kae-spectra-host`'s `memory()`, read each tick. `None`
+  (a count it is made of could not be read) is unknown, not zero, and admission then goes on CPU
+  alone. `queue` reports it with the 1-minute load and the busy cores averaged over the window.
 - Slot mirroring is the scripts' launcher, `_build_grant.sh`: the grant's group leader takes free
   `cargo` slot files up to its cores, without waiting, and gives them back when its command ends.
 - An alone run that waits holds its place: a later build of the same or lower priority doesn't pass
@@ -465,8 +481,14 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
   be counted alive. The risk is small, and the start-time check is still to do.
 - The daemon's files are in `build-daemon/` under the state dir, apart from the scripts' lane build
   root (`build/`), so no lane id can land on them.
-- Tests: the daemon's hidden flags `--busy-from` and `--disk-from` read the host's busy cores and
-  the builds' disk from files, so the e2e tests read neither from the host. `--lifeline-stdin` ends
+- Tests: the daemon's hidden flags `--busy-from`, `--disk-from` and `--memory-from` read the host's
+  busy cores, the builds' disk and available memory from files, so the e2e tests read none of them
+  from the host.
+- Lanes ask the daemon for the host's load: with `ORCHESTRATE_BUILD_DAEMON=1` and the daemon up,
+  `host-load.sh` takes the 1-minute load, the CPU count and available memory from `waaagh build
+  queue --json` instead of `spectra load`, and for its lag re-check the busy cores over the daemon's
+  window, with no wait; it falls back to `spectra load` when the daemon is down. It then prints no
+  devices or attribution rows. `--lifeline-stdin` ends
   the daemon when its stdin reaches end of file; the tests hold the other end, so a test the runner
   kills takes its daemon with it.
 - `waaagh build run --unavailable-file FILE` writes `unavailable` to FILE when it exits 69 having run
@@ -514,11 +536,19 @@ otherwise idle and spectra's daemon running:
   invariant 1: tokens in use plus outside load stay within `C` for every grant (section 4).
 - **The sampler never stops:** it runs at 1 Hz whenever the daemon is up, idle included, so the
   10 s load window is waited for only after a restart (sections 4 and 5).
-- **System calls and host load:** the daemon uses `rustix` for `mkfifo`, `killpg`, `statvfs` and `flock`, and
+- **System calls and host load:** the daemon uses `rustix` for `mkfifo` (replaced below), `killpg`, `statvfs` and `flock`, and
   `kae-spectra-host`, a new repository (tinkworks/kae-spectra-host) for the host's CPU load on
   macOS and Linux; the process table stays on
   `kae-spectra-proc` (section 1). `waaagh-builds` assumes neither: it takes busy cores and free disk
   as numbers in an `Observation`.
+- **Milestone 1's system calls** (waaagh#821): the FIFO is made by a crate's one `unsafe` call,
+  `kae-spectra-sys`'s, not `/usr/bin/mkfifo`; available memory comes from `kae-spectra-host`
+  (live sysctls on macOS, `/proc/meminfo` on Linux; a count that fails makes it unknown, not zero,
+  and the daemon admits on CPU alone); launchd socket activation on first use goes through
+  `kae-spectra-sys`'s `launch_activate_socket`.
+- **`spectra load` and the daemon:** lanes ask the build daemon only; `host-load.sh` skips `spectra
+  load` while `ORCHESTRATE_BUILD_DAEMON=1` and the daemon is up, and falls back otherwise. `spectra
+  load` stays for people and hosts without the daemon.
 - **`p50_wall_at_C` without a run at `C`:** the median wall time of all the key's runs stands
   (section 4, History).
 

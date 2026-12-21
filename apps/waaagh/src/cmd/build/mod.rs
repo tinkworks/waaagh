@@ -143,8 +143,15 @@ async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
         ServerMsg::Ok => println!("ok"),
         ServerMsg::Running { id } => println!("{id} is running: the daemon never kills"),
         ServerMsg::Status { entries } => entries.iter().for_each(print_entry),
-        ServerMsg::Queue { entries, budget, free, daemon_cpu_ms, daemon_rss_mb } => {
+        ServerMsg::Queue { entries, budget, free, cpus, load1, host_busy, mem_available_mb, daemon_cpu_ms, daemon_rss_mb } => {
+            let or_unknown = |v: Option<String>| v.unwrap_or_else(|| "unknown".into());
             println!("budget {budget} cores, {free} free; daemon {daemon_cpu_ms} ms CPU, {daemon_rss_mb} MB resident");
+            println!(
+                "host {cpus} cores, {} busy (10 s), load {}, {} MB available",
+                or_unknown(host_busy.map(|b| format!("{b:.1}"))),
+                or_unknown(load1.map(|l| format!("{l:.2}"))),
+                or_unknown(mem_available_mb.map(|m| m.to_string())),
+            );
             entries.iter().for_each(print_entry);
         }
         ServerMsg::History { entries } => {

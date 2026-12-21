@@ -76,11 +76,16 @@ webpki-roots = "1"
 # The process table (pid, parent, group, start time, CPU time, RSS) for the build scheduler
 # (docs/build-scheduler.md). Not on crates.io yet: pinned to a commit until 0.1.0 is published.
 kae-spectra-proc = { git = "https://github.com/tinkworks/kae-spectra-proc", rev = "753f98680ba205e79b867efd6789a245492e1823", default-features = false }
-# The host's busy cores between two readings, for the build scheduler's external load
-# (docs/build-scheduler.md, section 8). Not on crates.io yet: pinned to a commit.
-kae-spectra-host = { git = "https://github.com/tinkworks/kae-spectra-host", rev = "0eb3e7fa01e71b60c213479f857e0576bbef6e48", default-features = false }
-# System calls without `unsafe` of ours for the build daemon: flock, mkfifo (Linux), FIONREAD,
-# killpg, statvfs and the nice value (docs/build-scheduler.md, section 8).
+# The host's busy cores between two readings and its available memory, for the build scheduler's
+# external load and memory admission (docs/build-scheduler.md, section 8). Not on crates.io yet:
+# pinned to a commit.
+kae-spectra-host = { git = "https://github.com/tinkworks/kae-spectra-host", rev = "41c44e5fd906dc6f5649dfc7ae860438457f9dc4", default-features = false }
+# The system calls rustix lacks, behind that crate's own `unsafe`: the jobserver FIFOs (mkfifoat,
+# opened and checked) and launchd socket activation (docs/build-scheduler.md, section 8). Not on
+# crates.io: pinned to a commit.
+kae-spectra-sys = { git = "https://github.com/tinkworks/kae-spectra-sys", rev = "a2f468b36c4cdc1bfe0aa89c6df17bcceeb270d1", default-features = false }
+# System calls without `unsafe` of ours for the build daemon: flock, killpg, statvfs and the nice
+# value (docs/build-scheduler.md, section 8).
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
 # Property and model tests (dev-dependency only): tear's engine, with shrinking and `tpbt2_`
 # replay tokens (docs/development.md#property-and-model-tests). Not on crates.io: pinned to a

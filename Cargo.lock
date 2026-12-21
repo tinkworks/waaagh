@@ -1067,7 +1067,7 @@ dependencies = [
 [[package]]
 name = "kae-spectra-host"
 version = "0.1.0"
-source = "git+https://github.com/tinkworks/kae-spectra-host?rev=0eb3e7fa01e71b60c213479f857e0576bbef6e48#0eb3e7fa01e71b60c213479f857e0576bbef6e48"
+source = "git+https://github.com/tinkworks/kae-spectra-host?rev=41c44e5fd906dc6f5649dfc7ae860438457f9dc4#41c44e5fd906dc6f5649dfc7ae860438457f9dc4"
 dependencies = [
  "libc",
 ]
@@ -1076,6 +1076,14 @@ dependencies = [
 name = "kae-spectra-proc"
 version = "0.1.0"
 source = "git+https://github.com/tinkworks/kae-spectra-proc?rev=753f98680ba205e79b867efd6789a245492e1823#753f98680ba205e79b867efd6789a245492e1823"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "kae-spectra-sys"
+version = "0.1.0"
+source = "git+https://github.com/tinkworks/kae-spectra-sys?rev=a2f468b36c4cdc1bfe0aa89c6df17bcceeb270d1#a2f468b36c4cdc1bfe0aa89c6df17bcceeb270d1"
 dependencies = [
  "libc",
 ]
@@ -2649,6 +2657,7 @@ dependencies = [
  "http",
  "kae-spectra-host",
  "kae-spectra-proc",
+ "kae-spectra-sys",
  "pgmem",
  "rustix",
  "serde",

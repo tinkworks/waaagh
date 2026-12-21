@@ -17,6 +17,12 @@ The readings and the attribution come from spectra (`spectra load --json`, requi
 load, CPUs and available memory, what leads the CPU table, the top processes and the process
 families (Xcode, simulator, emulator, build tools). The admission rules below are waaagh's.
 
+With `ORCHESTRATE_BUILD_DAEMON=1` and the build daemon up, the readings come from it instead
+(`waaagh build queue --json`: the 1-minute load, CPUs and available memory, and for `--lag-admit`
+the busy cores over its 10 s window, with no wait) and spectra is not asked; the output then has a
+`source build-daemon <busy>` row and no devices or attribution rows. A daemon that is down falls
+back to spectra (docs/build-scheduler.md, section 7).
+
 `triage-tick.sh snapshot` runs it too: its last line is `host <verdict> cause=<c> ...`, and a
 HOLD or BACKOFF turns the `dispatch=<n>` reason into `host-hold`.
 

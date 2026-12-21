@@ -259,10 +259,23 @@ pub enum ServerMsg {
     Status {
         entries: Vec<Entry>,
     },
+    /// Every grant and waiter, the budget, the host as the daemon last read it, and its own cost.
     Queue {
         entries: Vec<Entry>,
         budget: u32,
         free: u32,
+        /// The host's logical cores.
+        #[serde(default)]
+        cpus: u32,
+        /// The 1-minute load average; `None` when it could not be read.
+        #[serde(default)]
+        load1: Option<f64>,
+        /// Host-wide busy cores, averaged over the external-load window (10 s).
+        #[serde(default)]
+        host_busy: Option<f64>,
+        /// Available memory in MB at the last sample; `None` when unknown.
+        #[serde(default)]
+        mem_available_mb: Option<u64>,
         daemon_cpu_ms: u64,
         daemon_rss_mb: u64,
     },

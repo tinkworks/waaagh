@@ -23,6 +23,7 @@ use waaagh_builds::{EXIT_TEMPFAIL, EXIT_UNAVAILABLE, EXIT_USAGE};
 
 use super::Paths;
 use super::client::Conn;
+use super::fifo::Fifo;
 use super::sys;
 
 /// The grant's id, exported to the command: a `waaagh build run` inside it nests.
@@ -287,8 +288,9 @@ fn config_target_dir(root: &Path) -> Option<String> {
 
 /// Starts the command in the grant and stays with it to its end.
 async fn supervise(paths: &Paths, args: &Args, req: Request, g: Grant, conn: Conn) -> i32 {
-    // Holding the FIFO open keeps its bytes through a moment when neither the daemon nor the build has it open.
-    let _fifo = g.jobserver.as_deref().and_then(|p| sys::open_fifo(Path::new(p), sys::OFlags::RDWR).ok());
+    // Holding both ends of the FIFO keeps its bytes through a moment when neither the daemon nor
+    // the build has it open. Opened in its directory, checked as the daemon's own (`fifo.rs`).
+    let _fifo = g.jobserver.as_deref().and_then(|p| Fifo::open(Path::new(p)).ok());
     sys::raise_nice(g.nice);
     // Before the start, so a signal that comes at once is forwarded, not taken by the wrapper.
     let (Ok(mut int), Ok(mut term), Ok(mut hup)) =

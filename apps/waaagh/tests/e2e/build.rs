@@ -4,7 +4,7 @@
 //! flags, and its host load is read from a file, so the tests control external load.
 //!
 //! Every daemon runs on its own state directory and socket, under a 2 GB RSS watchdog on its pid,
-//! and reads its host's disk from a file. Every process group a test starts is killed when the test
+//! and reads its host's disk and available memory from files. Every process group a test starts is killed when the test
 //! ends; a test the runner kills runs no `Drop`, so the daemon also exits when its stdin, a pipe
 //! only the test holds, reaches end of file (`--lifeline-stdin`), and the tests' commands give up
 //! after a minute. Waits are capped at [`CAP`], under nextest's 30 s, so a stuck wait panics and
@@ -87,6 +87,7 @@ impl Host {
         let dir = Scratch::short(tag);
         std::fs::write(dir.join("busy"), "0").expect("busy file");
         std::fs::write(dir.join("disk"), DISK).expect("disk file");
+        std::fs::write(dir.join("memory"), "unknown").expect("memory file");
         let mut h = Host { dir, daemon: None };
         h.start_daemon();
         h
@@ -95,7 +96,7 @@ impl Host {
     fn start_daemon(&mut self) {
         let mut cmd = Command::new(&*BIN);
         cmd.args(["build", "--state-dir"]).arg(self.dir.path()).args(["serve", "--cores", "8", "--lifeline-stdin", "--busy-from"]);
-        cmd.arg(self.dir.join("busy")).arg("--disk-from").arg(self.dir.join("disk"));
+        cmd.arg(self.dir.join("busy")).arg("--disk-from").arg(self.dir.join("disk")).arg("--memory-from").arg(self.dir.join("memory"));
         cmd.args(["--tick-ms", "50", "--window-ms", "200", "--start-gap-ms", "50", "--young-ms", "200"]);
         cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(self.log("daemon"));
         let mut child = spawn_group(&mut cmd).expect("spawn the daemon");
@@ -438,6 +439,33 @@ fn a_commands_own_69_comes_back_without_the_unavailable_file() {
     assert!(!down.exists(), "the daemon answered: nothing says unavailable");
 }
 
+/// Available memory the daemon read holds a build whose peak doesn't fit beside the 8 GB floor;
+/// memory it couldn't read is unknown, not zero, and the build goes on CPU alone (section 4,
+/// Admission). `queue` reports what it read.
+#[test]
+fn memory_admission_holds_on_a_known_shortfall_and_admits_on_cpu_alone_when_unknown() {
+    let h = Host::new("build-mem");
+    std::fs::write(h.path("memory"), "10000").expect("memory");
+    h.queue_until("the daemon to read 10000 MB", |q| q["mem_available_mb"] == 10000);
+    let a = h.run("a", &["--tool", "generic", "--mem-peak-mb", "4000"], &child("a"));
+    let q = h.queue_until("a to wait for memory", |q| {
+        entry(q, "a").and_then(|e| e["reason"].as_str()).is_some_and(|r| r.starts_with("memory: 1808 MB free beside the floor, needs 4000"))
+    });
+    assert_eq!(q["free"], 8, "{q}");
+    assert!(h.read("a.env").is_none(), "not started");
+    std::fs::write(h.path("memory"), "unknown").expect("memory");
+    assert_eq!(h.env_of("a").get("WAAAGH_BUILD_CORES").map(String::as_str), Some("8"), "on CPU alone");
+    assert!(h.queue()["mem_available_mb"].is_null());
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
+    std::fs::write(h.path("memory"), "20000").expect("memory");
+    h.queue_until("the daemon to read 20000 MB", |q| q["mem_available_mb"] == 20000);
+    let b = h.run("b", &["--tool", "generic", "--mem-peak-mb", "4000"], &child("b"));
+    h.env_of("b");
+    h.stop("b");
+    assert_eq!(exit_code(b), Some(0));
+}
+
 /// A daemon started with `--lifeline-stdin` exits when its stdin closes, as when the test that
 /// holds the other end is killed and runs no `Drop`.
 #[test]
@@ -468,4 +496,126 @@ fn open_fifo(p: &Path) -> (std::fs::File, std::fs::File) {
 
 fn fifo_bytes(p: &Path) -> u64 {
     rustix::io::ioctl_fionread(open_fifo(p).0).expect("FIONREAD")
+}
+
+/// A launchd agent with a throwaway label in this user's GUI domain, from a plist in the test's
+/// scratch directory: booted out and its plist deleted however the test ends.
+#[cfg(target_os = "macos")]
+struct Agent {
+    target: String,
+    plist: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = Command::new("/bin/launchctl").args(["bootout", &self.target]).output();
+        let _ = std::fs::remove_file(&self.plist);
+    }
+}
+
+/// `path` as XML text.
+#[cfg(target_os = "macos")]
+fn xml(path: &Path) -> String {
+    path.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The pid launchd started for `label`, if it runs.
+#[cfg(target_os = "macos")]
+fn launchd_pid(label: &str) -> Option<u32> {
+    let out = Command::new("/bin/launchctl").args(["list", label]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.lines().find_map(|l| l.trim().strip_prefix("\"PID\" = ")?.trim_end_matches(';').parse().ok())
+}
+
+/// Socket activation (section 1): the first connection to the agent's socket starts the daemon,
+/// which takes launchd's listening socket instead of binding its own and leaves it in place when
+/// it stops, so the next connection starts a daemon again.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "loads a throwaway launchd agent: WAAAGH_LIVE_LAUNCHD=1 and --run-ignored"]
+fn a_launchd_agent_starts_the_daemon_on_its_first_connection() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    assert!(
+        std::env::var_os("WAAAGH_LIVE_LAUNCHD").is_some_and(|v| v == "1"),
+        "set WAAAGH_LIVE_LAUNCHD=1 to load a throwaway launchd agent"
+    );
+    let dir = Scratch::short("build-ld");
+    std::fs::write(dir.join("busy"), "0").expect("busy file");
+    std::fs::write(dir.join("disk"), DISK).expect("disk file");
+    std::fs::write(dir.join("memory"), "unknown").expect("memory file");
+    let state = dir.join("build-daemon");
+    std::fs::DirBuilder::new().mode(0o700).create(&state).expect("the daemon's directory");
+    let sock = state.join("sock");
+    let uid = rustix::process::getuid().as_raw();
+    let label = format!("com.github.tinkworks.waaagh.test.{}", std::process::id());
+    let args: Vec<String> = [
+        BIN.display().to_string(),
+        "build".into(),
+        "--state-dir".into(),
+        dir.path().display().to_string(),
+        "serve".into(),
+        "--cores".into(),
+        "8".into(),
+        "--busy-from".into(),
+        dir.join("busy").display().to_string(),
+        "--disk-from".into(),
+        dir.join("disk").display().to_string(),
+        "--memory-from".into(),
+        dir.join("memory").display().to_string(),
+        "--tick-ms".into(),
+        "50".into(),
+        "--window-ms".into(),
+        "200".into(),
+    ]
+    .into_iter()
+    .map(|a| format!("<string>{}</string>", xml(Path::new(&a))))
+    .collect();
+    let plist = dir.join("agent.plist");
+    std::fs::write(
+        &plist,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key><array>{args}</array>
+  <key>Sockets</key>
+  <dict><key>Listeners</key><dict><key>SockPathName</key><string>{sock}</string><key>SockPathMode</key><integer>384</integer></dict></dict>
+  <key>StandardErrorPath</key><string>{err}</string>
+  <key>ThrottleInterval</key><integer>1</integer>
+</dict>
+</plist>
+"#,
+            args = args.join(""),
+            sock = xml(&sock),
+            err = xml(&dir.join("daemon.log")),
+        ),
+    )
+    .expect("plist");
+    let agent = Agent { target: format!("gui/{uid}/{label}"), plist: plist.clone() };
+    let out = Command::new("/bin/launchctl").arg("bootstrap").arg(format!("gui/{uid}")).arg(&plist).output().expect("launchctl");
+    assert!(out.status.success(), "launchctl bootstrap: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(launchd_pid(&label).is_none(), "nothing runs before the first connection");
+    let build =
+        |args: &[&str]| Command::new(&*BIN).args(["build", "--state-dir"]).arg(dir.path()).args(args).output().expect("waaagh build");
+    for round in ["first", "second"] {
+        let q = wait(&format!("the {round} daemon to answer queue"), || {
+            let out = build(&["queue", "--json"]);
+            out.status.success().then(|| serde_json::from_slice::<Value>(&out.stdout).expect("queue json"))
+        });
+        assert_eq!(q["budget"], 8, "{q}");
+        let pid = wait("launchd to name the daemon's pid", || launchd_pid(&label));
+        let _dog = Watchdog::on(pid);
+        assert_eq!(build(&["shutdown"]).status.code(), Some(0));
+        let gone = || {
+            i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw).is_none_or(|p| rustix::process::test_kill_process(p).is_err())
+        };
+        wait("the daemon to exit", || gone().then_some(()));
+        assert!(sock.exists(), "launchd's socket stays when the {round} daemon stops");
+    }
+    let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default();
+    assert_eq!(log.matches("launchd=true").count(), 2, "{log}");
+    drop(agent);
 }

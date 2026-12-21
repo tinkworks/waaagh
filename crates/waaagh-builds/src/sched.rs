@@ -47,7 +47,8 @@ pub struct Config {
     pub halt_after: Duration,
     /// An alone grant waits until external load is under this many cores.
     pub alone_max_external: f64,
-    /// A waiter memory holds is passed by at most this many grants, whatever their order; then
+    /// A waiter memory holds is passed by at most this many grants, whatever their order, an admit
+    /// on an `end` before the next sample included; then
     /// nothing else starts while the end of the running grants would make room for it, and once it
     /// fits it is tried first (waaagh#830, waaagh#852). One that no end could make room for holds
     /// nothing up.
@@ -339,6 +340,9 @@ pub struct State {
     halted: bool,
     last_start: Option<Instant>,
     mem_available_mb: Option<u64>,
+    /// RSS of the grants freed since the last sample: it has left the grants but the sample's
+    /// `available` doesn't have it back yet, so it still counts in `mem_room` until the next one.
+    freed_rss_mb: u64,
     disk: BTreeMap<String, (u64, u64)>,
 }
 
@@ -364,6 +368,7 @@ impl State {
             halted: false,
             last_start: None,
             mem_available_mb: None,
+            freed_rss_mb: 0,
             disk: BTreeMap::new(),
         }
     }
@@ -575,6 +580,7 @@ impl State {
             }
         }
         self.mem_available_mb = obs.mem_available_mb;
+        self.freed_rss_mb = 0;
         self.disk.clone_from(&obs.disk);
     }
 
@@ -605,6 +611,7 @@ impl State {
     /// that lender lives, else to the pool. Its own loans to live borrowers stay with them.
     fn free(&mut self, id: &GrantId) -> Vec<TokenMove> {
         let Some(g) = self.grants.remove(id) else { return Vec::new() };
+        self.freed_rss_mb = self.freed_rss_mb.saturating_add(g.rss_mb);
         let from = Holder::Grant(id.clone());
         let lent: u32 = g.lent.values().sum();
         let own = g.cores.saturating_sub(lent);
@@ -805,12 +812,15 @@ impl State {
         Some(i128::from(available) - i128::from(held) - i128::from(self.cfg.floor_mem_mb))
     }
 
-    /// `mem_room = available + Σ g.rss − floor_mem`: what `mem_free` would be once every grant
-    /// ended, its reservation and its resident memory back. At most the host's memory less the floor
-    /// and what other programs hold. `None` while available memory is unknown.
+    /// `mem_room = available + Σ g.rss + freed − floor_mem`: what `mem_free` would be once every
+    /// grant ended, its reservation and its resident memory back. `freed` is the last sampled RSS of
+    /// grants freed since that sample (an `end`, a cancel, a withdrawal): the daemon admits at once
+    /// on each, and without it the room would shrink until the next sample shows that memory back
+    /// (waaagh#852). At most the host's memory less the floor and what other programs held at the
+    /// last sample. `None` while available memory is unknown.
     fn mem_room_mb(&self) -> Option<i128> {
         let available = self.mem_available_mb?;
-        let rss: u64 = self.grants.values().map(|g| g.rss_mb).sum();
+        let rss: u64 = self.grants.values().map(|g| g.rss_mb).sum::<u64>().saturating_add(self.freed_rss_mb);
         Some(i128::from(available) + i128::from(rss) - i128::from(self.cfg.floor_mem_mb))
     }
 }
@@ -1295,6 +1305,81 @@ mod tests {
         clock.advance(Duration::from_secs(3));
         let g = admit(&s, clock.now());
         assert_eq!(g.first().map(|g| &g.waiter), Some(&big), "a ended: the held one goes first");
+    }
+
+    /// One sample: `available` MB, and each running grant's RSS.
+    fn sample(s: &mut State, now: Instant, available: u64, rss: &[(&GrantId, u64)]) {
+        let mut o = obs(0.0);
+        o.mem_available_mb = Some(available);
+        for (id, rss_mb) in rss {
+            o.host_busy += 1.0;
+            o.grants.insert((*id).clone(), GrantObservation { group_alive: true, live: 1.0, rss_mb: *rss_mb, fifo_bytes: None });
+        }
+        s.observe(now, &o);
+    }
+
+    /// waaagh#852, the second review's probe: the daemon admits on `end` at once, before it samples
+    /// memory again. The ended build's RSS has left the grants but not yet come back in `available`;
+    /// it still counts in `mem_room` until the next sample, so a waiter past the bound keeps
+    /// draining instead of holding nothing up, and a build that fits the stale sample doesn't take
+    /// its room. 20 cycles of 5,000 MB builds, one at a time (one serial key), each resident at its
+    /// peak, beside one of 10,000 on 20,000 MB.
+    #[test]
+    fn an_end_before_the_next_sample_does_not_let_a_build_pass_a_waiter_past_the_bound() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        sample(&mut s, clock.now(), 20_000, &[]);
+        let mid = |i: usize| {
+            let mut m = small(i, 5.0);
+            m.peak_mb = 5_000;
+            m.serial_key = Some("/w/m/target".into());
+            m
+        };
+        s.request(mid(0), clock.now());
+        let mut running = grant_all(&mut s, clock.now()).pop().expect("the first fits");
+        s.start(&running, 100);
+        clock.advance(Duration::from_secs(1));
+        sample(&mut s, clock.now(), 15_000, &[(&running, 5_000)]);
+        // 15,000 − 8,192 = 6,808 MB free beside the floor: `big` waits; the running build's end
+        // would leave 11,808.
+        let mut big = spec("big", "k-big");
+        big.peak_mb = 10_000;
+        big.cores_max = 2;
+        big.cores_min = 2;
+        let big = s.request(big, clock.now());
+        let passed = |s: &State| s.waiters().iter().find(|w| w.id == big).map(|w| w.mem_passed);
+        let mut after_bound = Vec::new();
+        let mut big_ran = false;
+        for i in 1..=20 {
+            s.request(mid(i), clock.now());
+            clock.advance(Duration::from_secs(3));
+            assert!(admit(&s, clock.now()).is_empty(), "cycle {i}: a build runs, so nothing else starts");
+            let past = passed(&s).is_some_and(|n| n >= s.cfg.mem_pass_max);
+            s.end(&running);
+            let mut got = grant_all(&mut s, clock.now());
+            if got.is_empty() {
+                // Nothing started on the stale sample; the next finds the ended build's memory back.
+                clock.advance(Duration::from_secs(1));
+                sample(&mut s, clock.now(), 20_000, &[]);
+                got = grant_all(&mut s, clock.now());
+            }
+            let g = got.pop().expect("something starts");
+            if g == big {
+                big_ran = true;
+                break;
+            }
+            if past {
+                after_bound.push(g.clone());
+            }
+            s.start(&g, 100 + u32::try_from(i).expect("small"));
+            running = g;
+            clock.advance(Duration::from_secs(1));
+            sample(&mut s, clock.now(), 20_000, &[(&running, 0)]);
+            clock.advance(Duration::from_secs(1));
+            sample(&mut s, clock.now(), 15_000, &[(&running, 5_000)]);
+        }
+        assert_eq!(after_bound, Vec::<GrantId>::new(), "builds passed it after the bound; passed {:?}", passed(&s));
+        assert!(big_ran, "the held waiter ran");
     }
 
     /// waaagh#852, the review's second probe: a waiter that needs more memory than ending every

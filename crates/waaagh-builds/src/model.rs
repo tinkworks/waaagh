@@ -17,7 +17,9 @@
 //! 12. Memory (waaagh#852): the host has [`MEM`] MB, of which other programs take some and each
 //!     build its resident set (half its peak in its first phase, then all of it). A waiter memory
 //!     holds, which the end of every running grant would make room for, is passed by at most
-//!     `mem_pass_max` grants to waiters not themselves past that bound.
+//!     `mem_pass_max` grants to waiters not themselves past that bound. As in the daemon, each `end`
+//!     is followed by an admit before the next sample, and the room is the host's as of that sample
+//!     ([`MEM`] less other programs and the floor), not the scheduler's sum.
 //! 13. Liveness, after the actions: with outside load and memory gone, every waiter that could fit
 //!     on the host runs, the held ones included, and the only ones left waiting need more than
 //!     [`MEM`] less the floor; nothing waits behind them.
@@ -209,6 +211,8 @@ struct World {
     external: u32,
     /// MB other programs hold.
     external_mem: u64,
+    /// `external_mem` as of the daemon's last sample.
+    sampled_external_mem: u64,
     /// For each waiter, the grants that passed it while memory held it and draining could make room.
     passed: BTreeMap<GrantId, u32>,
     race: u32,
@@ -271,6 +275,7 @@ impl World {
             returns: Vec::new(),
             external: 0,
             external_mem: 0,
+            sampled_external_mem: 0,
             passed: BTreeMap::new(),
             race: 0,
             over_read: 0,
@@ -468,17 +473,19 @@ impl World {
     }
 
     /// 12: a grant to `to`, if it starts, passes every waiter memory holds. Counted for one that the
-    /// end of every running grant would make room for, unless `to` is itself past the bound.
-    fn passes(&self, to: &GrantId, available: Option<u64>) -> Vec<(GrantId, String)> {
-        let Some(available) = available else { return Vec::new() };
+    /// end of every running grant would make room for, unless `to` is itself past the bound. Held
+    /// is what the daemon saw: its last sample, less the grants' reservations. The room is the
+    /// host's, as of that sample: [`MEM`] less what other programs held and the floor, whatever
+    /// grants ended since. So an admit between an `end` and the next sample counts too.
+    fn passes(&self, to: &GrantId) -> Vec<(GrantId, String)> {
+        let Some(available) = self.state.mem_available_mb() else { return Vec::new() };
         if self.state.waiters().iter().any(|w| &w.id == to && w.mem_passed >= self.state.cfg.mem_pass_max) {
             return Vec::new();
         }
         let floor = i128::from(self.state.cfg.floor_mem_mb);
         let reserved: u64 = self.state.grants().map(|g| g.spec.peak_mb.saturating_sub(g.rss_mb)).sum();
-        let rss: u64 = self.state.grants().map(|g| g.rss_mb).sum();
         let free = i128::from(available) - i128::from(reserved) - floor;
-        let room = i128::from(available) + i128::from(rss) - floor;
+        let room = i128::from(MEM.saturating_sub(self.sampled_external_mem)) - floor;
         self.state
             .waiters()
             .iter()
@@ -503,6 +510,73 @@ impl World {
         let stuck: Vec<String> =
             self.state.waiters().iter().map(|w| format!("{} ({} MB, passed {})", w.id, w.spec.peak_mb, w.mem_passed)).collect();
         Err(format!("after 20,000 quiet seconds {} builds run and {stuck:?} wait", self.builds.len()))
+    }
+
+    /// The daemon's admission: each grant `admit` proposes, read, applied and started, with
+    /// invariants 1 and 12 checked at the grant.
+    fn admit(&mut self, step: usize) -> Result<(), String> {
+        let now = self.clock.now();
+        for g in admit(&self.state, now) {
+            let mut read = Vec::new();
+            for (l, n) in &g.loans {
+                if let Some(t) = self.repaid.get(l)
+                    && self.elapsed.saturating_sub(*t) < Duration::from_secs(10)
+                {
+                    return Err(format!("step {step}: a new grant borrows from {l} within 10 s of its repayment"));
+                }
+                read.push((l.clone(), self.read(l, n.saturating_add(self.over_read))));
+            }
+            let passes = self.passes(&g.waiter);
+            match self.state.apply_grant(&g, &read, now) {
+                Ok(made) => {
+                    for (p, why) in passes {
+                        let n = self.passed.entry(p.clone()).or_default();
+                        *n += 1;
+                        if *n > self.state.cfg.mem_pass_max {
+                            return Err(format!("step {step}: {} passes {p}, which memory holds ({why}), a {n}th time", g.waiter));
+                        }
+                    }
+                    for m in &made.put_back {
+                        if let Some(b) = self.holder(&m.to) {
+                            b.fifo += m.n;
+                        }
+                    }
+                    let id = made.id;
+                    // 1: at the grant, ⌊E⌋ + Σ claim ≤ B for every grant, and E + Σ claim ≤ B but for an alone one.
+                    let claims: u32 = self.state.grants().map(|h| h.claim(now, &self.state.cfg)).sum();
+                    let e = self.state.external();
+                    let alone = self.state.grant(&id).is_some_and(|h| h.spec.alone);
+                    if e.floor() + f64::from(claims) > f64::from(B) {
+                        return Err(format!("step {step}: after granting {id}, ⌊E {e}⌋ + Σ claim {claims} > {B}"));
+                    }
+                    if !alone && e + f64::from(claims) > f64::from(B) + 1e-9 {
+                        return Err(format!("step {step}: after granting {id}, E {e} + Σ claim {claims} > {B}"));
+                    }
+                    if alone {
+                        self.alone_granted += 1;
+                    }
+                    if !g.loans.is_empty() {
+                        self.loans_made += 1;
+                    }
+                    self.grants_made += 1;
+                    let spec = self.waiting.remove(&id).ok_or_else(|| format!("step {step}: granted unknown {id}"))?;
+                    let allot = self.state.grant(&id).map_or(0, crate::sched::Held::allot);
+                    self.next_pgid += 1;
+                    self.state.start(&id, self.next_pgid);
+                    let left = spec.phases.first().map_or(0, |p| p.secs);
+                    self.builds
+                        .insert(id, FakeBuild { spec, phase: 0, left, fifo: allot.saturating_sub(1), in_use: 0, dying: None, done: false });
+                }
+                Err(short) => {
+                    for m in short.put_back {
+                        if let Some(b) = self.holder(&m.to) {
+                            b.fifo += m.n;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// One second of the daemon's loop.
@@ -584,13 +658,15 @@ impl World {
             );
         }
         obs.mem_available_mb = Some(MEM.saturating_sub(resident));
-        let available = obs.mem_available_mb;
+        // The daemon admits on each `end` at once, before it samples again (daemon.rs, `End`).
         for id in ends {
             let moves = self.state.end(&id);
             self.ended(&moves, step)?;
             self.builds.remove(&id);
+            self.admit(step)?;
         }
         self.state.observe(now, &obs);
+        self.sampled_external_mem = self.external_mem;
         // 5: a closed connection with a live group is never freed; an empty one is freed now.
         let should_free: Vec<GrantId> =
             self.state.grants().filter(|g| !g.connected && !g.group_alive && g.pgid.is_some()).map(|g| g.id.clone()).collect();
@@ -628,67 +704,7 @@ impl World {
             }
             self.state.apply_move(&m, got, now);
         }
-        // Admission.
-        for g in admit(&self.state, now) {
-            let mut read = Vec::new();
-            for (l, n) in &g.loans {
-                if let Some(t) = self.repaid.get(l)
-                    && self.elapsed.saturating_sub(*t) < Duration::from_secs(10)
-                {
-                    return Err(format!("step {step}: a new grant borrows from {l} within 10 s of its repayment"));
-                }
-                read.push((l.clone(), self.read(l, n.saturating_add(self.over_read))));
-            }
-            let passes = self.passes(&g.waiter, available);
-            match self.state.apply_grant(&g, &read, now) {
-                Ok(made) => {
-                    for (p, why) in passes {
-                        let n = self.passed.entry(p.clone()).or_default();
-                        *n += 1;
-                        if *n > self.state.cfg.mem_pass_max {
-                            return Err(format!("step {step}: {} passes {p}, which memory holds ({why}), a {n}th time", g.waiter));
-                        }
-                    }
-                    for m in &made.put_back {
-                        if let Some(b) = self.holder(&m.to) {
-                            b.fifo += m.n;
-                        }
-                    }
-                    let id = made.id;
-                    // 1: at the grant, ⌊E⌋ + Σ claim ≤ B for every grant, and E + Σ claim ≤ B but for an alone one.
-                    let claims: u32 = self.state.grants().map(|h| h.claim(now, &self.state.cfg)).sum();
-                    let e = self.state.external();
-                    let alone = self.state.grant(&id).is_some_and(|h| h.spec.alone);
-                    if e.floor() + f64::from(claims) > f64::from(B) {
-                        return Err(format!("step {step}: after granting {id}, ⌊E {e}⌋ + Σ claim {claims} > {B}"));
-                    }
-                    if !alone && e + f64::from(claims) > f64::from(B) + 1e-9 {
-                        return Err(format!("step {step}: after granting {id}, E {e} + Σ claim {claims} > {B}"));
-                    }
-                    if alone {
-                        self.alone_granted += 1;
-                    }
-                    if !g.loans.is_empty() {
-                        self.loans_made += 1;
-                    }
-                    self.grants_made += 1;
-                    let spec = self.waiting.remove(&id).ok_or_else(|| format!("step {step}: granted unknown {id}"))?;
-                    let allot = self.state.grant(&id).map_or(0, crate::sched::Held::allot);
-                    self.next_pgid += 1;
-                    self.state.start(&id, self.next_pgid);
-                    let left = spec.phases.first().map_or(0, |p| p.secs);
-                    self.builds
-                        .insert(id, FakeBuild { spec, phase: 0, left, fifo: allot.saturating_sub(1), in_use: 0, dying: None, done: false });
-                }
-                Err(short) => {
-                    for m in short.put_back {
-                        if let Some(b) = self.holder(&m.to) {
-                            b.fifo += m.n;
-                        }
-                    }
-                }
-            }
-        }
+        self.admit(step)?;
         if self.state.waiters().iter().any(|w| w.mem_passed >= self.state.cfg.mem_pass_max) {
             self.held_past_bound += 1;
         }

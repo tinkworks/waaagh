@@ -210,6 +210,23 @@ remote_file() { git -C "$T/store.git" show "main:$1"; }
   [[ "$output" == *"k.pem:1: looks like a credential"* ]]
 }
 
+@test "push --scan: a hit pushes nothing; once the hit is gone it pushes (#824)" {
+  mkdir -p "$T/a/kaeawc__waaagh/triage/reports"
+  printf 'token ghp_%s\n' "$(printf 'A%.0s' $(seq 1 36))" >"$T/a/kaeawc__waaagh/triage/reports/d.md"
+  before=$(git -C "$T/store.git" rev-parse main)
+  run ts a push --scan
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"d.md:1: looks like a credential"* && "$output" == *"nothing pushed"* ]]
+  [ "$(git -C "$T/store.git" rev-parse main)" = "$before" ]
+  [ -z "$(git -C "$T/a" log --oneline "origin/main..HEAD")" ]
+  printf 'report\n' >"$T/a/kaeawc__waaagh/triage/reports/d.md"
+  run ts a push --scan
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$T/store.git" show main:kaeawc__waaagh/triage/reports/d.md)" = report ]
+  run ts a mode --scan
+  [ "$status" -eq 2 ]
+}
+
 @test "usage" {
   run "$SCRIPTS/travel-store.sh" lease take --store "$T/a" --repo kaeawc/waaagh
   [ "$status" -eq 2 ]

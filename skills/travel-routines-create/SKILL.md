@@ -65,6 +65,9 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
    - `"$SCRIPTS/routines.sh" record --role ROLE --repo R --trigger-id ID`.
    - Send each line `"$SCRIPTS/routines.sh" hook --role ROLE --repo R --trigger-id ID` prints with
      `RemoteTrigger create_webhook_trigger`: one for a worker, four for the orchestrator.
+   The issue-triage pass is not one of the five roles and `routines.sh` does not render it. If the
+   user wants one, it is a sixth routine, `travel: issue-triage (owner/repo)`, with the one-line
+   prompt in `../orchestrate/routines.md` ("The issue-triage routine"). Create it disabled, like the rest.
 5. **Check.**
    - `RemoteTrigger get` each ID: `enabled` is false, and the prompt names the right repository.
    - Run the dry pass from `routines.md`: `travel-cycle.sh run --dry-run` against a throwaway store

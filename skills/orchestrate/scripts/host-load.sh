@@ -39,7 +39,14 @@
 # two /proc/stat samples on Linux, the second `top` sample's idle% on macOS. At most
 # $HOST_LOAD_LAG_MAX_BUSY (default 0.6) x CPUs busy: ADMIT, reason "lag-admit ...", the load being a
 # memory of lanes that already finished. Without --lag-admit there is no re-check and no wait.
-# Requires spectra (load); without it, exit 5 and one line naming what is missing (_lib.sh).
+# With ORCHESTRATE_BUILD_DAEMON=1 and the build daemon up (`waaagh build queue --json` answers;
+# ORCHESTRATE_WAAAGH names the binary, default `waaagh`), the readings are the daemon's instead and
+# spectra is not asked (docs/build-scheduler.md, section 8, 2026-12-21): the 1-minute load, the CPU
+# count and available memory from kae-spectra-host, and for the lag re-check the host's busy cores
+# averaged over the daemon's 10 s window, with no wait. It prints no devices or attribution rows but
+#   source   build-daemon  <busy cores>|unknown  busy cores over the daemon's window
+# and the same verdict. A daemon that is down, or gives no load reading, falls back to spectra.
+# Requires spectra (load) otherwise; without it, exit 5 and one line naming what is missing (_lib.sh).
 # Exit: 0 ADMIT | 3 HOLD (load or memory below --min-free-gb) | 4 BACKOFF (memory) | 2 usage
 #   | 5 spectra missing, or its load reading failed
 set -euo pipefail
@@ -70,18 +77,30 @@ num HOST_LOAD_LAG_MAX_BUSY "$lag_max"
 if [[ -z "$root" ]]; then root=$(orch_worktree_root) || root=""
 elif [[ -d "$root" ]]; then root=$(cd "$root" && pwd -P); fi
 
+# --- readings (the build daemon, behind ORCHESTRATE_BUILD_DAEMON=1) -------------------------------
+from="" daemon_busy=""
+if [[ "${ORCHESTRATE_BUILD_DAEMON:-}" == 1 ]] && q=$("${ORCHESTRATE_WAAAGH:-waaagh}" build queue --json 2>/dev/null </dev/null) \
+  && read -r load1 cpus free_gb daemon_busy < <(jq -er 'if (.load1 | type) == "number" and (.cpus | type) == "number" and .cpus >= 1 then
+      [.load1, (.cpus | floor), (if (.mem_available_mb | type) == "number" then .mem_available_mb / 1024 else "unknown" end),
+       (if (.host_busy | type) == "number" then (.host_busy * 10 | round / 10) else "unknown" end)] | @tsv
+      else error("not a load reading") end' <<<"$q" 2>/dev/null); then
+  from=build-daemon
+fi
+
 # --- readings (spectra) -------------------------------------------------------------------------
-orch_spectra_require load || exit 5
-args=(load --json --top "$((top > 0 ? top : 1))" --max-load-per-cpu "$factor" --min-free-gb "$min_gb" --backoff-free-gb "$backoff_gb")
-[[ -z "$root" ]] || args+=(--root "$root")
-# spectra exits 3 or 4 with its own verdict; its JSON is what counts here.
-raw=$(orch_spectra "${args[@]}" 2>/dev/null) || true
-if ! read -r load1 cpus free_gb < <(jq -er 'if (.load1 | type) == "number" and (.cpus | type) == "number" then
-    [.load1, (.cpus | floor), (if (.available_gb | type) == "number" then .available_gb else "unknown" end)] | @tsv
-    else error("not a load reading") end' \
-    <<<"$raw" 2>/dev/null) || ((cpus < 1)); then
-  echo "host-load.sh: spectra load gave no reading: ${raw:0:200}" >&2
-  exit 5
+if [[ -z "$from" ]]; then
+  orch_spectra_require load || exit 5
+  args=(load --json --top "$((top > 0 ? top : 1))" --max-load-per-cpu "$factor" --min-free-gb "$min_gb" --backoff-free-gb "$backoff_gb")
+  [[ -z "$root" ]] || args+=(--root "$root")
+  # spectra exits 3 or 4 with its own verdict; its JSON is what counts here.
+  raw=$(orch_spectra "${args[@]}" 2>/dev/null) || true
+  if ! read -r load1 cpus free_gb < <(jq -er 'if (.load1 | type) == "number" and (.cpus | type) == "number" then
+      [.load1, (.cpus | floor), (if (.available_gb | type) == "number" then .available_gb else "unknown" end)] | @tsv
+      else error("not a load reading") end' \
+      <<<"$raw" 2>/dev/null) || ((cpus < 1)); then
+    echo "host-load.sh: spectra load gave no reading: ${raw:0:200}" >&2
+    exit 5
+  fi
 fi
 [[ "$free_gb" == unknown ]] || free_gb=$(awk -v g="$free_gb" 'BEGIN { printf "%.1f", int(g * 10) / 10 }')
 
@@ -95,7 +114,11 @@ elif ! lt "$load1" "$limit"; then
   verdict=HOLD rc=3 reason="1-min load $load1 >= $limit ($factor x $cpus CPUs)"
   # Load alone holds (memory is fine): with --lag-admit, is the host still busy, or is the load lagging?
   if [[ "$lag" == 1 ]] && { [[ "$free_gb" == unknown ]] || ! lt "$free_gb" "$min_gb"; }; then
-    busy=$(orch_busy_cores "$cpus" "$recheck" 2>/dev/null) || busy=""
+    if [[ -n "$from" ]]; then
+      busy=$daemon_busy; [[ "$busy" != unknown ]] || busy=""
+    else
+      busy=$(orch_busy_cores "$cpus" "$recheck" 2>/dev/null) || busy=""
+    fi
     max_busy=$(awk -v c="$cpus" -v m="$lag_max" 'BEGIN { printf "%.2f", c * m }')
     if [[ -n "$busy" ]] && ! lt "$max_busy" "$busy"; then
       verdict=ADMIT rc=0 reason="lag-admit: 1-min load $load1 >= $limit but $busy of $cpus cores busy now (max $max_busy), free ${free_gb} GB"
@@ -111,6 +134,10 @@ printf 'verdict\t%s\t%s\n' "$verdict" "$reason"
 printf 'load\t%s\t%s CPUs, limit %s\n' "$load1" "$cpus" "$limit"
 printf 'memory\t%s\tmin %s, backoff %s\n' "$free_gb" "$min_gb" "$backoff_gb"
 printf 'device-slots\t%s\n' "$slots"
+if [[ -n "$from" ]]; then
+  printf 'source\t%s\t%s\n' "$from" "$daemon_busy"
+  exit "$rc"
+fi
 jq -r 'select(.devices | type == "object") | .devices
   | "devices\t\(.booted // 0)\t\(.booted_recently // 0)\t\(.boot_window_seconds // 0)",
     (.by_root // [] | .[] | "devices-root\t\(.root)\t\(.booted // 0)\t\(.booted_recently // 0)")' <<<"$raw" 2>/dev/null || true

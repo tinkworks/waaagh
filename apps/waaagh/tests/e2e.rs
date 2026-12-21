@@ -2,6 +2,9 @@
 //! whole suite (each `tests/*.rs` file links its own binary, so they're kept together).
 #![expect(clippy::disallowed_methods, reason = "end-to-end tests drive the built binary and the scripts as child processes")]
 
+#[path = "e2e/build.rs"]
+mod build;
+
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::sync::Arc;

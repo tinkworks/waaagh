@@ -88,6 +88,10 @@ export SPECTRA="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonexistent}}/bin/spect
 # Nor the real lane worktrees: the checkout running the tests may have a .claude/worktrees of its
 # own, CI's does not. A suite that wants a worktree root sets ORCHESTRATE_WORKTREE_ROOT or unsets it.
 export ORCHESTRATE_WORKTREE_ROOT="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonexistent}}/no-worktree-root"
+# Nor the real build daemon: host-load.sh asks it instead of spectra with ORCHESTRATE_BUILD_DAEMON=1.
+# The flag is off, and a suite that turns it on stubs the binary ORCHESTRATE_WAAAGH names.
+unset ORCHESTRATE_BUILD_DAEMON
+export ORCHESTRATE_WAAAGH="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonexistent}}/bin/waaagh"
 # stub_spectra: that spectra. `capabilities --json` declares load, orphans, jvm, idle, owner and
 # devices (`owner --under` is described at its case below); `devices --json` prints
 # $BATS_TEST_TMPDIR/spectra-devices.json, else no booted simulators and adb's server not running

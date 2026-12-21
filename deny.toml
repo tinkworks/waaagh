@@ -76,5 +76,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # tear (property and model tests, dev-dependency only) is published from git, not crates.io.
-# kae-spectra-proc (the build scheduler's process table) is pinned to a commit until it is published.
-allow-git = ["https://github.com/anomalyco/tear", "https://github.com/tinkworks/kae-spectra-proc"]
+# kae-spectra-proc (the build scheduler's process table), kae-spectra-host (its host CPU load and
+# memory) and kae-spectra-sys (its FIFOs and launchd socket) are pinned to a commit until they are
+# published.
+allow-git = ["https://github.com/anomalyco/tear", "https://github.com/tinkworks/kae-spectra-host", "https://github.com/tinkworks/kae-spectra-proc", "https://github.com/tinkworks/kae-spectra-sys"]

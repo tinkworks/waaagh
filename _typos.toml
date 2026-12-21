@@ -13,6 +13,8 @@ flate = "flate"
 alikes = "alikes"
 # MSVC's object-output flag (`-Fo`/`/Fo`), in scripts/stub-cc.sh.
 Fo = "Fo"
+# open(2)'s write-only flag, `O_WRONLY` (rustix's `OFlags::WRONLY`).
+WRONLY = "WRONLY"
 
 [files]
 extend-exclude = [

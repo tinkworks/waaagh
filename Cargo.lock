@@ -1065,9 +1065,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kae-spectra-host"
+version = "0.1.0"
+source = "git+https://github.com/tinkworks/kae-spectra-host?rev=41c44e5fd906dc6f5649dfc7ae860438457f9dc4#41c44e5fd906dc6f5649dfc7ae860438457f9dc4"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "kae-spectra-proc"
 version = "0.1.0"
 source = "git+https://github.com/tinkworks/kae-spectra-proc?rev=753f98680ba205e79b867efd6789a245492e1823#753f98680ba205e79b867efd6789a245492e1823"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "kae-spectra-sys"
+version = "0.1.0"
+source = "git+https://github.com/tinkworks/kae-spectra-sys?rev=a2f468b36c4cdc1bfe0aa89c6df17bcceeb270d1#a2f468b36c4cdc1bfe0aa89c6df17bcceeb270d1"
 dependencies = [
  "libc",
 ]
@@ -1092,6 +1108,12 @@ checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litemap"
@@ -1831,6 +1853,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
 dependencies = [
  "nom",
+]
+
+[[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2620,10 +2655,16 @@ dependencies = [
  "bytes",
  "clap",
  "http",
+ "kae-spectra-host",
+ "kae-spectra-proc",
+ "kae-spectra-sys",
  "pgmem",
+ "rustix",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "waaagh-builds",
  "waaagh-client",
  "waaagh-core",
  "waaagh-db",

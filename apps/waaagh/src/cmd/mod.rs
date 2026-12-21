@@ -1,3 +1,4 @@
+pub(crate) mod build;
 pub(crate) mod cert;
 pub(crate) mod devup;
 pub(crate) mod get;

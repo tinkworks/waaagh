@@ -157,3 +157,83 @@ lag_busy() {
   run orch_busy_top 10 <<<"no cpu line here"
   [ "$status" -ne 0 ]
 }
+
+# stub_daemon JSON: a `waaagh` (ORCHESTRATE_WAAAGH) whose `build queue --json` prints JSON, or exits
+# 69 as an unavailable daemon does when JSON is "down"; it records its arguments.
+stub_daemon() {
+  printf '%s\n' "$1" >"$BATS_TEST_TMPDIR/daemon-queue"
+  cat >"$BATS_TEST_TMPDIR/bin/waaagh" <<'STUB'
+#!/bin/sh
+echo "$*" >>"$BATS_TEST_TMPDIR/waaagh-calls"
+[ "$(cat "$BATS_TEST_TMPDIR/daemon-queue")" != down ] || { echo "waaagh build: the daemon is unavailable" >&2; exit 69; }
+cat "$BATS_TEST_TMPDIR/daemon-queue"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/waaagh"
+}
+QUEUE='{"op":"queue","entries":[],"budget":4,"free":4,"cpus":4,"load1":1.25,"host_busy":1.04,"mem_available_mb":20480,"daemon_cpu_ms":1,"daemon_rss_mb":9}'
+
+@test "ORCHESTRATE_BUILD_DAEMON=1 and the daemon up: its readings, spectra not asked, no attribution" {
+  stub_daemon "$QUEUE"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 3
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/spectra-calls" ] || [ -z "$(grep '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" ]
+  [ "$(cat "$BATS_TEST_TMPDIR/waaagh-calls")" = "build queue --json" ]
+  [ "$(row verdict)" = $'ADMIT\tload 1.25 < 6.00, free 20.0 GB' ]
+  [ "$(row load)" = $'1.25\t4 CPUs, limit 6.00' ]
+  [ "$(row memory)" = $'20.0\tmin 8, backoff 4' ]
+  [ "$(row source)" = $'build-daemon\t1' ]
+  [ "$(printf '%s\n' "$output" | cut -f1 | tr '\n' ' ')" = "verdict load memory device-slots source " ]
+  # Memory the daemon could not read holds nothing; too little holds, as spectra's would.
+  stub_daemon "$(jq -c '.mem_available_mb = null' <<<"$QUEUE")"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 0 ]
+  [ "$(row memory)" = $'unknown\tmin 8, backoff 4' ]
+  stub_daemon "$(jq -c '.mem_available_mb = 3072' <<<"$QUEUE")"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 4 ]
+  [[ "$(row verdict)" == $'BACKOFF\tfree memory 3.0 GB < 4 GB'* ]]
+}
+
+@test "ORCHESTRATE_BUILD_DAEMON=1: --lag-admit reads the daemon's busy cores, with no wait and no measurement" {
+  rm -f "$BATS_TEST_TMPDIR/busy-args"
+  lag_busy 0
+  stub_daemon "$(jq -c '.load1 = 20 | .host_busy = 2.4' <<<"$QUEUE")"
+  SECONDS=0
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0 --lag-admit --recheck-wait 5
+  [ "$status" -eq 0 ]
+  [ "$(row verdict)" = $'ADMIT\tlag-admit: 1-min load 20 >= 6.00 but 2.4 of 4 cores busy now (max 2.40), free 20.0 GB' ]
+  [ ! -e "$BATS_TEST_TMPDIR/busy-args" ]
+  [ "$SECONDS" -lt 4 ]
+  stub_daemon "$(jq -c '.load1 = 20 | .host_busy = 2.5' <<<"$QUEUE")"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0 --lag-admit
+  [ "$status" -eq 3 ]
+  # A daemon not yet sampling has no busy cores: the HOLD stands.
+  stub_daemon "$(jq -c '.load1 = 20 | .host_busy = null' <<<"$QUEUE")"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0 --lag-admit
+  [ "$status" -eq 3 ]
+  [ "$(row source)" = $'build-daemon\tunknown' ]
+}
+
+@test "ORCHESTRATE_BUILD_DAEMON=1 with the daemon down or without a load reading, or the flag off: spectra load" {
+  stub_daemon down
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" -eq 1 ]
+  [ "$(row load)" = $'1\t4 CPUs, limit 6.00' ]
+  [ -z "$(row source)" ]
+  stub_daemon "$(jq -c '.load1 = null' <<<"$QUEUE")"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" -eq 2 ]
+  # No binary at all.
+  ORCHESTRATE_WAAAGH="$BATS_TEST_TMPDIR/none" ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" -eq 3 ]
+  # The flag off: the daemon is never asked.
+  stub_daemon "$QUEUE"
+  rm -f "$BATS_TEST_TMPDIR/waaagh-calls"
+  run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/waaagh-calls" ]
+  [ "$(grep -c '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" -eq 4 ]
+}

@@ -1,7 +1,7 @@
 //! History (docs/build-scheduler.md, section 4): per key, the last 20 runs' wall time, CPU seconds,
 //! peak tree RSS and cores; from them a build's estimated time at `n` cores and its memory peak.
 //!
-//! The daemon appends one [`Run`] a line to `build/history.jsonl` and reads the file once at start;
+//! The daemon appends one [`Run`] a line to `build-daemon/history.jsonl` and reads the file once at start;
 //! this module only holds and summarizes the runs.
 
 use std::collections::{BTreeMap, VecDeque};

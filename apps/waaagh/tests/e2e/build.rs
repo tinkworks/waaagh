@@ -4,12 +4,16 @@
 //! flags, and its host load is read from a file, so the tests control external load.
 //!
 //! Every daemon runs on its own state directory and socket, under a 2 GB RSS watchdog on its pid,
-//! and every process group a test starts is killed when it ends.
+//! and reads its host's disk from a file. Every process group a test starts is killed when the test
+//! ends; a test the runner kills runs no `Drop`, so the daemon also exits when its stdin, a pipe
+//! only the test holds, reaches end of file (`--lifeline-stdin`), and the tests' commands give up
+//! after a minute. Waits are capped at [`CAP`], under nextest's 30 s, so a stuck wait panics and
+//! its cleanup runs before the runner kills the test.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::process::{ChildStdin, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -17,12 +21,20 @@ use waaagh_core::clock::System;
 use waaagh_core::wait::{Budget, until_blocking};
 use waaagh_testkit::{GroupChild, Scratch, spawn_group};
 
-const BIN: &str = env!("CARGO_BIN_EXE_waaagh");
+/// The binary, made absolute before any command starts in another directory: under Bazel
+/// `CARGO_BIN_EXE_waaagh` is relative to the test's working directory, which the test never changes.
+static BIN: LazyLock<PathBuf> =
+    LazyLock::new(|| std::path::absolute(env!("CARGO_BIN_EXE_waaagh")).expect("the waaagh binary's absolute path"));
 /// The watchdog's limit on a daemon's resident size.
 const RSS_LIMIT: u64 = 2 << 30;
+/// The cap on every wait: under nextest's 30 s (`.config/nextest.toml`), so a stuck wait panics and
+/// the test's `Drop`s stop what it started before the runner kills the process.
+const CAP: Budget = Budget { cap: Duration::from_secs(20), ..Budget::TEST };
+/// What the daemon reads as its builds' disk, free and total bytes: far over the 100 GB floor.
+const DISK: &str = "1000000000000 2000000000000";
 
 fn wait<T>(what: &str, check: impl FnMut() -> Option<T>) -> T {
-    until_blocking(&System, std::thread::sleep, what, Budget::TEST, check).unwrap_or_else(|e| panic!("{e}"))
+    until_blocking(&System, std::thread::sleep, what, CAP, check).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Kills a daemon whose resident size passes [`RSS_LIMIT`]; stops when told or when the pid is gone.
@@ -61,34 +73,40 @@ fn kill_group(pgid: u32) {
     }
 }
 
+/// A daemon, its watchdog and its lifeline: the write end of its stdin, closed when the test ends.
+type Daemon = (GroupChild, Watchdog, ChildStdin);
+
 /// A scratch state directory with a daemon on it.
 struct Host {
     dir: Scratch,
-    daemon: Option<(GroupChild, Watchdog)>,
+    daemon: Option<Daemon>,
 }
 
 impl Host {
     fn new(tag: &str) -> Host {
         let dir = Scratch::short(tag);
         std::fs::write(dir.join("busy"), "0").expect("busy file");
+        std::fs::write(dir.join("disk"), DISK).expect("disk file");
         let mut h = Host { dir, daemon: None };
         h.start_daemon();
         h
     }
 
     fn start_daemon(&mut self) {
-        let mut cmd = Command::new(BIN);
-        cmd.args(["build", "--state-dir"]).arg(self.dir.path()).args(["serve", "--cores", "8", "--busy-from"]);
-        cmd.arg(self.dir.join("busy")).args(["--tick-ms", "50", "--window-ms", "200", "--start-gap-ms", "50", "--young-ms", "200"]);
-        cmd.stdout(Stdio::null()).stderr(self.log("daemon"));
-        let child = spawn_group(&mut cmd).expect("spawn the daemon");
+        let mut cmd = Command::new(&*BIN);
+        cmd.args(["build", "--state-dir"]).arg(self.dir.path()).args(["serve", "--cores", "8", "--lifeline-stdin", "--busy-from"]);
+        cmd.arg(self.dir.join("busy")).arg("--disk-from").arg(self.dir.join("disk"));
+        cmd.args(["--tick-ms", "50", "--window-ms", "200", "--start-gap-ms", "50", "--young-ms", "200"]);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(self.log("daemon"));
+        let mut child = spawn_group(&mut cmd).expect("spawn the daemon");
+        let lifeline = child.child().stdin.take().expect("the daemon's stdin");
         let dog = Watchdog::on(child.id());
-        self.daemon = Some((child, dog));
+        self.daemon = Some((child, dog, lifeline));
         wait("the daemon to answer queue", || self.try_queue());
     }
 
     fn stop_daemon(&mut self) {
-        if let Some((child, _dog)) = self.daemon.take() {
+        if let Some((child, _dog, _lifeline)) = self.daemon.take() {
             child.kill().expect("kill the daemon");
         }
     }
@@ -106,7 +124,7 @@ impl Host {
     }
 
     fn build(&self, args: &[&str]) -> Output {
-        Command::new(BIN).args(["build", "--state-dir"]).arg(self.dir.path()).args(args).output().expect("waaagh build")
+        Command::new(&*BIN).args(["build", "--state-dir"]).arg(self.dir.path()).args(args).output().expect("waaagh build")
     }
 
     fn try_queue(&self) -> Option<Value> {
@@ -124,12 +142,15 @@ impl Host {
     }
 
     /// Starts `waaagh build run --lane NAME OPTS -- sh -c SCRIPT` in the scratch directory, its
-    /// stderr in NAME.log.
+    /// stderr in NAME.log. It waits a minute for a grant unless OPTS say otherwise.
     fn run(&self, name: &str, opts: &[&str], script: &str) -> GroupChild {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = Command::new(&*BIN);
         cmd.args(["build", "--state-dir"]).arg(self.dir.path()).args(["run", "--lane", name]).args(opts);
+        if !opts.contains(&"--wait") {
+            cmd.args(["--wait", "60s"]);
+        }
         cmd.args(["--", "sh", "-c", script]).current_dir(self.dir.path()).env("ORCHESTRATE_STATE_DIR", self.dir.path());
-        cmd.env("WAAAGH", BIN).env_remove("WAAAGH_BUILD_GRANT").env_remove("WAAAGH_BUILD_WRAPPER");
+        cmd.env("WAAAGH", &*BIN).env_remove("WAAAGH_BUILD_GRANT").env_remove("WAAAGH_BUILD_WRAPPER");
         cmd.stdout(Stdio::null()).stderr(self.log(name));
         spawn_group(&mut cmd).expect("spawn waaagh build run")
     }
@@ -159,9 +180,12 @@ impl Drop for Host {
     }
 }
 
-/// A command that records its pid and environment, then waits for NAME.stop.
+/// A command that records its pid and environment, then waits for NAME.stop, giving up after a
+/// minute (3000 polls) so a test the runner killed leaves nothing running.
 fn child(name: &str) -> String {
-    format!("echo $$ > {name}.pid; env > {name}.env.tmp && mv {name}.env.tmp {name}.env; while [ ! -e {name}.stop ]; do sleep 0.02; done")
+    format!(
+        "echo $$ > {name}.pid; env > {name}.env.tmp && mv {name}.env.tmp {name}.env; i=0; while [ ! -e {name}.stop ] && [ $i -lt 3000 ]; do i=$((i + 1)); sleep 0.02; done"
+    )
 }
 
 fn entries(q: &Value) -> Vec<Value> {
@@ -349,7 +373,7 @@ fn cargo_takes_its_jobs_from_the_grants_fifo_and_gives_them_back() {
         .expect("workspace");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let script = format!(
-        "cd ws && echo $$ > c.pid && js=${{MAKEFLAGS##*fifo:}} && printf %s \"$js\" > ../js.path && CARGO_TARGET_DIR=../target CARGO_BUILD_JOBS=8 '{cargo}' build -q --offline; echo $? > ../built; while [ ! -e ../c.stop ]; do sleep 0.02; done"
+        "cd ws && echo $$ > c.pid && js=${{MAKEFLAGS##*fifo:}} && printf %s \"$js\" > ../js.path && CARGO_TARGET_DIR=../target CARGO_BUILD_JOBS=8 '{cargo}' build -q --offline; echo $? > ../built; i=0; while [ ! -e ../c.stop ] && [ $i -lt 3000 ]; do i=$((i + 1)); sleep 0.02; done"
     );
     let w = h.run("c", &["--tool", "cargo", "--kind", "build", "--cores-min", "2", "--cores-max", "2"], &script);
     let fifo = PathBuf::from(wait("the FIFO's path", || h.read("js.path").filter(|p| !p.is_empty())));
@@ -372,7 +396,7 @@ fn cargo_takes_its_jobs_from_the_grants_fifo_and_gives_them_back() {
 /// A build script that records how many of the workspace's build scripts run beside it.
 const BUILD_RS: &str = r#"use std::{fs, path::Path, time::Duration};
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned();
+    let root = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).parent().unwrap().to_owned();
     let me = root.join("running").join(env!("CARGO_PKG_NAME"));
     fs::write(&me, "").unwrap();
     std::thread::sleep(Duration::from_millis(300));
@@ -385,23 +409,51 @@ fn main() {
 #[test]
 fn run_exits_69_without_running_the_command_when_no_daemon_answers() {
     let dir = Scratch::short("build-down");
-    let out = Command::new(BIN)
+    let out = Command::new(&*BIN)
         .args(["build", "--state-dir"])
         .arg(dir.path())
-        .args(["run", "--lane", "x", "--", "sh", "-c", "echo ran > ran"])
+        .args(["run", "--lane", "x", "--unavailable-file"])
+        .arg(dir.join("down"))
+        .args(["--", "sh", "-c", "echo ran > ran"])
         .current_dir(dir.path())
         .output()
         .expect("run");
     assert_eq!(out.status.code(), Some(69), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!dir.join("ran").exists());
-    let q = Command::new(BIN).args(["build", "--state-dir"]).arg(dir.path()).arg("queue").output().expect("queue");
+    assert_eq!(std::fs::read_to_string(dir.join("down")).ok().as_deref(), Some("unavailable\n"), "the file says not run");
+    let q = Command::new(&*BIN).args(["build", "--state-dir"]).arg(dir.path()).arg("queue").output().expect("queue");
     assert_eq!(q.status.code(), Some(69));
+}
+
+/// A command that ran and itself exited 69 is told apart from an unavailable daemon: its 69 comes
+/// back and `--unavailable-file` stays unwritten, so the scripts don't run it again.
+#[test]
+fn a_commands_own_69_comes_back_without_the_unavailable_file() {
+    let h = Host::new("build-own69");
+    let down = h.path("down");
+    let down_s = down.display().to_string();
+    let w = h.run("a", &["--tool", "generic", "--unavailable-file", &down_s], "echo ran >> a.ran; exit 69");
+    assert_eq!(exit_code(w), Some(69));
+    assert_eq!(h.read("a.ran").as_deref(), Some("ran\n"), "run once");
+    assert!(!down.exists(), "the daemon answered: nothing says unavailable");
+}
+
+/// A daemon started with `--lifeline-stdin` exits when its stdin closes, as when the test that
+/// holds the other end is killed and runs no `Drop`.
+#[test]
+fn a_daemon_on_a_lifeline_exits_when_its_stdin_closes() {
+    let mut h = Host::new("build-life");
+    let (mut child, _dog, lifeline) = h.daemon.take().expect("a daemon");
+    drop(lifeline);
+    let status = wait("the daemon to exit", || child.child().try_wait().expect("try_wait"));
+    assert!(status.success(), "{status:?}");
+    assert!(h.try_queue().is_none(), "nothing answers on its socket");
 }
 
 #[test]
 fn a_second_daemon_on_the_same_state_dir_exits_0_and_leaves_the_first_serving() {
     let h = Host::new("build-one");
-    let out = Command::new(BIN).args(["build", "--state-dir"]).arg(h.dir.path()).args(["serve", "--cores", "2"]).output().expect("serve");
+    let out = Command::new(&*BIN).args(["build", "--state-dir"]).arg(h.dir.path()).args(["serve", "--cores", "2"]).output().expect("serve");
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(h.queue()["budget"], 8, "the first daemon still answers");
 }

@@ -3,7 +3,7 @@
 //! `shutdown` are the operations table's other rows, one subcommand each
 //! (`waaagh_builds::ops::OPS`).
 //!
-//! The daemon's files are under `<state dir>/build/`, a 0700 directory: `lock` (held for the
+//! The daemon's files are under `<state dir>/build-daemon/`, a 0700 directory: `lock` (held for the
 //! daemon's life), `sock`, `js/<id>` (jobserver FIFOs) and `history.jsonl`.
 
 mod client;
@@ -21,7 +21,7 @@ use client::Conn;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
-    /// The orchestrate state directory; the daemon's files are under its `build/`
+    /// The orchestrate state directory; the daemon's files are under its `build-daemon/`
     /// (default: ~/.claude/orchestrate).
     #[arg(long, env = "ORCHESTRATE_STATE_DIR", global = true)]
     state_dir: Option<PathBuf>,
@@ -34,7 +34,8 @@ enum Command {
     /// Run the daemon: one per state directory (a second exits 0).
     Serve(daemon::Args),
     /// Run CMD in a grant: ask, wait, start it in its own process group, end. Exits with CMD's
-    /// code, 75 when not granted within --wait, 69 when the daemon is unavailable, 2 on usage.
+    /// code, 75 when not granted within --wait, 69 when the daemon is unavailable (CMD not run;
+    /// --unavailable-file tells it from CMD's own 69), 2 on usage.
     Run(wrapper::Args),
     /// One grant or waiter, by id, or every one of a lane.
     Status(TargetArgs),
@@ -102,7 +103,7 @@ impl Paths {
         let root = state_dir.unwrap_or_else(|| {
             std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from).join(".claude").join("orchestrate")
         });
-        let dir = root.join("build");
+        let dir = root.join("build-daemon");
         Paths { lock: dir.join("lock"), sock: dir.join("sock"), js: dir.join("js"), history: dir.join("history.jsonl"), dir }
     }
 }
@@ -191,10 +192,13 @@ mod tests {
     #[test]
     fn the_files_are_under_the_state_dirs_build_folder() {
         let p = Paths::new(Some(PathBuf::from("/s")));
-        assert_eq!((p.sock.as_path(), p.lock.as_path()), (std::path::Path::new("/s/build/sock"), std::path::Path::new("/s/build/lock")));
+        assert_eq!(
+            (p.sock.as_path(), p.lock.as_path()),
+            (std::path::Path::new("/s/build-daemon/sock"), std::path::Path::new("/s/build-daemon/lock"))
+        );
         assert_eq!(
             (p.js.as_path(), p.history.as_path()),
-            (std::path::Path::new("/s/build/js"), std::path::Path::new("/s/build/history.jsonl"))
+            (std::path::Path::new("/s/build-daemon/js"), std::path::Path::new("/s/build-daemon/history.jsonl"))
         );
     }
 }

@@ -59,11 +59,11 @@ state and booted devices; without spectra those factors are 1.
 - **Started outside the lanes** (Q1): by a launchd agent or by the orchestrator, never by the first
   client. A daemon a lane starts inherits that lane's sandbox, environment and kill scope, the
   scripts' Gradle-daemon lesson (#318), and a 2 s start misses at a load of 32.
-- **One instance:** the daemon takes `flock(LOCK_EX|LOCK_NB)` on `build/lock` and holds it for its
+- **One instance:** the daemon takes `flock(LOCK_EX|LOCK_NB)` on `build-daemon/lock` and holds it for its
   lifetime; only the holder unlinks a stale socket and binds. A second daemon that can't take the lock
   exits 0. Binding is never the lock: two clients removing each other's "stale" socket would leave two
   daemons.
-- A Unix socket, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build/sock`, in a 0700 directory;
+- A Unix socket, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build-daemon/sock`, in a 0700 directory;
   the daemon also checks the peer's uid. No network port.
 - It stays up while idle, sampling once a second all the while (section 5).
 
@@ -186,7 +186,7 @@ scripts' job.
 
 ### The jobserver
 
-Each jobserver grant gets its own FIFO, `build/js/<id>`, in GNU make's `fifo:` form. A client holds
+Each jobserver grant gets its own FIFO, `build-daemon/js/<id>`, in GNU make's `fifo:` form. A client holds
 one implicit token, so a grant whose `allot` is N has N − 1 bytes in its FIFO. A grant's idle bytes
 can be lent (section 4, Lending): the daemon reads them without blocking and writes them into another
 grant's FIFO. The jobserver can't revoke a token, so a loan comes back from the borrower's idle bytes
@@ -376,7 +376,7 @@ After a restart the daemon admits nothing until it has a full 10 s window of liv
 without it `E` would read 0. This is the only wait for a window: the sampler doesn't stop while idle. Grant ids are unique across restarts (a boot id prefix, for example), so
 a new grant never refills the live FIFO of an old one.
 
-**Persisted: history only**, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build/history.jsonl`,
+**Persisted: history only**, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build-daemon/history.jsonl`,
 one JSON line per ended run, appended, capped at 10,000 lines (past that, the newest 5,000 are
 rewritten to a temporary file and renamed into place). The daemon reads it once at start.
 
@@ -450,7 +450,28 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
 - Idle cost: measured 2026-12-21 04:41 to 04:51 UTC on the owner's 16-core Mac, a release build of
   `waaagh build serve` on a temporary state dir, sampling at 1 Hz with no build: `ps -o time=,rss= -p PID`
   10 s after start and 600 s later read 0:00.02 and 7,744 KB, then 0:01.59 and 9,520 KB. That is
-  1.57 s of CPU in 600 s, about 0.26 % of one core, and under 10 MB resident.
+  1.57 s of CPU in 600 s, about 0.26 % of one core, and under 10 MB resident. A review's run on the
+  same Mac (04:56:45 to 05:01:45 UTC, 1-minute load 4.7 to 6, same command) read 1.14 s in 300 s,
+  0.38 %. **Both are over section 5's idle budget of 0.1 % of one core**, by three to four times; the
+  1 Hz decision stands. The sample alone is 0.58 ms (section 4), about 0.06 %; the rest is the work
+  around it each tick, not measured apart: building the full process table through
+  `kae-spectra-proc`, the host's CPU times, the runtime's wakeups. What
+  would bring it down, at 1 Hz: skip the process table while no grant is held (an idle daemon needs
+  only the host's CPU times for `E`; groups are read only for grants), reuse the table's buffers from
+  tick to tick, and run on a current-thread runtime. Section 5's e2e check of the idle sample (ten
+  fake minutes on a fake process table) is not written yet.
+- A group is judged alive by its pgid alone (in the sample, else `kill(-pgid, 0)`), not yet by the
+  start time section 5 names: a group that empties and whose pgid is reused within one tick would
+  be counted alive. The risk is small, and the start-time check is still to do.
+- The daemon's files are in `build-daemon/` under the state dir, apart from the scripts' lane build
+  root (`build/`), so no lane id can land on them.
+- Tests: the daemon's hidden flags `--busy-from` and `--disk-from` read the host's busy cores and
+  the builds' disk from files, so the e2e tests read neither from the host. `--lifeline-stdin` ends
+  the daemon when its stdin reaches end of file; the tests hold the other end, so a test the runner
+  kills takes its daemon with it.
+- `waaagh build run --unavailable-file FILE` writes `unavailable` to FILE when it exits 69 having run
+  nothing (no daemon answered). The scripts fall back to their slots only then: a command that ran and
+  itself exited 69 is not run a second time.
 
 Deferred, in no milestone: the Linux sampler, the battery factor, aging, Bazel, ninja, npm/pnpm.
 

@@ -1,8 +1,8 @@
 //! `waaagh build serve`: the daemon (docs/build-scheduler.md, sections 1, 2, 4 and 5).
 //!
-//! One instance per state directory: it holds `flock(LOCK_EX|LOCK_NB)` on `build/lock` for its whole
+//! One instance per state directory: it holds `flock(LOCK_EX|LOCK_NB)` on `build-daemon/lock` for its whole
 //! life, and only the holder removes a stale socket and binds. Its state is in memory; only history
-//! is written (`build/history.jsonl`). Once a tick (1 s), idle or not, it samples the process table
+//! is written (`build-daemon/history.jsonl`). Once a tick (1 s), idle or not, it samples the process table
 //! and the host's busy cores, frees what ended, moves idle jobserver tokens and admits waiters.
 //! Connections are read by their own tasks; every decision is made on this task, one event at a time.
 
@@ -43,6 +43,14 @@ pub(crate) struct Args {
     /// Read the host's busy cores from this file (one number) instead of the host: for tests.
     #[arg(long, hide = true)]
     busy_from: Option<PathBuf>,
+    /// Read every build's disk, free and total bytes (`FREE TOTAL`), from this file instead of the
+    /// volume: for tests, which read nothing from the host.
+    #[arg(long, hide = true)]
+    disk_from: Option<PathBuf>,
+    /// Exit when stdin reaches end of file: for tests, which hold its other end, so a test the
+    /// runner kills takes its daemon with it.
+    #[arg(long, hide = true)]
+    lifeline_stdin: bool,
     /// The sampling tick in ms (the doc's 1 Hz).
     #[arg(long, hide = true, default_value_t = 1000)]
     tick_ms: u64,
@@ -136,6 +144,7 @@ struct Daemon {
     js: PathBuf,
     sampler: GroupSampler,
     busy: Busy,
+    disk_from: Option<PathBuf>,
     peers: HashMap<u64, Peer>,
     owner: BTreeMap<GrantId, u64>,
     keys: BTreeMap<GrantId, Key>,
@@ -195,6 +204,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         js: paths.js.clone(),
         sampler: GroupSampler::default(),
         busy: args.busy_from.clone().map_or(Busy::Host(None), Busy::File),
+        disk_from: args.disk_from.clone(),
         peers: HashMap::new(),
         owner: BTreeMap::new(),
         keys: BTreeMap::new(),
@@ -215,6 +225,13 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let (life_tx, mut lifeline) = tokio::sync::oneshot::channel::<()>();
+    if args.lifeline_stdin {
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            let _ = life_tx.send(());
+        });
+    }
     while !d.exit {
         tokio::select! {
             ev = ev_rx.recv() => match ev {
@@ -224,6 +241,10 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
             _ = tick.tick() => d.tick(),
             _ = term.recv() => break,
             _ = int.recv() => break,
+            _ = &mut lifeline, if args.lifeline_stdin => {
+                tracing::info!("build.serve.lifeline_closed");
+                break;
+            }
         }
     }
     accept.abort();
@@ -253,7 +274,15 @@ async fn accept_loop(listener: UnixListener, ev: mpsc::UnboundedSender<Ev>) {
     let me = sys::uid();
     let mut next = 0u64;
     loop {
-        let Ok((stream, _)) = listener.accept().await else { continue };
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                // Out of file descriptors (EMFILE) fails every accept at once: back off, not spin.
+                tracing::warn!(error = %e, "build.serve.accept");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         // The socket's directory is 0700; the peer's uid is checked too (section 1).
         if stream.peer_cred().map(|c| c.uid()).ok() != Some(me) {
             tracing::warn!("build.serve.peer_refused");
@@ -687,7 +716,7 @@ impl Daemon {
         for w in self.state.waiters() {
             if let Some(v) = &w.spec.volume
                 && !obs.disk.contains_key(v)
-                && let Some(d) = sys::disk(Path::new(v))
+                && let Some(d) = self.disk(Path::new(v))
             {
                 obs.disk.insert(v.clone(), d);
             }
@@ -710,6 +739,17 @@ impl Daemon {
             }
         }
         self.check_idle_exit();
+    }
+
+    /// Free and total bytes of `path`'s volume, or of the file `--disk-from` names.
+    fn disk(&self, path: &Path) -> Option<(u64, u64)> {
+        let Some(f) = &self.disk_from else { return sys::disk(path) };
+        let text = std::fs::read_to_string(f).ok()?;
+        let mut n = text.split_whitespace().map(str::parse::<u64>);
+        match (n.next(), n.next()) {
+            (Some(Ok(free)), Some(Ok(total))) => Some((free, total)),
+            _ => None,
+        }
     }
 
     fn rebalance(&mut self, now: Instant) {

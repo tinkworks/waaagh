@@ -1,4 +1,4 @@
-//! A grant's jobserver FIFO (docs/build-scheduler.md, section 3): `build/js/<id>`, in GNU make's
+//! A grant's jobserver FIFO (docs/build-scheduler.md, section 3): `build-daemon/js/<id>`, in GNU make's
 //! `fifo:` form. A grant of `allot` tokens holds `allot − 1` bytes in it, the build its one implicit
 //! token. Every read is non-blocking, so the daemon never takes more than is there, and moves only
 //! the bytes it actually read.

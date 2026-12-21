@@ -78,6 +78,10 @@ pub(crate) struct Args {
     /// orchestrate scripts' slot mirror).
     #[arg(long, value_name = "PROG")]
     launcher: Option<PathBuf>,
+    /// On exit 69 having run nothing (the daemon unavailable), write `unavailable` to FILE, so a
+    /// caller can tell it from CMD's own 69.
+    #[arg(long, value_name = "FILE")]
+    unavailable_file: Option<PathBuf>,
     /// The command.
     #[arg(last = true, required = true, num_args = 1..)]
     cmd: Vec<String>,
@@ -93,7 +97,7 @@ pub(super) async fn run(paths: &Paths, args: Args) -> i32 {
     let deadline = Instant::now() + wait;
     let Ok(mut conn) = Conn::open(&paths.sock).await.map_err(|e| eprintln!("waaagh build: the daemon is unavailable ({}); not run", e.0))
     else {
-        return EXIT_UNAVAILABLE;
+        return unavailable(&args);
     };
     let mut said = false;
     let granted = 'ask: loop {
@@ -138,6 +142,16 @@ pub(super) async fn run(paths: &Paths, args: Args) -> i32 {
     let ServerMsg::Granted { id, cores, env, nice, jobserver } = granted else { return EXIT_USAGE };
     eprintln!("waaagh build: granted {cores} cores as {id}");
     supervise(paths, &args, req, Grant { id, cores, env, nice, jobserver }, conn).await
+}
+
+/// Exit 69 without running CMD, saying so in `--unavailable-file`.
+fn unavailable(args: &Args) -> i32 {
+    if let Some(f) = &args.unavailable_file
+        && let Err(e) = std::fs::write(f, "unavailable\n")
+    {
+        eprintln!("waaagh build: cannot write {}: {e}", f.display());
+    }
+    EXIT_UNAVAILABLE
 }
 
 fn not_granted(wait: Duration) -> i32 {
@@ -281,7 +295,8 @@ async fn supervise(paths: &Paths, args: &Args, req: Request, g: Grant, conn: Con
         (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), signal(SignalKind::hangup()))
     else {
         eprintln!("waaagh build: cannot catch signals to forward them; not run");
-        return EXIT_UNAVAILABLE;
+        // The grant goes with the connection, which drops here unstarted.
+        return unavailable(args);
     };
     let mut c = command(args);
     c.envs(&g.env).env(GRANT_VAR, g.id.to_string()).env(WRAPPER_VAR, std::process::id().to_string()).process_group(0);

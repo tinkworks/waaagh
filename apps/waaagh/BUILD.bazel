@@ -39,8 +39,12 @@ rust_test(
 rust_test(
     name = "e2e",
     size = "medium",
-    # The license test reads git's file list, which a remote machine doesn't have. `cargo t` runs it.
-    args = ["--skip=license_is_one_choice_"],
+    # The license test reads git's file list, which a remote machine doesn't have; the jobserver test
+    # runs cargo, which the sandbox doesn't have. `cargo t` runs both.
+    args = [
+        "--skip=license_is_one_choice_",
+        "--skip=cargo_takes_its_jobs_from_the_grants_fifo",
+    ],
     srcs = glob(["tests/**/*.rs"]),
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     crate_root = "tests/e2e.rs",

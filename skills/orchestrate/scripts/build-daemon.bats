@@ -1,7 +1,8 @@
 #!/usr/bin/env bats
 # ORCHESTRATE_BUILD_DAEMON=1 (docs/build-scheduler.md, section 7, milestone 1): gate-slot.sh,
 # heavy-build-slot.sh, trial-slot.sh --alone and boot-slot.sh run their command through
-# `waaagh build run`, and fall back to their own slots when it exits 69. `waaagh` is a stub
+# `waaagh build run`, and fall back to their own slots when it exits 69 having run nothing (its
+# --unavailable-file written). `waaagh` is a stub
 # (ORCHESTRATE_WAAAGH) that logs its arguments and either answers 69 or runs the grant's launcher.
 # Run: bats build-daemon.bats
 
@@ -11,21 +12,23 @@ setup() {
   T=$BATS_TEST_TMPDIR
   export ORCHESTRATE_SLOT_DIR="$T/slots" SLOT_POLL=0.05 ORCHESTRATE_BUILD_ROOT="$T/build" ORCHESTRATE_STATE_DIR="$T/state"
   export ORCHESTRATE_GATE_ENV=/dev/null ORCHESTRATE_TRIAL_LOCK="$T/trial.lock" ORCHESTRATE_TRIAL_MAX_LOAD=100000
-  export ORCHESTRATE_CARGO_CORES=4 ORCHESTRATE_CARGO_STAGGER=0 ORCHESTRATE_CARGO_MAX_LOAD=100000 ORCHESTRATE_WAAAGH="$T/bin/waaagh"
+  # HEAVY_BUILD_CARGO_JOBS: the fallback's want, which is otherwise half the host's CPUs.
+  export HEAVY_BUILD_CARGO_JOBS=4 ORCHESTRATE_CARGO_CORES=4 ORCHESTRATE_CARGO_STAGGER=0 ORCHESTRATE_CARGO_MAX_LOAD=100000 ORCHESTRATE_WAAAGH="$T/bin/waaagh"
   unset ORCHESTRATE_BUILD_DAEMON ORCHESTRATE_BUILD_DIRS CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
     WAAAGH_BUILD_GRANT WAAAGH_BUILD_WRAPPER WAAAGH_BUILD_NESTED ORCHESTRATE_SLOT_HELD ORCHESTRATE_SLOT_HOLDER \
     ORCHESTRATE_TRIAL_HELD ORCHESTRATE_TRIAL_HOLDER ORCHESTRATE_BOOT_SLOT_HELD ORCHESTRATE_GRANT_ENV_FILE ORCHESTRATE_GRANT_SETTLE
   mkdir -p "$T/bin" "$T/stubs"
-  # The stub daemon client: STUB=down answers 69, STUB=busy 75; otherwise it grants STUB_CORES (3)
-  # and runs the launcher with the command, as `waaagh build run` does.
+  # The stub daemon client: STUB=down answers 69 having run nothing (its --unavailable-file
+  # written), STUB=busy 75; otherwise it grants STUB_CORES (3) and runs the launcher with the
+  # command, as `waaagh build run` does.
   cat >"$T/bin/waaagh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$T/waaagh.args"
-case "${STUB:-}" in down) exit 69 ;; busy) exit 75 ;; esac
-launcher="" cmd=()
+launcher="" cmd=() down=""
 while (($#)); do
-  case "$1" in --launcher) launcher=$2; shift 2 ;; --) shift; cmd=("$@"); break ;; *) shift ;; esac
+  case "$1" in --launcher) launcher=$2; shift 2 ;; --unavailable-file) down=$2; shift 2 ;; --) shift; cmd=("$@"); break ;; *) shift ;; esac
 done
+case "${STUB:-}" in down) [[ -z "$down" ]] || echo unavailable >"$down"; exit 69 ;; busy) exit 75 ;; esac
 export WAAAGH_BUILD_CORES=${STUB_CORES:-3} WAAAGH_BUILD_GRANT=ab-1
 exec "$launcher" "${cmd[@]}"
 STUB
@@ -52,7 +55,7 @@ calls() { wc -l <"$T/waaagh.args" 2>/dev/null | tr -d ' ' || echo 0; }
   [ "$status" -eq 0 ]
   [[ "$output" == *"ran with 3 cargo slots"* ]]
   [ "$(calls)" -eq 1 ]
-  grep -q -- "build run --wait 30s --launcher $SCRIPTS/_build_grant.sh --resource class:db -- sh -c" "$T/waaagh.args"
+  grep -Eq -- "build run --unavailable-file [^ ]+ --wait 30s --launcher $SCRIPTS/_build_grant.sh --resource class:db -- sh -c" "$T/waaagh.args"
   [ "$(held)" -eq 0 ]
   [ ! -d "$ORCHESTRATE_SLOT_DIR/gate" ] || [ -z "$(find "$ORCHESTRATE_SLOT_DIR/gate" -name holder)" ]
 }
@@ -73,6 +76,18 @@ calls() { wc -l <"$T/waaagh.args" 2>/dev/null | tr -d ' ' || echo 0; }
   [[ "$output" == *"the build daemon is unavailable; using the slots"* ]]
   [ "$(grep -c '^ran$' <<<"$output")" -eq 1 ]
   [ "$(calls)" -eq 1 ]
+}
+
+@test "flag on, a command that itself exits 69 runs once and its 69 comes back" {
+  export ORCHESTRATE_BUILD_DAEMON=1
+  run "$SCRIPTS/gate-slot.sh" -- sh -c 'echo ran >>"$T/count"; exit 69'
+  [ "$status" -eq 69 ]
+  [ "$(wc -l <"$T/count" | tr -d ' ')" -eq 1 ]
+  [[ "$output" != *"using the slots"* ]]
+  [ "$(calls)" -eq 1 ]
+  # The marker file the script made for it is gone.
+  f=$(sed -n 's/.*--unavailable-file \([^ ]*\) .*/\1/p' "$T/waaagh.args")
+  [ -n "$f" ] && [ ! -e "$f" ]
 }
 
 @test "flag on, no waaagh binary: the slots, with a note" {
@@ -105,7 +120,7 @@ calls() { wc -l <"$T/waaagh.args" 2>/dev/null | tr -d ' ' || echo 0; }
   ORCHESTRATE_BUILD_DAEMON=1 STUB_CORES=4 run "$SCRIPTS/trial-slot.sh" --wait 5 --alone -- sh -c 'echo "alone cores=$WAAAGH_BUILD_CORES slots=$(find "$ORCHESTRATE_SLOT_DIR/cargo" -name holder | wc -l | tr -d " ")"'
   [ "$status" -eq 0 ]
   [[ "$output" == *"alone cores=4 slots=4"* ]]
-  grep -q -- "build run --wait 5s --launcher $SCRIPTS/_build_grant.sh --alone -- sh -c" "$T/waaagh.args"
+  grep -Eq -- "build run --unavailable-file [^ ]+ --wait 5s --launcher $SCRIPTS/_build_grant.sh --alone -- sh -c" "$T/waaagh.args"
   ORCHESTRATE_BUILD_DAEMON=1 STUB=down run "$SCRIPTS/trial-slot.sh" --wait 5 --alone -- sh -c 'echo "alone jobs=$CARGO_BUILD_JOBS"'
   [ "$status" -eq 0 ]
   [[ "$output" == *"using the slots"* && "$output" == *"alone jobs=4"* ]]

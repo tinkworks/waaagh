@@ -107,6 +107,25 @@ an ssh passphrase, a host-key question, or an ssh agent asking for an approval (
   `orch_git_net: timed-out after Ns: an ssh agent or credential helper may be waiting for an approval`.
   A push that runs a pre-push hook gets `ORCHESTRATE_GIT_NET_HOOK_TIMEOUT` instead (default 1800 s, 0 = none) unless that variable is set.
 
+Before an SSH fetch, push, pull or ls-remote, and before a commit with an SSH signature,
+`orch_git_net` also asks the SSH agent that ssh or the signer would use whether it answers
+(`ssh-add -l`, `ORCHESTRATE_SSH_AGENT_TIMEOUT` seconds, default 10, 0 = no check). A remote that is
+not SSH and a commit that is not signed skip it. Report the named line, not "a hang" (#809):
+- `orch_git_net: agent-not-answering: ...`: the agent's app is stuck or not running. Stop and tell the
+  owner at once: unlock 1Password, or quit and restart it, until `ssh-add -l` answers. Retrying,
+  or turning signing off, is not the fix. Exit 124 when the agent hangs (git was not run); git's own
+  status when it refuses the connection and git then fails for want of a key.
+- `orch_git_net: approval-pending: ...` after a time limit: the agent answers, so it is not broken; it
+  probably waits for the owner's fingerprint or password. Ask the owner to approve, then run it again.
+
+The check lists public keys and uses no key. 1Password's documentation asks for an approval when a key
+is used, and says that public keys stay available while it is locked; it does not say in so many
+words what `ssh-add -l` prints then. Any answer, "no identities" and a refusal included, passes.
+
+Signed commits have the same time limit (the hook limit when a commit hook will run). A plain
+`git commit` does not, so where signing is on, commit through the helper:
+`bash -c 'source <scripts>/_lib.sh; orch_git_net "$@"' _ -C <worktree> commit -m <message>`.
+
 Approve or unlock the agent, fix the credential, or point the repo at HTTPS in
 `<state dir>/git-net.env`. That file is data, never sourced: `KEY=value` lines (blank lines and `#`
 comments skipped, one pair of surrounding quotes dropped, no expansion) of `GIT_CONFIG_KEY_<n>` and

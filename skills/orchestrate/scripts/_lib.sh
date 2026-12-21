@@ -304,7 +304,7 @@ _orch_repo_id_dup_warn() {
 }
 
 # orch_git_net GIT-ARGS...: `git GIT-ARGS` for a network operation (fetch, push, pull, ls-remote)
-# that must never wait for a person (#442).
+# or a commit, that must never wait for a person without saying so (#442, #809).
 # - GIT_TERMINAL_PROMPT=0 always. When neither GIT_SSH_COMMAND nor GIT_SSH is set, GIT_SSH_COMMAND
 #   becomes core.sshCommand (else `ssh`) plus ` -o BatchMode=yes`; a set one is used exactly as given.
 # - A time limit: ORCHESTRATE_GIT_NET_TIMEOUT seconds (default 90; 0 = none), through orch_timeout,
@@ -312,7 +312,17 @@ _orch_repo_id_dup_warn() {
 #   an approval (a 1Password IdentityAgent prompt); the limit does. On timeout it prints
 #   `orch_git_net: timed-out after Ns: ...` on stderr and returns 124. A push that will run a
 #   pre-push hook gets ORCHESTRATE_GIT_NET_HOOK_TIMEOUT instead (default 1800; 0 = none) unless
-#   ORCHESTRATE_GIT_NET_TIMEOUT is set: a gate can take longer than any network wait.
+#   ORCHESTRATE_GIT_NET_TIMEOUT is set: a gate can take longer than any network wait. A commit that
+#   will be signed gets the same limits (the hook one when a commit hook will run); one that will
+#   not be signed gets none.
+# - The SSH agent is asked first (`ssh-add -l`, at most ORCHESTRATE_SSH_AGENT_TIMEOUT seconds, default
+#   10; 0 = no check) when the remote is SSH or the commit gets an SSH signature, and only the agent
+#   that ssh or the signer would use (_orch_git_agent_sock). Listing reads public keys and uses none,
+#   so it needs no approval, and a locked or empty agent that answers passes. An agent that does not
+#   answer in time stops the call before git runs: `orch_git_net: agent-not-answering: ...`, 124. One
+#   that refuses the connection does not, because ssh and ssh-keygen then go on to key files; when
+#   git fails for want of a key, the same line follows. After a time limit a second check
+#   says which it was: `agent-not-answering`, or `approval-pending` when the agent does answer.
 # - The optional per-repo <state root>/OWNER__REPO/git-net.env (the repo is ORCHESTRATE_REPO, else
 #   read from origin's URL of `-C DIR` or the cwd, with no gh call) is data, never sourced:
 #   `KEY=value` lines (an optional `export `, blank lines and # comments skipped, one pair of
@@ -322,7 +332,7 @@ _orch_repo_id_dup_warn() {
 #   values reach git, never the caller.
 # stdout passes through unbuffered; stderr streams live and, when git failed on an auth or prompt
 # refusal, one more line follows it: `orch_git_net: prompt-refused: <first such stderr line>`.
-# Exit: git's own status, or 124 on the time limit. No temp file outlives the call: stderr is kept
+# Exit: git's own status, or 124 on the time limit or an agent that hangs. No temp file outlives the call: stderr is kept
 # in an unlinked one.
 orch_git_net() {
   local dir="" slug="" envf="" url
@@ -347,31 +357,164 @@ orch_git_net() {
       sshc=$(git ${dir:+-C "$dir"} config --get core.sshCommand 2>/dev/null) || sshc=ssh
       export GIT_SSH_COMMAND="$sshc -o BatchMode=yes"
     fi
-    sub=$1
-    [[ -z "$dir" ]] || sub=${3:-}
+    _orch_git_split "$@"   # gopts, sub, subargs
+    if [[ "$sub" == commit ]]; then
+      if _orch_commit_signs; then
+        if [[ -z "${ORCHESTRATE_GIT_NET_TIMEOUT:-}" ]]; then
+          for h in pre-commit prepare-commit-msg commit-msg post-commit; do
+            hook=$(git "${gopts[@]}" rev-parse --git-path "hooks/$h" 2>/dev/null)
+            [[ -z "$hook" || "$hook" == /* ]] || hook="${dir:-.}/$hook"
+            [[ ! -x "$hook" ]] || secs=${ORCHESTRATE_GIT_NET_HOOK_TIMEOUT:-1800}
+          done
+        fi
+      else
+        secs=0
+      fi
+    fi
     if [[ "$sub" == push && " $* " != *" --no-verify "* && -z "${ORCHESTRATE_GIT_NET_TIMEOUT:-}" ]]; then
       hook=$(git ${dir:+-C "$dir"} rev-parse --git-path hooks/pre-push 2>/dev/null)
       [[ -z "$hook" || "$hook" == /* ]] || hook="${dir:-.}/$hook"
       [[ ! -x "$hook" ]] || secs=${ORCHESTRATE_GIT_NET_HOOK_TIMEOUT:-1800}
+    fi
+    asecs=${ORCHESTRATE_SSH_AGENT_TIMEOUT:-10} sock="" agent=""
+    [[ "$asecs" =~ ^[0-9]+$ ]] || asecs=10
+    if ((asecs > 0)); then _orch_git_agent_sock; fi
+    if [[ -n "$sock" ]]; then
+      agent=$(_orch_agent_state "$sock" "$asecs")
+      if [[ "$agent" == hung ]]; then _orch_agent_down_line "git $sub was not run"; exit 124; fi
     fi
     err=$(mktemp "${TMPDIR:-/tmp}/orch-git-net.XXXXXX") || { echo "orch_git_net: mktemp failed" >&2; exit 1; }
     # fd 3 writes and fd 4 reads the stderr copy; the name goes at once, so a kill leaves nothing.
     # shellcheck disable=SC2094  # one write and one read descriptor on purpose
     exec 3>"$err" 4<"$err" 5>&1
     rm -f "$err"
+    # orch_timeout runs git in the background, where bash gives it no stdin: `commit -F -` reads fd 6.
+    { exec 6<&0; } 2>/dev/null || exec 6</dev/null
     # git's stderr goes through tee (live, to stderr and the copy); its stdout straight to fd 5.
     {
-      if ((secs > 0)); then orch_timeout "$secs" git "$@"; else git "$@"; fi
+      if ((secs == 0)); then git "$@"
+      elif [[ "$sub" == commit ]]; then orch_timeout "$secs" bash -c 'exec git "$@" <&6 6<&-' _ "$@"
+      else orch_timeout "$secs" git "$@" 6<&-; fi
     } 2>&1 1>&5 5>&- 3>&- 4>&- | tee /dev/fd/3 >&2
     rc=${PIPESTATUS[0]}
     if ((rc == 124 && secs > 0)); then
       echo "orch_git_net: timed-out after ${secs}s: an ssh agent or credential helper may be waiting for an approval (see failure-triage.md)" >&2
+      if [[ -n "$sock" ]]; then
+        if [[ "$(_orch_agent_state "$sock" "$asecs")" == ok ]]; then
+          echo "orch_git_net: approval-pending: the SSH agent answers, so it may be waiting for the owner: approve its prompt (fingerprint or password), then run this again" >&2
+        else
+          _orch_agent_down_line "git $sub was stopped"
+        fi
+      fi
     elif ((rc != 0)); then
-      line=$(grep -m1 -iE 'terminal prompts disabled|could not read (Username|Password)|Host key verification failed|Permission denied \(|BatchMode|Authentication failed|no tty present' <&4)
-      [[ -z "$line" ]] || echo "orch_git_net: prompt-refused: $line" >&2
+      line=$(grep -m1 -iE 'failed to write commit object|terminal prompts disabled|could not read (Username|Password)|Host key verification failed|Permission denied \(|BatchMode|Authentication failed|no tty present' <&4)
+      [[ -z "$line" || "$line" == *"failed to write commit object"* ]] || echo "orch_git_net: prompt-refused: $line" >&2
+      [[ -z "$line" || "$agent" != down ]] || _orch_agent_down_line "git $sub failed"
     fi
     exit "$rc"
   )
+}
+# The helpers below are orch_git_net's own: they run in its subshell (no errexit or nounset) and share
+# its variables.
+# _orch_git_split GIT-ARGS...: gopts=(git's global options), sub=the subcommand, subargs=(the rest).
+_orch_git_split() {
+  gopts=() sub="" subargs=()
+  while (($#)); do
+    case "$1" in
+      -C | -c | --git-dir | --work-tree | --namespace | --config-env) gopts+=("$1" "${2:-}"); shift; (($# == 0)) || shift ;;
+      -*) gopts+=("$1"); shift ;;
+      *) sub=$1; shift; subargs=("$@"); return ;;
+    esac
+  done
+}
+# _orch_commit_signs: whether this `git commit` signs: the last -S/--gpg-sign/--no-gpg-sign, else commit.gpgSign.
+_orch_commit_signs() {
+  local a skip="" on
+  on=$(git "${gopts[@]}" config --type=bool --get commit.gpgsign 2>/dev/null)
+  for a in "${subargs[@]}"; do
+    if [[ -n "$skip" ]]; then skip=""; continue; fi
+    case "$a" in
+      --) break ;;
+      --gpg-sign | --gpg-sign=*) on=true ;;
+      --no-gpg-sign) on=false ;;
+      --message | --file | --author | --date | --template | --reuse-message | --reedit-message | --fixup | --squash | --trailer | --cleanup | --pathspec-from-file) skip=1 ;;
+      --*) ;;
+      -*) if [[ "$a" =~ ^-[aeinopqsvz]*S ]]; then on=true; elif [[ "$a" =~ ^-[aeinopqsvz]*[mFcCt]$ ]]; then skip=1; fi ;;
+    esac
+  done
+  [[ "$on" == true ]]
+}
+# _orch_git_agent_sock: sock=the socket of the SSH agent this git command will talk to, or "" when it
+# uses none or we cannot tell (another transport, no signature, an unknown ssh or signing program).
+_orch_git_agent_sock() {
+  local a skip="" remote="" url="" host port="" prog f re
+  sock=""
+  command -v ssh-add >/dev/null 2>&1 || return 0
+  if [[ "$sub" == commit ]]; then
+    _orch_commit_signs || return 0
+    [[ "$(git "${gopts[@]}" config --get gpg.format 2>/dev/null)" == ssh ]] || return 0
+    prog=$(git "${gopts[@]}" config --get gpg.ssh.program 2>/dev/null) || prog=ssh-keygen
+    case "${prog##*/}" in
+      ssh-keygen) sock=${SSH_AUTH_SOCK:-} ;;
+      # 1Password's signer needs no SSH_AUTH_SOCK: ask the same app at its documented socket paths.
+      op-ssh-sign)
+        for f in "$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock" "$HOME/.1password/agent.sock"; do
+          if [[ -S "$f" ]]; then sock=$f; break; fi
+        done ;;
+    esac
+    return 0
+  fi
+  case "$sub" in fetch | push | pull | ls-remote) ;; *) return 0 ;; esac
+  for a in "${subargs[@]}"; do
+    if [[ -n "$skip" ]]; then skip=""; continue; fi
+    case "$a" in
+      --depth | --deepen | --shallow-since | --shallow-exclude | --upload-pack | --receive-pack | --exec | --refmap | --filter | \
+        --server-option | --push-option | --negotiation-tip | --jobs | --sort | --strategy | --strategy-option | -o | -j | -s | -X) skip=1 ;;
+      --repo=*) remote=${a#*=} ;;
+      -*) ;;
+      *) remote=$a; break ;;
+    esac
+  done
+  # The URL after every insteadOf rewrite, read with no network.
+  if [[ "$sub" == push && -n "$remote" ]]; then url=$(git "${gopts[@]}" remote get-url --push "$remote" 2>/dev/null); fi
+  if [[ -z "$url" ]]; then
+    # A push to a bare URL: git does not tell what pushInsteadOf makes of it, so do not guess.
+    if [[ "$sub" == push ]] && git "${gopts[@]}" config --get-regexp '^url\..*\.pushinsteadof$' >/dev/null 2>&1; then return 0; fi
+    url=$(git "${gopts[@]}" ls-remote --get-url ${remote:+"$remote"} 2>/dev/null)
+  fi
+  url=${url%%$'\n'*}
+  re='^(git\+)?ssh(\+git)?://([^/:]+|[^/]*\[[^]]+\])(:([0-9]+))?(/|$)'
+  if [[ "$url" =~ $re ]]; then host=${BASH_REMATCH[3]} port=${BASH_REMATCH[5]}
+  elif [[ "$url" != *://* && "$url" != *::* && "$url" =~ ^([^/:]+): ]]; then host=${BASH_REMATCH[1]}
+  else return 0; fi
+  [[ "$host" != -* && -n "${GIT_SSH_COMMAND:-}" ]] || return 0
+  host=${host//[\[\]]/}
+  prog=${GIT_SSH_COMMAND%%[[:space:]]*}
+  [[ "${prog##*/}" == ssh ]] || return 0
+  # `ssh -G` prints the configuration for the host and connects to nothing.
+  a=$(orch_timeout "$asecs" sh -c "$GIT_SSH_COMMAND -G \"\$@\"" ssh ${port:+-p "$port"} "$host" 2>/dev/null) || return 0
+  a=$(awk 'tolower($1) == "identityagent" { sub(/^[^ ]+ /, ""); v = $0 } END { print v }' <<<"$a")
+  case "$a" in
+    "" | SSH_AUTH_SOCK) sock=${SSH_AUTH_SOCK:-} ;;
+    none) ;;
+    \$*) a=${a#\$}; a=${a#\{}; a=${a%\}}; [[ ! "$a" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || sock=${!a:-} ;;
+    *) sock=$a ;;
+  esac
+}
+# _orch_agent_state SOCKET SECONDS -> ok (it answered: keys, no keys, or a refusal, as a locked agent
+# may) | hung (no answer in time) | down (no connection, or it closed without an answer).
+_orch_agent_state() {
+  local out rc=0
+  out=$(export SSH_AUTH_SOCK="$1"; orch_timeout "$2" ssh-add -l </dev/null 2>&1) || rc=$?
+  if ((rc == 124)); then echo hung
+  elif ((rc == 0)) || [[ "$out" == *"no identities"* || "$out" == *"refused operation"* ]]; then echo ok
+  else echo down; fi
+}
+# _orch_agent_down_line WHAT: tell the owner, on stderr, what to do about the agent at $sock.
+_orch_agent_down_line() {
+  local s=$sock
+  [[ -z "${HOME:-}" ]] || s=${s/#"$HOME"\//\~/}
+  echo "orch_git_net: agent-not-answering: the SSH agent at $s gave no answer (limit ${asecs}s); $1. Owner: unlock the agent's app (1Password?), or quit and restart it, check that \`ssh-add -l\` answers, then run this again (see failure-triage.md)" >&2
 }
 # _orch_git_net_env < FILE: export the url.<base>.insteadOf and url.<base>.pushInsteadOf pairs of a
 # git-net.env (see orch_git_net) as GIT_CONFIG_KEY_<n>/GIT_CONFIG_VALUE_<n>, after any the caller

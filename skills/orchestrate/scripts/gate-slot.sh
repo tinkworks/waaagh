@@ -4,7 +4,7 @@
 # Xcode) are routed to heavy-build-slot.sh, which runs them alone.
 #
 # Usage: gate-slot.sh [--slots N] [--wait SECONDS] [--label TEXT] [--env-file FILE] [--class NAME]... -- CMD...
-#   --slots     concurrent gates on this host (default $ORCHESTRATE_GATE_SLOTS or 3)
+#   --slots     concurrent gates on this host (default $ORCHESTRATE_GATE_SLOTS or 4)
 #   --wait      longest wait for a slot (default $ORCHESTRATE_GATE_WAIT or 1800); then exit 75
 #   --class     an exclusive class (#396; lower-case letters, digits, . _ -; repeatable): CMD also
 #               holds that class's one slot, so no two commands of one class run at once on this
@@ -51,7 +51,7 @@ source "$here/_slots.sh"
 # shellcheck source=_build_dirs.sh
 source "$here/_build_dirs.sh"
 
-slots=${ORCHESTRATE_GATE_SLOTS:-3} wait_s=${ORCHESTRATE_GATE_WAIT:-1800} label=gate env_file=${ORCHESTRATE_GATE_ENV:-}
+slots=${ORCHESTRATE_GATE_SLOTS:-4} wait_s=${ORCHESTRATE_GATE_WAIT:-1800} label=gate env_file=${ORCHESTRATE_GATE_ENV:-}
 orig=("$@")
 pass=() classes="" retries=0 tpattern="" retry_wait=${ORCHESTRATE_GATE_RETRY_WAIT:-300} fwd=()
 while (($#)); do
@@ -212,7 +212,14 @@ for word in "$@"; do
   esac
 done
 
-if held=$(slot_held); then
+held=$(slot_held) || held=""
+# The marker of a cargo build or a timing run (--alone) covers cargo commands only (they went to
+# heavy-build-slot.sh above): any other gate takes its slot, with no cargo budget.
+if [[ "$held" == cargo ]]; then
+  held=""
+  unset CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
+fi
+if [[ -n "$held" ]]; then
   # Nested: waiting for a slot would wait on this process's own ancestor (a gate inside a heavy
   # build never starts; a gate inside a gate can use up every slot).
   echo "gate-slot: already inside a $held slot; running in it" >&2

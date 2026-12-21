@@ -20,8 +20,9 @@
 #   --cap N        at most N updates per pass (default $ORCHESTRATE_UPDATE_CAP, else 0 = no cap)
 #   --gap SECONDS  at least this long between two updates, across passes and callers (default
 #                  $ORCHESTRATE_UPDATE_GAP, else 0); with a gap, a pass makes at most one update
-#   --host-gate    also wait while host-load.sh says HOLD or BACKOFF, or a heavy build holds its
-#                  slot (heavy-build-slot.sh) (default on when ORCHESTRATE_UPDATE_HOST_GATE=1);
+#   --host-gate    also wait while host-load.sh says HOLD or BACKOFF, a heavy build holds its
+#                  slot, or a cargo build holds cargo cores (heavy-build-slot.sh) (default on when
+#                  ORCHESTRATE_UPDATE_HOST_GATE=1);
 #                  ORCHESTRATE_UPDATE_HOST_ARGS adds host-load.sh flags (e.g. --load-factor 1)
 # Set them for a repo whose CI runs on self-hosted runners on this host, e.g. in the campaign env:
 #   ORCHESTRATE_UPDATE_CAP=3 ORCHESTRATE_UPDATE_GAP=600 ORCHESTRATE_UPDATE_HOST_GATE=1
@@ -99,6 +100,10 @@ verdict() {
       *) echo "wait host: host-load.sh exit $hrc (unread, so held)"; return ;;
     esac
     if [[ "$(slot_busy heavy 1)" != 0 ]]; then echo "wait host: a heavy build holds its slot"; return; fi
+    local d
+    for d in "$(slot_root)"/cargo/slot-*; do
+      if slot_live "$d"; then echo "wait host: a cargo build holds cargo cores"; return; fi
+    done
   fi
   echo go
 }

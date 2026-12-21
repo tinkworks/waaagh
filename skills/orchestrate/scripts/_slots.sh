@@ -187,6 +187,16 @@ slot_held() {
   basename -- "$(dirname -- "$d")"
 }
 
+# trial_held: the same for the timing run (trial-slot.sh --alone) an ancestor holds, from the
+# marker it keeps in ORCHESTRATE_TRIAL_HELD/HOLDER beside the slot marker. A gate or heavy build
+# inside the trial replaces the slot marker with its own; this one stays, so a cargo build further
+# down still nests in the trial's tokens. Returns 1 when there is none or it is no longer true.
+trial_held() {
+  local d=${ORCHESTRATE_TRIAL_HELD:-} pid=${ORCHESTRATE_TRIAL_HOLDER:-}
+  [[ -n "$d" && "$pid" =~ ^[0-9]+$ && "$d" == "$(slot_root)"/cargo/slot-* && -f "$d/holder" ]] || return 1
+  [[ "$(sed -n 1p "$d/holder" 2>/dev/null || true)" == "$pid" ]] && slot_live "$d" || return 1
+}
+
 # Exclusive classes (#396): class NAME is a one-slot pool, class-NAME, beside gate and heavy, so
 # its holder runs alone among the commands of that class on this host (a shared local database, a
 # port, a generator's output). gate-slot.sh holds it with its gate slot. Its re-entrancy marker is

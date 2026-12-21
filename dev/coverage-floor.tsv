@@ -36,7 +36,7 @@ skills/orchestrate/scripts/gh-rest-pr.sh	96
 skills/orchestrate/scripts/gh-shim/gh	99
 skills/orchestrate/scripts/gh-snapshot.sh	99
 skills/orchestrate/scripts/gh-status.sh	99
-skills/orchestrate/scripts/heavy-build-slot.sh	79
+skills/orchestrate/scripts/heavy-build-slot.sh	96
 skills/orchestrate/scripts/hive-brain.sh	85
 skills/orchestrate/scripts/hive-launch.sh	85
 skills/orchestrate/scripts/hive-pool.sh	80
@@ -91,6 +91,7 @@ skills/orchestrate/scripts/travel-guard.sh	85
 skills/orchestrate/scripts/travel-store.sh	85
 skills/orchestrate/scripts/travel.sh	85
 skills/orchestrate/scripts/triage-tick.sh	94
+skills/orchestrate/scripts/trial-slot.sh	89
 skills/orchestrate/scripts/update-pace.sh	97
 skills/orchestrate/scripts/validate.sh	96
 skills/orchestrate/scripts/verify-on-main.sh	94

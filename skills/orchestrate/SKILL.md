@@ -775,15 +775,24 @@ their wall caps, and lanes re-run them, which makes it worse.
   `spectra load --root <worktree root>` (the cause, by worktree and process family). For anything
   deeper, the playbook in `skills/orchestrate/host-load.md` maps each question to a spectra tool.
 - **Every gate goes through `"$SCRIPTS/gate-slot.sh" -- <command>`**: a host-wide semaphore
-  (default 3, `ORCHESTRATE_GATE_SLOTS`), bounded wait (exit 75 = no slot; report it, do not
+  (default 4, `ORCHESTRATE_GATE_SLOTS`), bounded wait (exit 75 = no slot; report it, do not
   retry in a loop). It sources `<state dir>/gate-env.sh` first, so worker, timeout and retry caps
   apply even when a lane forgets them. Put them there once per repo.
 - **Pushes are serial.** The orchestrator runs pre-push hooks and pushes through `"$SCRIPTS/gate-slot.sh" --class push -- <command>`, one at a time host-wide; `--retry-on-timeout 1` retries a lone load-induced test timeout once.
-- **Gradle, Xcode and cargo run alone.** `gate-slot.sh` routes them to `heavy-build-slot.sh`: one heavy
-  build at a time, started only after running gates drain, with no new gate meanwhile, and
-  `org.gradle.workers.max` capped (`HEAVY_BUILD_WORKERS`, default 2) and `CARGO_BUILD_JOBS` capped. Never run a Node gate and a
-  native build at once. Both wrappers are re-entrant: one called inside a wrapped command (a gate
-  script that wraps its own Gradle step) runs in the slot already held instead of waiting on it.
+- **Gradle and Xcode run alone; cargo shares a core budget.** `gate-slot.sh` routes them to
+  `heavy-build-slot.sh`. A Gradle or Xcode build runs one at a time, started only after running gates
+  drain, with no new gate meanwhile, and `org.gradle.workers.max` capped (`HEAVY_BUILD_WORKERS`,
+  default 2). Cargo builds run beside them and each other on a host-wide budget of
+  `ORCHESTRATE_CARGO_CORES` tokens (default the CPU count): a build takes between
+  `ORCHESTRATE_CARGO_MIN_JOBS` (4) and its `CARGO_BUILD_JOBS` tokens and runs with that many jobs;
+  `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` are set to the same number unless the caller's is
+  lower. While another cargo build runs, a new one starts only `ORCHESTRATE_CARGO_STAGGER` (20) seconds
+  after the last start and not while the 1-minute load is at or over `ORCHESTRATE_CARGO_MAX_LOAD`
+  (1.25 x CPUs), and it runs under `nice` `ORCHESTRATE_CARGO_NICE` (5). Exit 75 with the reason at the
+  deadline. `trial-slot.sh --alone` takes every token, so a timing run waits for cargo builds to end, and no new one starts meanwhile.
+  Never run a Node gate beside a Gradle or Xcode build (cargo builds run beside gates by design). Both wrappers are re-entrant: one called inside a
+  wrapped command (a gate script that wraps its own Gradle step) runs in the slot already held instead
+  of waiting on it.
 - **No shared build output.** Both wrappers give each lane a private build dir
   (`ORCHESTRATE_LANE_BUILD_DIR`) and point TMPDIR, XDG cache, Xcode derived data and Gradle's
   project cache into it, from a per-repo table. `wt-cleanup.sh` removes the dir once its worktree

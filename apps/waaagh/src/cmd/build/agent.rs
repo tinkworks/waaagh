@@ -9,6 +9,13 @@
 //! one whose socket is another state directory's is someone else's agent and is left alone.
 //! `waaagh build uninstall` boots it out and deletes the plist.
 //!
+//! Guards (waaagh#832): `ensure` runs under `flock` on `build-daemon/agent.lock`, and an agent
+//! another `run` loaded after this one's connect failed is left loaded; a plist whose `Label` isn't
+//! the agent's is never rewritten or deleted; a socket path over `sun_path`'s 104 bytes installs
+//! nothing, said once. The test-only overrides stay in release builds, because the e2e tests run
+//! the shipped binary, but [`LABEL_VAR`] only takes a throwaway test label
+//! ([`TEST_LABEL_PREFIX`]): no environment makes waaagh write, boot out or delete another app's agent.
+//!
 //! Only glue runs launchctl; what to do is decided by [`Agent::ensure`] and [`Agent::uninstall`]
 //! on a [`Launchd`], which the tests fake.
 
@@ -16,6 +23,9 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use waaagh_core::clock::{SharedClock, System};
 
 use super::Paths;
 use super::daemon::LAUNCHD_SOCKET;
@@ -31,6 +41,33 @@ pub(super) const DIR_VAR: &str = "WAAAGH_LAUNCH_AGENTS_DIR";
 pub(super) const LABEL_VAR: &str = "WAAAGH_LAUNCHD_LABEL";
 /// For tests only: the launchctl to run instead of `/bin/launchctl`.
 pub(super) const LAUNCHCTL_VAR: &str = "WAAAGH_LAUNCHCTL";
+/// The only labels [`LABEL_VAR`] may name besides [`LABEL`]: throwaway test agents'.
+pub(super) const TEST_LABEL_PREFIX: &str = "com.github.tinkworks.waaagh.test.";
+/// `sun_path` on macOS, its NUL included: a socket path of this many bytes or more can't be bound.
+pub(super) const SUN_PATH_LEN: usize = 104;
+
+/// A launchd label: reverse-DNS characters only (`[A-Za-z0-9.-]`), non-empty, no empty part, so
+/// no `/` and no `..`: `<label>.plist` stays in its directory.
+pub(super) fn valid_label(l: &str) -> bool {
+    !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') && l.split('.').all(|part| !part.is_empty())
+}
+
+/// The agent's label: [`LABEL`], or what [`LABEL_VAR`] says when it is a valid throwaway test label.
+pub(super) fn label_from(var: Option<&OsStr>) -> io::Result<String> {
+    let Some(v) = var else { return Ok(LABEL.to_owned()) };
+    match v.to_str() {
+        Some(l) if valid_label(l) && (l == LABEL || l.starts_with(TEST_LABEL_PREFIX)) => Ok(l.to_owned()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{LABEL_VAR}={} is not a test label ({TEST_LABEL_PREFIX}<[A-Za-z0-9-] parts>); unset it", v.to_string_lossy()),
+        )),
+    }
+}
+
+/// Whether launchd can bind a socket at `sock`.
+pub(super) fn sock_fits(sock: &str) -> bool {
+    sock.len() < SUN_PATH_LEN
+}
 
 /// Whether the wrapper may install the agent: the flag is `1` and the system is macOS.
 pub(super) fn wanted(flag: Option<&OsStr>, os: &str) -> bool {
@@ -126,12 +163,22 @@ pub(super) fn render(s: &Spec) -> String {
     )
 }
 
-/// The (escaped) text of the first `<string>` after `<key>SockPathName</key>`, if any.
+/// The (escaped) text of the first `<string>` after `<key>{key}</key>`, if any.
+fn string_after<'a>(plist: &'a str, key: &str) -> Option<&'a str> {
+    let rest = &plist[plist.find(&format!("<key>{key}</key>"))?..];
+    let start = rest.find("<string>")?.checked_add("<string>".len())?;
+    let len = rest.get(start..)?.find("</string>")?;
+    rest.get(start..start.checked_add(len)?)
+}
+
+/// The (escaped) socket path of a plist, if any.
 fn sock_path_of(plist: &str) -> Option<&str> {
-    let rest = &plist[plist.find("<key>SockPathName</key>")?..];
-    let start = rest.find("<string>")? + "<string>".len();
-    let len = rest[start..].find("</string>")?;
-    Some(&rest[start..start + len])
+    string_after(plist, "SockPathName")
+}
+
+/// The (escaped) `Label` of a plist, if any.
+fn label_of(plist: &str) -> Option<&str> {
+    string_after(plist, "Label")
 }
 
 /// The three launchctl calls the agent needs.
@@ -199,12 +246,17 @@ pub(super) enum Ensured {
     Loaded,
     /// The plist was the same and loaded, but nothing listened on its socket: reloaded it.
     Reloaded,
+    /// The plist was the same and loaded, by another `run` after this one found no daemon: left
+    /// loaded, so the other's daemon isn't booted out.
+    Fresh,
     /// No plist: wrote and loaded it.
     Installed,
     /// A different plist for this socket: rewrote and reloaded it.
     Replaced,
     /// A plist for another socket (another state directory): left alone.
     Foreign { sock: String },
+    /// The socket's path is too long for `sun_path`: nothing installed.
+    TooLong { sock: String },
 }
 
 /// What [`Agent::uninstall`] did.
@@ -224,11 +276,33 @@ pub(super) struct Agent<L> {
     pub(super) launchd: L,
 }
 
+/// When the agent was last loaded, kept in a file of the state directory: an agent loaded after a
+/// `run`'s connect failed is another `run`'s, just loaded, and nothing listening on it yet is no
+/// reason to reload it.
+pub(super) struct Loads {
+    /// The file: the load's wall time in microseconds since the Unix epoch.
+    pub(super) stamp: PathBuf,
+    /// Taken before this `run`'s connect.
+    pub(super) asked: Duration,
+    pub(super) clock: SharedClock,
+}
+
+impl Loads {
+    fn fresh(&self) -> bool {
+        let at = std::fs::read_to_string(&self.stamp).ok().and_then(|t| t.trim().parse::<u128>().ok());
+        at.is_some_and(|at| at >= self.asked.as_micros())
+    }
+
+    fn mark(&self) -> io::Result<()> {
+        std::fs::write(&self.stamp, format!("{}\n", self.clock.unix().as_micros()))
+    }
+}
+
 impl Agent<Launchctl> {
     /// This user's agent: [`LABEL`] in `~/Library/LaunchAgents`, `gui/<uid>` (the tests' overrides
-    /// apply).
+    /// apply, the label only when it is a test label).
     pub(super) fn from_env() -> io::Result<Agent<Launchctl>> {
-        let label = std::env::var(LABEL_VAR).unwrap_or_else(|_| LABEL.to_owned());
+        let label = label_from(std::env::var_os(LABEL_VAR).as_deref())?;
         let dir = if let Some(d) = std::env::var_os(DIR_VAR) {
             PathBuf::from(d)
         } else {
@@ -249,20 +323,37 @@ impl<L: Launchd> Agent<L> {
         format!("{}/{}", self.domain, self.label)
     }
 
-    /// Makes the agent `spec`'s and loaded. `nothing_listens`: a connect to the socket was refused,
-    /// so a loaded agent with the same plist is reloaded to make its socket again.
-    pub(super) fn ensure(&self, spec: &Spec, nothing_listens: bool) -> io::Result<Ensured> {
-        let want = render(spec);
+    /// The plist on disk, if any; an error when it names another agent, which is never touched.
+    fn read_ours(&self) -> io::Result<Option<String>> {
         let have = match std::fs::read_to_string(&self.plist) {
-            Ok(t) => Some(t),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
+        match label_of(&have) {
+            Some(l) if l == xml(&self.label) => Ok(Some(have)),
+            other => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} has the label {}, not {}; left alone", self.plist.display(), other.unwrap_or("(none)"), self.label),
+            )),
+        }
+    }
+
+    /// Makes the agent `spec`'s and loaded. `nothing_listens`: a connect to the socket was refused,
+    /// so a loaded agent with the same plist is reloaded to make its socket again, unless `loads`
+    /// says another `run` loaded it since. The caller holds the agent's lock.
+    pub(super) fn ensure(&self, spec: &Spec, nothing_listens: bool, loads: &Loads) -> io::Result<Ensured> {
+        if !valid_label(&self.label) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{:?} is not a launchd label", self.label)));
+        }
+        let want = render(spec);
+        let have = self.read_ours()?;
         let target = self.target();
         let loaded = self.launchd.loaded(&target);
         let done = match have {
             Some(have) if have == want => match (loaded, nothing_listens) {
                 (true, false) => return Ok(Ensured::Unchanged),
+                (true, true) if loads.fresh() => return Ok(Ensured::Fresh),
                 (true, true) => {
                     self.launchd.bootout(&target)?;
                     Ensured::Reloaded
@@ -292,14 +383,18 @@ impl<L: Launchd> Agent<L> {
             super::daemon::make_private_dir(dir)?;
         }
         self.launchd.bootstrap(&self.domain, &self.plist)?;
+        loads.mark()?;
         Ok(done)
     }
 
-    /// Boots the agent out, if loaded, and deletes its plist.
+    /// Boots the agent out, if loaded, and deletes its plist. A plist with another label is left alone.
     pub(super) fn uninstall(&self) -> io::Result<Removed> {
+        if !valid_label(&self.label) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{:?} is not a launchd label", self.label)));
+        }
+        let exists = self.read_ours()?.is_some();
         let target = self.target();
         let loaded = self.launchd.loaded(&target);
-        let exists = self.plist.exists();
         if !loaded && !exists {
             return Ok(Removed::NoAgent);
         }
@@ -326,19 +421,48 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Whether to say something about `key` again: false when `marker` already holds it; else
+/// writes it there. A failed write says it again next time, which is no worse.
+fn first_time(marker: &Path, key: &str) -> bool {
+    if std::fs::read_to_string(marker).is_ok_and(|t| t == key) {
+        return false;
+    }
+    let _ = std::fs::write(marker, key);
+    true
+}
+
 /// `waaagh build run` found no daemon. With the flag on, on macOS, installs the agent or brings it
 /// up to date, and says so on stderr. True when launchd should now answer a second connect.
-/// `listening`: the first connect succeeded but no `hello` came.
-pub(super) fn first_use(paths: &Paths, listening: bool) -> bool {
+/// `listening`: the first connect succeeded but no `hello` came. `asked`: the wall time before it.
+pub(super) fn first_use(paths: &Paths, listening: bool, asked: Duration) -> bool {
     if !wanted(std::env::var_os(FLAG_VAR).as_deref(), std::env::consts::OS) {
         return false;
     }
     let ensured = Agent::from_env().and_then(|agent| {
         let spec = Spec::new(&agent.label, &std::env::current_exe()?, paths)?;
-        Ok((agent.ensure(&spec, !listening)?, agent.plist))
+        super::daemon::make_private_dir(&paths.dir)?;
+        if !sock_fits(&spec.sock) {
+            return Ok((Ensured::TooLong { sock: spec.sock }, agent.plist));
+        }
+        // Two `run`s on first use: the second waits, then finds the first's agent fresh.
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(paths.dir.join("agent.lock"))?;
+        sys::lock(&lock)?;
+        let loads = Loads { stamp: paths.dir.join("agent.loaded"), asked, clock: std::sync::Arc::new(System) };
+        Ok((agent.ensure(&spec, !listening, &loads)?, agent.plist))
     });
     match ensured {
-        Ok((Ensured::Unchanged, _)) => true,
+        Ok((Ensured::Unchanged | Ensured::Fresh, _)) => true,
+        Ok((Ensured::TooLong { sock }, _)) => {
+            if first_time(&paths.dir.join("agent.sock-too-long"), &sock) {
+                eprintln!(
+                    "waaagh build: no launchd agent: its socket path, {sock}, is {} bytes, and launchd binds at most {}; \
+                     builds take the slots. A shorter --state-dir or ORCHESTRATE_STATE_DIR fixes it. (Said once.)",
+                    sock.len(),
+                    SUN_PATH_LEN - 1,
+                );
+            }
+            false
+        }
         Ok((Ensured::Foreign { sock }, plist)) => {
             eprintln!("waaagh build: {} serves another state directory ({sock}); left alone", plist.display());
             false
@@ -361,7 +485,9 @@ fn describe(e: &Ensured) -> &'static str {
         Ensured::Reloaded => "reloaded: nothing listened on its socket",
         Ensured::Installed => "installed",
         Ensured::Replaced => "replaced and reloaded: it differed from this binary's",
+        Ensured::Fresh => "loaded by another run just now",
         Ensured::Foreign { .. } => "another state directory's",
+        Ensured::TooLong { .. } => "its socket path is too long",
     }
 }
 
@@ -429,6 +555,13 @@ mod tests {
     fn spec(dir: &Path, program: &str) -> Spec {
         let paths = Paths::new(Some(dir.join("state")));
         Spec::new(LABEL, Path::new(program), &paths).expect("spec")
+    }
+
+    /// Loads stamped at the fake clock's time, a second before this `run` asked: none is fresh.
+    fn loads(dir: &Path) -> Loads {
+        let clock = waaagh_core::clock::Fake::default();
+        let asked = waaagh_core::clock::Clock::unix(&clock) + Duration::from_secs(1);
+        Loads { stamp: dir.join("agent.loaded"), asked, clock: std::sync::Arc::new(clock) }
     }
 
     fn calls(a: &Agent<Fake>) -> Vec<String> {
@@ -514,12 +647,12 @@ mod tests {
         let dir = Scratch::new("agent-idem");
         let a = agent(&dir);
         let s = spec(&dir, "/opt/waaagh");
-        assert_eq!(a.ensure(&s, true).expect("install"), Ensured::Installed);
+        assert_eq!(a.ensure(&s, true, &loads(&dir)).expect("install"), Ensured::Installed);
         assert_eq!(calls(&a), ["bootstrap gui/501"]);
         assert_eq!(std::fs::read_to_string(&a.plist).expect("plist"), render(&s));
         assert!(dir.join("state/build-daemon").is_dir(), "launchd's socket directory is made");
         let before = std::fs::metadata(&a.plist).and_then(|m| m.modified()).expect("mtime");
-        assert_eq!(a.ensure(&s, false).expect("again"), Ensured::Unchanged);
+        assert_eq!(a.ensure(&s, false, &loads(&dir)).expect("again"), Ensured::Unchanged);
         assert_eq!(calls(&a), Vec::<String>::new(), "an identical, loaded plist is left alone");
         assert_eq!(std::fs::metadata(&a.plist).and_then(|m| m.modified()).expect("mtime"), before);
     }
@@ -529,12 +662,12 @@ mod tests {
         let dir = Scratch::new("agent-load");
         let a = agent(&dir);
         let s = spec(&dir, "/opt/waaagh");
-        a.ensure(&s, true).expect("install");
+        a.ensure(&s, true, &loads(&dir)).expect("install");
         calls(&a);
         *a.launchd.loaded.borrow_mut() = false;
-        assert_eq!(a.ensure(&s, true).expect("load"), Ensured::Loaded);
+        assert_eq!(a.ensure(&s, true, &loads(&dir)).expect("load"), Ensured::Loaded);
         assert_eq!(calls(&a), ["bootstrap gui/501"]);
-        assert_eq!(a.ensure(&s, true).expect("reload"), Ensured::Reloaded, "loaded, but its socket refused the connect");
+        assert_eq!(a.ensure(&s, true, &loads(&dir)).expect("reload"), Ensured::Reloaded, "loaded, but its socket refused the connect");
         assert_eq!(calls(&a), [format!("bootout gui/501/{LABEL}"), "bootstrap gui/501".to_owned()]);
     }
 
@@ -543,10 +676,10 @@ mod tests {
     fn a_plist_with_another_binary_is_replaced_and_reloaded() {
         let dir = Scratch::new("agent-repl");
         let a = agent(&dir);
-        a.ensure(&spec(&dir, "/plugins/old/waaagh"), true).expect("install");
+        a.ensure(&spec(&dir, "/plugins/old/waaagh"), true, &loads(&dir)).expect("install");
         calls(&a);
         let new = spec(&dir, "/plugins/new/waaagh");
-        assert_eq!(a.ensure(&new, false).expect("replace"), Ensured::Replaced);
+        assert_eq!(a.ensure(&new, false, &loads(&dir)).expect("replace"), Ensured::Replaced);
         assert_eq!(calls(&a), [format!("bootout gui/501/{LABEL}"), "bootstrap gui/501".to_owned()]);
         assert_eq!(std::fs::read_to_string(&a.plist).expect("plist"), render(&new));
     }
@@ -556,9 +689,9 @@ mod tests {
         let dir = Scratch::new("agent-foreign");
         let a = agent(&dir);
         let theirs = spec(&dir.join("other"), "/opt/waaagh");
-        a.ensure(&theirs, true).expect("install");
+        a.ensure(&theirs, true, &loads(&dir)).expect("install");
         calls(&a);
-        let got = a.ensure(&spec(&dir, "/opt/waaagh"), true).expect("ensure");
+        let got = a.ensure(&spec(&dir, "/opt/waaagh"), true, &loads(&dir)).expect("ensure");
         assert_eq!(got, Ensured::Foreign { sock: xml(&theirs.sock) });
         assert_eq!(calls(&a), Vec::<String>::new());
         assert_eq!(std::fs::read_to_string(&a.plist).expect("plist"), render(&theirs));
@@ -570,11 +703,88 @@ mod tests {
         let a = agent(&dir);
         assert_eq!(a.uninstall().expect("none"), Removed::NoAgent);
         assert_eq!(calls(&a), Vec::<String>::new());
-        a.ensure(&spec(&dir, "/opt/waaagh"), true).expect("install");
+        a.ensure(&spec(&dir, "/opt/waaagh"), true, &loads(&dir)).expect("install");
         calls(&a);
         assert_eq!(a.uninstall().expect("remove"), Removed::Removed);
         assert_eq!(calls(&a), [format!("bootout gui/501/{LABEL}")]);
         assert!(!a.plist.exists());
         assert_eq!(a.uninstall().expect("again"), Removed::NoAgent);
+    }
+
+    /// waaagh#832: a `run` whose connect failed before another `run` loaded the agent leaves that
+    /// agent loaded, though nothing listens on it yet; one that asked after the load reloads it.
+    #[test]
+    fn an_agent_another_run_just_loaded_is_not_booted_out() {
+        let dir = Scratch::new("agent-fresh");
+        let a = agent(&dir);
+        let s = spec(&dir, "/opt/waaagh");
+        let clock = waaagh_core::clock::Fake::default();
+        let asked = waaagh_core::clock::Clock::unix(&clock);
+        let first = Loads { stamp: dir.join("agent.loaded"), asked, clock: std::sync::Arc::new(clock.clone()) };
+        assert_eq!(a.ensure(&s, true, &first).expect("install"), Ensured::Installed);
+        calls(&a);
+        let second = Loads { stamp: dir.join("agent.loaded"), asked, clock: std::sync::Arc::new(clock.clone()) };
+        assert_eq!(a.ensure(&s, true, &second).expect("second"), Ensured::Fresh);
+        assert_eq!(calls(&a), Vec::<String>::new(), "no bootout of the fresh agent");
+        clock.advance(Duration::from_secs(5));
+        let later =
+            Loads { stamp: dir.join("agent.loaded"), asked: waaagh_core::clock::Clock::unix(&clock), clock: std::sync::Arc::new(clock) };
+        assert_eq!(a.ensure(&s, true, &later).expect("later"), Ensured::Reloaded);
+    }
+
+    #[test]
+    fn a_label_is_reverse_dns_characters_only() {
+        for good in [LABEL, "com.github.tinkworks.waaagh.test.install.123", "a-b.c9"] {
+            assert!(valid_label(good), "{good}");
+        }
+        for bad in ["", "../escaped", "a/b", "a..b", ".a", "a.", "a b", "a_b", "é.x"] {
+            assert!(!valid_label(bad), "{bad:?}");
+        }
+    }
+
+    /// waaagh#832: the override takes only a throwaway test label, never another app's.
+    #[test]
+    fn the_label_override_takes_only_test_labels() {
+        assert_eq!(label_from(None).expect("default"), LABEL);
+        assert_eq!(label_from(Some(OsStr::new(LABEL))).expect("ours"), LABEL);
+        let t = format!("{TEST_LABEL_PREFIX}install.42");
+        assert_eq!(label_from(Some(OsStr::new(&t))).expect("test"), t);
+        for bad in ["com.apple.Finder", "../escaped", "com.github.tinkworks.waaagh.test.", "com.github.tinkworks.waaagh.test./x", ""] {
+            assert!(label_from(Some(OsStr::new(bad))).is_err(), "{bad:?}");
+        }
+    }
+
+    /// waaagh#832: a plist at the agent's path whose `Label` is another's is neither rewritten,
+    /// booted out nor deleted.
+    #[test]
+    fn a_plist_with_another_label_is_left_alone() {
+        let dir = Scratch::new("agent-label");
+        let a = agent(&dir);
+        std::fs::create_dir_all(a.plist.parent().expect("dir")).expect("LaunchAgents");
+        let theirs = "<plist><dict><key>Label</key><string>com.example.other</string></dict></plist>\n";
+        std::fs::write(&a.plist, theirs).expect("plist");
+        *a.launchd.loaded.borrow_mut() = true;
+        let err = a.ensure(&spec(&dir, "/opt/waaagh"), true, &loads(&dir)).expect_err("another label");
+        assert!(err.to_string().contains("com.example.other"), "{err}");
+        assert!(a.uninstall().is_err(), "uninstall refuses it too");
+        std::fs::write(&a.plist, "<plist/>").expect("plist");
+        assert!(a.ensure(&spec(&dir, "/opt/waaagh"), true, &loads(&dir)).is_err(), "no label at all");
+        assert_eq!(calls(&a), Vec::<String>::new());
+        assert_eq!(std::fs::read_to_string(&a.plist).expect("plist"), "<plist/>");
+    }
+
+    #[test]
+    fn a_socket_path_fits_under_104_bytes() {
+        assert!(sock_fits(&"s".repeat(103)));
+        assert!(!sock_fits(&"s".repeat(104)));
+    }
+
+    #[test]
+    fn a_message_is_said_once_per_key() {
+        let dir = Scratch::new("agent-once");
+        let m = dir.join("marker");
+        assert!(first_time(&m, "/a"));
+        assert!(!first_time(&m, "/a"));
+        assert!(first_time(&m, "/b"), "another key is said");
     }
 }

@@ -637,6 +637,11 @@ struct StubLaunchd {
 
 impl StubLaunchd {
     fn new(tag: &str) -> StubLaunchd {
+        StubLaunchd::with_bootstrap(tag, "")
+    }
+
+    /// The stub, its `bootstrap` running `before` first.
+    fn with_bootstrap(tag: &str, before: &str) -> StubLaunchd {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = Scratch::short(tag);
         let stub = dir.join("launchctl");
@@ -644,7 +649,7 @@ impl StubLaunchd {
         std::fs::write(
             &stub,
             format!(
-                "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$1\" in\n  print) [ -e '{loaded}' ] ;;\n  bootstrap) : > '{loaded}' ;;\n  bootout) rm -f '{loaded}' ;;\nesac\n",
+                "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$1\" in\n  print) [ -e '{loaded}' ] ;;\n  bootstrap) {before} : > '{loaded}' ;;\n  bootout) rm -f '{loaded}' ;;\nesac\n",
                 log = log.display(),
                 loaded = loaded.display(),
             ),
@@ -668,12 +673,17 @@ impl StubLaunchd {
 
     /// `waaagh build --state-dir <scratch> ARGS` with the stub and the scratch `LaunchAgents`.
     fn build(&self, flag: bool, args: &[&str]) -> Output {
+        self.command(flag, &self.dir.join("state"), args).output().expect("waaagh build")
+    }
+
+    fn command(&self, flag: bool, state: &Path, args: &[&str]) -> Command {
         let mut c = waaagh();
         c.env("WAAAGH_LAUNCH_AGENTS_DIR", self.agents()).env("WAAAGH_LAUNCHCTL", self.dir.join("launchctl"));
         if flag {
             c.env("ORCHESTRATE_BUILD_DAEMON", "1");
         }
-        c.args(["build", "--state-dir"]).arg(self.dir.join("state")).args(args).current_dir(self.dir.path()).output().expect("waaagh build")
+        c.args(["build", "--state-dir"]).arg(state).args(args).current_dir(self.dir.path());
+        c
     }
 }
 
@@ -733,7 +743,8 @@ fn uninstall_removes_the_agent_and_without_one_says_so() {
     assert!(String::from_utf8_lossy(&none.stdout).contains("nothing to remove"));
     assert!(!l.calls().contains("bootout"));
     std::fs::create_dir_all(l.agents()).expect("LaunchAgents");
-    std::fs::write(l.plist(), "<plist/>").expect("plist");
+    std::fs::write(l.plist(), "<plist><dict><key>Label</key><string>io.github.tinkworks.waaagh.build</string></dict></plist>")
+        .expect("plist");
     std::fs::write(l.dir.join("loaded"), "").expect("loaded");
     let out = l.build(false, &["uninstall"]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
@@ -741,6 +752,80 @@ fn uninstall_removes_the_agent_and_without_one_says_so() {
     let uid = rustix::process::getuid().as_raw();
     assert!(l.calls().contains(&format!("bootout gui/{uid}/io.github.tinkworks.waaagh.build")), "{}", l.calls());
     assert!(!l.plist().exists());
+}
+
+/// waaagh#832: two `run`s on first use. The second waits for the first's lock, finds the agent the
+/// first just loaded and leaves it loaded: one `bootstrap`, no `bootout`. The stub's `bootstrap`
+/// takes a second, so the second `run`'s connect fails while the first is loading the agent.
+#[cfg(target_os = "macos")]
+#[test]
+fn two_runs_on_first_use_load_the_agent_once() {
+    let l = StubLaunchd::with_bootstrap("agent-two", "sleep 1;");
+    let state = l.dir.join("state");
+    let spawn = || l.command(true, &state, RUN_TRUE).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().expect("run");
+    let (a, b) = (spawn(), spawn());
+    for c in [a, b] {
+        let out = c.wait_with_output().expect("wait");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(69), "{err}");
+        assert!(!err.contains("could not install"), "{err}");
+    }
+    let calls = l.calls();
+    assert_eq!(calls.matches("bootstrap").count(), 1, "{calls}");
+    assert!(!calls.contains("bootout"), "the fresh agent is not booted out: {calls}");
+    assert!(l.dir.join("loaded").exists(), "one agent loaded");
+}
+
+/// waaagh#832: `WAAAGH_LAUNCHD_LABEL` takes only a throwaway test label. `../escaped` and another
+/// app's label are refused before any file or launchctl call, and a plist at the agent's path with
+/// another `Label` is neither replaced nor deleted.
+#[test]
+fn a_label_override_that_is_not_a_test_label_touches_nothing() {
+    let l = StubLaunchd::new("agent-lbl");
+    for label in ["../escaped", "com.example.other"] {
+        for (flag, args) in [(true, RUN_TRUE), (false, &["uninstall"][..])] {
+            let out = l.command(flag, &l.dir.join("state"), args).env("WAAAGH_LAUNCHD_LABEL", label).output().expect("waaagh build");
+            let err = String::from_utf8_lossy(&out.stderr);
+            if cfg!(target_os = "macos") || !flag {
+                assert!(err.contains("not a test label"), "{label} {args:?}: {err}");
+            }
+            assert_ne!(out.status.code(), Some(0), "{label} {args:?}");
+        }
+    }
+    assert!(!l.dir.join("escaped.plist").exists() && !l.agents().exists(), "nothing written");
+    assert_eq!(l.calls(), "", "launchctl not run");
+    std::fs::create_dir_all(l.agents()).expect("LaunchAgents");
+    let theirs = "<plist><dict><key>Label</key><string>com.example.other</string></dict></plist>";
+    std::fs::write(l.plist(), theirs).expect("plist");
+    std::fs::write(l.dir.join("loaded"), "").expect("loaded");
+    let rm = l.build(false, &["uninstall"]);
+    assert_eq!(rm.status.code(), Some(1), "{}", String::from_utf8_lossy(&rm.stderr));
+    if cfg!(target_os = "macos") {
+        let run = l.build(true, RUN_TRUE);
+        assert_eq!(run.status.code(), Some(69));
+        assert!(String::from_utf8_lossy(&run.stderr).contains("com.example.other"), "{}", String::from_utf8_lossy(&run.stderr));
+    }
+    assert_eq!(std::fs::read_to_string(l.plist()).expect("plist"), theirs, "left alone");
+    assert!(!l.calls().contains("boot"), "{}", l.calls());
+}
+
+/// waaagh#832: a state directory whose socket path is over `sun_path`'s 104 bytes installs no
+/// agent, which could never bind its socket; `run` falls back (69) and says why once, not every run.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_socket_path_too_long_for_launchd_installs_nothing_and_says_so_once() {
+    let l = StubLaunchd::new("agent-long");
+    let state = l.dir.join("s".repeat(110));
+    let first = l.command(true, &state, RUN_TRUE).output().expect("run");
+    let err = String::from_utf8_lossy(&first.stderr);
+    assert_eq!(first.status.code(), Some(69), "{err}");
+    assert!(err.contains("no launchd agent") && err.contains("Said once"), "{err}");
+    let second = l.command(true, &state, RUN_TRUE).output().expect("run");
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(second.status.code(), Some(69), "{err}");
+    assert!(!err.contains("no launchd agent"), "said once: {err}");
+    assert!(!l.agents().exists(), "no plist");
+    assert_eq!(l.calls(), "", "launchctl not run");
 }
 
 /// waaagh#830: `serve` while something else listens on the socket without the lock (launchd, for

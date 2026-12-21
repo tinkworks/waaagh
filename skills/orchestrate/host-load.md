@@ -151,6 +151,14 @@ tests. Such a check names an exclusive class (#396):
   outermost gate, which is also the command `gate_class` sees.
 - **Gradle, Xcode and cargo commands** take their classes first, then run through `heavy-build-slot.sh`
   as usual, inside them.
+- **Cargo core budget** (#813). `heavy-build-slot.sh` keeps `ORCHESTRATE_CARGO_CORES` tokens (default the
+  CPU count). A cargo build takes `ORCHESTRATE_CARGO_MIN_JOBS` (4) up to its `CARGO_BUILD_JOBS` tokens and
+  sets `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` to the number taken (a lower
+  value the caller set is kept). Another cargo build running means a gap of `ORCHESTRATE_CARGO_STAGGER`
+  (20 s) between starts and a hold while the 1-minute load is at or over `ORCHESTRATE_CARGO_MAX_LOAD`
+  (1.25 x CPUs); alone it starts at once. It runs under `nice` `ORCHESTRATE_CARGO_NICE` (5); at the wait
+  limit it exits 75 and names the reason; the trap releases the tokens. `trial-slot.sh --alone` also
+  takes every token and waits for cargo builds to end. Tests: `cargo-cores.bats`.
 - The tick's `slot-stalled` line covers class slots too (`slot-stalled class-db pid=...`).
 
 ## Worktrees out of Spotlight

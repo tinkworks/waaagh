@@ -28,6 +28,21 @@
 # neither reads) and at least 2, because lanes still compile outside the gate. A CARGO_BUILD_JOBS the
 # caller set is kept, and a lower build.jobs in the working directory's .cargo/config.toml (or .cargo/config)
 # wins over the default (#621). Nested in a heavy slot it takes no slot and applies the same rule.
+# Cargo runs beside other builds (owner, 2026-12-20), without waiting for gates, on a host-wide core
+# budget (owner, 2026-12-20: "stagger cargo builds in worklanes to avoid this crush of cpu core resource"):
+#   - the budget is $ORCHESTRATE_CARGO_CORES tokens (default: the CPU count); a build takes as many
+#     tokens as it wants jobs (CARGO_BUILD_JOBS as above, now a ceiling), but at least
+#     $ORCHESTRATE_CARGO_MIN_JOBS (default 4, never above what it wants), and runs with that many
+#     jobs. So builds run wide when the host is quiet and narrower side by side, never more jobs
+#     than cores. Tokens are slots of the cargo pool, so a build of an older copy holding one slot counts.
+#   - test threads follow: NEXTEST_TEST_THREADS and RUST_TEST_THREADS are set to the tokens taken
+#     (a lower value the caller set is kept), since a test run otherwise uses every core.
+#   - starts are staggered: while another build runs, a new one starts only $ORCHESTRATE_CARGO_STAGGER
+#     seconds (default 20) after the last start, and only while the 1-minute load is under
+#     $ORCHESTRATE_CARGO_MAX_LOAD (default 1.25 x CPUs). With no build running it starts at once.
+#   - the build runs under nice $ORCHESTRATE_CARGO_NICE (default 5), so the desktop stays responsive.
+#   - trial-slot.sh --alone takes every token, so a timing run never shares the host with a build.
+# Gradle and Xcode still run one at a time.
 # Exit: CMD's exit code | 75 not started within --wait | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -40,7 +55,7 @@ source "$here/_slots.sh"
 source "$here/_build_dirs.sh"
 
 wait_s=${ORCHESTRATE_HEAVY_WAIT:-3600} workers=${HEAVY_BUILD_WORKERS:-2} label=heavy-build env_file=""
-gate_slots=${ORCHESTRATE_GATE_SLOTS:-3}
+gate_slots=${ORCHESTRATE_GATE_SLOTS:-4}
 while (($#)); do
   case "$1" in
     --wait) wait_s=$2; shift 2 ;;
@@ -74,25 +89,106 @@ cargo_jobs_export() {
   export CARGO_BUILD_JOBS=$n
 }
 
-deadline=$(($(date +%s) + wait_s)) slot="" parked=""
+pool=heavy pool_slots=1
+for w in "$@"; do
+  [[ "$(basename -- "${w%% *}")" != cargo ]] || { pool=cargo; break; }
+done
+deadline=$(($(date +%s) + wait_s)) slot="" parked="" tokens=()
+
+# cpu_count: the CPU count (hw.ncpu, else nproc), or nothing when neither reads.
+cpu_count() {
+  local n
+  n=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || true)
+  [[ "$n" =~ ^[1-9][0-9]*$ ]] && echo "$n"
+}
+# load1: the 1-minute load average, or nothing when it cannot be read.
+load1() {
+  local l
+  l=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{ print $1 }') || true
+  [[ -n "$l" ]] || l=$(awk '{ print $1 }' /proc/loadavg 2>/dev/null) || true
+  [[ "$l" =~ ^[0-9]+([.][0-9]+)?$ ]] && echo "$l"
+}
+tokens_release() {
+  local d
+  for d in ${tokens[@]+"${tokens[@]}"}; do slot_release "$d" $$; done
+  tokens=()
+}
+# cargo_tokens_take: wait (bounded) for at least min_jobs of the budget's tokens, taking up to
+# want_jobs; staggered and load-gated while another build runs. Sets tokens and slot.
+cargo_tokens_take() {
+  local stamp busy free n l said=no why last d
+  stamp="$(slot_root)/cargo/last-start"
+  mkdir -p "$(slot_root)/cargo"
+  while :; do
+    why=""
+    busy=$(slot_busy cargo "$budget")
+    free=$((budget - busy))
+    if ((free < min_jobs)); then
+      why="$busy of $budget cargo cores busy, this build needs $min_jobs"
+    elif ((busy > 0)); then
+      last=$(cat "$stamp" 2>/dev/null || echo 0)
+      [[ "$last" =~ ^[0-9]+$ ]] || last=0
+      l=$(load1) || l=""
+      if (($(date +%s) - last < stagger)); then
+        why="staggered: a cargo build started $(($(date +%s) - last))s ago (every ${stagger}s)"
+      elif [[ -n "$l" ]] && awk -v l="$l" -v m="$max_load" 'BEGIN { exit !(l >= m) }'; then
+        why="1-minute load $l is at or over $max_load"
+      fi
+    fi
+    if [[ -z "$why" ]]; then
+      n=$((free < want_jobs ? free : want_jobs))
+      while ((${#tokens[@]} < n)) && d=$(slot_try cargo "$budget" $$ "$label"); do tokens+=("$d"); done
+      if ((${#tokens[@]} >= min_jobs)); then
+        date +%s >"$stamp.$$" && mv -f "$stamp.$$" "$stamp"
+        slot=${tokens[0]}
+        return 0
+      fi
+      why="lost a race for cargo cores (${#tokens[@]} of $min_jobs)"
+      tokens_release
+    fi
+    (($(date +%s) < deadline)) || { echo "heavy-build-slot: no cargo cores after ${wait_s}s ($why)" >&2; exit 75; }
+    [[ "$said" == yes ]] || { echo "heavy-build-slot: waiting ($why)" >&2; said=yes; }
+    slot_sleep
+  done
+}
+
 held=$(slot_held) || held=""
-if [[ "$held" == heavy ]]; then
+if [[ "$held" == heavy || "$held" == cargo ]]; then
   # Nested in a heavy build: its slot, its worker cap. Waiting here would wait on this process's
   # own ancestor until --wait ran out, with every other lane's build queued behind it.
   echo "heavy-build-slot: already inside a heavy slot; running in it" >&2
 else
-  trap 'slot_release "$slot" $$; [[ -z "$parked" || "$(cat "$parked" 2>/dev/null || true)" != $$ ]] || rm -f "$parked"' EXIT
+  trap 'tokens_release; slot_release "$slot" $$; [[ -z "$parked" || "$(cat "$parked" 2>/dev/null || true)" != $$ ]] || rm -f "$parked"' EXIT
   if [[ "$held" == gate ]]; then
     parked="$ORCHESTRATE_SLOT_HELD/parked"
     echo $$ >"$parked" 2>/dev/null || parked=""
   fi
-  until slot=$(slot_try heavy 1 $$ "$label"); do
-    (($(date +%s) < deadline)) || { echo "heavy-build-slot: another heavy build holds the slot after ${wait_s}s" >&2; exit 75; }
-    slot_sleep
-  done
+  if [[ "$pool" == cargo ]]; then
+    cpus=$(cpu_count) || cpus=""
+    budget=${ORCHESTRATE_CARGO_CORES:-${cpus:-4}}
+    [[ "$budget" =~ ^[1-9][0-9]*$ ]] || { echo "heavy-build-slot: bad ORCHESTRATE_CARGO_CORES" >&2; exit 2; }
+    cargo_jobs_export
+    want_jobs=$CARGO_BUILD_JOBS
+    ((want_jobs <= budget)) || want_jobs=$budget
+    min_jobs=${ORCHESTRATE_CARGO_MIN_JOBS:-4}
+    [[ "$min_jobs" =~ ^[1-9][0-9]*$ ]] || { echo "heavy-build-slot: bad ORCHESTRATE_CARGO_MIN_JOBS" >&2; exit 2; }
+    ((min_jobs <= want_jobs)) || min_jobs=$want_jobs
+    stagger=${ORCHESTRATE_CARGO_STAGGER:-20}
+    [[ "$stagger" =~ ^[0-9]+$ ]] || { echo "heavy-build-slot: bad ORCHESTRATE_CARGO_STAGGER" >&2; exit 2; }
+    max_load=${ORCHESTRATE_CARGO_MAX_LOAD:-$(awk -v c="${cpus:-4}" 'BEGIN { printf "%.2f", c * 1.25 }')}
+    cargo_tokens_take
+    export CARGO_BUILD_JOBS=${#tokens[@]}
+    [[ "${NEXTEST_TEST_THREADS:-}" =~ ^[1-9][0-9]*$ ]] && ((NEXTEST_TEST_THREADS <= CARGO_BUILD_JOBS)) || export NEXTEST_TEST_THREADS=$CARGO_BUILD_JOBS
+    [[ "${RUST_TEST_THREADS:-}" =~ ^[1-9][0-9]*$ ]] && ((RUST_TEST_THREADS <= CARGO_BUILD_JOBS)) || export RUST_TEST_THREADS=$CARGO_BUILD_JOBS
+  else
+    until slot=$(slot_try "$pool" "$pool_slots" $$ "$label"); do
+      (($(date +%s) < deadline)) || { echo "heavy-build-slot: another heavy build holds the slot after ${wait_s}s" >&2; exit 75; }
+      slot_sleep
+    done
+  fi
   # Holding the slot stops new gates; wait for the running ones to finish (not the parked ones:
   # each only waits on a heavy build of its own).
-  while [[ "$(slot_busy_unparked gate "$gate_slots")" != 0 ]]; do
+  while [[ "$pool" == heavy && "$(slot_busy_unparked gate "$gate_slots")" != 0 ]]; do
     (($(date +%s) < deadline)) || { echo "heavy-build-slot: gates still running after ${wait_s}s" >&2; exit 75; }
     slot_sleep
   done
@@ -106,12 +202,19 @@ fi
 for w in "$@"; do
   [[ "$(basename -- "${w%% *}")" != cargo ]] || { cargo_jobs_export; break; }
 done
+# A cargo build that took cores here runs at a lower priority (nested ones already do).
+pre=()
+if ((${#tokens[@]})); then
+  nice_n=${ORCHESTRATE_CARGO_NICE:-5}
+  [[ "$nice_n" =~ ^[0-9]+$ ]] || { echo "heavy-build-slot: bad ORCHESTRATE_CARGO_NICE" >&2; exit 2; }
+  ((nice_n == 0)) || pre=(nice -n "$nice_n")
+fi
 rc=0
 if [[ -n "$env_file" && -f "$env_file" ]]; then
   # shellcheck disable=SC2016  # expanded by the inner bash
-  bash -c 'source "$1"; shift; "$@"' gate-env "$env_file" "${BUILD_ARGV[@]}" || rc=$?
+  ${pre[@]+"${pre[@]}"} bash -c 'source "$1"; shift; "$@"' gate-env "$env_file" "${BUILD_ARGV[@]}" || rc=$?
 else
-  "${BUILD_ARGV[@]}" || rc=$?
+  ${pre[@]+"${pre[@]}"} "${BUILD_ARGV[@]}" || rc=$?
 fi
 # stale_daemons: the Gradle and Kotlin daemons whose JDK spectra says is gone, one line each.
 stale_daemons() {

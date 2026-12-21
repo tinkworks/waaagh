@@ -4,7 +4,7 @@
 # Xcode) are routed to heavy-build-slot.sh, which runs them alone.
 #
 # Usage: gate-slot.sh [--slots N] [--wait SECONDS] [--label TEXT] [--env-file FILE] [--class NAME]... -- CMD...
-#   --slots     concurrent gates on this host (default $ORCHESTRATE_GATE_SLOTS or 3)
+#   --slots     concurrent gates on this host (default $ORCHESTRATE_GATE_SLOTS or 4)
 #   --wait      longest wait for a slot (default $ORCHESTRATE_GATE_WAIT or 1800); then exit 75
 #   --class     an exclusive class (#396; lower-case letters, digits, . _ -; repeatable): CMD also
 #               holds that class's one slot, so no two commands of one class run at once on this
@@ -51,7 +51,7 @@ source "$here/_slots.sh"
 # shellcheck source=_build_dirs.sh
 source "$here/_build_dirs.sh"
 
-slots=${ORCHESTRATE_GATE_SLOTS:-3} wait_s=${ORCHESTRATE_GATE_WAIT:-1800} label=gate env_file=${ORCHESTRATE_GATE_ENV:-}
+slots=${ORCHESTRATE_GATE_SLOTS:-4} wait_s=${ORCHESTRATE_GATE_WAIT:-1800} label=gate env_file=${ORCHESTRATE_GATE_ENV:-}
 orig=("$@")
 pass=() classes="" retries=0 tpattern="" retry_wait=${ORCHESTRATE_GATE_RETRY_WAIT:-300} fwd=()
 while (($#)); do

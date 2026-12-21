@@ -1,8 +1,8 @@
 //! The scheduler's state and rules (docs/build-scheduler.md, sections 2, 4 and 5): waiters, grants,
 //! the claim rule, [`admit`], [`rebalance`] and the lending ledger.
 //!
-//! The daemon owns one [`State`] and, once a second while it [`State::needs_timer`]:
-//! [`State::observe`] (what it sampled), [`State::tick`] (frees and withdraws), [`rebalance`] then
+//! The daemon owns one [`State`] and, once a second for as long as it is up, idle or not (the owner's
+//! decision of 2026-12-21): [`State::observe`] (what it sampled), [`State::tick`] (frees and withdraws), [`rebalance`] then
 //! [`State::apply_move`] with the bytes it actually moved, [`admit`] then [`State::apply_grant`] with
 //! the bytes it actually read. Every call takes `now` from the daemon's `Clock`.
 //!
@@ -45,6 +45,8 @@ pub struct Config {
     pub e_window: Duration,
     /// Live CPU over 1.25 × C for this long halts starts and loans until it is under C.
     pub halt_after: Duration,
+    /// An alone grant waits until external load is under this many cores.
+    pub alone_max_external: f64,
 }
 
 impl Config {
@@ -64,6 +66,7 @@ impl Config {
             young: Duration::from_secs(10),
             e_window: Duration::from_secs(10),
             halt_after: Duration::from_secs(5),
+            alone_max_external: 1.0,
         }
     }
 
@@ -267,6 +270,37 @@ pub struct Shortfall {
     pub put_back: Vec<TokenMove>,
 }
 
+/// A grant [`State::apply_grant`] made, and the bytes read beyond what it asked, to write back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    pub id: GrantId,
+    /// Bytes read from a lender beyond what the grant asked of it: written back into its FIFO.
+    pub put_back: Vec<TokenMove>,
+}
+
+/// An `adopt` the state recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adopted {
+    pub id: GrantId,
+    /// The cores it holds: fewer than asked when the pool had fewer, which the daemon logs.
+    pub cores: u32,
+    /// The same adopt again (a retry after a dropped connection): nothing changed.
+    pub again: bool,
+}
+
+/// Why an `adopt` was refused. Nothing changed; the build runs on, and its CPU counts as external load.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AdoptRefused {
+    #[error("grant {0} is this daemon's own: only an earlier daemon's grant is adopted")]
+    ThisBoot(GrantId),
+    #[error("grant {0} is already held, with another process group")]
+    IdHeld(GrantId),
+    #[error("process group {pgid} is already held by grant {by}")]
+    GroupHeld { pgid: u32, by: GrantId },
+    #[error("no token is free to adopt grant {0} with")]
+    NoTokens(GrantId),
+}
+
 /// The outcome of `cancel` for one grant or waiter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cancelled {
@@ -346,12 +380,6 @@ impl State {
         self.halted
     }
 
-    /// The sampler's timer is armed only while a grant or a waiter exists: an idle daemon waits in
-    /// `accept` with no timer.
-    pub fn needs_timer(&self) -> bool {
-        !self.grants.is_empty() || !self.waiters.is_empty()
-    }
-
     fn new_id(&mut self) -> GrantId {
         self.next_seq = self.next_seq.saturating_add(1);
         GrantId::new(self.boot.clone(), self.next_seq)
@@ -380,9 +408,30 @@ impl State {
     }
 
     /// A build still running under an earlier daemon's grant, whose group the daemon found alive:
-    /// held with its full `cores`, without loans, until it ends.
-    pub fn adopt(&mut self, spec: Spec, adopt: &Adopt, now: Instant) -> GrantId {
+    /// held with its full `cores` (at most the pool's), without loans, until it ends.
+    ///
+    /// Idempotent: the same adopt again (same id, same group), as a wrapper retrying on a dropped
+    /// connection sends, answers the grant already held and takes nothing. An id this daemon gave, an
+    /// id held with another group, a group another grant holds, or an empty pool is refused, so no
+    /// token is taken twice or lost with an overwritten grant.
+    pub fn adopt(&mut self, spec: Spec, adopt: &Adopt, now: Instant) -> Result<Adopted, AdoptRefused> {
+        if let Some(g) = self.grants.get(&adopt.id) {
+            return if g.adopted && g.pgid == Some(adopt.pgid) {
+                Ok(Adopted { id: g.id.clone(), cores: g.cores, again: true })
+            } else {
+                Err(AdoptRefused::IdHeld(adopt.id.clone()))
+            };
+        }
+        if adopt.id.boot == self.boot {
+            return Err(AdoptRefused::ThisBoot(adopt.id.clone()));
+        }
+        if let Some(g) = self.grants.values().find(|g| g.pgid == Some(adopt.pgid)) {
+            return Err(AdoptRefused::GroupHeld { pgid: adopt.pgid, by: g.id.clone() });
+        }
         let cores = adopt.cores.min(self.pool);
+        if cores == 0 {
+            return Err(AdoptRefused::NoTokens(adopt.id.clone()));
+        }
         self.pool = self.pool.saturating_sub(cores);
         let held = Held {
             id: adopt.id.clone(),
@@ -402,7 +451,7 @@ impl State {
             last_repaid: None,
         };
         self.grants.insert(adopt.id.clone(), held);
-        adopt.id.clone()
+        Ok(Adopted { id: adopt.id.clone(), cores, again: false })
     }
 
     /// `start {id, pgid}`: the wrapper started the command in its own group.
@@ -501,13 +550,6 @@ impl State {
         self.disk.clone_from(&obs.disk);
     }
 
-    /// Forgets the samples when the sampler stops (nothing granted or waiting). The next window
-    /// starts at the next sample; `E` reads from whatever samples it has.
-    pub fn idle(&mut self) {
-        self.e_samples.clear();
-        self.over_since = None;
-    }
-
     fn expire(&mut self, now: Instant) {
         let grace = self.cfg.grace;
         self.waiters.retain(|w| w.left_at.is_none_or(|t| now.saturating_duration_since(t) < grace));
@@ -597,19 +639,32 @@ impl State {
         }
     }
 
-    /// Makes `g` a grant with the pool's tokens and the bytes actually read from each lender (`read`,
-    /// at most what `g.loans` asked). Fewer than the waiter's `cores_min` in all: nothing is granted,
-    /// and the moves that write the read bytes back are returned.
-    pub fn apply_grant(&mut self, g: &Grant, read: &[(GrantId, u32)], now: Instant) -> Result<GrantId, Shortfall> {
+    /// Makes `g` a grant with the pool's tokens and the bytes actually read from each lender (`read`).
+    /// Bytes read beyond what `g.loans` asked of a lender are not lent: [`Made::put_back`] writes them
+    /// back. Fewer than the waiter's `cores_min` in all: nothing is granted, and the moves that write
+    /// the read bytes back are returned.
+    pub fn apply_grant(&mut self, g: &Grant, read: &[(GrantId, u32)], now: Instant) -> Result<Made, Shortfall> {
         let Some(pos) = self.waiters.iter().position(|w| w.id == g.waiter) else {
             return Err(Shortfall { put_back: put_back(read) });
         };
-        let asked: BTreeMap<&GrantId, u32> = g.loans.iter().map(|(l, n)| (l, *n)).collect();
-        let loans: Vec<(GrantId, u32)> = read
-            .iter()
-            .filter(|(l, n)| *n > 0 && self.grants.contains_key(l))
-            .map(|(l, n)| (l.clone(), (*n).min(asked.get(l).copied().unwrap_or(0))))
-            .collect();
+        let mut asked: BTreeMap<&GrantId, u32> = BTreeMap::new();
+        for (l, n) in &g.loans {
+            let a = asked.entry(l).or_default();
+            *a = a.saturating_add(*n);
+        }
+        let mut loans: Vec<(GrantId, u32)> = Vec::new();
+        let mut excess: Vec<(GrantId, u32)> = Vec::new();
+        for (l, n) in read.iter().filter(|(l, n)| *n > 0 && self.grants.contains_key(l)) {
+            let left = asked.get(l).copied().unwrap_or(0);
+            let keep = (*n).min(left);
+            asked.insert(l, left.saturating_sub(keep));
+            if keep > 0 {
+                loans.push((l.clone(), keep));
+            }
+            if *n > keep {
+                excess.push((l.clone(), n.saturating_sub(keep)));
+            }
+        }
         let from_pool = g.from_pool.min(self.pool);
         let total = from_pool.saturating_add(loans.iter().map(|(_, n)| n).sum());
         let Some(w) = self.waiters.get(pos) else { return Err(Shortfall { put_back: put_back(read) }) };
@@ -618,13 +673,13 @@ impl State {
         }
         let w = self.waiters.remove(pos);
         self.pool = self.pool.saturating_sub(from_pool);
-        let mut borrowed = BTreeMap::new();
-        for (l, n) in loans.into_iter().filter(|(_, n)| *n > 0) {
+        let mut borrowed: BTreeMap<GrantId, u32> = BTreeMap::new();
+        for (l, n) in loans {
             if let Some(lender) = self.grants.get_mut(&l) {
                 *lender.lent.entry(w.id.clone()).or_default() += n;
                 lender.fifo_bytes = lender.fifo_bytes.saturating_sub(n);
             }
-            borrowed.insert(l, n);
+            *borrowed.entry(l).or_default() += n;
         }
         let held = Held {
             id: w.id.clone(),
@@ -644,7 +699,7 @@ impl State {
         };
         self.grants.insert(w.id.clone(), held);
         self.last_start = Some(now);
-        Ok(w.id)
+        Ok(Made { id: w.id, put_back: put_back(&excess) })
     }
 
     /// `status` and `queue` entries: every grant, then every waiter in queue order.
@@ -726,7 +781,7 @@ fn put_back(read: &[(GrantId, u32)]) -> Vec<TokenMove> {
 /// order waiters by (priority, est_time(w) ascending, arrival)
 /// for w in order:
 ///   if a grant is alone: stop
-///   if w.alone: if no grants: grant(w, B) else draining = true; stop
+///   if w.alone: if no grants and E < 1: grant(w, B) else draining = true; stop
 ///   if w.serial_key held, or any of w.resources held: skip
 ///   if not disk_ok(w): skip
 ///   if mem_free < w.peak: skip
@@ -786,12 +841,17 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
             continue;
         }
         if w.spec.alone {
-            if state.grants.is_empty() && state.pool >= b {
-                out.push(Grant { waiter: w.id.clone(), from_pool: b, loans: Vec::new() });
-                stop = Some("behind an alone run".into());
-            } else {
+            // Every token, so outside load must be under one core: `⌊E⌋ + B ≤ B` (invariant 1).
+            let e = state.external();
+            if !state.grants.is_empty() || state.pool < b {
                 stop = Some("alone run draining".into());
                 say(w, format!("alone run draining: {} grants left", state.grants.len()));
+            } else if e >= state.cfg.alone_max_external {
+                stop = Some("behind an alone run waiting for outside load".into());
+                say(w, format!("alone run waiting for outside load under {} core ({e:.1} now)", state.cfg.alone_max_external));
+            } else {
+                out.push(Grant { waiter: w.id.clone(), from_pool: b, loans: Vec::new() });
+                stop = Some("behind an alone run".into());
             }
             continue;
         }
@@ -949,7 +1009,7 @@ mod tests {
     }
 
     fn grant_all(s: &mut State, now: Instant) -> Vec<GrantId> {
-        admit(s, now).iter().filter_map(|g| s.apply_grant(&g.clone(), &g.loans, now).ok()).collect()
+        admit(s, now).iter().filter_map(|g| s.apply_grant(&g.clone(), &g.loans, now).ok().map(|m| m.id)).collect()
     }
 
     #[test]
@@ -1026,7 +1086,7 @@ mod tests {
         let got = admit(&s, clock.now());
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].from_pool, 16);
-        let id = s.apply_grant(&got[0], &[], clock.now()).expect("granted");
+        let id = s.apply_grant(&got[0], &[], clock.now()).expect("granted").id;
         clock.advance(Duration::from_secs(5));
         assert_eq!(admit(&s, clock.now()), [], "nothing beside an alone run");
         assert_eq!(s.grant(&id).map(Held::allot), Some(16));
@@ -1149,7 +1209,6 @@ mod tests {
         s.observe(clock.now(), &o);
         assert_eq!(s.tick(clock.now()).len(), 1);
         assert_eq!(s.pool(), 16);
-        assert!(!s.needs_timer());
     }
 
     #[test]
@@ -1194,7 +1253,7 @@ mod tests {
         assert_eq!(g[0].from_pool, 0);
         assert_eq!(g[0].loans, vec![(l.clone(), 12)], "13 idle bytes, one kept spare");
         // The build took 3 bytes between the sample and the read: only 9 come.
-        let b = s.apply_grant(&g[0], &[(l.clone(), 9)], clock.now()).expect("9 ≥ cores_min");
+        let b = s.apply_grant(&g[0], &[(l.clone(), 9)], clock.now()).expect("9 ≥ cores_min").id;
         assert_eq!(s.grant(&b).map(Held::allot), Some(9));
         assert_eq!(s.grant(&l).map(Held::allot), Some(7));
         assert_eq!(s.pool(), 0);
@@ -1231,7 +1290,7 @@ mod tests {
         let (mut s, l) = lending_setup(&clock);
         s.request(spec("b", "b"), clock.now());
         let g = admit(&s, clock.now());
-        let b = s.apply_grant(&g[0], &g[0].loans, clock.now()).expect("granted");
+        let b = s.apply_grant(&g[0], &g[0].loans, clock.now()).expect("granted").id;
         s.start(&b, 200);
         clock.advance(Duration::from_secs(1));
         // The lender's FIFO is empty: it wants. The borrower has 5 idle bytes.
@@ -1258,7 +1317,7 @@ mod tests {
         let (mut s, l) = lending_setup(&clock);
         s.request(spec("b", "b"), clock.now());
         let g = admit(&s, clock.now());
-        let b = s.apply_grant(&g[0], &g[0].loans, clock.now()).expect("granted");
+        let b = s.apply_grant(&g[0], &g[0].loans, clock.now()).expect("granted").id;
         let moves = s.end(&b);
         assert_eq!(moves, vec![TokenMove { from: Holder::Grant(b), to: Holder::Grant(l.clone()), n: 12, why: Why::End }]);
         assert_eq!(s.grant(&l).map(Held::allot), Some(16));
@@ -1268,7 +1327,7 @@ mod tests {
         clock.advance(Duration::from_secs(3));
         s.request(spec("c", "c"), clock.now());
         let g = admit(&s, clock.now());
-        let c = s.apply_grant(&g[0], &g[0].loans, clock.now()).expect("granted");
+        let c = s.apply_grant(&g[0], &g[0].loans, clock.now()).expect("granted").id;
         let lent = s.grant(&l).map_or(0, |g| g.lent.values().sum::<u32>());
         assert!(lent > 0);
         s.end(&l);
@@ -1331,7 +1390,7 @@ mod tests {
         let clock = Fake::default();
         let mut s = ready(&clock);
         let id = GrantId::new("old", 3);
-        s.adopt(spec("a", "a"), &Adopt { id: id.clone(), pgid: 9, cores: 10 }, clock.now());
+        s.adopt(spec("a", "a"), &Adopt { id: id.clone(), pgid: 9, cores: 10 }, clock.now()).expect("adopted");
         let mut o = obs(1.0);
         o.grants.insert(id.clone(), GrantObservation { group_alive: true, live: 1.0, rss_mb: 0, fifo_bytes: Some(9) });
         s.observe(clock.now(), &o);
@@ -1344,6 +1403,213 @@ mod tests {
     #[test]
     fn grant_ids_carry_the_boot_prefix() {
         let mut s = State::new(Config::new(4), "c0ffee");
-        assert_eq!(s.request(spec("a", "k"), Instant::now()).to_string(), "c0ffee-1");
+        assert_eq!(s.request(spec("a", "k"), Fake::default().now()).to_string(), "c0ffee-1");
+    }
+
+    fn pool_and_allots(s: &State) -> u32 {
+        s.pool() + s.grants().map(Held::allot).sum::<u32>()
+    }
+
+    #[test]
+    fn the_same_adopt_twice_answers_the_grant_held_and_takes_nothing() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let adopt = Adopt { id: GrantId::new("a0", 3), pgid: 9, cores: 6 };
+        let first = s.adopt(spec("a", "a"), &adopt, clock.now()).expect("adopted");
+        assert_eq!(first, Adopted { id: adopt.id.clone(), cores: 6, again: false });
+        let again = s.adopt(spec("a", "a"), &adopt, clock.now()).expect("the same adopt");
+        assert_eq!(again, Adopted { id: adopt.id.clone(), cores: 6, again: true });
+        assert_eq!(s.pool(), 10);
+        assert_eq!(pool_and_allots(&s), 16);
+    }
+
+    #[test]
+    fn an_adopt_over_a_held_id_or_group_is_refused_and_conserves_tokens() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let mut a = spec("a", "a");
+        a.cores_max = 8;
+        s.request(a, clock.now());
+        let live = grant_all(&mut s, clock.now())[0].clone();
+        s.start(&live, 50);
+        let own = s.adopt(spec("x", "x"), &Adopt { id: live.clone(), pgid: 51, cores: 4 }, clock.now());
+        assert_eq!(own, Err(AdoptRefused::IdHeld(live.clone())), "a live grant of this boot");
+        let same = s.adopt(spec("x", "x"), &Adopt { id: live.clone(), pgid: 50, cores: 4 }, clock.now());
+        assert_eq!(same, Err(AdoptRefused::IdHeld(live.clone())), "not adopted: never replaced, even with its own group");
+        let unknown = GrantId::new("b0", 99);
+        let mine = s.adopt(spec("x", "x"), &Adopt { id: unknown.clone(), pgid: 51, cores: 4 }, clock.now());
+        assert_eq!(mine, Err(AdoptRefused::ThisBoot(unknown)), "an id this daemon gave and no longer holds");
+        let old = Adopt { id: GrantId::new("a0", 1), pgid: 60, cores: 4 };
+        s.adopt(spec("o", "o"), &old, clock.now()).expect("adopted");
+        let other_group = Adopt { pgid: 61, ..old.clone() };
+        assert_eq!(s.adopt(spec("o", "o"), &other_group, clock.now()), Err(AdoptRefused::IdHeld(old.id.clone())));
+        let same_group = Adopt { id: GrantId::new("a0", 2), pgid: 50, cores: 4 };
+        assert_eq!(s.adopt(spec("y", "y"), &same_group, clock.now()), Err(AdoptRefused::GroupHeld { pgid: 50, by: live.clone() }));
+        assert_eq!(s.grant(&live).map(|g| (g.allot(), g.pgid, g.adopted)), Some((8, Some(50), false)));
+        assert_eq!(s.pool(), 4);
+        let full = Adopt { id: GrantId::new("a0", 4), pgid: 70, cores: 9 };
+        assert_eq!(s.adopt(spec("z", "z"), &full, clock.now()).map(|a| a.cores), Ok(4), "clamped to the pool");
+        let empty = Adopt { id: GrantId::new("a0", 5), pgid: 71, cores: 2 };
+        assert_eq!(s.adopt(spec("w", "w"), &empty, clock.now()), Err(AdoptRefused::NoTokens(empty.id.clone())));
+        assert_eq!(pool_and_allots(&s), 16);
+    }
+
+    /// Live CPU over 1.25 × C for 6 s: `o` with its host-wide busy cores raised to 21.
+    fn halt(s: &mut State, clock: &Fake, o: &mut Observation) {
+        o.host_busy = 21.0;
+        for _ in 0..6 {
+            clock.advance(Duration::from_secs(1));
+            s.observe(clock.now(), o);
+        }
+        assert!(s.halted());
+    }
+
+    #[test]
+    fn while_halted_admit_starts_nothing_until_live_cpu_is_under_c() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        // A grant without a jobserver claims its 4 cores; it alone runs 21 cores, so `E` stays 0 and
+        // 12 cores are free: only the halt holds the waiter.
+        let mut busy = spec("busy", "busy");
+        busy.cores_max = 4;
+        busy.jobserver = false;
+        s.request(busy, clock.now());
+        let g = grant_all(&mut s, clock.now())[0].clone();
+        s.start(&g, 10);
+        let w = s.request(spec("w", "w"), clock.now());
+        let mut o = obs(0.0);
+        o.grants.insert(g.clone(), GrantObservation { group_alive: true, live: 21.0, rss_mb: 1000, fifo_bytes: None });
+        halt(&mut s, &clock, &mut o);
+        assert!(s.external() < 1e-9);
+        assert_eq!(s.free_cores(clock.now()), 12);
+        let (got, why) = admit_explained(&s, clock.now());
+        assert_eq!(got, [], "halted: nothing starts");
+        assert!(why[&w].contains("starts halted"), "{}", why[&w]);
+        // At C it is still halted; under C it starts again.
+        let mut at = |busy: f64| {
+            o.host_busy = busy;
+            o.grants.insert(g.clone(), GrantObservation { group_alive: true, live: busy, rss_mb: 1000, fifo_bytes: None });
+            clock.advance(Duration::from_secs(1));
+            s.observe(clock.now(), &o);
+            admit(&s, clock.now())
+        };
+        assert_eq!(at(16.0), []);
+        assert_eq!(at(15.0).first().map(|g| g.waiter.clone()), Some(w));
+    }
+
+    #[test]
+    fn while_halted_rebalance_repays_but_makes_no_loan() {
+        // A repayment: the lender wants (empty FIFO), its borrower has 5 idle bytes.
+        let clock = Fake::default();
+        let (mut s, l) = lending_setup(&clock);
+        s.request(spec("b", "b"), clock.now());
+        let g = admit(&s, clock.now());
+        let b = s.apply_grant(&g[0], &g[0].loans, clock.now()).expect("granted").id;
+        s.start(&b, 200);
+        let mut o = obs(0.0);
+        o.grants.insert(l.clone(), GrantObservation { group_alive: true, live: 4.0, rss_mb: 0, fifo_bytes: Some(0) });
+        o.grants.insert(b.clone(), GrantObservation { group_alive: true, live: 4.0, rss_mb: 0, fifo_bytes: Some(5) });
+        halt(&mut s, &clock, &mut o);
+        assert_eq!(rebalance(&s, clock.now()), vec![TokenMove { from: Holder::Grant(b), to: Holder::Grant(l), n: 5, why: Why::Repay }]);
+
+        // A loan: `a` has 8 idle bytes, `b` wants and may borrow. Without the halt it borrows 2.
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let mut a = spec("a", "a");
+        a.cores_max = 10;
+        s.request(a, clock.now());
+        let a = grant_all(&mut s, clock.now())[0].clone();
+        s.start(&a, 1);
+        clock.advance(Duration::from_secs(3));
+        let mut b = spec("b", "b");
+        b.cores_max = 8;
+        s.request(b, clock.now());
+        let b = grant_all(&mut s, clock.now())[0].clone();
+        s.start(&b, 2);
+        clock.advance(Duration::from_secs(11));
+        let mut o = obs(4.0);
+        o.grants.insert(a, GrantObservation { group_alive: true, live: 1.0, rss_mb: 0, fifo_bytes: Some(9) });
+        o.grants.insert(b, GrantObservation { group_alive: true, live: 3.0, rss_mb: 0, fifo_bytes: Some(0) });
+        s.observe(clock.now(), &o);
+        assert_eq!(rebalance(&s, clock.now()).iter().map(|m| m.why).collect::<Vec<_>>(), [Why::Lend], "a loan without the halt");
+        halt(&mut s, &clock, &mut o);
+        assert_eq!(rebalance(&s, clock.now()), [], "no loan while halted");
+    }
+
+    #[test]
+    fn an_alone_run_waits_until_outside_load_is_under_one_core() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let mut t = spec("t", "timing");
+        t.alone = true;
+        let id = s.request(t, clock.now());
+        let mut c = spec("c", "c");
+        c.cores_max = 2;
+        s.request(c, clock.now());
+        // External load of 1.0 over a full window: not under one core.
+        for _ in 0..10 {
+            clock.advance(Duration::from_secs(1));
+            s.observe(clock.now(), &obs(1.0));
+        }
+        let (got, why) = admit_explained(&s, clock.now());
+        assert_eq!(got, [], "nothing starts, the other waiter included");
+        assert!(why[&id].starts_with("alone run waiting for outside load"), "{}", why[&id]);
+        for _ in 0..10 {
+            clock.advance(Duration::from_secs(1));
+            s.observe(clock.now(), &obs(0.9));
+        }
+        let got = admit(&s, clock.now());
+        assert_eq!(got.iter().map(|g| (&g.waiter, g.from_pool)).collect::<Vec<_>>(), [(&id, 16)]);
+        s.apply_grant(&got[0], &[], clock.now()).expect("granted");
+        let claims: u32 = s.grants().map(|g| g.claim(clock.now(), &s.cfg)).sum();
+        assert!(s.external().floor() + f64::from(claims) <= 16.0, "invariant 1 at an alone grant");
+    }
+
+    #[test]
+    fn after_an_idle_spell_external_load_reads_from_a_full_window() {
+        // The sampler runs whenever the daemon is up: a request after an idle minute sees the
+        // window's load, not one sample's, and doesn't wait for a new window.
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        for i in 0..60 {
+            clock.advance(Duration::from_secs(1));
+            s.observe(clock.now(), &obs(if i < 54 { 0.0 } else { 10.0 }));
+        }
+        clock.advance(Duration::from_secs(1));
+        s.observe(clock.now(), &obs(0.0));
+        let mut a = spec("a", "a");
+        a.est = None;
+        s.request(a, clock.now());
+        // The window: six samples at 10 and four at 0, the last of them now. E = 6: 10 cores free.
+        assert!((s.external() - 6.0).abs() < 1e-9, "{}", s.external());
+        assert_eq!(admit(&s, clock.now()).first().map(|g| g.from_pool), Some(10));
+    }
+
+    #[test]
+    fn a_grant_estimated_over_120_s_at_its_allot_does_not_borrow() {
+        let with = |wall_floor_s: f64| {
+            let clock = Fake::default();
+            let (mut s, _) = lending_setup(&clock);
+            let mut b = spec("b", "b");
+            b.est = Some(Estimate { wall_floor_s, p50_cpu_s: 300.0 });
+            s.request(b, clock.now());
+            admit(&s, clock.now()).len()
+        };
+        assert_eq!(with(120.0), 1, "120 s at 12 cores: borrows");
+        assert_eq!(with(121.0), 0, "121 s: no loan, and the pool is empty");
+    }
+
+    #[test]
+    fn bytes_read_beyond_a_loan_are_put_back() {
+        let clock = Fake::default();
+        let (mut s, l) = lending_setup(&clock);
+        s.request(spec("b", "b"), clock.now());
+        let g = admit(&s, clock.now());
+        assert_eq!(g[0].loans, vec![(l.clone(), 12)]);
+        let made = s.apply_grant(&g[0], &[(l.clone(), 10), (l.clone(), 4)], clock.now()).expect("granted");
+        assert_eq!(made.put_back, vec![TokenMove { from: Holder::Pool, to: Holder::Grant(l.clone()), n: 2, why: Why::Repay }]);
+        assert_eq!(s.grant(&made.id).map(Held::allot), Some(12));
+        assert_eq!(s.grant(&l).map(|g| g.fifo_bytes), Some(1));
+        assert_eq!(pool_and_allots(&s), 16);
     }
 }

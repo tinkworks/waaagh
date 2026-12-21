@@ -2,8 +2,8 @@
 
 Status: agreed, 2026-12-20 (the owner's decisions are in section 8), for [#815](https://github.com/tinkworks/waaagh/issues/815), revised after
 its concept review. Built so far, of milestone 1: `crates/waaagh-builds`, the rules, the protocol and
-their model tests; the process table comes from `kae-spectra-proc`, which replaces the
-`waaagh-proc` named below. It replaces the scheduling part of
+their model tests; the process table comes from `kae-spectra-proc` (section 1, as the owner decided
+on 2026-12-21). It replaces the scheduling part of
 [#813](https://github.com/tinkworks/waaagh/issues/813); [#812](https://github.com/tinkworks/waaagh/issues/812)'s
 pruning ships first as scripts (section 6).
 
@@ -38,15 +38,17 @@ for slow signals, not the process source.**
 - A new crate `crates/waaagh-builds`: the admission rule, the adapters, history, the operations
   table. No I/O: the clock (`waaagh_core::clock::Clock`), the process table, the FIFOs and the
   socket are traits, so the rules run as model tests on a fake clock and a fake process table.
-- A boundary crate `crates/waaagh-proc` (docs/unsafe-boundaries.md): the process table through
-  `libc`'s `proc_listallpids`/`proc_pidinfo` and `mach_timebase_info` on macOS (`libc` is already in
-  `Cargo.lock`; no bindgen), `mkfifo`, `flock` and `statvfs`.
+- No `unsafe` of ours (section 8, 2026-12-21): the process table from `kae-spectra-proc`
+  (`proc_listallpids`/`proc_pidinfo` and `mach_timebase_info` on macOS), host CPU load from a new
+  crate `kae-spectra-host` (not built yet), and `mkfifo`, `killpg` and `statvfs` through `rustix`.
+  `waaagh-builds` takes all of them as plain values (a process table, busy cores, free disk), so it
+  depends on none but `kae-spectra-proc`'s types.
 - `apps/waaagh/src/cmd/build.rs`: `waaagh build serve` (the daemon) and the client commands.
 
 Why not inside spectra: spectra diagnoses and never acts (`host-load.sh`: "The admission rules are
 waaagh's and stay here"); its daemon samples every 15 s and spends about 5.5 ms of CPU a second while
 idle (spectra `docs/research/process-data-push.md`, measured 2026-11-25), where the scheduler needs
-1 Hz while busy and nothing while idle; and spectra is optional (`host-load.sh` exits 5 without it).
+1 Hz for as long as it is up; and spectra is optional (`host-load.sh` exits 5 without it).
 From milestone 3 the scheduler asks spectra's daemon, at most once every 30 s while busy, for thermal
 state and booted devices; without spectra those factors are 1.
 
@@ -61,7 +63,7 @@ state and booted devices; without spectra those factors are 1.
   daemons.
 - A Unix socket, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build/sock`, in a 0700 directory;
   the daemon also checks the peer's uid. No network port.
-- It stays up while idle, blocked in `accept` with no timer (section 5).
+- It stays up while idle, sampling once a second all the while (section 5).
 
 ### When it is down
 
@@ -95,8 +97,9 @@ and SIGHUP to the group and exits with CMD's code.
 A grant is freed by `end`, or when **its connection is closed and its process group is empty**. `end` frees the grant even if processes remain in the group: the daemon never kills, it logs
 them. Only a lost connection without `end` waits for the group to be empty. A killed
 wrapper leaves cargo running, and its children reparent to PID 1, out of any tree walked from the
-wrapper; the group keeps them. A process that leaves the group (`setsid`) counts as external load
-from then on. A grant not started within 30 s is withdrawn. There is no heartbeat.
+wrapper; the group keeps them. A process that leaves the group (`setsid`) no longer keeps the grant
+held; while it descends from a process of the group its CPU still counts toward the grant (section
+4), and once it is out of that tree, as external load. A grant not started within 30 s is withdrawn. There is no heartbeat.
 
 **Nesting** (as #313): the wrapper exports `WAAAGH_BUILD_GRANT=<id>`; a `waaagh build run` started
 inside a live grant runs its command in that grant without asking, as `slot_held` does for the
@@ -199,10 +202,11 @@ and that rustc's codegen units take tokens from it.
 
 ### Sampling
 
-Once a second, only while a grant or a waiter exists: one pass over the process table (pid, ppid,
+Once a second for as long as the daemon is up, idle or not (section 8, 2026-12-21): one pass over
+the process table (pid, ppid,
 pgid, CPU time, resident size); each grant's process group and its descendants; its CPU use as
 Δ CPU time / Δ wall time over 3 s; the tree's resident size. Host-wide: busy cores from
-`host_statistics(HOST_CPU_LOAD_INFO)`, available memory, free disk on each build volume. Not the
+`kae-spectra-host` (`host_statistics(HOST_CPU_LOAD_INFO)` on macOS), available memory, free disk on each build volume. Not the
 1-minute load: it lags (#445). macOS only; a Linux sampler (`/proc`) is deferred.
 
 **Units:** `proc_pidinfo`'s `pti_total_user` and `pti_total_system` are Mach absolute-time ticks, not
@@ -240,7 +244,7 @@ disk_ok(w) = free_disk(volume of w.serial_key) ≥ disk_floor        (section 6)
 order waiters by (priority, est_time(w) ascending, arrival)
 for w in order:
   if a grant is alone: stop                                  # nothing beside a timing run
-  if w.alone: if no grants: grant(w, B) else draining = true; stop
+  if w.alone: if no grants and E < 1: grant(w, B) else draining = true; stop
   if draining: stop                                          # an alone run waits: start nothing
   if w.serial_key held, or any of w.resources held: skip
   if not disk_ok(w): skip, reason "disk"
@@ -252,6 +256,10 @@ for w in order:
     skip
   grant(w, n); free −= n; mem_free −= w.peak; last_start = now
 ```
+
+An alone grant (`--alone`, a timing run) takes every token, so it waits until no grant is left and
+`E` is under one core, up to its `wait_s`; nothing else starts while it waits. Outside load counts
+in whole cores, so invariant 1 holds for it as for every grant: `⌊E⌋ + B ≤ B`.
 
 A test-kind grant is never lent from: nextest and libtest take no tokens, so a jobserver claim would
 fall to about 1 just as N test threads start. `tokens_in_use` is `allot − 1` minus the bytes the
@@ -301,7 +309,8 @@ build's unwritten tokens can't be read back, and the ledger credits its own coun
 Per key `(repo, tool, kind, argv with paths and test filters removed, warm|cold)`: wall time, CPU
 seconds, peak tree RSS, peak parallelism, the cores granted, the exit code, the last 20 runs. A run
 is cold when its target dir is missing or its lock file changed since the key's last run.
-`est_time(n) = max(p50_wall_at_C, p50_cpu_s / n)`; with no history, the kind's default (check 60 s,
+`est_time(n) = max(p50_wall_at_C, p50_cpu_s / n)`, `p50_wall_at_C` being the median wall time of the
+runs granted `C` cores, or of all the key's runs when none was (section 8, 2026-12-21); with no history, the kind's default (check 60 s,
 build 300 s, test 600 s: settings, replaced by the first run). `w.peak` is the max of the last 20
 peaks × 1.2.
 
@@ -320,13 +329,16 @@ process table, where each build is a list of phases `(seconds, parallelism, rss,
 a cargo build: fan-out at C, a serial tail at 1, a link at 1, tests at C without tokens), and checks
 after every step:
 
-1. At every grant, `E + Σ claim ≤ B`.
+1. At every grant, alone grants included, `⌊E⌋ + Σ claim ≤ B`: tokens in use plus outside load,
+   in whole cores, stay within `C`. Every other grant also keeps `E + Σ claim ≤ B`, since `free`
+   rounds `B − E` down.
 2. Live CPU stays under `1.25 × C` except while `E` alone exceeds it.
 3. No two grants share a serial key or a resource; nothing runs beside an alone grant.
 4. Within one priority, every waiter is granted within a bound given by the work ahead of it.
 5. A grant is freed in the tick after its connection is closed and its group is empty, and not before.
 6. A waiter that reconnects within 120 s keeps its place.
-7. With nothing granted or waiting, no timer is armed.
+7. The sampler runs whenever the daemon is up, so after an idle spell `E` reads from a full window
+   and only a restart waits 10 s for one.
 8. On generated workloads, the makespan is no worse than today's token rule run on the same model.
 9. At every step the tokens held (FIFO bytes, implicit tokens and tokens in use) sum to at most `B`.
 10. Every loan is repaid to a live lender by the end of the borrower's grant.
@@ -341,14 +353,18 @@ A bug the model finds gets a named regression test (docs/development.md).
 **Daemon restart:** a wrapper whose connection drops reconnects for up to its `--wait`. A waiter asks
 again and takes its place back by `(lane, key)` if within 120 s, else joins at the back. A running
 build is re-registered with `adopt {id, pgid, cores}`; the daemon checks the group is alive, keeps
-the FIFO by path, and records the claim as the full `cores`. The ledger of loans is gone with the
+the FIFO by path, and records the claim as the full `cores`, at most the pool's. The same adopt
+again (same id and group, a retry on a dropped connection) answers the grant already held and takes
+nothing. An adopt is refused, and the build counts as external load, when its id is this daemon's
+own, its id is held with another group, its group is held under another id, or no token is free:
+so no token is taken twice or lost with an overwritten grant. The ledger of loans is gone with the
 old daemon: an adopted grant gets `allot = cores`, no refill, and neither lends nor borrows until it
 ends. Bytes it held on loan stay in its FIFO, so a borrower may run with more than its `cores` and its
 lender with fewer; only their sum is conserved, since nothing was minted. A group whose wrapper died
 with the daemon is not adopted and counts as external load.
 
 After a restart the daemon admits nothing until it has a full 10 s window of live CPU for `E`, since
-without it `E` would read 0. Grant ids are unique across restarts (a boot id prefix, for example), so
+without it `E` would read 0. This is the only wait for a window: the sampler doesn't stop while idle. Grant ids are unique across restarts (a boot id prefix, for example), so
 a new grant never refills the live FIFO of an old one.
 
 **Persisted: history only**, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build/history.jsonl`,
@@ -359,14 +375,15 @@ rewritten to a temporary file and renamed into place). The daemon reads it once 
 empty when no sampled process has its pgid, and a reused PID is told apart by its start time, as
 `_slots.sh` does.
 
-**Idle costs nothing:** the sampler's timer is armed when the first grant or waiter arrives and
-dropped when the last ends. An idle daemon waits in `accept` with no timer.
+**Idle costs one sample a second:** the sampler runs at 1 Hz whenever the daemon is up (section 8,
+2026-12-21), so `E` is always over a full window and a build after an idle spell starts without
+waiting 10 s. The sample's measured cost (section 4) is 0.58 ms of CPU, under 0.1% of one core.
 
-**The daemon's own budget:** under 1% of one core while busy (the sample is under 0.1%), zero while
-idle, under 30 MB resident. It reads its own `getrusage` each tick and `queue` reports it. Checked by
-the model's property 7, an e2e test that runs the daemon on a fake process table for ten fake idle
-minutes and counts zero samples, and in milestone 2 by `ps -o time=,rss= -p <pid>` before and after
-the run and after an idle hour.
+**The daemon's own budget:** under 1% of one core while busy and under 0.1% while idle (the sample),
+under 30 MB resident. It reads its own `getrusage` each tick and `queue` reports it. Checked by an
+e2e test that runs the daemon on a fake process table for ten fake idle minutes and counts one
+sample a fake second and nothing else, and in milestone 2 by `ps -o time=,rss= -p <pid>` before and
+after the run and after an idle hour.
 
 ## 6. Disk (#812), as scripts first
 
@@ -396,7 +413,7 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
    the disk floor and `build-prune.sh` (section 6); run the baseline measurement below on the
    scripts.
 1. **Daemon and CLI.** `waaagh-builds` (operations table, admission, lending as in section 4
-   and never from a `test` grant (Q3), history), `waaagh-proc`, the daemon (Q1's start, the lifetime flock), the wrapper (`setpgid`,
+   and never from a `test` grant (Q3), history), `kae-spectra-host`, the daemon (Q1's start, the lifetime flock), the wrapper (`setpgid`,
    signals, nesting, reconnect), the cargo, nextest, make and generic adapters with env caps and
    per-grant jobserver FIFOs, the slot mirroring of section 1, and the jobserver checks of section 3.
    `gate-slot.sh`, `heavy-build-slot.sh`, `trial-slot.sh --alone` and `boot-slot.sh` use
@@ -423,11 +440,13 @@ otherwise idle and spectra's daemon running:
   timed out from load; median makespan no later than the scripts' arm; the daemon within its budget.
   The results go in this doc, with the date and the commands.
 
-## 8. The owner's decisions (2026-12-20)
+## 8. The owner's decisions
+
+### 2026-12-20
 
 - **Q1, who starts the daemon:** a launchd agent the plugin installs, with a `Sockets` entry, started on
   the first connect ("launchd on first use").
-- **Q2, the `unsafe` boundary:** a small crate of our own on `libc`. The owner also wants parts of
+- **Q2, the `unsafe` boundary:** a small crate of our own on `libc` (replaced on 2026-12-21, below). The owner also wants parts of
   spectra split into small crates and repositories that tools compose; this process-reading crate is
   a natural first one. How to split is a separate proposal, not settled here.
 - **Q3, lending:** build it now, not after a threshold ("Build it now"). Milestone 2 still records
@@ -436,6 +455,20 @@ otherwise idle and spectra's daemon running:
 - **Q5, the disk floor:** 100 GB or 5%, whichever is larger.
 - **Q6, pruning inside an active lane's target:** never, until measured.
 - **Q7, priorities:** any lane may ask for them; the tick's report shows who did.
+
+### 2026-12-21
+
+- **An alone grant waits for a quiet host:** a `--alone` (timing) grant takes every token and waits
+  until outside load is under one core, up to its wait limit. There is no exemption from
+  invariant 1: tokens in use plus outside load stay within `C` for every grant (section 4).
+- **The sampler never stops:** it runs at 1 Hz whenever the daemon is up, idle included, so the
+  10 s load window is waited for only after a restart (sections 4 and 5).
+- **System calls and host load:** the daemon uses `rustix` for `mkfifo`, `killpg` and `statvfs`, and
+  a new crate `kae-spectra-host` (not built yet) for host CPU load; the process table stays on
+  `kae-spectra-proc` (section 1). `waaagh-builds` assumes neither: it takes busy cores and free disk
+  as numbers in an `Observation`.
+- **`p50_wall_at_C` without a run at `C`:** the median wall time of all the key's runs stands
+  (section 4, History).
 
 ## Appendix: the sample probe
 

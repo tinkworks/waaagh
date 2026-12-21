@@ -112,7 +112,8 @@ impl History {
     }
 
     /// The estimate of `key` on a host of `cpus` cores, or `None` without history: such a key
-    /// doesn't borrow, and its waits use [`default_time_s`].
+    /// doesn't borrow, and its waits use [`default_time_s`]. The wall floor is the median of the runs
+    /// granted `cpus` cores, or of all its runs when none was (the owner's decision of 2026-12-21).
     pub fn estimate(&self, key: &Key, cpus: u32) -> Option<Estimate> {
         let runs = self.runs.get(key).filter(|q| !q.is_empty())?;
         let at_c: Vec<f64> = runs.iter().filter(|r| r.cores >= cpus).map(|r| r.wall_s).collect();

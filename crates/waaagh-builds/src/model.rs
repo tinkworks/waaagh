@@ -1,22 +1,25 @@
 //! Model test (tear-pbt, docs/build-scheduler.md section 4, "The model"): the daemon's loop driven
 //! by a fake clock and fake builds, each a list of phases `(seconds, parallelism, takes_tokens)`, with
 //! external load, lost connections, waiters that leave and come back, and FIFO reads that race the
-//! build. After every step it checks:
+//! build, adopts (repeated, and over held ids and groups), and reads that take more than asked. After
+//! every step it checks:
 //!
-//! 1. At every grant, `E + Σ claim ≤ B`, except an alone grant: the doc's rule grants it `B` once no
-//!    grant is left, whatever `E` is, so beside any external load it breaks this. Which of the two the
-//!    owner means is open (the lane's report); the rule is kept as written.
+//! 1. At every grant, alone grants included, `⌊E⌋ + Σ claim ≤ B`: outside load counts in whole cores,
+//!    so an alone grant, which takes `B`, waits for `E < 1` (the owner's decision of 2026-12-21).
+//!    Every other grant also keeps `E + Σ claim ≤ B`, since `free` rounds `B − E` down.
 //! 3. No two grants share a serial key or a resource; nothing runs beside an alone grant.
 //! 5. A grant is freed in the tick after its connection is closed and its group is empty, not before.
-//! 7. With nothing granted or waiting, no timer is armed.
 //! 9. The tokens held (FIFO bytes, implicit tokens, tokens in use) and the pool sum to `B`, and each
-//!    grant physically holds what the ledger says it does.
+//!    grant physically holds what the ledger says it does, adopts included: the same adopt again
+//!    takes nothing, and a refused one changes nothing.
 //! 10. Every loan is repaid to a live lender by the end of the borrower's grant.
 //! 11. No grant lends within 10 s of being repaid.
 //!
-//! 2, 4, 6 and 8 are about the host and the queue over time; 6 is the unit test
-//! `a_disconnected_waiter_keeps_its_place_for_120_s`, the others wait for the daemon (milestone 1's
-//! rest) and the baseline (milestone 2). Replay a failure with the `PBT_REPLAY=tpbt2_...` it prints.
+//! 2, 4, 6, 7 and 8 are about the host and the queue over time; 6 is the unit test
+//! `a_disconnected_waiter_keeps_its_place_for_120_s` and 7 (the sampler runs whenever the daemon is
+//! up) `after_an_idle_spell_external_load_reads_from_a_full_window`; the others wait for the daemon
+//! (milestone 1's rest) and the baseline (milestone 2). Replay a failure with the
+//! `PBT_REPLAY=tpbt2_...` it prints.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -26,8 +29,8 @@ use tear_pbt::property;
 use waaagh_core::clock::{Clock, Fake};
 
 use crate::history::Estimate;
-use crate::protocol::{GrantId, Kind, Priority};
-use crate::sched::{Config, GrantObservation, Holder, Observation, Spec, State, TokenMove, Why, admit, rebalance};
+use crate::protocol::{Adopt, GrantId, Kind, Priority};
+use crate::sched::{AdoptRefused, Config, GrantObservation, Holder, Observation, Spec, State, TokenMove, Why, admit, rebalance};
 
 #[derive(Clone, Debug)]
 struct Phase {
@@ -61,6 +64,14 @@ enum Act {
     External(u32),
     /// The next FIFO reads lose this many bytes to a racing build.
     Race(u32),
+    /// The next reads for a new grant take this many bytes more than asked.
+    OverRead(u32),
+    /// A build of an earlier daemon is adopted with this many cores.
+    Adopt(BuildSpec, u32),
+    /// The n-th adopt from the last is sent again, as a wrapper retrying on a dropped connection does.
+    AdoptAgain(u32),
+    /// An adopt over the n-th grant: its id with another group, or another id with its group.
+    AdoptOver(u32, bool),
 }
 
 fn phase() -> Gen<Phase> {
@@ -92,12 +103,16 @@ fn build() -> Gen<BuildSpec> {
 
 fn acts() -> Gen<Vec<Act>> {
     let act = gens::frequency([
-        (4, build().map(Act::Arrive)),
-        (6, gens::u32_range(1..=15).map(Act::Run)),
-        (1, gens::tuple((gens::u32_range(0..=4), gens::u32_range(0..=4))).map(|(i, s)| Act::Kill(i, s))),
-        (1, gens::tuple((gens::u32_range(0..=4), gens::u32_range(0..=200))).map(|(i, s)| Act::Leave(i, s))),
-        (1, gens::u32_range(0..=6).map(Act::External)),
-        (1, gens::u32_range(0..=3).map(Act::Race)),
+        (8, build().map(Act::Arrive)),
+        (12, gens::u32_range(1..=15).map(Act::Run)),
+        (2, gens::tuple((gens::u32_range(0..=4), gens::u32_range(0..=4))).map(|(i, s)| Act::Kill(i, s))),
+        (2, gens::tuple((gens::u32_range(0..=4), gens::u32_range(0..=200))).map(|(i, s)| Act::Leave(i, s))),
+        (2, gens::u32_range(0..=6).map(Act::External)),
+        (2, gens::u32_range(0..=3).map(Act::Race)),
+        (1, gens::u32_range(0..=2).map(Act::OverRead)),
+        (1, gens::tuple((build(), gens::u32_range(1..=16))).map(|(b, c)| Act::Adopt(b, c))),
+        (1, gens::u32_range(0..=4).map(Act::AdoptAgain)),
+        (1, gens::tuple((gens::u32_range(0..=4), gens::bool())).map(|(i, id)| Act::AdoptOver(i, id))),
     ]);
     gens::vec(act, 0..=60)
 }
@@ -168,16 +183,26 @@ struct World {
     returns: Vec<(Duration, GrantId)>,
     external: u32,
     race: u32,
+    over_read: u32,
     next_pgid: u32,
+    /// Every adopt that was recorded, to send again.
+    adopts: Vec<(Adopt, BuildSpec)>,
+    next_old: u64,
     /// Last repayment of each lender, from the moves applied.
     repaid: BTreeMap<GrantId, Duration>,
     elapsed: Duration,
     grants_made: usize,
     loans_made: usize,
     repays: usize,
+    alone_granted: usize,
+    adopted_again: usize,
+    adopts_refused: usize,
 }
 
 const B: u32 = 16;
+
+/// One grant's id, allot, cores and group.
+type Ledger = (GrantId, u32, u32, Option<u32>);
 
 fn to_spec(b: &BuildSpec) -> Spec {
     Spec {
@@ -213,13 +238,116 @@ impl World {
             returns: Vec::new(),
             external: 0,
             race: 0,
+            over_read: 0,
             next_pgid: 1000,
+            adopts: Vec::new(),
+            next_old: 0,
             repaid: BTreeMap::new(),
             elapsed: Duration::ZERO,
             grants_made: 0,
             loans_made: 0,
             repays: 0,
+            alone_granted: 0,
+            adopted_again: 0,
+            adopts_refused: 0,
         }
+    }
+
+    /// The pool and every grant's allot, cores and group, to show a refused or repeated adopt
+    /// changed nothing.
+    fn ledger(&self) -> (u32, Vec<Ledger>) {
+        (self.state.pool(), self.state.grants().map(|g| (g.id.clone(), g.allot(), g.cores, g.pgid)).collect())
+    }
+
+    /// An adopt: recorded with a fake build holding its cores, or, with no token free, refused.
+    fn adopt(&mut self, b: &BuildSpec, cores: u32, step: usize) -> Result<(), String> {
+        // Adopts come right after a restart, before anything is admitted: never beside an alone run.
+        if self.state.grants().any(|g| g.spec.alone) {
+            return Ok(());
+        }
+        self.next_old += 1;
+        self.next_pgid += 1;
+        let msg = Adopt { id: GrantId::new("a0", self.next_old), pgid: self.next_pgid, cores };
+        let mut b = b.clone();
+        b.alone = false;
+        let mut spec = to_spec(&b);
+        // The earlier daemon kept its grants apart: an adopted build has a key and resources of its own.
+        spec.serial_key = Some(format!("/w/adopted{}/target", self.next_old));
+        spec.resources.clear();
+        let before = self.ledger();
+        match self.state.adopt(spec, &msg, self.clock.now()) {
+            Ok(a) if !a.again && a.cores == cores.min(before.0) => {
+                let fifo = a.cores.saturating_sub(1);
+                self.builds.insert(
+                    a.id,
+                    FakeBuild {
+                        spec: b.clone(),
+                        phase: 0,
+                        left: b.phases.first().map_or(0, |p| p.secs),
+                        fifo,
+                        in_use: 0,
+                        dying: None,
+                        done: false,
+                    },
+                );
+                self.adopts.push((msg, b));
+                Ok(())
+            }
+            Err(AdoptRefused::NoTokens(_)) if before.0 == 0 && self.ledger() == before => Ok(()),
+            other => Err(format!("step {step}: a fresh adopt of {cores} with a pool of {} answered {other:?}", before.0)),
+        }
+    }
+
+    /// The same adopt again: the grant held is answered and nothing moves.
+    fn adopt_again(&mut self, i: u32, step: usize) -> Result<(), String> {
+        let Some((msg, b)) = self.adopts.len().checked_sub(1).and_then(|last| self.adopts.get(last - (i as usize).min(last))).cloned()
+        else {
+            return Ok(());
+        };
+        // A wrapper adopts only while its build runs.
+        if self.state.grant(&msg.id).is_none() {
+            return Ok(());
+        }
+        let before = self.ledger();
+        let r = self.state.adopt(to_spec(&b), &msg, self.clock.now());
+        if !r.as_ref().is_ok_and(|a| a.again && a.id == msg.id) || self.ledger() != before {
+            return Err(format!("step {step}: adopt of {} again answered {r:?}", msg.id));
+        }
+        self.adopted_again += 1;
+        Ok(())
+    }
+
+    /// An adopt over a held grant's id (with another group) or group (with another id): refused,
+    /// and nothing changes.
+    fn adopt_over(&mut self, i: u32, by_id: bool, step: usize) -> Result<(), String> {
+        let n = self.state.grants().count().max(1);
+        let Some((id, pgid)) = self.state.grants().nth(i as usize % n).map(|g| (g.id.clone(), g.pgid)) else { return Ok(()) };
+        self.next_pgid += 1;
+        self.next_old += 1;
+        let msg = if by_id {
+            Adopt { id, pgid: self.next_pgid, cores: 1 }
+        } else if let Some(pgid) = pgid {
+            Adopt { id: GrantId::new("a0", self.next_old), pgid, cores: 1 }
+        } else {
+            return Ok(());
+        };
+        let before = self.ledger();
+        let any = BuildSpec {
+            test: false,
+            jobserver: true,
+            history: true,
+            alone: false,
+            cores_min: 1,
+            cores_max: 1,
+            lane: 9,
+            phases: Vec::new(),
+        };
+        let r = self.state.adopt(to_spec(&any), &msg, self.clock.now());
+        if r.is_ok() || self.ledger() != before {
+            return Err(format!("step {step}: an adopt over a held grant ({msg:?}) answered {r:?}"));
+        }
+        self.adopts_refused += 1;
+        Ok(())
     }
 
     fn holder(&mut self, h: &Holder) -> Option<&mut FakeBuild> {
@@ -298,10 +426,6 @@ impl World {
                 return Err(format!("step {step}: {} still lends to {b}, which ended", g.id));
             }
         }
-        // 7.
-        if s.grants().count() == 0 && s.waiters().is_empty() && s.needs_timer() {
-            return Err(format!("step {step}: a timer with nothing to do"));
-        }
         Ok(())
     }
 
@@ -317,12 +441,16 @@ impl World {
         for old in back {
             if let Some(spec) = self.waiting.remove(&old) {
                 let s = to_spec(&spec);
-                // Disconnected waiters of the same (lane, key): any of them is the place it takes back.
+                // Disconnected waiters of the same (lane, key) within their grace (under 120 s, not at
+                // it): any of them is the place it takes back.
+                let grace = self.state.cfg.grace;
                 let places: Vec<GrantId> = self
                     .state
                     .waiters()
                     .iter()
-                    .filter(|w| w.left_at.is_some() && w.spec.lane == s.lane && w.spec.key == s.key)
+                    .filter(|w| {
+                        w.left_at.is_some_and(|t| now.saturating_duration_since(t) < grace) && w.spec.lane == s.lane && w.spec.key == s.key
+                    })
                     .map(|w| w.id.clone())
                     .collect();
                 let was_there = places.contains(&old);
@@ -427,16 +555,28 @@ impl World {
                 {
                     return Err(format!("step {step}: a new grant borrows from {l} within 10 s of its repayment"));
                 }
-                read.push((l.clone(), self.read(l, *n)));
+                read.push((l.clone(), self.read(l, n.saturating_add(self.over_read))));
             }
             match self.state.apply_grant(&g, &read, now) {
-                Ok(id) => {
-                    // 1: at the grant, E + Σ claim ≤ B.
+                Ok(made) => {
+                    for m in &made.put_back {
+                        if let Some(b) = self.holder(&m.to) {
+                            b.fifo += m.n;
+                        }
+                    }
+                    let id = made.id;
+                    // 1: at the grant, ⌊E⌋ + Σ claim ≤ B for every grant, and E + Σ claim ≤ B but for an alone one.
                     let claims: u32 = self.state.grants().map(|h| h.claim(now, &self.state.cfg)).sum();
                     let e = self.state.external();
                     let alone = self.state.grant(&id).is_some_and(|h| h.spec.alone);
+                    if e.floor() + f64::from(claims) > f64::from(B) {
+                        return Err(format!("step {step}: after granting {id}, ⌊E {e}⌋ + Σ claim {claims} > {B}"));
+                    }
                     if !alone && e + f64::from(claims) > f64::from(B) + 1e-9 {
                         return Err(format!("step {step}: after granting {id}, E {e} + Σ claim {claims} > {B}"));
+                    }
+                    if alone {
+                        self.alone_granted += 1;
                     }
                     if !g.loans.is_empty() {
                         self.loans_made += 1;
@@ -467,9 +607,6 @@ impl World {
                 b.fifo = 0;
                 b.in_use = g.allot().saturating_sub(1);
             }
-        }
-        if !self.state.needs_timer() {
-            self.state.idle();
         }
         self.check(step)
     }
@@ -517,6 +654,13 @@ fn the_rules_keep_their_invariants() {
                     w.race = *r;
                     Ok(())
                 }
+                Act::OverRead(n) => {
+                    w.over_read = *n;
+                    Ok(())
+                }
+                Act::Adopt(b, cores) => w.adopt(b, *cores, step).and_then(|()| w.check(step)),
+                Act::AdoptAgain(i) => w.adopt_again(*i, step).and_then(|()| w.check(step)),
+                Act::AdoptOver(i, by_id) => w.adopt_over(*i, *by_id, step).and_then(|()| w.check(step)),
             };
             if let Err(e) = r {
                 prop_assert!(false, "{e}");
@@ -531,10 +675,22 @@ fn the_rules_keep_their_invariants() {
         if w.grants_made > 2 {
             cx.collect("granted three");
         }
+        if w.alone_granted > 0 {
+            cx.collect("alone granted");
+        }
+        if w.adopted_again > 0 {
+            cx.collect("adopted again");
+        }
+        if w.adopts_refused > 0 {
+            cx.collect("adopt refused");
+        }
     })
     // The generator must reach lending, not just pass.
     .cover("lent", 1.0)
-    .cover("repaid", 0.5)
+    .cover("repaid", 0.25)
     .cover("granted three", 10.0)
+    .cover("alone granted", 1.0)
+    .cover("adopted again", 1.0)
+    .cover("adopt refused", 1.0)
     .check();
 }

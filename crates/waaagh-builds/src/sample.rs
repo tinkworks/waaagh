@@ -1,6 +1,6 @@
 //! A grant's processes, live CPU and resident size from process tables (docs/build-scheduler.md,
-//! sections 4 and 5), read by the daemon with `kae_spectra_proc::snapshot()` once a second while a
-//! grant or a waiter exists. Pure: the tables come in, numbers go out.
+//! sections 4 and 5), read by the daemon with `kae_spectra_proc::snapshot()` once a second for as
+//! long as it is up. Pure: the tables come in, numbers go out.
 //!
 //! A process is named by `(pid, start_time)`, so a reused pid is told apart, as `_slots.sh` does.
 //! A group is empty when no process of the table has its pgid.
@@ -65,11 +65,6 @@ impl GroupSampler {
         }
     }
 
-    /// Forgets every table: the sampler stops while the daemon is idle.
-    pub fn clear(&mut self) {
-        self.snaps.clear();
-    }
-
     /// Whether any process of the newest table has `pgid`; `None` before the first table.
     pub fn group_alive(&self, pgid: u32) -> Option<bool> {
         self.snaps.back().map(|s| s.pgids.contains(&pgid))
@@ -105,6 +100,7 @@ impl GroupSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use waaagh_core::clock::{Clock, Fake};
 
     fn p(pid: u32, ppid: u32, pgid: u32, start: u64, cpu_ms: u64) -> Process {
         Process {
@@ -121,7 +117,7 @@ mod tests {
 
     #[test]
     fn live_cpu_is_cpu_time_over_wall_time_and_a_reused_pid_starts_from_zero() {
-        let t0 = Instant::now();
+        let t0 = Fake::default().now();
         let mut s = GroupSampler::default();
         s.observe(t0, vec![p(10, 1, 10, 100, 0), p(11, 10, 10, 100, 0), p(12, 1, 12, 100, 5000)]);
         assert!(s.group(10).live.abs() < 1e-9, "one table: no live CPU yet");
@@ -136,7 +132,7 @@ mod tests {
 
     #[test]
     fn descendants_in_another_group_count_toward_cpu_but_not_membership() {
-        let t0 = Instant::now();
+        let t0 = Fake::default().now();
         let mut s = GroupSampler::default();
         s.observe(t0, vec![p(10, 1, 10, 1, 0), p(20, 10, 20, 1, 0)]);
         s.observe(t0 + Duration::from_secs(1), vec![p(10, 1, 10, 1, 0), p(20, 10, 20, 1, 1000)]);
@@ -149,19 +145,17 @@ mod tests {
     fn a_group_is_empty_when_no_process_has_its_pgid() {
         let mut s = GroupSampler::default();
         assert_eq!(s.group_alive(10), None);
-        let t0 = Instant::now();
+        let t0 = Fake::default().now();
         // The leader exited; a child keeps the group alive after reparenting to pid 1.
         s.observe(t0, vec![p(11, 1, 10, 1, 0)]);
         assert_eq!(s.group_alive(10), Some(true));
         s.observe(t0 + Duration::from_secs(1), vec![p(12, 1, 12, 1, 0)]);
         assert_eq!(s.group_alive(10), Some(false));
-        s.clear();
-        assert_eq!(s.group_alive(10), None);
     }
 
     #[test]
     fn only_about_three_seconds_of_tables_are_kept() {
-        let t0 = Instant::now();
+        let t0 = Fake::default().now();
         let mut s = GroupSampler::default();
         for i in 0..10u64 {
             s.observe(t0 + Duration::from_secs(i), vec![p(10, 1, 10, 1, i * 1000)]);

@@ -26,22 +26,27 @@
 # Cargo (#450): a command with a cargo word gets CARGO_BUILD_JOBS (rustc jobs per cargo, which defaults
 # to every CPU, per process): $HEAVY_BUILD_CARGO_JOBS, else half the CPUs (hw.ncpu, else nproc; 2 when
 # neither reads) and at least 2, because lanes still compile outside the gate. A CARGO_BUILD_JOBS the
-# caller set is kept, and a lower build.jobs in the working directory's .cargo/config.toml (or .cargo/config)
-# wins over the default (#621). Nested in a heavy slot it takes no slot and applies the same rule.
+# caller set is only a ceiling (the tokens below cap it); one that is not a positive number (-1, 0,
+# default) counts as unset. A lower build.jobs in the working directory's .cargo/config.toml (or
+# .cargo/config) wins over the default (#621). Nested in a heavy slot it takes no slot and applies the same rule.
 # Cargo runs beside other builds (owner, 2026-12-20), without waiting for gates, on a host-wide core
 # budget (owner, 2026-12-20: "stagger cargo builds in worklanes to avoid this crush of cpu core resource"):
 #   - the budget is $ORCHESTRATE_CARGO_CORES tokens (default: the CPU count); a build takes as many
-#     tokens as it wants jobs (CARGO_BUILD_JOBS as above, now a ceiling), but at least
-#     $ORCHESTRATE_CARGO_MIN_JOBS (default 4, never above what it wants), and runs with that many
-#     jobs. So builds run wide when the host is quiet and narrower side by side, never more jobs
-#     than cores. Tokens are slots of the cargo pool, so a build of an older copy holding one slot counts.
+#     tokens as it wants jobs (CARGO_BUILD_JOBS as above), but at least $ORCHESTRATE_CARGO_MIN_JOBS
+#     (default 4, never above what it wants), and runs with that many jobs. So builds run wide when
+#     the host is quiet and narrower side by side, never more jobs than cores. Tokens are slots of
+#     the cargo pool. A cargo build of an older copy holds the heavy slot instead: it counts as the
+#     older copy's default jobs (as above; a CARGO_BUILD_JOBS its caller set is not seen).
 #   - test threads follow: NEXTEST_TEST_THREADS and RUST_TEST_THREADS are set to the tokens taken
 #     (a lower value the caller set is kept), since a test run otherwise uses every core.
 #   - starts are staggered: while another build runs, a new one starts only $ORCHESTRATE_CARGO_STAGGER
 #     seconds (default 20) after the last start, and only while the 1-minute load is under
-#     $ORCHESTRATE_CARGO_MAX_LOAD (default 1.25 x CPUs). With no build running it starts at once.
+#     $ORCHESTRATE_CARGO_MAX_LOAD (default 1.25 x CPUs). With no build running it starts at once. The
+#     check, the take and the new start's stamp are one critical section (the cargo-start pool lock),
+#     so two waiters never pass the same stagger.
 #   - the build runs under nice $ORCHESTRATE_CARGO_NICE (default 5), so the desktop stays responsive.
-#   - trial-slot.sh --alone takes every token, so a timing run never shares the host with a build.
+#   - trial-slot.sh --alone takes every token, so a timing run never shares the host with a build;
+#     while it waits it holds the cargo-drain slot, and no build takes new tokens meanwhile.
 # Gradle and Xcode still run one at a time.
 # Exit: CMD's exit code | 75 not started within --wait | 2 usage
 set -euo pipefail
@@ -70,9 +75,9 @@ done
 (($#)) || { awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0" >&2; exit 2; }
 [[ "$wait_s" =~ ^[0-9]+$ && "$workers" =~ ^[1-9][0-9]*$ ]] || { echo "heavy-build-slot.sh: bad --wait or --workers" >&2; exit 2; }
 
-# cargo_jobs_export: CARGO_BUILD_JOBS unless the caller set one.
+# cargo_jobs_export: CARGO_BUILD_JOBS unless the caller set a positive one (-1, 0 or default count as unset).
 cargo_jobs_export() {
-  [[ -z "${CARGO_BUILD_JOBS:-}" ]] || return 0
+  [[ ! "${CARGO_BUILD_JOBS:-}" =~ ^[1-9][0-9]*$ ]] || return 0
   local n=${HEAVY_BUILD_CARGO_JOBS:-}
   if [[ ! "$n" =~ ^[1-9][0-9]*$ ]]; then
     n=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || true)
@@ -113,38 +118,70 @@ tokens_release() {
   for d in ${tokens[@]+"${tokens[@]}"}; do slot_release "$d" $$; done
   tokens=()
 }
+# old_cargo_cores: the cores an older copy's cargo build counts for (0 when there is none). That copy
+# runs cargo in the heavy slot (this one never does), so a live heavy holder whose command has a cargo
+# word is one; it runs with the older copy's default jobs.
+old_cargo_cores() {
+  local d pid w n
+  d="$(slot_root)/heavy/slot-1"
+  slot_live "$d" || { echo 0; return 0; }
+  pid=$(sed -n 1p "$d/holder" 2>/dev/null || true)
+  read -r -a w <<<"$(ps -o args= -p "$pid" 2>/dev/null || true)"
+  for n in ${w[@]+"${w[@]}"}; do
+    [[ "${n##*/}" != cargo ]] && continue
+    n=${HEAVY_BUILD_CARGO_JOBS:-}
+    if [[ ! "$n" =~ ^[1-9][0-9]*$ ]]; then n=$((${cpus:-4} / 2)); ((n >= 2)) || n=2; fi
+    ((n <= budget)) || n=$budget
+    echo "$n"
+    return 0
+  done
+  echo 0
+}
 # cargo_tokens_take: wait (bounded) for at least min_jobs of the budget's tokens, taking up to
-# want_jobs; staggered and load-gated while another build runs. Sets tokens and slot.
+# want_jobs; staggered and load-gated while another build runs, and none while a timing run drains
+# the budget (the cargo-drain slot). The checks, the take and the stamp of this start run under the
+# cargo-start pool lock, so no two waiters pass one stagger. Sets tokens and slot.
 cargo_tokens_take() {
-  local stamp busy free n l said=no why last d
-  stamp="$(slot_root)/cargo/last-start"
-  mkdir -p "$(slot_root)/cargo"
+  local stamp start busy old free n l said=no why last d
+  stamp="$(slot_root)/cargo/last-start" start="$(slot_root)/cargo-start"
+  mkdir -p "$(slot_root)/cargo" "$start"
   while :; do
     why=""
-    busy=$(slot_busy cargo "$budget")
-    free=$((budget - busy))
-    if ((free < min_jobs)); then
-      why="$busy of $budget cargo cores busy, this build needs $min_jobs"
-    elif ((busy > 0)); then
-      last=$(cat "$stamp" 2>/dev/null || echo 0)
-      [[ "$last" =~ ^[0-9]+$ ]] || last=0
-      l=$(load1) || l=""
-      if (($(date +%s) - last < stagger)); then
-        why="staggered: a cargo build started $(($(date +%s) - last))s ago (every ${stagger}s)"
-      elif [[ -n "$l" ]] && awk -v l="$l" -v m="$max_load" 'BEGIN { exit !(l >= m) }'; then
-        why="1-minute load $l is at or over $max_load"
+    if ! slot_lock "$start"; then
+      why="another cargo build is starting"
+    else
+      if [[ "$(slot_busy cargo-drain 1)" != 0 ]]; then
+        why="a timing run (trial-slot.sh --alone) is waiting for every cargo core"
+      else
+        busy=$(slot_busy cargo "$budget") old=$(old_cargo_cores)
+        free=$((budget - busy - old))
+        if ((free < min_jobs)); then
+          why="$((busy + old)) of $budget cargo cores busy, this build needs $min_jobs"
+          ((old == 0)) || why="$((busy + old)) of $budget cargo cores busy ($old for an older copy's cargo build in the heavy slot), this build needs $min_jobs"
+        elif ((busy + old > 0)); then
+          last=$(cat "$stamp" 2>/dev/null || echo 0)
+          [[ "$last" =~ ^[0-9]+$ ]] || last=0
+          l=$(load1) || l=""
+          if (($(date +%s) - last < stagger)); then
+            why="staggered: a cargo build started $(($(date +%s) - last))s ago (every ${stagger}s)"
+          elif [[ -n "$l" ]] && awk -v l="$l" -v m="$max_load" 'BEGIN { exit !(l >= m) }'; then
+            why="1-minute load $l is at or over $max_load"
+          fi
+        fi
       fi
-    fi
-    if [[ -z "$why" ]]; then
-      n=$((free < want_jobs ? free : want_jobs))
-      while ((${#tokens[@]} < n)) && d=$(slot_try cargo "$budget" $$ "$label"); do tokens+=("$d"); done
-      if ((${#tokens[@]} >= min_jobs)); then
-        date +%s >"$stamp.$$" && mv -f "$stamp.$$" "$stamp"
-        slot=${tokens[0]}
-        return 0
+      if [[ -z "$why" ]]; then
+        n=$((free < want_jobs ? free : want_jobs))
+        while ((${#tokens[@]} < n)) && d=$(slot_try cargo "$budget" $$ "$label"); do tokens+=("$d"); done
+        if ((${#tokens[@]} >= min_jobs)); then
+          date +%s >"$stamp.$$" && mv -f "$stamp.$$" "$stamp"
+          slot_unlock "$start"
+          slot=${tokens[0]}
+          return 0
+        fi
+        why="lost a race for cargo cores (${#tokens[@]} of $min_jobs)"
+        tokens_release
       fi
-      why="lost a race for cargo cores (${#tokens[@]} of $min_jobs)"
-      tokens_release
+      slot_unlock "$start"
     fi
     (($(date +%s) < deadline)) || { echo "heavy-build-slot: no cargo cores after ${wait_s}s ($why)" >&2; exit 75; }
     [[ "$said" == yes ]] || { echo "heavy-build-slot: waiting ($why)" >&2; said=yes; }

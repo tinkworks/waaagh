@@ -5,17 +5,31 @@
 # Usage: trial-slot.sh [--wait SECONDS] [--alone] -- CMD...
 #   --wait   longest wait for a slot, then again for the load (default 3600); then exit 75, CMD not run
 #   --alone  take every slot: for a run whose times are the result. Also takes every cargo core of
-#            heavy-build-slot.sh's budget (waiting for running builds to end, starting none meanwhile),
-#            so no build shares the host with a timing run
+#            heavy-build-slot.sh's budget, so no build shares the host with a timing run: it holds
+#            the cargo-drain slot while it waits, so no build takes new cores meanwhile, and the run
+#            starts once the builds already running end
 # Env: ORCHESTRATE_TRIAL_SLOTS (4), ORCHESTRATE_TRIAL_MAX_LOAD (24), ORCHESTRATE_TRIAL_LOCK
-# Each slot is an flock held by this process: it is free again as soon as the process ends.
+# Each slot is an flock (perl, as _slots.sh's) held by this process: it is free again as soon as the
+# process ends. Runs on macOS and Linux (load from sysctl vm.loadavg, else /proc/loadavg).
 # Exit: the exit code of CMD | 75 not started | 2 usage
 set -euo pipefail
 wait_s=3600 alone=no limit=${ORCHESTRATE_TRIAL_MAX_LOAD:-24} slots=${ORCHESTRATE_TRIAL_SLOTS:-4}
 lock=${ORCHESTRATE_TRIAL_LOCK:-$HOME/.claude/orchestrate/trial.lock}
+# load1: the 1-minute load average (0 when it cannot be read).
+load1() {
+  local l
+  l=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{ print $1 }') || true
+  [[ -n "$l" ]] || l=$(awk '{ print $1 }' /proc/loadavg 2>/dev/null) || true
+  echo "${l:-0}"
+}
+# trial_flock FD SECONDS: an exclusive flock on this shell's FD, held until it ends; waits up to SECONDS.
+trial_flock() {
+  perl -MFcntl=:flock -e 'open(my $f, ">&=", $ARGV[0]) or exit 2; my $end = time + $ARGV[1];
+    until (flock($f, LOCK_EX | LOCK_NB)) { exit 1 if time >= $end; select(undef, undef, undef, 0.2) }' "$1" "$2"
+}
 run() { # waits for the load, then runs CMD without the lock descriptors
   local end=$((SECONDS + wait_s)) load
-  while load=$(sysctl -n vm.loadavg | tr -d "{}" | cut -d" " -f2); awk -v l="$load" -v m="$limit" "BEGIN{exit !(l>=m)}"; do
+  while load=$(load1); awk -v l="$load" -v m="$limit" "BEGIN{exit !(l>=m)}"; do
     ((SECONDS < end)) || { echo "trial-slot: load $load is still at or above $limit; not started" >&2; exit 75; }
     sleep 5
   done
@@ -29,6 +43,7 @@ while :; do
   case "${1:-}" in
     --wait) [[ ${2:-} =~ ^[0-9]+$ ]] || { echo "trial-slot: --wait SECONDS" >&2; exit 2; }; wait_s=$2; shift 2 ;;
     --alone) alone=yes; shift ;;
+    -h | --help) awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -42,7 +57,7 @@ end=$((SECONDS + wait_s))
 if [[ $alone == yes ]]; then
   for ((n = 1; n <= slots; n++)); do
     left=$((end - SECONDS)); ((left > 0)) || left=0
-    /usr/bin/lockf -s -t "$left" "$((10 + n))" || { echo "trial-slot: no slot in ${wait_s} s; not started" >&2; exit 75; }
+    trial_flock "$((10 + n))" "$left" || { echo "trial-slot: no slot in ${wait_s} s; not started" >&2; exit 75; }
   done
   # Every cargo core (heavy-build-slot.sh's budget): each one taken stops a new build from starting
   # on it, and the run waits for the running builds to end.
@@ -51,8 +66,14 @@ if [[ $alone == yes ]]; then
   source "$here/_slots.sh"
   budget=${ORCHESTRATE_CARGO_CORES:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}
   [[ $budget =~ ^[1-9][0-9]*$ ]] || { echo "trial-slot: bad ORCHESTRATE_CARGO_CORES" >&2; exit 2; }
-  cores=() said=no
-  trap 'for d in ${cores[@]+"${cores[@]}"}; do slot_release "$d" $$; done' EXIT
+  cores=() said=no drain=""
+  trap 'for d in ${cores[@]+"${cores[@]}"}; do slot_release "$d" $$; done; slot_release "$drain" $$' EXIT
+  # The drain mark first: while it holds, heavy-build-slot.sh starts no build, so the cores of
+  # builds that end come here.
+  until drain=$(slot_try cargo-drain 1 $$ trial-alone); do
+    ((SECONDS < end)) || { echo "trial-slot: another timing run holds cargo-drain after ${wait_s} s; not started" >&2; exit 75; }
+    slot_sleep
+  done
   while ((${#cores[@]} < budget)); do
     if d=$(slot_try cargo "$budget" $$ trial-alone); then cores+=("$d"); continue; fi
     ((SECONDS < end)) || { echo "trial-slot: cargo builds still running after ${wait_s} s; not started" >&2; exit 75; }
@@ -63,7 +84,7 @@ if [[ $alone == yes ]]; then
 fi
 while :; do
   for ((n = slots; n >= 1; n--)); do
-    if /usr/bin/lockf -s -t 0 "$((10 + n))"; then run "$@"; fi
+    if trial_flock "$((10 + n))" 0; then run "$@"; fi
   done
   ((SECONDS < end)) || { echo "trial-slot: no slot in ${wait_s} s; not started" >&2; exit 75; }
   sleep 1

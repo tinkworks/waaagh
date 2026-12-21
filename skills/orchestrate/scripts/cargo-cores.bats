@@ -16,9 +16,28 @@ setup() {
   printf '#!/bin/sh\ncase "$2" in hw.ncpu) echo 16 ;; vm.loadavg) echo "{ ${LOAD_STUB:-1.00} 1.00 1.00 }" ;; *) exit 1 ;; esac\n' >"$BATS_TEST_TMPDIR/bin/sysctl"
   chmod +x "$BATS_TEST_TMPDIR/bin/cargo" "$BATS_TEST_TMPDIR/bin/sysctl"
   export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
-  holder_pid=""
+  holder_pid="" bg_pids=()
+  base_nice=$(ps -o nice= -p $$ | tr -d ' ')
 }
-teardown() { if [[ -n "$holder_pid" ]]; then kill "$holder_pid" || true; fi; }  # the test's own sleeper, by its recorded PID
+# The test's own sleepers and wrappers, by their recorded PIDs.
+teardown() {
+  if [[ -n "$holder_pid" ]]; then kill "$holder_pid" || true; fi
+  local p
+  for p in ${bg_pids[@]+"${bg_pids[@]}"}; do kill "$p" 2>/dev/null || true; done
+}
+# nice_plus N: the niceness of a command run at N above this test's own (the suite may run under nice).
+nice_plus() { local n=$((base_nice + $1)); ((n <= 19)) || n=19; echo "$n"; }
+# wait_for FILE: until FILE exists, at most 20 s (the event, with wall time only as a cap).
+wait_for() { local _; for _ in $(seq 1 400); do [[ -e "$1" ]] && return 0; sleep 0.05; done; return 1; }
+# log_cargo: a cargo stub that appends "<epoch> start|end <args>" to $CARGO_LOG, sleeping CARGO_SLEEP between.
+log_cargo() {
+  printf '#!/bin/sh
+echo "$(date +%%s) start $*" >>"$CARGO_LOG"
+sleep ${CARGO_SLEEP:-0}
+echo "$(date +%%s) end $*" >>"$CARGO_LOG"
+' >"$BATS_TEST_TMPDIR/bin/cargo"
+  export CARGO_LOG="$BATS_TEST_TMPDIR/cargo.log"
+}
 
 # hold N: a live process of this test holds N cargo cores (slots 1..N).
 hold() {
@@ -38,7 +57,7 @@ cores_held() { find "$ORCHESTRATE_SLOT_DIR/cargo" -name holder 2>/dev/null | wc 
 @test "a build on a quiet host takes the cores it wants; test threads follow; it runs under nice 5" {
   run "$SCRIPTS/gate-slot.sh" -- cargo nextest run
   [ "$status" -eq 0 ]
-  [[ "$output" == *"jobs=8|nextest=8|rust=8|nice=5|nextest run" ]]
+  [[ "$output" == *"jobs=8|nextest=8|rust=8|nice=$(nice_plus 5)|nextest run" ]]
   [ "$(cores_held)" -eq 0 ]
   CARGO_BUILD_JOBS=16 run "$SCRIPTS/gate-slot.sh" -- cargo test
   [[ "$output" == *"jobs=16|nextest=16|rust=16|"* ]]
@@ -87,7 +106,7 @@ cores_held() { find "$ORCHESTRATE_SLOT_DIR/cargo" -name holder 2>/dev/null | wc 
 
 @test "ORCHESTRATE_CARGO_NICE=0 runs at normal priority; a gated cargo inside a cargo build takes no cores" {
   ORCHESTRATE_CARGO_NICE=0 run "$SCRIPTS/gate-slot.sh" -- cargo build
-  [[ "$output" == *"nice=0|"* ]]
+  [[ "$output" == *"nice=$base_nice|"* ]]
   run "$SCRIPTS/gate-slot.sh" --wait 1 -- "$SCRIPTS/gate-slot.sh" --wait 1 -- cargo test
   [ "$status" -eq 0 ]
   [[ "$output" == *"already inside a heavy slot"* ]]
@@ -105,4 +124,115 @@ cores_held() { find "$ORCHESTRATE_SLOT_DIR/cargo" -name holder 2>/dev/null | wc 
   [ "$status" -eq 0 ]
   [[ "$output" == *16* ]]
   [ "$(cores_held)" -eq 0 ]
+}
+
+@test "a CARGO_BUILD_JOBS that is not a positive number (-1, 0, default) counts as unset" {
+  for j in -1 0 default; do
+    CARGO_BUILD_JOBS=$j run "$SCRIPTS/gate-slot.sh" -- cargo build
+    [ "$status" -eq 0 ] || { echo "CARGO_BUILD_JOBS=$j: $output"; false; }
+    [[ "$output" == *"jobs=8|nextest=8|rust=8|"* ]] || { echo "CARGO_BUILD_JOBS=$j: $output"; false; }
+  done
+  # Nested in a cargo build, the same rule.
+  CARGO_BUILD_JOBS=4 run "$SCRIPTS/gate-slot.sh" -- env CARGO_BUILD_JOBS=-1 "$SCRIPTS/gate-slot.sh" -- cargo test
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"jobs=8|"* ]]
+}
+
+@test "regression (review r2): waiters behind one stagger start it apart, never together" {
+  log_cargo
+  hold 2
+  date +%s >"$ORCHESTRATE_SLOT_DIR/cargo/last-start"
+  export ORCHESTRATE_CARGO_STAGGER=2 ORCHESTRATE_CARGO_MAX_LOAD=999 CARGO_BUILD_JOBS=4 SLOT_POLL=0.05
+  local i p
+  for i in 1 2 3; do "$SCRIPTS/heavy-build-slot.sh" --wait 30 -- cargo build "$i" 2>/dev/null & bg_pids+=($!); done
+  for p in "${bg_pids[@]}"; do wait "$p"; done
+  bg_pids=()
+  starts=$(awk '$2 == "start" { print $1 }' "$CARGO_LOG" | sort -n | tr '\n' ' ')
+  # Integer seconds: a 2 s stagger is at least 1 s between stamps.
+  run awk -v s="$starts" 'BEGIN { n = split(s, t, " "); if (n != 3) exit 1; for (i = 2; i <= n; i++) if (t[i] - t[i - 1] < 1) exit 1 }'
+  [ "$status" -eq 0 ] || { echo "starts: $starts"; cat "$CARGO_LOG"; false; }
+}
+
+@test "regression (review r3): no build takes cores while trial-slot.sh --alone waits; the trial runs next" {
+  log_cargo
+  export ORCHESTRATE_CARGO_CORES=8 CARGO_BUILD_JOBS=4 ORCHESTRATE_CARGO_MAX_LOAD=999
+  export ORCHESTRATE_TRIAL_LOCK="$BATS_TEST_TMPDIR/trial.lock" ORCHESTRATE_TRIAL_MAX_LOAD=999
+  : >"$CARGO_LOG"
+  CARGO_SLEEP=2 "$SCRIPTS/heavy-build-slot.sh" --wait 30 -- cargo build A 2>/dev/null & bg_pids+=($!)
+  local _
+  for _ in $(seq 1 400); do grep -q "start build A" "$CARGO_LOG" && break; sleep 0.05; done
+  # The trial polls slowly and the later build fast: without the drain mark, the build wins A's cores.
+  SLOT_POLL=1 "$SCRIPTS/trial-slot.sh" --wait 30 --alone -- sh -c 'echo "$(date +%s) trial" >>"$CARGO_LOG"' 2>"$BATS_TEST_TMPDIR/trial.err" & bg_pids+=($!)
+  wait_for "$ORCHESTRATE_SLOT_DIR/cargo-drain/slot-1/holder"
+  SLOT_POLL=0.05 "$SCRIPTS/heavy-build-slot.sh" --wait 30 -- cargo build B 2>"$BATS_TEST_TMPDIR/b.err" & bg_pids+=($!)
+  for p in "${bg_pids[@]}"; do wait "$p"; done
+  bg_pids=()
+  order=$(awk '{ $1 = ""; print }' "$CARGO_LOG" | tr '\n' ',')
+  [ "$order" = " start build A, end build A, trial, start build B, end build B," ] || { echo "$order"; false; }
+  grep -q "a timing run (trial-slot.sh --alone) is waiting for every cargo core" "$BATS_TEST_TMPDIR/b.err"
+  [ ! -e "$ORCHESTRATE_SLOT_DIR/cargo-drain/slot-1" ]
+  [ "$(cores_held)" -eq 0 ]
+}
+
+@test "regression (review r5): an older copy's cargo build in the heavy slot counts against the budget" {
+  # The older copy holds heavy/slot-1 while its cargo runs; its wrapper's command line names cargo.
+  sh -c 'while :; do sleep 0.2; done' heavy-build-slot.sh -- cargo build &
+  holder_pid=$!
+  mkdir -p "$ORCHESTRATE_SLOT_DIR/heavy/slot-1"
+  printf '%s\n%s\nheavy-build\n' "$holder_pid" "$(ps -o lstart= -p "$holder_pid" | sed 's/^ *//; s/ *$//; s/  */ /g')" \
+    >"$ORCHESTRATE_SLOT_DIR/heavy/slot-1/holder"
+  # It counts as the older copy's default, half the CPUs: 8 of 10.
+  ORCHESTRATE_CARGO_CORES=10 run "$SCRIPTS/gate-slot.sh" --wait 1 -- cargo build
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"8 of 10 cargo cores busy (8 for an older copy's cargo build in the heavy slot), this build needs 4"* ]]
+  # On 16 it takes the 8 left, staggered and load-gated as beside any build.
+  LOAD_STUB=30 run "$SCRIPTS/gate-slot.sh" --wait 1 -- cargo build
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"1-minute load 30 is at or over 20.00"* ]]
+  run "$SCRIPTS/gate-slot.sh" --wait 1 -- cargo build
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"jobs=8|"* ]]
+  release_hold
+  # A heavy holder that is not cargo (Gradle) counts for nothing.
+  sh -c 'while :; do sleep 0.2; done' heavy-build-slot.sh -- ./gradlew build &
+  holder_pid=$!
+  printf '%s\n%s\nheavy-build\n' "$holder_pid" "$(ps -o lstart= -p "$holder_pid" | sed 's/^ *//; s/ *$//; s/  */ /g')" \
+    >"$ORCHESTRATE_SLOT_DIR/heavy/slot-1/holder"
+  CARGO_BUILD_JOBS=16 run "$SCRIPTS/gate-slot.sh" --wait 1 -- cargo build
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"jobs=16|"* ]]
+}
+
+@test "trial-slot.sh: -h prints its header; usage errors exit 2; a plain run takes a slot, then runs at once" {
+  export ORCHESTRATE_TRIAL_LOCK="$BATS_TEST_TMPDIR/trial.lock" ORCHESTRATE_TRIAL_MAX_LOAD=999
+  run "$SCRIPTS/trial-slot.sh" -h
+  [ "$status" -eq 0 ]
+  [[ "$output" == "# Run a trial"*"# Exit: "* ]]
+  run "$SCRIPTS/trial-slot.sh" --wait x -- true
+  [ "$status" -eq 2 ]
+  run "$SCRIPTS/trial-slot.sh" true
+  [ "$status" -eq 2 ]
+  [[ "$output" == "usage: trial-slot.sh"* ]]
+  ORCHESTRATE_TRIAL_SLOTS=9 run "$SCRIPTS/trial-slot.sh" -- true
+  [ "$status" -eq 2 ]
+  ORCHESTRATE_CARGO_CORES=x run "$SCRIPTS/trial-slot.sh" --alone -- true
+  [ "$status" -eq 2 ]
+  run "$SCRIPTS/trial-slot.sh" --wait 5 -- sh -c 'exit 7'
+  [ "$status" -eq 7 ]
+  # Every slot held by another trial: no slot within the wait.
+  ORCHESTRATE_TRIAL_SLOTS=1 "$SCRIPTS/trial-slot.sh" --wait 30 -- \
+    sh -c "touch '$BATS_TEST_TMPDIR/in'; while [ ! -e '$BATS_TEST_TMPDIR/done' ]; do sleep 0.05; done" & bg_pids+=($!)
+  wait_for "$BATS_TEST_TMPDIR/in"
+  ORCHESTRATE_TRIAL_SLOTS=1 run "$SCRIPTS/trial-slot.sh" --wait 1 -- true
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"no slot in 1 s"* ]]
+  ORCHESTRATE_TRIAL_SLOTS=1 run "$SCRIPTS/trial-slot.sh" --wait 1 --alone -- true
+  [ "$status" -eq 75 ]
+  # A load at the limit: not started.
+  LOAD_STUB=30 ORCHESTRATE_TRIAL_MAX_LOAD=24 run "$SCRIPTS/trial-slot.sh" --wait 0 -- true
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"load 30 is still at or above 24"* ]]
+  touch "$BATS_TEST_TMPDIR/done"
+  wait "${bg_pids[0]}"
+  bg_pids=()
 }

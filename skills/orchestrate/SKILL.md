@@ -789,8 +789,8 @@ their wall caps, and lanes re-run them, which makes it worse.
   lower. While another cargo build runs, a new one starts only `ORCHESTRATE_CARGO_STAGGER` (20) seconds
   after the last start and not while the 1-minute load is at or over `ORCHESTRATE_CARGO_MAX_LOAD`
   (1.25 x CPUs), and it runs under `nice` `ORCHESTRATE_CARGO_NICE` (5). Exit 75 with the reason at the
-  deadline. `trial-slot.sh --alone` takes every token, so a timing run waits for cargo builds to end.
-  Never run a Node gate and a native build at once. Both wrappers are re-entrant: one called inside a
+  deadline. `trial-slot.sh --alone` takes every token, so a timing run waits for cargo builds to end, and no new one starts meanwhile.
+  Never run a Node gate beside a Gradle or Xcode build (cargo builds run beside gates by design). Both wrappers are re-entrant: one called inside a
   wrapped command (a gate script that wraps its own Gradle step) runs in the slot already held instead
   of waiting on it.
 - **No shared build output.** Both wrappers give each lane a private build dir

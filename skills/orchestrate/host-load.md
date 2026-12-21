@@ -158,7 +158,9 @@ tests. Such a check names an exclusive class (#396):
   (20 s) between starts and a hold while the 1-minute load is at or over `ORCHESTRATE_CARGO_MAX_LOAD`
   (1.25 x CPUs); alone it starts at once. It runs under `nice` `ORCHESTRATE_CARGO_NICE` (5); at the wait
   limit it exits 75 and names the reason; the trap releases the tokens. `trial-slot.sh --alone` also
-  takes every token and waits for cargo builds to end. Tests: `cargo-cores.bats`.
+  takes every token and waits for cargo builds to end; no new one starts meanwhile (the `cargo-drain`
+  slot). The stagger check, the take and the start stamp run under one lock. An older copy's cargo build
+  in the heavy slot counts as that copy's default jobs. Tests: `cargo-cores.bats`.
 - The tick's `slot-stalled` line covers class slots too (`slot-stalled class-db pid=...`).
 
 ## Worktrees out of Spotlight

@@ -287,3 +287,18 @@ cores_held() { find "$ORCHESTRATE_SLOT_DIR/cargo" -name holder 2>/dev/null | wc 
   [[ "$output" != *"already inside"* ]]
   [ "$(cores_held)" -eq 0 ]
 }
+
+@test "regression (review 817-d 1): a cargo build reached through a plain gate inside trial-slot.sh --alone nests in the trial's tokens" {
+  export ORCHESTRATE_TRIAL_LOCK="$BATS_TEST_TMPDIR/trial.lock" ORCHESTRATE_TRIAL_MAX_LOAD=999
+  printf '#!/bin/sh\nexec "%s/gate-slot.sh" --wait 3 -- cargo build\n' "$SCRIPTS" >"$BATS_TEST_TMPDIR/bin/make-wrapped"
+  chmod +x "$BATS_TEST_TMPDIR/bin/make-wrapped"
+  # The outer gate takes its own slot; the cargo build under it runs at once, at the trial's budget.
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- "$SCRIPTS/gate-slot.sh" --wait 3 -- make-wrapped
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already inside a heavy slot; running in it"* ]]
+  [[ "$output" == *"jobs=16|nextest=16|rust=16|"* ]]
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- "$SCRIPTS/heavy-build-slot.sh" --wait 3 -- make-wrapped
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"jobs=16|"* ]]
+  [ "$(cores_held)" -eq 0 ]
+}

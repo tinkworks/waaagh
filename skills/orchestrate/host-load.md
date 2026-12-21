@@ -161,7 +161,7 @@ tests. Such a check names an exclusive class (#396):
   takes every token and waits for cargo builds to end; no new one starts meanwhile (the `cargo-drain`
   slot). The stagger check, the take and the start stamp run under one lock. An older copy's cargo build
   in the heavy slot counts as that copy's default jobs. A cargo command inside `--alone` runs in its
-  tokens; any other command there (Gradle, Xcode, a gate) takes its slot as usual, and start nothing
+  tokens (A cargo command is a word whose basename is cargo, found anywhere in the command, so `env X=1 cargo build` and `cargo +nightly test` count, with a compiling subcommand (build, test, nextest, clippy, doc, check, bench, run and their short forms) for `gate-slot.sh`, and a script word whose first token is cargo (`sh -c 'cargo test'`) counts the same; `sh -c 'cd . && cargo test'` and `cargo fmt` do not (a plain gate for `gate-slot.sh`, cargo for `heavy-build-slot.sh`). A cargo build run by a script or Makefile through a wrapper (`gate-slot.sh -- cargo build`) nests in the trial even under another gate; a cargo run directly by a script, with no wrapper, is not seen and runs at cargo's defaults (the trial holds every token, so nothing else builds meanwhile).); any other command there (Gradle, Xcode, a gate) takes its slot as usual, and start nothing
   long-lived inside it. Tests: `cargo-cores.bats`.
 - The tick's `slot-stalled` line covers class slots too (`slot-stalled class-db pid=...`).
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run a trial, benchmark, fuzz or replay binary: a few at a time on this host, and only once the load admits it.
-# Cargo commands go through gate-slot.sh instead; a cargo build inside an --alone command runs in its tokens.
+# Cargo commands go through gate-slot.sh instead. Inside an --alone command, a cargo command run through
+# gate-slot.sh or heavy-build-slot.sh (`env X=1 cargo build`, `sh -c 'cargo test'`; not `sh -c 'cd . && cargo test'`)
+# runs in its tokens, even under another gate; cargo a script runs directly, with no wrapper, runs at its defaults.
 #
 # Usage: trial-slot.sh [--wait SECONDS] [--alone] -- CMD...
 #   --wait   longest wait for a slot, then again for the load (default 3600); then exit 75, CMD not run
@@ -81,8 +83,11 @@ if [[ $alone == yes ]]; then
     slot_sleep
   done
   # A cargo build inside CMD (cargo bench, a script that builds then times) is nested in these
-  # tokens as in a build's: heavy-build-slot.sh and gate-slot.sh find the marker and run in them.
+  # tokens as in a build's: heavy-build-slot.sh and gate-slot.sh find the marker and run in them,
+  # also under a plain gate (ORCHESTRATE_TRIAL_HELD). Cargo run directly by a script is not seen: default jobs.
   export ORCHESTRATE_SLOT_HELD="${cores[0]}" ORCHESTRATE_SLOT_HOLDER=$$
+  # Kept when a gate or heavy build inside replaces the marker above (see trial_held).
+  export ORCHESTRATE_TRIAL_HELD="${cores[0]}" ORCHESTRATE_TRIAL_HOLDER=$$ ORCHESTRATE_TRIAL_JOBS=$budget
   export CARGO_BUILD_JOBS=$budget NEXTEST_TEST_THREADS=$budget RUST_TEST_THREADS=$budget
   run "$@"
 fi

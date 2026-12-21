@@ -168,7 +168,7 @@ count as unset), else `$HEAVY_BUILD_CARGO_JOBS`, else half the CPUs (at least 2,
 cannot be read). It takes between `ORCHESTRATE_CARGO_MIN_JOBS` (4) and that many tokens and runs
 with that many jobs and test threads, staggered and load-gated beside other builds
 (`host-load.md`). An older copy's cargo build in the heavy slot counts as that copy's default jobs.
-Inside `trial-slot.sh --alone` a cargo build runs in the trial's tokens; other commands there take their usual slot.
+Inside `trial-slot.sh --alone` a cargo command run through `gate-slot.sh` or `heavy-build-slot.sh`, even under another gate, runs in the trial's tokens; other commands there take their usual slot. Which shapes count as cargo, and that cargo run directly by a script runs at its defaults: `host-load.md`.
 Lanes run cargo through `gate-slot.sh`. `scripts/build-dirs.tsv` carries an
 opt-in `CARGO_TARGET_DIR` line; `target/` is lane-private already. `host-load.sh` names rustc in
 its hint when it leads the CPU table.

@@ -205,10 +205,17 @@ cargo_tokens_take() {
 }
 
 held=$(slot_held) || held=""
-if [[ "$held" == heavy || ( "$held" == cargo && "$pool" == cargo ) ]]; then
+trial=0
+# A cargo build under a plain gate or Gradle build that itself runs inside a timing run: the
+# trial's marker is still there (trial_held), and its tokens are this build's.
+[[ "$pool" != cargo ]] || ! trial_held || trial=1
+if [[ "$held" == heavy || ( "$held" == cargo && "$pool" == cargo ) || "$trial" == 1 ]]; then
   # Nested in a heavy build: its slot, its worker cap. Waiting here would wait on this process's
   # own ancestor until --wait ran out, with every other lane's build queued behind it.
   echo "heavy-build-slot: already inside a heavy slot; running in it" >&2
+  if [[ "$trial" == 1 && "$held" != cargo ]]; then
+    export CARGO_BUILD_JOBS=$ORCHESTRATE_TRIAL_JOBS NEXTEST_TEST_THREADS=$ORCHESTRATE_TRIAL_JOBS RUST_TEST_THREADS=$ORCHESTRATE_TRIAL_JOBS
+  fi
 else
   # Not cargo inside a cargo build or a timing run (--alone): it takes its slot and caps as usual,
   # without the budget the cargo build or the trial exported.

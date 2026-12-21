@@ -476,6 +476,18 @@ fn memory_admission_holds_on_a_known_shortfall_and_admits_on_cpu_alone_when_unkn
     assert_eq!(exit_code(b), Some(0));
 }
 
+/// waaagh#853: when the host's busy cores can't be read, the daemon still reads memory. The busy
+/// file is taken away (no sample) and the memory file changed: `queue` reports the new reading.
+#[test]
+fn memory_is_read_when_the_busy_sample_fails() {
+    let h = Host::new("build-mem-nobusy");
+    std::fs::write(h.path("memory"), "10000").expect("memory");
+    h.queue_until("the daemon to read 10000 MB", |q| q["mem_available_mb"] == 10000);
+    std::fs::remove_file(h.path("busy")).expect("busy file");
+    std::fs::write(h.path("memory"), "20000").expect("memory");
+    h.queue_until("the daemon to read 20000 MB without a busy sample", |q| q["mem_available_mb"] == 20000);
+}
+
 /// A daemon started with `--lifeline-stdin` exits when its stdin closes, as when the test that
 /// holds the other end is killed and runs no `Drop`.
 #[test]

@@ -141,3 +141,43 @@ EOF
   [[ "$s" == *"Callers of changed functions"* ]]
   [[ "$s" == *"--findings <file>"* ]]
 }
+
+# callers TEXT: check a ship whose callers section (a heading, then TEXT) is given; sets status.
+callers() {
+  printf 'input-meaning: changed\n\n## Callers of changed functions\n\n%s\n' "$1" >"$F"
+  run rl check --findings "$F"
+}
+
+@test "a prose line that ends in a colon introduces the callers after it (#834)" {
+  local s
+  for s in \
+    $'`decision.sh send` changed in two ways:\n- It now also refuses an empty answer.\n- `skills/orchestrate/scripts/decision-queue.sh` `ask` (:252): passes the right meaning.' \
+    $'Same as the last review, with these changes:\n- gate-slot.sh: every build it routes now waits on the lock.' \
+    $'The limit is now in seconds, and these callers pass it:\n\n1. `a.sh:12` -> `wait_for`: seconds, correct' \
+    $'The limit is now in seconds, so I grepped for it:\n\n```\n# every caller\na.sh:12: wait_for 30\n```' \
+    $'- `boot-slot.sh:116` caller -> changed `device-lock.sh`\n  with a memory-named path:\n  correct' \
+    $'- `f`, two callers:\n  - a.sh:3: ok\n\n**Findings:**\nNone.'; do
+    callers "$s"
+    [ "$status" -eq 0 ] || { printf '%s\n%s\n' "$s" "$output"; false; }
+  done
+}
+
+@test "a section that lists no caller is still caught after a prose line, label, code block or heading (#834)" {
+  local s
+  for s in \
+    '`decision.sh send` changed in two ways:' \
+    $'`decision.sh send` changed in two ways:\n\n## Findings\n- `a.sh:3`: a bug' \
+    $'`decision.sh send` changed in two ways:\n- It now refuses an empty answer.\n- It now waits.' \
+    $'`decision.sh send` changed in two ways:\n\nFindings:\n- `a.sh:3`: a bug' \
+    $'`decision.sh send` changed in two ways:\n\n**Findings:**\n- `a.sh:3`: a bug' \
+    $'`decision.sh send` changed in two ways:\n\n**Findings**:\n- `a.sh:3`: a bug' \
+    $'What I could not check:\n- `a.sh:3` on Linux' \
+    $'Findings checked:\n- `a.sh:3`: fine' \
+    $'I looked for every caller of the changed function here:\n\nNone found.' \
+    $'```\n```' \
+    $'```\n\n## Findings\n- `a.sh:3`: a bug'; do
+    callers "$s"
+    [ "$status" -eq 6 ] || { printf '%s\n%s\n' "$s" "$output"; false; }
+    [[ "$output" == *"the Callers of changed functions section lists no caller"* ]]
+  done
+}

@@ -146,22 +146,54 @@ small=${ORCHESTRATE_DELTA_SMALL:-10}
 # The section starts at a `## Callers of changed functions` heading or (#443) a line that is only that
 # label, optionally bold and with a trailing colon (`Callers of changed functions:`,
 # `**Callers of changed functions:**`, `**Callers of changed functions**:`; indent and `- ` allowed;
-# case-insensitive). It ends at the next Markdown heading or the next whole-line label (`**X:**`,
-# `**X**:`, `X:`); a caller line with text after a colon (`- foo.sh:12: passes ms`) does not end it.
+# case-insensitive). It ends at the next Markdown heading or the next whole-line label: a bold one
+# (`**X:**`, `**X**:`) or a short plain one (`X:`, at most 6 words, no backtick, not a file path).
+# Any other line that ends in a colon introduces what follows (#834): it does not end the section and
+# is not a caller itself, and after it only a line that names code (a backtick, a file name, `f()`)
+# counts, so the prose or list of an unlabelled next part is not taken for callers. A list item and
+# its indented continuation lines never end the section, nor does anything inside a code block
+# opened in it (one that is never closed is ordinary text); the fences are not callers.
 incomplete_ship() {
   awk '
-    decl == "" && tolower($0) ~ /^[[:space:]*-]*input-meaning:/ {
-      decl = tolower($0); sub(/.*input-meaning:[[:space:]]*/, "", decl); sub(/[^a-z].*/, "", decl)
+    function fence(s) { return s ~ /^[[:space:]]*(```|~~~)/ }
+    function names_code(s) { return s ~ /`[^`]+`/ || s ~ /[A-Za-z0-9_-]\.[A-Za-z][A-Za-z0-9]*/ || s ~ /[A-Za-z0-9_]\(\)/ }
+    function short_label(s,   w) {
+      return s ~ /^[^*:[:space:]-][^*:]*:$/ && s !~ /`/ && s !~ /^[^[:space:]]*[\/.][^[:space:]]*:$/ && split(s, w, /[[:space:]]+/) <= 6
     }
-    /^#+[[:space:]]/ { insec = (tolower($0) ~ /^#+[[:space:]]+callers of changed functions/); if (insec) sec = 1; next }
-    {
-      line = tolower($0); sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
-      bare = line; sub(/^-[[:space:]]+/, "", bare)
-      if (bare ~ /^(\*\*)?callers of changed functions(:\*\*|\*\*:|:)?$/) { insec = 1; sec = 1; next }
-      if (line ~ /^\*\*[^*]+:\*\*$/ || line ~ /^\*\*[^*]+\*\*:$/ || line ~ /^[^*:[:space:]-][^*:]*:$/) { insec = 0; next }
-    }
-    insec && $0 ~ /[^[:space:]]/ { callers++ }
+    { text[NR] = $0 }
     END {
+      for (i = 1; i <= NR; i++) {
+        raw = text[i]; line = tolower(raw)
+        if (decl == "" && line ~ /^[[:space:]*-]*input-meaning:/) {
+          decl = line; sub(/.*input-meaning:[[:space:]]*/, "", decl); sub(/[^a-z].*/, "", decl)
+        }
+        if (insec && fence(raw)) {
+          if (i == shut) { shut = 0; continue }
+          for (j = i + 1; j <= NR && !fence(text[j]); j++) ;
+          if (j <= NR) shut = j
+          continue
+        }
+        if (i < shut) { if (raw ~ /[^[:space:]]/ && (!led || names_code(raw))) callers++; continue }
+        if (raw ~ /^#+[[:space:]]/) {
+          insec = (line ~ /^#+[[:space:]]+callers of changed functions/); led = item = 0
+          if (insec) sec = 1
+          continue
+        }
+        if (raw !~ /[^[:space:]]/) { item = 0; continue }
+        sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
+        bare = line; sub(/^-[[:space:]]+/, "", bare)
+        if (bare ~ /^(\*\*)?callers of changed functions(:\*\*|\*\*:|:)?$/) { insec = sec = 1; led = item = 0; continue }
+        if (!insec) continue
+        if (line ~ /^\*\*[^*]+:\*\*$/ || line ~ /^\*\*[^*]+\*\*:$/) { insec = 0; continue }
+        bullet = (line ~ /^([-*+]|[0-9]+[.)])[[:space:]]/)
+        if (!bullet && !(item && raw ~ /^[[:space:]]/)) {
+          item = 0
+          if (short_label(line)) { insec = 0; continue }
+          if (line ~ /:$/) { led = 1; continue }
+        }
+        if (bullet) item = 1
+        if (!led || names_code(raw)) callers++
+      }
       if (decl != "changed" && decl != "unchanged") print "no input-meaning: changed|unchanged line"
       else if (decl == "changed" && !sec) print "input meaning changed but no Callers of changed functions section; expected a \"## Callers of changed functions\" heading followed by at least one caller"
       else if (decl == "changed" && !callers) print "the Callers of changed functions section lists no caller"

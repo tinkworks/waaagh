@@ -3,7 +3,8 @@
 `implement.md`, `repair.md` and `review.md` are the templates `cloud-dispatch.sh briefs install`
 writes into a target repository as `.claude/briefs/K.md` (see `../roles/cloud-dispatch.md`, "Briefs
 in the repository"). A cloud routine or a Hive worker follows one from its one-line prompt
-(`payload --brief-ref K`; `repair` and `review` name the PR with `--pr`). They carry the checks
+(`payload --brief-ref K`; `repair` and `review` name the PR with `--pr`). `triage.md` is the fourth: it is not installed in a repository (`briefs install` skips it) and has no
+version line, because a session reads it from waaagh's main. It carries the checks
 reviews kept finding across campaigns in generic form; a repository adds its own (its redaction
 rules, budgets, registries) in its working rules, which every brief tells the session to read. Their first line carries the version, `<!-- waaagh-brief K vV ... -->`, and
 `briefs check` compares an installed copy's version with the template's: that version is how a cloud

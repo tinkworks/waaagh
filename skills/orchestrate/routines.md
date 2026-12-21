@@ -26,6 +26,21 @@ Three skills in this plugin run the procedures below:
 - `travel-routines-refine`
 - `travel-routines-teardown`
 
+## The issue-triage routine
+
+A routine named `travel: issue-triage (owner/repo)` runs one read-only issue-triage pass
+(`briefs/triage.md`). It is not worker-triage, which diagnoses a red main, and it is not one of the
+five roles: `routines.sh` does not render it, and it has no label trigger. Create it with
+`RemoteTrigger create`, disabled, on a schedule or to fire by hand; sources the repository, the state
+store and waaagh; model Sonnet. Its prompt:
+
+```text
+Follow skills/orchestrate/briefs/triage.md from {{WAAAGH}}'s main for {{REPO}}; the state store is {{STORE}}, the waaagh checkout {{WAAAGH}}.
+```
+
+It ends with `triage plan <id>`: the owner reviews the plan and runs `apply --yes <id>` in a local
+session (`skills/issue-triage/SKILL.md`). No step needs the App broker (tinkworks/waaagh#811).
+
 ## Ground rules
 
 - **Routines stay disabled while the owner is home.**

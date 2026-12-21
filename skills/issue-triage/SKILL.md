@@ -96,6 +96,11 @@ campaign's close policy. `triage.py` does a `not_planned` close itself, with the
 because `issue-close.sh` has no such reason. Neither closes an epic, or an issue with `pinned`,
 `needs-human` or `needs-decision`: list those for the user.
 
+The orchestrate hygiene bot (`../orchestrate/roles/hygiene-bot.md`) closes only fixed and duplicate
+issues, through `issue-close.sh` and with no plan id. A close in a plan, with the user's yes on its
+id, covers those too. A cloud or Hive worker runs this skill read-only from
+`../orchestrate/briefs/triage.md`.
+
 ## New issues
 
 Only when asked to, or at the end of a full pass: at most 5 for one repository, or 3 for each of

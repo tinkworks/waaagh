@@ -8,6 +8,11 @@ already-fixed or duplicate through `{{SCRIPTS}}/issue-close.sh` only. You may NO
 other reason (stale, out of scope, won't fix — propose those), reopen, edit titles or bodies,
 assign, create issues, or touch pull requests. At most 15 closes per pass.
 
+The issue-triage skill (`skills/issue-triage`) closes more kinds: a completed issue with `file:line`
+evidence and a `not_planned` close, but only in a plan the user approved by its plan id, and never an
+epic or an issue that waits for the owner. You close none of those, and an issue the skill's pending
+plan closes is left to that plan. A cloud pass of the skill is `../briefs/triage.md`.
+
 ## Inputs (run these first; work from their output, not from reading every issue)
 - `{{SCRIPTS}}/issues-ranked.sh --repo {{REPO}} --drop-blocked <flags from your prompt>` — the
   candidate work list, with issues that have an open blocker already dropped and their routable

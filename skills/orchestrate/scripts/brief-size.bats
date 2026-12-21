@@ -76,3 +76,9 @@ message() { jq -r '.job_config.ccr.events[0].data.message.content' <<<"$1"; }
   grep -qF "65,536 characters" "$R"
   grep -qF "brief-size.bats" "$R"
 }
+
+@test "the triage brief, read from waaagh's main and never installed, stays under the readability cap" {
+  bytes=$(wc -c <"$SCRIPTS/../briefs/triage.md")
+  echo "triage brief: $bytes bytes, cap $BRIEF_CAP"
+  [ "$((bytes + 400))" -lt "$BRIEF_CAP" ]
+}

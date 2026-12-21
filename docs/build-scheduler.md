@@ -68,7 +68,7 @@ their own file-lock slots, as today: the cargo budget, `--slots`, `--alone`. Nev
 
 So that a lane on the fallback sees the daemon's builds, **a daemon grant also holds the scripts'
 slots**: the wrapper claims as many of the cargo pool's token slots (`_slots.sh`) as the grant has
-cores, and a `--alone` grant all of them, with the build's process-group leader as holder. Without
+`cores` (its own, never borrowed ones: section 4, Lending), and a `--alone` grant all of them, with the build's process-group leader as holder. Without
 this a fallback lane would find 16 free tokens beside 16 granted cores, behind only the lagging load
 gate. Builds of a fallback lane or an older copy of the scripts count as external load.
 
@@ -180,9 +180,10 @@ scripts' job.
 ### The jobserver
 
 Each jobserver grant gets its own FIFO, `build/js/<id>`, in GNU make's `fifo:` form. A client holds
-one implicit token, so a grant of N cores puts N − 1 bytes in its FIFO. A grant whose claim is
-below its cores lends the difference (section 4): the daemon reads the idle bytes back and writes
-them into another grant's FIFO, and gives them back when the lender's claim rises.
+one implicit token, so a grant whose `allot` is N has N − 1 bytes in its FIFO. A grant's idle bytes
+can be lent (section 4, Lending): the daemon reads them without blocking and writes them into another
+grant's FIFO. The jobserver can't revoke a token, so a loan comes back from the borrower's idle bytes
+or when the borrower's grant ends, not when the lender asks.
 
 This workspace's `Cargo.lock` has no `jobserver` crate; the daemon doesn't need it (it writes bytes
 to a FIFO). The newest copy in the local registry, `jobserver` 0.1.35, reads `CARGO_MAKEFLAGS`, then
@@ -227,7 +228,7 @@ The budget is cores: `B = floor(C × thermal)`, `C` the logical CPU count, `ther
 servers, a fallback lane.
 
 ```
-claim(g) = g.cores                                   if g.kind is test, g.age < 10 s, or g is not a jobserver grant
+claim(g) = g.allot                                   if g.kind is test, g.age < 10 s, or g is not a jobserver grant
          = max(g.tokens_in_use, ceil(g.live) + 1)    a jobserver grant otherwise
 E        = max(0, host_busy − Σ g.live)  averaged over 10 s
 free     = B − E − Σ claim(g)
@@ -251,16 +252,45 @@ for w in order:
 ```
 
 A test-kind grant is never lent from: nextest and libtest take no tokens, so a jobserver claim would
-fall to about 1 just as N test threads start. `tokens_in_use` is the grant's N − 1 minus the bytes
-the daemon finds in its FIFO; `ceil(live) + 1` keeps a build whose threads run without tokens from
-being counted idle. Lending is in milestone 1 (Q3); its gain is capped by the core-seconds that sat
-idle while a waiter waited, which milestone 2 measures. The bound is today's
-`ORCHESTRATE_CARGO_MAX_LOAD`: if live CPU exceeds `1.25 × C` for 5 s, nothing new starts and no
-grant gets tokens until it is under `C`. Nothing is killed or reniced after the start; grants start
-at `nice 5`, as today.
+fall to about 1 just as N test threads start. `tokens_in_use` is `allot − 1` minus the bytes the
+daemon finds in its FIFO; `ceil(live) + 1` keeps a build whose threads run without tokens from
+being counted idle. The bound is today's `ORCHESTRATE_CARGO_MAX_LOAD`: if live CPU exceeds
+`1.25 × C` for 5 s, nothing new starts and no loan is made until it is under `C`; repayments go on.
+Nothing is killed or reniced after the start; grants start at `nice 5`, as today.
 
 Without aging, a stream of higher-priority work can starve a `speculative` waiter; aging is deferred
 until the measurement shows it happens.
+
+### Lending
+
+In milestone 1 (Q3); its gain is capped by the core-seconds that sat idle while a waiter waited,
+which milestone 2 measures. Only jobserver grants that are not `test` lend or borrow.
+
+- **Ledger.** Per grant: `cores` (its own, from the pool of unheld tokens), `lent` and `borrowed`
+  (outstanding, per lender and borrower pair), and `allot = cores − lent + borrowed`. Its FIFO holds
+  at most `allot − 1` bytes; `tokens_in_use` and the fixed claim are computed from `allot`, so a
+  lender doesn't read as busy when its bytes are taken.
+- **Demand.** A lender's FIFO always keeps one spare byte: at most its bytes minus one are lent. An
+  empty FIFO means it wants tokens: its claim rises to `allot`, it lends nothing more, and it is
+  repaid first.
+- **No minting.** Every FIFO read is `O_NONBLOCK`. A new grant's bytes come from the pool, then from
+  lenders' FIFOs; it and every loan are sized from the bytes actually read, never from `free`. A
+  grant that gets fewer than its `cores_min` puts them back and waits.
+- **Take-back.** The jobserver has no revocation, and a 1 Hz read loses to a busy borrower. A lender
+  that wants its tokens is repaid from the borrower's idle bytes first, and the rest is credited to it
+  (written into its FIFO) when the borrower's grant ends. Until then the lender waits with what it
+  has; the daemon never writes it bytes it doesn't hold. To bound that wait, a grant borrows only when
+  its `est_time` at its `allot` is at most **120 s** (a setting); a key without history doesn't
+  borrow. A lender repaid lends nothing for 10 s, so tokens don't swing between two grants.
+- **Ends.** When the borrower ends, its own `cores` go back to the pool and each loan to its lender.
+  When the lender ends first, its loans stay with the borrower and in the borrower's claim; they go
+  to the pool when the borrower ends.
+- **The halt** at `1.25 × C` stops new loans, not repayments.
+
+`rebalance(state) -> Vec<TokenMove>` proposes the tick's moves, a `TokenMove` being
+`{from, to, n, why}`: `from` and `to` each a grant or the pool, `why` one of `lend`, `repay`, `end`.
+The daemon reads up to `n` bytes without blocking, writes what it read, and reports the count back;
+the ledger records only that count.
 
 ### History
 
@@ -294,6 +324,9 @@ after every step:
 6. A waiter that reconnects within 120 s keeps its place.
 7. With nothing granted or waiting, no timer is armed.
 8. On generated workloads, the makespan is no worse than today's token rule run on the same model.
+9. At every step the tokens held (FIFO bytes, implicit tokens and tokens in use) sum to at most `B`.
+10. Every loan is repaid to a live lender by the end of the borrower's grant.
+11. No oscillation: no token moves back to a grant it left within 10 s.
 
 A bug the model finds gets a named regression test (docs/development.md).
 
@@ -304,10 +337,11 @@ A bug the model finds gets a named regression test (docs/development.md).
 **Daemon restart:** a wrapper whose connection drops reconnects for up to its `--wait`. A waiter asks
 again and takes its place back by `(lane, key)` if within 120 s, else joins at the back. A running
 build is re-registered with `adopt {id, pgid, cores}`; the daemon checks the group is alive, keeps
-the FIFO by path, and records the claim as the full `cores`. Refill: the tokens it had read back from a lender
-are gone with it; an adopted grant gets no refill and keeps claiming its full `cores` until it ends,
-so it may run with fewer cores than it was given, never more. A group whose wrapper died with the
-daemon is not adopted and counts as external load.
+the FIFO by path, and records the claim as the full `cores`. The ledger of loans is gone with the
+old daemon: an adopted grant gets `allot = cores`, no refill, and neither lends nor borrows until it
+ends. Bytes it held on loan stay in its FIFO, so a borrower may run with more than its `cores` and its
+lender with fewer; only their sum is conserved, since nothing was minted. A group whose wrapper died
+with the daemon is not adopted and counts as external load.
 
 After a restart the daemon admits nothing until it has a full 10 s window of live CPU for `E`, since
 without it `E` would read 0. Grant ids are unique across restarts (a boot id prefix, for example), so
@@ -357,8 +391,8 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
 0. **No daemon.** Upstream the cargo budget of `heavy-build-slot.sh` with `cargo-cores.bats`; ship
    the disk floor and `build-prune.sh` (section 6); run the baseline measurement below on the
    scripts.
-1. **Daemon and CLI.** `waaagh-builds` (operations table, admission with lending under the claim rule
-   of section 4 and never from a `test` grant (Q3), history), `waaagh-proc`, the daemon (Q1's start, the lifetime flock), the wrapper (`setpgid`,
+1. **Daemon and CLI.** `waaagh-builds` (operations table, admission, lending as in section 4
+   and never from a `test` grant (Q3), history), `waaagh-proc`, the daemon (Q1's start, the lifetime flock), the wrapper (`setpgid`,
    signals, nesting, reconnect), the cargo, nextest, make and generic adapters with env caps and
    per-grant jobserver FIFOs, the slot mirroring of section 1, and the jobserver checks of section 3.
    `gate-slot.sh`, `heavy-build-slot.sh`, `trial-slot.sh --alone` and `boot-slot.sh` use

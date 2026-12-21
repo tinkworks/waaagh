@@ -38,7 +38,7 @@ inputs:
     description: The GitHub App's private key (pass secrets.GH_APP_PRIVATE_KEY).
     required: true
   allowed-actors:
-    description: Comma-separated logins that may start the broker (pass vars.APP_BROKER_ACTORS). Empty means the repository owner only.
+    description: Comma-separated logins that may start the broker (pass vars.APP_BROKER_ACTORS). Empty means the repository owner on a personal repository; on an organization's repository, whose owner is never an actor, empty refuses every caller (#810).
     required: false
     default: ""
   dispatch-workflows:
@@ -67,6 +67,7 @@ runs:
         ACTOR: ${{ github.actor }}
         ALLOWED: ${{ inputs.allowed-actors }}
         OWNER: ${{ github.repository_owner }}
+        OWNER_TYPE: ${{ github.event.repository.owner.type }}
         OP: ${{ github.event.inputs.op || github.event.client_payload.op }}
         PR: ${{ github.event.inputs.pr || github.event.client_payload.pr }}
         SHA: ${{ github.event.inputs.sha || github.event.client_payload.sha }}
@@ -82,7 +83,18 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        allowed=${ALLOWED:-$OWNER}
+        allowed=${ALLOWED// /}
+        if [[ -z "${allowed//,/}" ]]; then
+          # An organization is never the actor, so its name is no fallback (#810). The event names
+          # the owner's type; ask the API only if it does not.
+          [[ -n "${OWNER_TYPE:-}" ]] || OWNER_TYPE=$(gh api "repos/$GH_REPO" --jq .owner.type) ||
+            { echo "::error::APP_BROKER_ACTORS is unset and the owner of $GH_REPO is unreadable: nothing done"; exit 1; }
+          if [[ "$OWNER_TYPE" != User ]]; then
+            echo "::error::APP_BROKER_ACTORS is unset, and $GH_REPO belongs to an organization ($OWNER), which is never a caller: the broker refuses everyone until the repository variable APP_BROKER_ACTORS lists the logins that may call it (gh variable set APP_BROKER_ACTORS --repo $GH_REPO --body LOGIN[,LOGIN]). $ACTOR was refused: nothing done"
+            exit 1
+          fi
+          allowed=$OWNER
+        fi
         case ",${allowed// /}," in *",$ACTOR,"*) ;; *) echo "::error::$ACTOR may not use the broker (allowed: $allowed)"; exit 1 ;; esac
         case "$OP" in status | merge | rerun | dispatch) ;; *) echo "::error::op must be status, merge, rerun or dispatch"; exit 1 ;; esac
         if [[ "$OP" == dispatch ]]; then

@@ -256,18 +256,21 @@ claim(g) = g.allot                                   if g.kind is test, g.age < 
 E        = max(0, host_busy − Σ g.live)  averaged over 10 s
 free     = B − E − Σ claim(g)
 mem_free = available − Σ max(0, g.peak − g.rss) − floor_mem       (floor_mem: 8 GB, host-load's; available unknown: no memory check)
+mem_room = available + Σ g.rss − floor_mem                         # mem_free once every grant ended
 disk_ok(w) = free_disk(volume of w.serial_key) ≥ disk_floor        (section 6)
 
 order waiters by (priority, est_time(w) ascending, arrival)
+past = waiters memory held while 3 grants started                # the bound on passing (waaagh#852)
+d = first by arrival in past with mem_free < d.peak ≤ mem_room   # ending what runs makes room for it
+if no d: move the first by arrival in past with mem_free ≥ peak to the front
 for w in order:
+  if d and w ≠ d: skip, reason "behind d"                    # drain for d: start nothing else
   if a grant is alone: stop                                  # nothing beside a timing run
   if w.alone: if no grants and E < 1: grant(w, B) else draining = true; stop
   if draining: stop                                          # an alone run waits: start nothing
   if w.serial_key held, or any of w.resources held: skip
   if not disk_ok(w): skip, reason "disk"
-  if mem_free < w.peak:
-    if 3 later arrivals were granted while memory held w: stop   # a bound on passing (waaagh#830)
-    skip, reason "memory"
+  if mem_free < w.peak: skip, reason "memory"
   if grants and now − last_start < 2 s: stop                 # one start per 2 s: see the effect
   n = min(w.cores_max, free)
   if n < w.cores_min:
@@ -286,6 +289,23 @@ daemon finds in its FIFO; `ceil(live) + 1` keeps a build whose threads run witho
 being counted idle. The bound is today's `ORCHESTRATE_CARGO_MAX_LOAD`: if live CPU exceeds
 `1.25 × C` for 5 s, nothing new starts and no loan is made until it is under `C`; repayments go on.
 Nothing is killed or reniced after the start; grants start at `nice 5`, as today.
+
+A waiter memory holds is passed by at most 3 grants (`mem_pass_max`, waaagh#830 and #852). Every grant
+that starts while memory holds a waiting build counts, whatever its place in the order: a later,
+shorter build sorts ahead of a memory-heavy one by `est_time`, and a stream of them would pass it
+forever, as it would an alone run. A grant to a waiter that is itself past the bound doesn't count:
+the drain let nothing else start. Past the bound, the scheduler drains for the waiter, starting
+nothing else at any priority, only while draining can make room for it: `mem_free < peak ≤
+mem_room`, i.e. what runs holds the memory it needs and gives it back when it ends. One whose peak is
+over `mem_room`, because other programs hold the memory or because it needs more than the host less
+the floor (a peak from history can), holds nothing up: builds behind it run and it keeps waiting,
+with the reason, until memory frees or its `--wait` ends. It isn't failed at once, because outside
+memory comes and goes. Once it fits, it is tried first, so a shorter build can't take the memory it
+was drained for. This is deadlock-free: a drain never stops a running grant, it lasts only while
+some grant holds memory (with none, `mem_room` is `mem_free`), and each end brings `mem_free` closer
+to `mem_room`. A long build ahead of it makes for a long drain, as for an alone run. The model
+(`model.rs`, invariants 12 and 13) gives the host 40,000 MB and checks the bound, and that once the
+arrivals stop every waiter that could fit runs and nothing waits behind one that never can.
 
 Without aging, a stream of higher-priority work can starve a `speculative` waiter; aging is deferred
 until the measurement shows it happens.
@@ -523,7 +543,7 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
     which also runs `a_launchd_agent_starts_the_daemon_on_its_first_connection` (label
     `com.github.tinkworks.waaagh.test.<pid>`). Both passed on 2026-12-21 on the owner's Mac (macOS
     26.6.2). The stub tests of `run`'s install (`with_the_flag_on_...`, `two_runs_on_first_use_...`,
-    `a_socket_path_too_long_...`, `a_hung_launchctl_...`, `another_state_directorys_agent_...`) are
+    `a_socket_path_too_long_...`, `a_hung_launchctl_...`, `another_state_directory_agent_...`) are
     `cfg(target_os = "macos")`, since `run` installs nothing elsewhere: CI is Linux, so they run
     only where `cargo t` runs on a Mac (each lane's gates, before a push); `launchctl bootout` returns before launchd drops the job, so the test waits for
     `launchctl print` to stop finding it.

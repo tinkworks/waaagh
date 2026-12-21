@@ -925,7 +925,7 @@ fn a_hung_launchctl_is_stopped_and_run_falls_back() {
 /// naming `waaagh build uninstall`; the next `run` says nothing.
 #[cfg(target_os = "macos")]
 #[test]
-fn another_state_directorys_agent_is_named_once_with_uninstall() {
+fn another_state_directory_agent_is_named_once_with_uninstall() {
     let l = StubLaunchd::new("agent-other");
     std::fs::create_dir_all(l.agents()).expect("LaunchAgents");
     let theirs = "<plist><dict><key>Label</key><string>io.github.tinkworks.waaagh.build</string>\n<key>SockPathName</key><string>/elsewhere/build-daemon/sock</string></dict></plist>\n";

@@ -14,6 +14,13 @@
 //!    takes nothing, and a refused one changes nothing.
 //! 10. Every loan is repaid to a live lender by the end of the borrower's grant.
 //! 11. No grant lends within 10 s of being repaid.
+//! 12. Memory (waaagh#852): the host has [`MEM`] MB, of which other programs take some and each
+//!     build its resident set (half its peak in its first phase, then all of it). A waiter memory
+//!     holds, which the end of every running grant would make room for, is passed by at most
+//!     `mem_pass_max` grants to waiters not themselves past that bound.
+//! 13. Liveness, after the actions: with outside load and memory gone, every waiter that could fit
+//!     on the host runs, the held ones included, and the only ones left waiting need more than
+//!     [`MEM`] less the floor; nothing waits behind them.
 //!
 //! 2, 4, 6, 7 and 8 are about the host and the queue over time; 6 is the unit test
 //! `a_disconnected_waiter_keeps_its_place_for_120_s` and 7 (the sampler runs whenever the daemon is
@@ -48,6 +55,7 @@ struct BuildSpec {
     cores_min: u32,
     cores_max: u32,
     lane: u32,
+    peak_mb: u64,
     phases: Vec<Phase>,
 }
 
@@ -62,6 +70,8 @@ enum Act {
     Leave(u32, u32),
     /// External load changes.
     External(u32),
+    /// Other programs now hold this many MB.
+    ExternalMem(u32),
     /// The next FIFO reads lose this many bytes to a racing build.
     Race(u32),
     /// The next reads for a new grant take this many bytes more than asked.
@@ -86,10 +96,18 @@ fn build() -> Gen<BuildSpec> {
         gens::frequency([(12, gens::constant(false)), (1, gens::constant(true))]),
         gens::u32_range(1..=4),
         gens::u32_range(1..=16),
-        gens::u32_range(0..=5),
+        gens::tuple((
+            gens::u32_range(0..=5),
+            // Most fit beside others, some only alone, a few never: `MEM` less the floor is 31,808.
+            gens::frequency([
+                (8, gens::u32_range(200..=4_000)),
+                (3, gens::u32_range(6_000..=24_000)),
+                (1, gens::u32_range(30_000..=60_000)),
+            ]),
+        )),
         gens::vec(phase(), 1..=4),
     ))
-    .map(|(test, jobserver, history, alone, cores_min, extra, lane, phases)| BuildSpec {
+    .map(|(test, jobserver, history, alone, cores_min, extra, (lane, peak), phases)| BuildSpec {
         test,
         jobserver,
         history,
@@ -97,6 +115,7 @@ fn build() -> Gen<BuildSpec> {
         cores_min,
         cores_max: cores_min.saturating_add(extra).min(16),
         lane,
+        peak_mb: u64::from(peak),
         phases,
     })
 }
@@ -108,6 +127,7 @@ fn acts() -> Gen<Vec<Act>> {
         (2, gens::tuple((gens::u32_range(0..=4), gens::u32_range(0..=4))).map(|(i, s)| Act::Kill(i, s))),
         (2, gens::tuple((gens::u32_range(0..=4), gens::u32_range(0..=200))).map(|(i, s)| Act::Leave(i, s))),
         (2, gens::u32_range(0..=6).map(Act::External)),
+        (2, gens::u32_range(0..=16_000).map(Act::ExternalMem)),
         (2, gens::u32_range(0..=3).map(Act::Race)),
         (1, gens::u32_range(0..=2).map(Act::OverRead)),
         (1, gens::tuple((build(), gens::u32_range(1..=16))).map(|(b, c)| Act::Adopt(b, c))),
@@ -172,6 +192,11 @@ impl FakeBuild {
     fn held(&self) -> u32 {
         self.fifo + 1 + self.in_use
     }
+
+    /// Resident memory while its group lives: half its peak in the first phase, then all of it.
+    fn rss_mb(&self) -> u64 {
+        if self.phase == 0 { self.spec.peak_mb / 2 } else { self.spec.peak_mb }
+    }
 }
 
 struct World {
@@ -182,6 +207,10 @@ struct World {
     waiting: BTreeMap<GrantId, BuildSpec>,
     returns: Vec<(Duration, GrantId)>,
     external: u32,
+    /// MB other programs hold.
+    external_mem: u64,
+    /// For each waiter, the grants that passed it while memory held it and draining could make room.
+    passed: BTreeMap<GrantId, u32>,
     race: u32,
     over_read: u32,
     next_pgid: u32,
@@ -197,9 +226,13 @@ struct World {
     alone_granted: usize,
     adopted_again: usize,
     adopts_refused: usize,
+    held_past_bound: usize,
+    never_fit: usize,
 }
 
 const B: u32 = 16;
+/// The host's memory, in MB.
+const MEM: u64 = 40_000;
 
 /// One grant's id, allot, cores and group.
 type Ledger = (GrantId, u32, u32, Option<u32>);
@@ -212,7 +245,7 @@ fn to_spec(b: &BuildSpec) -> Spec {
         priority: Priority::Normal,
         cores_min: b.cores_min,
         cores_max: b.cores_max,
-        peak_mb: 1000,
+        peak_mb: b.peak_mb,
         alone: b.alone,
         resources: if b.lane == 0 { vec!["port:5432".into()] } else { Vec::new() },
         serial_key: Some(format!("/w/lane{}/target", b.lane)),
@@ -227,9 +260,9 @@ impl World {
         let clock = Fake::default();
         let mut state = State::new(Config::new(B), "a1");
         // The daemon's first full window.
-        state.observe(clock.now(), &Observation { mem_available_mb: Some(1 << 20), ..Observation::default() });
+        state.observe(clock.now(), &Observation { mem_available_mb: Some(MEM), ..Observation::default() });
         clock.advance(Duration::from_secs(10));
-        state.observe(clock.now(), &Observation { mem_available_mb: Some(1 << 20), ..Observation::default() });
+        state.observe(clock.now(), &Observation { mem_available_mb: Some(MEM), ..Observation::default() });
         World {
             clock,
             state,
@@ -237,6 +270,8 @@ impl World {
             waiting: BTreeMap::new(),
             returns: Vec::new(),
             external: 0,
+            external_mem: 0,
+            passed: BTreeMap::new(),
             race: 0,
             over_read: 0,
             next_pgid: 1000,
@@ -250,6 +285,8 @@ impl World {
             alone_granted: 0,
             adopted_again: 0,
             adopts_refused: 0,
+            held_past_bound: 0,
+            never_fit: 0,
         }
     }
 
@@ -340,6 +377,7 @@ impl World {
             cores_min: 1,
             cores_max: 1,
             lane: 9,
+            peak_mb: 1000,
             phases: Vec::new(),
         };
         let r = self.state.adopt(to_spec(&any), &msg, self.clock.now());
@@ -429,6 +467,44 @@ impl World {
         Ok(())
     }
 
+    /// 12: a grant to `to`, if it starts, passes every waiter memory holds. Counted for one that the
+    /// end of every running grant would make room for, unless `to` is itself past the bound.
+    fn passes(&self, to: &GrantId, available: Option<u64>) -> Vec<(GrantId, String)> {
+        let Some(available) = available else { return Vec::new() };
+        if self.state.waiters().iter().any(|w| &w.id == to && w.mem_passed >= self.state.cfg.mem_pass_max) {
+            return Vec::new();
+        }
+        let floor = i128::from(self.state.cfg.floor_mem_mb);
+        let reserved: u64 = self.state.grants().map(|g| g.spec.peak_mb.saturating_sub(g.rss_mb)).sum();
+        let rss: u64 = self.state.grants().map(|g| g.rss_mb).sum();
+        let free = i128::from(available) - i128::from(reserved) - floor;
+        let room = i128::from(available) + i128::from(rss) - floor;
+        self.state
+            .waiters()
+            .iter()
+            .filter(|w| w.left_at.is_none() && &w.id != to)
+            .filter(|w| free < i128::from(w.spec.peak_mb) && i128::from(w.spec.peak_mb) <= room)
+            .map(|w| (w.id.clone(), format!("{free} MB free, {room} once all end, needs {}", w.spec.peak_mb)))
+            .collect()
+    }
+
+    /// 13: with outside load and memory gone and no more arrivals, every waiter that could fit runs;
+    /// what is left needs more than the host less the floor.
+    fn settle(&mut self) -> Result<(), String> {
+        self.external = 0;
+        self.external_mem = 0;
+        let fit = MEM.saturating_sub(self.state.cfg.floor_mem_mb);
+        for _ in 0..20_000 {
+            if self.builds.is_empty() && self.returns.is_empty() && self.state.waiters().iter().all(|w| w.spec.peak_mb > fit) {
+                return Ok(());
+            }
+            self.second(usize::MAX)?;
+        }
+        let stuck: Vec<String> =
+            self.state.waiters().iter().map(|w| format!("{} ({} MB, passed {})", w.id, w.spec.peak_mb, w.mem_passed)).collect();
+        Err(format!("after 20,000 quiet seconds {} builds run and {stuck:?} wait", self.builds.len()))
+    }
+
     /// One second of the daemon's loop.
     #[expect(clippy::too_many_lines, reason = "one second of the daemon's loop, in its order")]
     fn second(&mut self, step: usize) -> Result<(), String> {
@@ -473,7 +549,8 @@ impl World {
             }
         }
         // Builds work; finished ones send `end`; killed ones lose their group after a while.
-        let mut obs = Observation { host_busy: f64::from(self.external), mem_available_mb: Some(1 << 20), ..Observation::default() };
+        let mut obs = Observation { host_busy: f64::from(self.external), ..Observation::default() };
+        let mut resident = self.external_mem;
         let mut ends = Vec::new();
         for (id, b) in &mut self.builds {
             let live = b.step();
@@ -493,16 +570,21 @@ impl World {
                 ends.push(id.clone());
             }
             obs.host_busy += if alive { live } else { 0.0 };
+            if alive && !b.done {
+                resident = resident.saturating_add(b.rss_mb());
+            }
             obs.grants.insert(
                 id.clone(),
                 GrantObservation {
                     group_alive: alive && !b.done,
                     live: if alive { live } else { 0.0 },
-                    rss_mb: 500,
+                    rss_mb: if alive && !b.done { b.rss_mb() } else { 0 },
                     fifo_bytes: b.spec.jobserver.then_some(b.fifo),
                 },
             );
         }
+        obs.mem_available_mb = Some(MEM.saturating_sub(resident));
+        let available = obs.mem_available_mb;
         for id in ends {
             let moves = self.state.end(&id);
             self.ended(&moves, step)?;
@@ -557,8 +639,16 @@ impl World {
                 }
                 read.push((l.clone(), self.read(l, n.saturating_add(self.over_read))));
             }
+            let passes = self.passes(&g.waiter, available);
             match self.state.apply_grant(&g, &read, now) {
                 Ok(made) => {
+                    for (p, why) in passes {
+                        let n = self.passed.entry(p.clone()).or_default();
+                        *n += 1;
+                        if *n > self.state.cfg.mem_pass_max {
+                            return Err(format!("step {step}: {} passes {p}, which memory holds ({why}), a {n}th time", g.waiter));
+                        }
+                    }
                     for m in &made.put_back {
                         if let Some(b) = self.holder(&m.to) {
                             b.fifo += m.n;
@@ -599,6 +689,9 @@ impl World {
                 }
             }
         }
+        if self.state.waiters().iter().any(|w| w.mem_passed >= self.state.cfg.mem_pass_max) {
+            self.held_past_bound += 1;
+        }
         // A build without a jobserver holds its allot whatever it runs: its tokens are all "in use".
         for (id, b) in &mut self.builds {
             if !b.spec.jobserver
@@ -619,6 +712,9 @@ fn the_rules_keep_their_invariants() {
         for (step, act) in acts.iter().enumerate() {
             let r = match act {
                 Act::Arrive(b) => {
+                    if b.peak_mb > MEM.saturating_sub(w.state.cfg.floor_mem_mb) {
+                        w.never_fit += 1;
+                    }
                     let id = w.state.request(to_spec(b), w.clock.now());
                     // The same (lane, key) within a left waiter's grace takes its place back.
                     w.returns.retain(|(_, r)| r != &id);
@@ -650,6 +746,10 @@ fn the_rules_keep_their_invariants() {
                     w.external = *e;
                     Ok(())
                 }
+                Act::ExternalMem(m) => {
+                    w.external_mem = u64::from(*m);
+                    Ok(())
+                }
                 Act::Race(r) => {
                     w.race = *r;
                     Ok(())
@@ -665,6 +765,15 @@ fn the_rules_keep_their_invariants() {
             if let Err(e) = r {
                 prop_assert!(false, "{e}");
             }
+        }
+        if w.held_past_bound > 0 {
+            cx.collect("held past the bound");
+        }
+        if w.never_fit > 0 {
+            cx.collect("never fits");
+        }
+        if let Err(e) = w.settle() {
+            prop_assert!(false, "{e}");
         }
         if w.loans_made > 0 {
             cx.collect("lent");
@@ -692,5 +801,7 @@ fn the_rules_keep_their_invariants() {
     .cover("alone granted", 1.0)
     .cover("adopted again", 1.0)
     .cover("adopt refused", 1.0)
+    .cover("held past the bound", 1.0)
+    .cover("never fits", 1.0)
     .check();
 }

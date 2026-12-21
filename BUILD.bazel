@@ -41,6 +41,7 @@ filegroup(
         exclude_directories = 1,
     ) + [
         "//apps/waaagh:repo_files",
+        "//crates/waaagh-builds:repo_files",
         "//crates/waaagh-classify:repo_files",
         "//crates/waaagh-client:repo_files",
         "//crates/waaagh-core:repo_files",

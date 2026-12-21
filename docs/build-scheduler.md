@@ -1,7 +1,9 @@
 # A local build scheduler
 
 Status: agreed, 2026-12-20 (the owner's decisions are in section 8), for [#815](https://github.com/tinkworks/waaagh/issues/815), revised after
-its concept review. Nothing here is built yet. It replaces the scheduling part of
+its concept review. Built so far, of milestone 1: `crates/waaagh-builds`, the rules, the protocol and
+their model tests; the process table comes from `kae-spectra-proc`, which replaces the
+`waaagh-proc` named below. It replaces the scheduling part of
 [#813](https://github.com/tinkworks/waaagh/issues/813); [#812](https://github.com/tinkworks/waaagh/issues/812)'s
 pruning ships first as scripts (section 6).
 

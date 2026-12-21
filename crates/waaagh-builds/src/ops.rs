@@ -1,5 +1,5 @@
 //! The operations table (docs/build-scheduler.md, section 2): one row per operation, served to the
-//! CLI and, from milestone 4, read-only plus `cancel` to MCP.
+//! CLI and, from milestone 4, read-only plus `cancel` and `uninstall` to MCP.
 
 /// One operation of the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +44,17 @@ pub const OPS: &[Op] = &[
         output: "learned time and peak per key",
     },
     Op { name: "shutdown", cli: "waaagh build shutdown [--when-idle]", mcp: None, input: "when_idle", output: "ok" },
+    Op {
+        name: "uninstall",
+        cli: "waaagh build uninstall",
+        mcp: Some("build_uninstall"),
+        input: "",
+        output: "the launchd agent removed, or none there",
+    },
 ];
+
+/// The operations the CLI does itself, without the daemon: no message of the protocol.
+pub const LOCAL: &[&str] = &["uninstall"];
 
 /// The operation named `name`.
 pub fn find(name: &str) -> Option<&'static Op> {
@@ -57,9 +67,9 @@ mod tests {
     use crate::protocol::{ClientMsg, GrantId, Target, encode};
 
     #[test]
-    fn mcp_is_read_only_plus_cancel() {
+    fn mcp_is_read_only_plus_cancel_and_uninstall() {
         let mcp: Vec<&str> = OPS.iter().filter(|op| op.mcp.is_some()).map(|op| op.name).collect();
-        assert_eq!(mcp, ["cancel", "status", "queue", "history"]);
+        assert_eq!(mcp, ["cancel", "status", "queue", "history", "uninstall"]);
     }
 
     #[test]
@@ -82,8 +92,9 @@ mod tests {
                 v["op"].as_str().expect("op").to_owned()
             })
             .collect();
-        let table: Vec<&str> = OPS.iter().map(|op| op.name).collect();
+        let table: Vec<&str> = OPS.iter().map(|op| op.name).filter(|n| !LOCAL.contains(n)).collect();
         assert_eq!(names, table);
+        assert!(LOCAL.iter().all(|n| find(n).is_some()), "a local operation is a row too");
         assert!(find("queue").is_some() && find("hello").is_none());
     }
 }

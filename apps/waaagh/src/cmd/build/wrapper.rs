@@ -22,6 +22,7 @@ use waaagh_builds::protocol::{Adopt, ClientMsg, GrantId, Kind, Priority, Request
 use waaagh_builds::{EXIT_TEMPFAIL, EXIT_UNAVAILABLE, EXIT_USAGE};
 
 use super::Paths;
+use super::agent;
 use super::client::Conn;
 use super::fifo::Fifo;
 use super::sys;
@@ -96,9 +97,20 @@ pub(super) async fn run(paths: &Paths, args: Args) -> i32 {
     let req = request(&args);
     let wait = args.wait;
     let deadline = Instant::now() + wait;
-    let Ok(mut conn) = Conn::open(&paths.sock).await.map_err(|e| eprintln!("waaagh build: the daemon is unavailable ({}); not run", e.0))
-    else {
-        return unavailable(&args);
+    let mut conn = match Conn::open(&paths.sock).await {
+        Ok(c) => c,
+        Err(e) => {
+            // No daemon: on first use (the flag on, macOS) install the launchd agent, or bring it
+            // up to date, and connect once more, which starts the daemon.
+            let again = if agent::first_use(paths, e.listening) { Conn::open(&paths.sock).await } else { Err(e) };
+            match again {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("waaagh build: the daemon is unavailable ({}); not run", e.why);
+                    return unavailable(&args);
+                }
+            }
+        }
     };
     let mut said = false;
     let granted = 'ask: loop {

@@ -193,6 +193,13 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
     make_private_dir(&paths.js)?;
     let (listener, launchd) = match launchd_listener()? {
         Some(l) => (l, true),
+        // Something listens on the socket without holding the lock: launchd, for its agent. Taking
+        // the socket over would delete launchd's and leave it unreachable until the agent reloads.
+        None if listening(&paths.sock) => {
+            drop(lock);
+            report_launchd_daemon(&paths.sock).await;
+            return Ok(0);
+        }
         None => (bind(&paths.sock)?, false),
     };
 
@@ -296,9 +303,37 @@ fn launchd_listener() -> anyhow::Result<Option<UnixListener>> {
             l.set_nonblocking(true)?;
             Ok(Some(UnixListener::from_std(l)?))
         }
-        Err(e) if LaunchError::of(&e) == Some(LaunchError::NotLaunchedByLaunchd) || e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(e) if binds_its_own(LaunchError::of(&e), e.kind()) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Whether launchd's answer means the daemon binds its own socket: it wasn't started by launchd,
+/// its job has no `Listeners` socket, or the system has no launchd.
+fn binds_its_own(launch: Option<kae_spectra_sys::LaunchError>, kind: std::io::ErrorKind) -> bool {
+    use kae_spectra_sys::LaunchError;
+    matches!(launch, Some(LaunchError::NotLaunchedByLaunchd | LaunchError::NoSuchSocket)) || kind == std::io::ErrorKind::Unsupported
+}
+
+/// Whether a connect to `sock` succeeds: something listens there. A socket file a dead daemon
+/// left refuses it.
+fn listening(sock: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(sock).is_ok()
+}
+
+/// `serve` found the socket served by launchd's agent: says so, with the daemon launchd started
+/// for the connect, once it answers.
+async fn report_launchd_daemon(sock: &Path) {
+    let who = match super::client::Conn::open(sock).await {
+        Ok(c) => format!("its daemon answered, boot {}", c.boot),
+        Err(e) => format!("its daemon has not answered yet: {}", e.why),
+    };
+    eprintln!(
+        "waaagh build serve: {} is launchd's, for the agent {}; not starting another ({who}). `waaagh build uninstall` removes the agent.",
+        sock.display(),
+        super::agent::LABEL,
+    );
+    tracing::info!(sock = %sock.display(), "build.serve.launchd_owns_socket");
 }
 
 /// Binds the daemon's own socket at `sock`, this user's only. Only the lock's holder removes one
@@ -314,7 +349,7 @@ fn bind(sock: &Path) -> anyhow::Result<UnixListener> {
     Ok(listener)
 }
 
-fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(super) fn make_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
@@ -917,5 +952,24 @@ fn own_cost() -> (u64, u64) {
     match kae_spectra_proc::process(std::process::id()) {
         Ok(Some(p)) => (p.cpu_time.map_or(0, |c| u64::try_from(c.as_millis()).unwrap_or(u64::MAX)), p.rss_bytes.map_or(0, |b| b >> 20)),
         _ => (0, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use kae_spectra_sys::LaunchError;
+
+    use super::*;
+
+    /// waaagh#830: a job with no `Listeners` socket binds its own, as one launchd didn't start.
+    #[test]
+    fn no_such_socket_binds_its_own_like_not_launched_by_launchd() {
+        assert!(binds_its_own(Some(LaunchError::NotLaunchedByLaunchd), ErrorKind::NotFound));
+        assert!(binds_its_own(Some(LaunchError::NoSuchSocket), ErrorKind::NotFound));
+        assert!(binds_its_own(None, ErrorKind::Unsupported), "no launchd: Linux");
+        assert!(!binds_its_own(Some(LaunchError::AlreadyActivated), ErrorKind::AlreadyExists));
+        assert!(!binds_its_own(None, ErrorKind::PermissionDenied), "another errno is an error");
     }
 }

@@ -24,23 +24,33 @@ pub(super) struct Conn {
 
 /// Why there is no connection: the daemon is down, or didn't answer `hello` in time.
 #[derive(Debug)]
-pub(super) struct Unavailable(pub(super) String);
+pub(super) struct Unavailable {
+    pub(super) why: String,
+    /// The connect succeeded (something listens, as launchd does for its agent) but no `hello` came.
+    pub(super) listening: bool,
+}
+
+impl Unavailable {
+    fn new(why: impl Into<String>, listening: bool) -> Unavailable {
+        Unavailable { why: why.into(), listening }
+    }
+}
 
 impl Conn {
     /// Connects to `sock` and exchanges `hello`.
     pub(super) async fn open(sock: &Path) -> Result<Conn, Unavailable> {
-        let stream = UnixStream::connect(sock).await.map_err(|e| Unavailable(format!("{}: {e}", sock.display())))?;
+        let stream = UnixStream::connect(sock).await.map_err(|e| Unavailable::new(format!("{}: {e}", sock.display()), false))?;
         let (read, write) = stream.into_split();
         let mut c = Conn { read, write, lines: LineBuf::default(), ready: std::collections::VecDeque::default(), boot: String::new() };
-        c.send(&ClientMsg::Hello).await.map_err(|e| Unavailable(e.to_string()))?;
+        c.send(&ClientMsg::Hello).await.map_err(|e| Unavailable::new(e.to_string(), true))?;
         match tokio::time::timeout(HELLO_WAIT, c.recv()).await {
             Ok(Some(ServerMsg::Hello { boot })) => {
                 c.boot = boot;
                 Ok(c)
             }
-            Ok(Some(other)) => Err(Unavailable(format!("the daemon answered hello with {other:?}"))),
-            Ok(None) => Err(Unavailable("the daemon closed the connection".into())),
-            Err(_) => Err(Unavailable(format!("no hello from the daemon within {}s", HELLO_WAIT.as_secs()))),
+            Ok(Some(other)) => Err(Unavailable::new(format!("the daemon answered hello with {other:?}"), true)),
+            Ok(None) => Err(Unavailable::new("the daemon closed the connection", true)),
+            Err(_) => Err(Unavailable::new(format!("no hello from the daemon within {}s", HELLO_WAIT.as_secs()), true)),
         }
     }
 

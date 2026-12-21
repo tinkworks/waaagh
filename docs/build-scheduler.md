@@ -4,7 +4,8 @@ Status: agreed, 2026-12-20 (the owner's decisions are in section 8), for [#815](
 its concept review. Built so far, of milestone 1: `crates/waaagh-builds`, the rules, the protocol and
 their model tests; the process table comes from `kae-spectra-proc` (section 1, as the owner decided
 on 2026-12-21); the daemon, the CLI and the wrapper (`waaagh build`, `apps/waaagh/src/cmd/build/`),
-and the scripts' flag (`_build_daemon.sh`, `_build_grant.sh`). Where they differ from this document,
+the scripts' flag (`_build_daemon.sh`, `_build_grant.sh`), and the per-user launchd agent the wrapper
+installs on first use (`apps/waaagh/src/cmd/build/agent.rs`). Where they differ from this document,
 and what is left: "Milestone 1 as built" in section 7. It replaces the scheduling part of
 [#813](https://github.com/tinkworks/waaagh/issues/813); [#812](https://github.com/tinkworks/waaagh/issues/812)'s
 pruning ships first as scripts (section 6).
@@ -122,8 +123,9 @@ the queue's head, and never starts an `alone` drain: there is no one to start th
 ### The operations table
 
 One table in `waaagh-builds`, served to the CLI and, from milestone 5, to MCP (stdio, the
-template's method table). **MCP is read-only plus `cancel`**: an agent can't hold a connection open
-or know a PID, so it asks through `waaagh build run` in its shell.
+template's method table). **MCP is read-only plus `cancel` and `uninstall`**: an agent can't hold a
+connection open or know a PID, so it asks through `waaagh build run` in its shell. `uninstall` is
+the one row the CLI does itself, without the daemon (`ops::LOCAL`).
 
 | Op | CLI | MCP tool | In | Out |
 |---|---|---|---|---|
@@ -135,6 +137,7 @@ or know a PID, so it asks through `waaagh build run` in its shell.
 | `queue` | `waaagh build queue [--json]` | `build_queue` | | every grant and waiter, the budget, the daemon's own cost |
 | `history` | `waaagh build history [--repo R]` | `build_history` | `repo`, `key` | learned time and peak per key |
 | `shutdown` | `waaagh build shutdown [--when-idle]` | (none) | `when_idle` | `ok` |
+| `uninstall` | `waaagh build uninstall` | `build_uninstall` | | the launchd agent booted out and its plist deleted, or "nothing to remove"; exit 0 |
 
 `request` fields (only `argv`, `cwd` and `lane` are required; the adapter fills the rest):
 
@@ -431,7 +434,7 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
    `waaagh build run` behind a flag (`ORCHESTRATE_BUILD_DAEMON=1`) and fall back to their slots on 69.
 2. **Measure** the flag on against milestone 0's baseline, idle core-seconds included.
 3. Gradle and xcodebuild adapters; spectra's thermal and device signals.
-4. MCP: the read-only operations and `cancel` over stdio.
+4. MCP: the read-only operations, `cancel` and `uninstall` over stdio.
 
 ### Milestone 1 as built
 
@@ -439,14 +442,46 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
   their slots; `waaagh build serve` starts one (Linux, tests, and macOS without an agent). Started
   by launchd, the daemon takes the listening socket of its job's `Sockets` entry `Listeners`
   (`kae-spectra-sys`'s `launch_activate_socket`) instead of binding one, and leaves it in place when it
-  stops, so the next connection starts it again; `NotLaunchedByLaunchd` means it binds its own. The
-  ignored e2e test `a_launchd_agent_starts_the_daemon_on_its_first_connection` checks it with a
-  throwaway agent (`WAAAGH_LIVE_LAUNCHD=1 cargo nextest run -p waaagh --run-ignored only -E
-  'test(=build::a_launchd_agent_starts_the_daemon_on_its_first_connection)'`; label
-  `com.github.tinkworks.waaagh.test.<pid>`, plist in the test's scratch directory, booted out and
-  deleted however the test ends). Installing the agent itself, on first use, is not built: its label,
-  where its plist lives, one agent per state directory or one per user, and how it is removed are
-  for the owner.
+  stops, so the next connection starts it again; `NotLaunchedByLaunchd` and `NoSuchSocket` (a job
+  with no `Listeners` entry) mean it binds its own. A `serve` from a shell that finds something
+  listening on the socket without holding the lock (launchd, for the agent) leaves that socket
+  alone, says whose it is and which daemon answered, and exits 0: taking it over would delete
+  launchd's socket and leave the agent unreachable until it is reloaded (waaagh#830).
+- **The launchd agent** (the owner's decision, 2026-12-21): one per user, label
+  `io.github.tinkworks.waaagh.build`, plist `~/Library/LaunchAgents/io.github.tinkworks.waaagh.build.plist`.
+  It is installed only with `ORCHESTRATE_BUILD_DAEMON=1` and only on macOS, by `waaagh build run` the
+  first time it finds no daemon; it then connects once more, which starts the daemon. The plist holds
+  the absolute path of the `waaagh` that installed it, `build --state-dir <state dir> serve`,
+  `ORCHESTRATE_STATE_DIR` and `RUST_LOG=info`, a `Sockets` entry `Listeners` on
+  `<state dir>/build-daemon/sock` (mode 0600), stdout and stderr in `build-daemon/daemon.out.log` and
+  `daemon.err.log`, and `ThrottleInterval` 1, so a connection right after a `shutdown` starts the next
+  daemon within the client's 2 s. No `KeepAlive` or `RunAtLoad`: socket activation only.
+  - Installing is idempotent: the plist on disk is compared byte for byte with the one this binary
+    would write. The same, and loaded, is left alone (loaded if launchd doesn't have it, reloaded if
+    nothing listens on its socket). A different one, for the same socket, is replaced and reloaded
+    (`bootout`, then `bootstrap`). One for another socket is another state directory's agent and is
+    left alone: one agent per user, serving the state dir it was installed for; `uninstall` first to
+    move it.
+  - Upgrades: a plugin update leaves the plist naming a binary that is gone. launchd still accepts
+    the connection but starts nothing, so no `hello` comes within 2 s, the wrapper finds the plist
+    different from the new binary's and rewrites and reloads it. While an older binary's daemon is
+    still up it keeps serving (the protocol is the same version); `waaagh build shutdown --when-idle`
+    ends it, and the next `run` moves the agent to the new binary.
+  - Removing it: `waaagh build uninstall` boots it out (stopping its daemon) and deletes the plist;
+    with no agent it says so and exits 0. Turning the flag off doesn't remove it, and an agent whose
+    daemon nobody connects to costs nothing.
+  - Tests never touch the real agent: `WAAAGH_LAUNCH_AGENTS_DIR`, `WAAAGH_LAUNCHD_LABEL` and
+    `WAAAGH_LAUNCHCTL` (test-only) point the plist, the label and launchctl elsewhere, and the e2e
+    tests turn the flag off for every other `waaagh` they run. The ignored live test
+    `the_wrapper_replaces_a_stale_launchd_agent_and_uninstall_removes_it` loads a throwaway agent
+    (`com.github.tinkworks.waaagh.test.install.<pid>`, plist in its scratch directory) whose binary is
+    gone, checks that `run` replaces it and the daemon answers through launchd, then that `uninstall`
+    removes it; a guard boots it out and deletes it however the test ends. Run it with
+    `WAAAGH_LIVE_LAUNCHD=1 cargo nextest run -p waaagh --run-ignored only -E 'test(/launchd/)'`,
+    which also runs `a_launchd_agent_starts_the_daemon_on_its_first_connection` (label
+    `com.github.tinkworks.waaagh.test.<pid>`). Both passed on 2026-12-21 on the owner's Mac (macOS
+    26.6.2); `launchctl bootout` returns before launchd drops the job, so the test waits for
+    `launchctl print` to stop finding it.
 - The jobserver FIFOs come from `kae-spectra-sys` (section 8, 2026-12-21): `create_fifo_in` makes a
   new grant's in `js/` and opens both its ends, `open_fifo_in` opens one an earlier daemon left
   (adopt), each with the directory as a descriptor and the name apart. Both refuse a directory that

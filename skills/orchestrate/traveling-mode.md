@@ -212,7 +212,8 @@ App) on any other target repository; the store does not need it. The scripts kno
   `dispatch`; in the event's `client_payload`. They reach the shell only
   through `env:`, and the workflow validates each one, since GitHub does not validate a payload.
 - **Checks before acting:**
-  - the caller is in the repository variable `APP_BROKER_ACTORS` (default: the owner);
+  - the caller is in the repository variable `APP_BROKER_ACTORS` (unset: the owner of a personal
+    repository; on an organization's repository, nobody, since an organization is never the actor, #810);
   - the PR is open, not from a fork, and its head is still `sha`;
   - for `merge`, the newest `orchestrate/review` at `sha` is `success` and was posted by the App;
   - for `rerun` (#648), the run is completed, concluded `failure`, `cancelled` or `timed_out`, is

@@ -80,8 +80,11 @@ Prerequisites, per target repository. Check each one, and fix any that is missin
    `tinkworks/waaagh/actions/app-broker` to the commit of waaagh's newest release tag
    (`@<sha> # vX.Y.Z`). Give the repository a Dependabot `github-actions` entry, so each new
    waaagh release reaches it as a bump PR (#359). If the repository limits which Actions may
-   run, allow `tinkworks/waaagh/actions/app-broker@*`. Optionally, the repository variable
-   `APP_BROKER_ACTORS` lists who may start the broker; it defaults to the owner.
+   run, allow `tinkworks/waaagh/actions/app-broker@*`. The repository variable
+   `APP_BROKER_ACTORS` lists who may start the broker: the owner's login, which cloud routines and
+   Hive workers dispatch as. Unset, it is the owner on a personal repository, and nobody on an
+   organization's (#810): set it there. `app-broker.sh workflow --repo R` checks it and prints the
+   command; `app-broker.sh doctor --repo R` reports the broker of one repository.
 3. **The briefs.** Install them with `scripts/cloud-dispatch.sh briefs install --gates "<the repo's
    gate commands>"`, then commit `.claude/briefs/implement.md` and `repair.md` through a PR.
 4. **The labels.** Run `scripts/routines.sh labels --repo R --apply`.

@@ -32,9 +32,15 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
 3. **Prerequisites.** Check items 1–6 under "Create" in `routines.md` for each repository. Fix the
    ones you can:
    - The labels: `routines.sh labels --repo R --apply`.
-   - The broker workflow: open a PR with `"$SCRIPTS/app-broker.sh" workflow` as
+   - The broker workflow: open a PR with `"$SCRIPTS/app-broker.sh" workflow --repo R` as
      `.github/workflows/app-broker.yml`. In the same PR, add a `github-actions` entry to
      `.github/dependabot.yml` if it has none, so each waaagh release tag reaches the pin as a bump PR.
+   - The broker's callers (#810): `workflow --repo R` checks the repository variable
+     `APP_BROKER_ACTORS` and says on stderr which logins it needs: the owner's, the identity cloud
+     routines and Hive workers dispatch as. On an organization's repository it must be set, or the
+     broker refuses every caller. Never set it yourself: give the owner the `gh variable set` command
+     it prints. `"$SCRIPTS/app-broker.sh" doctor --repo R` reports the whole broker, read-only: the
+     workflow, its pin, its callers and the App's permissions per op.
    - The ci-tick workflow: in the same PR, `"$SCRIPTS/routines.sh" ci-tick --dir <checkout>` as
      `.github/workflows/ci-tick.yml`. It starts the orchestrator when a PR's CI finishes.
    - The briefs: `cloud-dispatch.sh briefs install --gates "<gates>"` in a checkout, then a PR. Ask

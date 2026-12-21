@@ -51,6 +51,9 @@
 #     build inside its command is nested (it exports the marker of one of its tokens): it runs in the
 #     trial's tokens at once, with CARGO_BUILD_JOBS and the test threads at the whole budget.
 # Gradle and Xcode still run one at a time.
+# ORCHESTRATE_BUILD_DAEMON=1 (_build_daemon.sh): a cargo command runs through the build daemon
+# (`waaagh build run`, which sets its caps and jobserver) instead of the cargo budget above; when the
+# daemon is unavailable (69) it takes its tokens as without the flag. Gradle and Xcode stay here.
 # Exit: CMD's exit code | 75 not started within --wait | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -61,6 +64,8 @@ source "$here/_lib.sh"
 source "$here/_slots.sh"
 # shellcheck source=_build_dirs.sh
 source "$here/_build_dirs.sh"
+# shellcheck source=_build_daemon.sh
+source "$here/_build_daemon.sh"
 
 wait_s=${ORCHESTRATE_HEAVY_WAIT:-3600} workers=${HEAVY_BUILD_WORKERS:-2} label=heavy-build env_file=""
 gate_slots=${ORCHESTRATE_GATE_SLOTS:-4}
@@ -101,6 +106,11 @@ pool=heavy pool_slots=1
 for w in "$@"; do
   [[ "$(basename -- "${w%% *}")" != cargo ]] || { pool=cargo; break; }
 done
+if [[ "$pool" == cargo ]]; then
+  [[ -z "$env_file" ]] || export ORCHESTRATE_GRANT_ENV_FILE="$env_file"
+  build_daemon_run "$wait_s" -- "$@"
+  unset ORCHESTRATE_GRANT_ENV_FILE
+fi
 deadline=$(($(date +%s) + wait_s)) slot="" parked="" tokens=()
 
 # cpu_count: the CPU count (hw.ncpu, else nproc), or nothing when neither reads.

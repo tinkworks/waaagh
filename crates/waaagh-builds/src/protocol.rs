@@ -248,6 +248,14 @@ pub enum ServerMsg {
     Running {
         id: GrantId,
     },
+    /// A waiter's `wait_s` ran out (the CLI exits 75); it keeps its place for the grace.
+    Expired {
+        id: GrantId,
+    },
+    /// A waiter was cancelled (the CLI exits 75).
+    Cancelled {
+        id: GrantId,
+    },
     Status {
         entries: Vec<Entry>,
     },

@@ -3,7 +3,9 @@
 Status: agreed, 2026-12-20 (the owner's decisions are in section 8), for [#815](https://github.com/tinkworks/waaagh/issues/815), revised after
 its concept review. Built so far, of milestone 1: `crates/waaagh-builds`, the rules, the protocol and
 their model tests; the process table comes from `kae-spectra-proc` (section 1, as the owner decided
-on 2026-12-21). It replaces the scheduling part of
+on 2026-12-21); the daemon, the CLI and the wrapper (`waaagh build`, `apps/waaagh/src/cmd/build/`),
+and the scripts' flag (`_build_daemon.sh`, `_build_grant.sh`). Where they differ from this document,
+and what is left: "Milestone 1 as built" in section 7. It replaces the scheduling part of
 [#813](https://github.com/tinkworks/waaagh/issues/813); [#812](https://github.com/tinkworks/waaagh/issues/812)'s
 pruning ships first as scripts (section 6).
 
@@ -197,6 +199,13 @@ to a FIFO). The newest copy in the local registry, `jobserver` 0.1.35, reads `CA
 verify in milestone 1, with a test each: that cargo given the FIFO uses it rather than its own server,
 which bound wins when `-j` or `CARGO_BUILD_JOBS` is also set, that it returns tokens as jobs finish,
 and that rustc's codegen units take tokens from it.
+
+Measured 2026-12-21 (UTC) on the owner's Mac with cargo 1.100.1, a workspace of build scripts that record
+how many run at once, `MAKEFLAGS=--jobserver-auth=fifo:PATH` and a FIFO holding N bytes: cargo
+takes its jobs from the FIFO, not from its own server; the FIFO bounds it, not `CARGO_BUILD_JOBS`
+(7 bytes with `CARGO_BUILD_JOBS=2` ran 6 at once, 0 bytes ran 1, 3 bytes ran 4); every byte was back
+in the FIFO when cargo exited. The e2e test `cargo_takes_its_jobs_from_the_grants_fifo_and_gives_them_back`
+checks the bound and the return. Whether rustc's codegen units take tokens is not checked yet.
 
 ## 4. Overlap heuristics
 
@@ -421,6 +430,27 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
 2. **Measure** the flag on against milestone 0's baseline, idle core-seconds included.
 3. Gradle and xcodebuild adapters; spectra's thermal and device signals.
 4. MCP: the read-only operations and `cancel` over stdio.
+
+### Milestone 1 as built
+
+- Start on demand: `waaagh build run` exits 69 when no daemon answers, and the scripts fall back to
+  their slots; `waaagh build serve` starts one. launchd socket activation needs `launch_activate_socket`,
+  a C call, so it waits for a decision on that FFI.
+- `mkfifo`: rustix has none on Apple targets (`mkfifoat` and `mknodat` are compiled out there), so
+  macOS runs `/usr/bin/mkfifo -m 600` and checks the result with `fstat`; Linux uses rustix.
+- A FIFO's byte count: macOS's `FIONREAD` reads 0 on an `O_RDWR` descriptor and the count on an
+  `O_RDONLY` one, so the daemon holds one of each per grant. The wrapper holds the FIFO open
+  read-write, so its bytes outlive a daemon restart.
+- Memory admission is off: no source of available memory is settled, so the daemon reports it unknown.
+- Slot mirroring is the scripts' launcher, `_build_grant.sh`: the grant's group leader takes free
+  `cargo` slot files up to its cores, without waiting, and gives them back when its command ends.
+- An alone run that waits holds its place: a later build of the same or lower priority doesn't pass
+  it (the reviews' "shorter builds passing an alone waiter"). The daemon ends a wait at `wait_s`
+  (default 9 minutes), with `Expired`; `run` exits 75.
+- Idle cost: measured 2026-12-21 04:41 to 04:51 UTC on the owner's 16-core Mac, a release build of
+  `waaagh build serve` on a temporary state dir, sampling at 1 Hz with no build: `ps -o time=,rss= -p PID`
+  10 s after start and 600 s later read 0:00.02 and 7,744 KB, then 0:01.59 and 9,520 KB. That is
+  1.57 s of CPU in 600 s, about 0.26 % of one core, and under 10 MB resident.
 
 Deferred, in no milestone: the Linux sampler, the battery factor, aging, Bazel, ninja, npm/pnpm.
 

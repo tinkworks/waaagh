@@ -13,6 +13,9 @@
 # Env: ORCHESTRATE_TRIAL_SLOTS (4), ORCHESTRATE_TRIAL_MAX_LOAD (24), ORCHESTRATE_TRIAL_LOCK
 # Each slot is an flock (perl, as _slots.sh's) held by this process: it is free again as soon as the
 # process ends. Runs on macOS and Linux (load from sysctl vm.loadavg, else /proc/loadavg).
+# ORCHESTRATE_BUILD_DAEMON=1 (_build_daemon.sh): --alone asks the build daemon for the host instead
+# (`waaagh build run --alone`: every core, once outside load is under one core); when the daemon is
+# unavailable (69) it takes the slots and cores as without the flag.
 # Exit: the exit code of CMD | 75 not started | 2 usage
 set -euo pipefail
 wait_s=3600 alone=no limit=${ORCHESTRATE_TRIAL_MAX_LOAD:-24} slots=${ORCHESTRATE_TRIAL_SLOTS:-4}
@@ -56,6 +59,16 @@ name() { if (($1 == 1)); then echo "$lock"; else echo "$lock.$1"; fi; }
 # shellcheck disable=SC2034 # f is read by the eval below
 for ((n = 1; n <= slots; n++)); do f=$(name "$n"); eval "exec $((10 + n))>>\"\$f\""; done
 end=$((SECONDS + wait_s))
+if [[ $alone == yes && "${ORCHESTRATE_BUILD_DAEMON:-}" == 1 ]]; then
+  case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
+  # shellcheck source=_slots.sh
+  source "$here/_slots.sh"
+  # shellcheck source=_build_dirs.sh
+  source "$here/_build_dirs.sh"
+  # shellcheck source=_build_daemon.sh
+  source "$here/_build_daemon.sh"
+  build_daemon_run "$wait_s" --alone -- "$@"
+fi
 if [[ $alone == yes ]]; then
   for ((n = 1; n <= slots; n++)); do
     left=$((end - SECONDS)); ((left > 0)) || left=0

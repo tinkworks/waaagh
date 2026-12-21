@@ -358,6 +358,11 @@ impl State {
         }
     }
 
+    /// The boot id every id of this state starts with.
+    pub fn boot(&self) -> &str {
+        &self.boot
+    }
+
     /// Tokens no grant holds.
     pub fn pool(&self) -> u32 {
         self.pool
@@ -828,6 +833,10 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
         state.grants.values().filter_map(|g| g.spec.serial_key.as_deref().map(|k| (k, &g.id))).collect();
     let held_res: BTreeSet<&str> = state.grants.values().flat_map(|g| g.spec.resources.iter().map(String::as_str)).collect();
     let head = order.first().map(|w| w.id.clone());
+    // A waiting alone run is not passed by waiters that came after it: a shorter build sorts ahead
+    // of it by `est_time`, and a stream of them would hold it off forever. Those already waiting
+    // when it came may still go first; they are finitely many.
+    let alone_first = order.iter().filter(|w| w.spec.alone).min_by_key(|w| (w.spec.priority, w.arrival)).copied();
     let mut stop: Option<String> = None;
     let mut out = Vec::new();
     for &w in &order {
@@ -853,6 +862,13 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
                 out.push(Grant { waiter: w.id.clone(), from_pool: b, loans: Vec::new() });
                 stop = Some("behind an alone run".into());
             }
+            continue;
+        }
+        if let Some(a) = alone_first
+            && a.spec.priority <= w.spec.priority
+            && w.arrival > a.arrival
+        {
+            say(w, format!("behind alone run {}, which came first", a.id));
             continue;
         }
         if let Some(k) = w.spec.serial_key.as_deref()
@@ -1565,6 +1581,37 @@ mod tests {
         s.apply_grant(&got[0], &[], clock.now()).expect("granted");
         let claims: u32 = s.grants().map(|g| g.claim(clock.now(), &s.cfg)).sum();
         assert!(s.external().floor() + f64::from(claims) <= 16.0, "invariant 1 at an alone grant");
+    }
+
+    /// Regression (review of #818): shorter builds sorted ahead of an alone waiter by `est_time`
+    /// kept starting, so with a new one every 20 s the alone run was never granted.
+    #[test]
+    fn a_waiting_alone_run_is_not_passed_by_builds_that_came_after_it() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let mut early = spec("e", "early");
+        early.cores_max = 4;
+        early.est = Some(Estimate { wall_floor_s: 10.0, p50_cpu_s: 10.0 });
+        let early = s.request(early, clock.now());
+        clock.advance(Duration::from_secs(1));
+        let mut t = spec("t", "timing");
+        t.alone = true;
+        let alone = s.request(t, clock.now());
+        clock.advance(Duration::from_secs(1));
+        let mut late = spec("l", "late");
+        late.cores_max = 4;
+        late.est = Some(Estimate { wall_floor_s: 10.0, p50_cpu_s: 10.0 });
+        let late = s.request(late, clock.now());
+        s.observe(clock.now(), &obs(0.0));
+        let got = admit(&s, clock.now());
+        assert_eq!(got.iter().map(|g| &g.waiter).collect::<Vec<_>>(), [&early], "the one that came before the alone run goes");
+        s.apply_grant(&got[0], &[], clock.now()).expect("granted");
+        // The early build runs; the alone run drains and nothing else starts.
+        clock.advance(Duration::from_secs(3));
+        let (got, why) = admit_explained(&s, clock.now());
+        assert_eq!(got, []);
+        assert!(why[&alone].starts_with("alone run draining"), "{}", why[&alone]);
+        assert!(why[&late].starts_with("behind alone run"), "{}", why[&late]);
     }
 
     #[test]

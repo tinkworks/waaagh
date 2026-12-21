@@ -1,0 +1,419 @@
+//! `waaagh build`: a real daemon on a socket in a scratch directory, real wrappers and commands
+//! (docs/build-scheduler.md). Waits are on events (a file written, the queue's answer), with wall
+//! time only as the cap (docs/timing-tests.md). The daemon's timings are shortened by its hidden
+//! flags, and its host load is read from a file, so the tests control external load.
+//!
+//! Every daemon runs on its own state directory and socket, under a 2 GB RSS watchdog on its pid,
+//! and every process group a test starts is killed when it ends.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::Value;
+use waaagh_core::clock::System;
+use waaagh_core::wait::{Budget, until_blocking};
+use waaagh_testkit::{GroupChild, Scratch, spawn_group};
+
+const BIN: &str = env!("CARGO_BIN_EXE_waaagh");
+/// The watchdog's limit on a daemon's resident size.
+const RSS_LIMIT: u64 = 2 << 30;
+
+fn wait<T>(what: &str, check: impl FnMut() -> Option<T>) -> T {
+    until_blocking(&System, std::thread::sleep, what, Budget::TEST, check).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Kills a daemon whose resident size passes [`RSS_LIMIT`]; stops when told or when the pid is gone.
+struct Watchdog(Arc<AtomicBool>);
+
+impl Watchdog {
+    fn on(pid: u32) -> Watchdog {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                match kae_spectra_proc::process(pid) {
+                    Ok(Some(p)) if p.rss_bytes.is_some_and(|b| b > RSS_LIMIT) => {
+                        kill_group(pid);
+                        panic!("daemon {pid} passed 2 GB resident");
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        Watchdog(stop)
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn kill_group(pgid: u32) {
+    if let Some(p) = i32::try_from(pgid).ok().and_then(rustix::process::Pid::from_raw) {
+        let _ = rustix::process::kill_process_group(p, rustix::process::Signal::KILL);
+    }
+}
+
+/// A scratch state directory with a daemon on it.
+struct Host {
+    dir: Scratch,
+    daemon: Option<(GroupChild, Watchdog)>,
+}
+
+impl Host {
+    fn new(tag: &str) -> Host {
+        let dir = Scratch::short(tag);
+        std::fs::write(dir.join("busy"), "0").expect("busy file");
+        let mut h = Host { dir, daemon: None };
+        h.start_daemon();
+        h
+    }
+
+    fn start_daemon(&mut self) {
+        let mut cmd = Command::new(BIN);
+        cmd.args(["build", "--state-dir"]).arg(self.dir.path()).args(["serve", "--cores", "8", "--busy-from"]);
+        cmd.arg(self.dir.join("busy")).args(["--tick-ms", "50", "--window-ms", "200", "--start-gap-ms", "50", "--young-ms", "200"]);
+        cmd.stdout(Stdio::null()).stderr(self.log("daemon"));
+        let child = spawn_group(&mut cmd).expect("spawn the daemon");
+        let dog = Watchdog::on(child.id());
+        self.daemon = Some((child, dog));
+        wait("the daemon to answer queue", || self.try_queue());
+    }
+
+    fn stop_daemon(&mut self) {
+        if let Some((child, _dog)) = self.daemon.take() {
+            child.kill().expect("kill the daemon");
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn log(&self, name: &str) -> Stdio {
+        Stdio::from(std::fs::OpenOptions::new().create(true).append(true).open(self.path(&format!("{name}.log"))).expect("log file"))
+    }
+
+    fn read(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.path(name)).ok()
+    }
+
+    fn build(&self, args: &[&str]) -> Output {
+        Command::new(BIN).args(["build", "--state-dir"]).arg(self.dir.path()).args(args).output().expect("waaagh build")
+    }
+
+    fn try_queue(&self) -> Option<Value> {
+        let out = self.build(&["queue", "--json"]);
+        out.status.success().then(|| serde_json::from_slice(&out.stdout).expect("queue json"))
+    }
+
+    fn queue(&self) -> Value {
+        self.try_queue().expect("the daemon answers queue")
+    }
+
+    /// Waits until the queue's entries satisfy `f`, and returns the queue.
+    fn queue_until(&self, what: &str, mut f: impl FnMut(&Value) -> bool) -> Value {
+        wait(what, || self.try_queue().filter(|q| f(q)))
+    }
+
+    /// Starts `waaagh build run --lane NAME OPTS -- sh -c SCRIPT` in the scratch directory, its
+    /// stderr in NAME.log.
+    fn run(&self, name: &str, opts: &[&str], script: &str) -> GroupChild {
+        let mut cmd = Command::new(BIN);
+        cmd.args(["build", "--state-dir"]).arg(self.dir.path()).args(["run", "--lane", name]).args(opts);
+        cmd.args(["--", "sh", "-c", script]).current_dir(self.dir.path()).env("ORCHESTRATE_STATE_DIR", self.dir.path());
+        cmd.env("WAAAGH", BIN).env_remove("WAAAGH_BUILD_GRANT").env_remove("WAAAGH_BUILD_WRAPPER");
+        cmd.stdout(Stdio::null()).stderr(self.log(name));
+        spawn_group(&mut cmd).expect("spawn waaagh build run")
+    }
+
+    /// The environment NAME's command wrote (`env` output), once it is there.
+    fn env_of(&self, name: &str) -> std::collections::BTreeMap<String, String> {
+        let text = wait(&format!("{name}'s command to start"), || self.read(&format!("{name}.env")));
+        text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+    }
+
+    fn stop(&self, name: &str) {
+        std::fs::write(self.path(&format!("{name}.stop")), "").expect("stop file");
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // The builds' own groups: the wrappers put each command in a group of its own.
+        for e in std::fs::read_dir(self.dir.path()).into_iter().flatten().flatten() {
+            if e.path().extension().is_some_and(|x| x == "pid")
+                && let Some(pid) = std::fs::read_to_string(e.path()).ok().and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                kill_group(pid);
+            }
+        }
+        self.stop_daemon();
+    }
+}
+
+/// A command that records its pid and environment, then waits for NAME.stop.
+fn child(name: &str) -> String {
+    format!("echo $$ > {name}.pid; env > {name}.env.tmp && mv {name}.env.tmp {name}.env; while [ ! -e {name}.stop ]; do sleep 0.02; done")
+}
+
+fn entries(q: &Value) -> Vec<Value> {
+    q["entries"].as_array().cloned().unwrap_or_default()
+}
+
+fn entry<'a>(q: &'a Value, lane: &str) -> Option<&'a Value> {
+    q["entries"].as_array()?.iter().find(|e| e["lane"] == lane)
+}
+
+fn exit_code(child: GroupChild) -> Option<i32> {
+    child.wait_with_output().expect("wrapper exits").status.code()
+}
+
+#[test]
+fn two_builds_share_the_cores_and_a_third_waits_for_them() {
+    let h = Host::new("build-share");
+    let four = ["--tool", "generic", "--cores-min", "4", "--cores-max", "4"];
+    let a = h.run("a", &four, &child("a"));
+    let env = h.env_of("a");
+    for k in ["CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS", "RUST_TEST_THREADS", "WAAAGH_BUILD_CORES"] {
+        assert_eq!(env.get(k).map(String::as_str), Some("4"), "{k}: every grant exports every cap");
+    }
+    assert_eq!(env.get("MAKEFLAGS").map(String::as_str), Some("-j4"), "no jobserver for a generic grant");
+    let b = h.run("b", &four, &child("b"));
+    assert_eq!(h.env_of("b").get("WAAAGH_BUILD_CORES").map(String::as_str), Some("4"));
+    let c = h.run("c", &four, &child("c"));
+    let q = h
+        .queue_until("c to wait for cores", |q| entry(q, "c").and_then(|e| e["reason"].as_str()).is_some_and(|r| r.contains("cores busy")));
+    let why = entry(&q, "c").and_then(|e| e["reason"].as_str()).unwrap_or_default().to_owned();
+    assert!(why.contains("8 of 8 cores busy, needs 4"), "{why}");
+    assert_eq!(q["free"], 0);
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
+    assert_eq!(h.env_of("c").get("WAAAGH_BUILD_CORES").map(String::as_str), Some("4"), "c takes a's cores");
+    h.stop("b");
+    h.stop("c");
+    assert_eq!((exit_code(b), exit_code(c)), (Some(0), Some(0)));
+    let q = h.queue_until("every grant to end", |q| entries(q).is_empty());
+    assert_eq!((q["budget"].as_u64(), q["free"].as_u64()), (Some(8), Some(8)));
+}
+
+#[test]
+fn a_nested_cargo_runs_in_the_outer_grant_without_asking() {
+    let h = Host::new("build-nest");
+    let bin = h.path("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    // A stand-in cargo: records its environment and process group, then waits.
+    let cargo = bin.join("cargo");
+    std::fs::write(&cargo, format!("#!/bin/sh\nps -o pgid= -p $$ | tr -d ' ' > inner.pgid\n{}\n", child("inner"))).expect("cargo");
+    std::fs::set_permissions(&cargo, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let outer = format!("echo $$ > outer.pid; PATH='{path}' \"$WAAAGH\" build run -- cargo build 2> inner.log; echo $? > inner.code");
+    let o = h.run("outer", &["--tool", "generic", "--cores-max", "6"], &outer);
+    let env = h.env_of("inner");
+    let q = h.queue();
+    assert_eq!(entries(&q).len(), 1, "one grant, the outer one: {q}");
+    let outer_id = entries(&q)[0]["id"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(env.get("WAAAGH_BUILD_GRANT"), Some(&outer_id));
+    assert_eq!(env.get("CARGO_BUILD_JOBS").map(String::as_str), Some("6"), "the outer grant's caps");
+    let pgid = wait("the inner pgid", || h.read("inner.pgid").filter(|s| !s.trim().is_empty()));
+    assert_eq!(pgid.trim(), h.read("outer.pid").unwrap_or_default().trim(), "the nested command stays in the outer group");
+    h.stop("inner");
+    assert_eq!(exit_code(o), Some(0));
+    assert_eq!(h.read("inner.code").map(|s| s.trim().to_owned()).as_deref(), Some("0"));
+    assert!(!h.read("inner.log").unwrap_or_default().contains("granted"), "the nested run asked nothing");
+}
+
+#[test]
+fn a_killed_wrappers_grant_is_held_until_its_group_is_empty() {
+    let h = Host::new("build-kill");
+    let w = h.run("a", &["--tool", "generic", "--cores-max", "3"], &child("a"));
+    h.env_of("a");
+    w.kill().expect("kill the wrapper");
+    // The wrapper is gone and its connection closed; the command's group runs on and keeps the grant.
+    let q = h.queue_until("the grant to show its command running", |q| entry(q, "a").is_some_and(|e| e["state"] == "running"));
+    assert_eq!(q["free"], 5, "{q}");
+    let pgid: u32 = h.read("a.pid").and_then(|s| s.trim().parse().ok()).expect("a's pid");
+    kill_group(pgid);
+    let q = h.queue_until("the grant to be freed once its group is empty", |q| entries(q).is_empty());
+    assert_eq!(q["free"], 8);
+}
+
+#[test]
+fn a_restarted_daemon_adopts_a_running_build_without_losing_its_tokens() {
+    let mut h = Host::new("build-adopt");
+    let w = h.run("a", &["--tool", "make", "--kind", "build", "--cores-min", "4", "--cores-max", "4"], &child("a"));
+    let env = h.env_of("a");
+    let fifo = env.get("MAKEFLAGS").and_then(|m| m.split("fifo:").nth(1)).map(PathBuf::from).expect("a jobserver FIFO");
+    let id = env.get("WAAAGH_BUILD_GRANT").cloned().expect("grant id");
+    assert_eq!(fifo_bytes(&fifo), 3, "4 tokens: 3 bytes and the implicit one");
+    h.stop_daemon();
+    h.start_daemon();
+    let q = h.queue_until("the new daemon to adopt the build", |q| entry(q, "a").is_some());
+    let e = entry(&q, "a").expect("adopted");
+    assert_eq!((e["id"].as_str(), e["state"].as_str(), e["cores"].as_u64()), (Some(id.as_str()), Some("running"), Some(4)));
+    assert_eq!(q["free"], 4, "the adopted build's cores are not free: {q}");
+    assert_eq!(fifo_bytes(&fifo), 3, "the FIFO kept its bytes through the restart");
+    assert!(h.read("a.log").unwrap_or_default().contains("adopted by daemon"));
+    h.stop("a");
+    assert_eq!(exit_code(w), Some(0));
+    let q = h.queue_until("the adopted grant to end", |q| entries(q).is_empty());
+    assert_eq!(q["free"], 8, "every token is back");
+}
+
+#[test]
+fn an_alone_run_waits_for_outside_load_under_one_core_and_nothing_passes_it() {
+    let h = Host::new("build-alone");
+    std::fs::write(h.path("busy"), "3").expect("busy");
+    // With the host busy, an alone run that may wait one second is not granted: exit 75.
+    let short = h.run("short", &["--alone", "--wait", "1s"], "echo ran > short.ran");
+    assert_eq!(exit_code(short), Some(75));
+    assert!(h.read("short.ran").is_none(), "not run");
+    let t = h.run("t", &["--alone"], &child("t"));
+    let q = h.queue_until("the alone run to wait for quiet", |q| {
+        entry(q, "t").and_then(|e| e["reason"].as_str()).is_some_and(|r| r.starts_with("alone run waiting for outside load"))
+    });
+    assert_eq!(q["free"], 5, "{q}");
+    let late = h.run("late", &["--tool", "generic", "--cores-max", "2"], &child("late"));
+    h.queue_until("a later build to wait behind the alone run", |q| {
+        entry(q, "late").and_then(|e| e["reason"].as_str()).is_some_and(|r| r.contains("alone run"))
+    });
+    std::fs::write(h.path("busy"), "0.5").expect("busy");
+    assert_eq!(h.env_of("t").get("WAAAGH_BUILD_CORES").map(String::as_str), Some("8"), "the whole budget");
+    assert!(h.read("late.env").is_none(), "nothing beside an alone run");
+    h.stop("t");
+    assert_eq!(exit_code(t), Some(0));
+    h.env_of("late");
+    h.stop("late");
+    assert_eq!(exit_code(late), Some(0));
+}
+
+#[test]
+fn each_jobserver_grant_gets_its_own_fifo_with_its_tokens() {
+    let h = Host::new("build-fifo");
+    let make = |cores: &'static str, key: &'static str| {
+        ["--tool", "make", "--kind", "build", "--cores-min", "2", "--cores-max", cores, "--serial-key", key]
+    };
+    let a = h.run("a", &make("5", "/a"), &child("a"));
+    let fa = PathBuf::from(h.env_of("a")["MAKEFLAGS"].split("fifo:").nth(1).expect("fifo").to_owned());
+    let b = h.run("b", &make("3", "/b"), &child("b"));
+    let eb = h.env_of("b");
+    let fb = PathBuf::from(eb["MAKEFLAGS"].split("fifo:").nth(1).expect("fifo").to_owned());
+    assert_ne!(fa, fb);
+    assert_eq!(eb["MAKEFLAGS"], format!("-j3 --jobserver-auth=fifo:{}", fb.display()));
+    assert_eq!(eb["CARGO_MAKEFLAGS"], eb["MAKEFLAGS"]);
+    assert_eq!((fifo_bytes(&fa), fifo_bytes(&fb)), (4, 2), "allot − 1 bytes each");
+    // A build takes a token and gives it back, as make and cargo do.
+    let (mut r, mut w) = open_fifo(&fb);
+    let mut buf = [0u8; 8];
+    assert_eq!(std::io::Read::read(&mut r, &mut buf).expect("read"), 2, "no more bytes than tokens");
+    assert_eq!(&buf[..2], b"++");
+    std::io::Write::write_all(&mut w, &buf[..2]).expect("give back");
+    assert_eq!(fifo_bytes(&fb), 2);
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
+    wait("a's FIFO to be removed", || (!fa.exists()).then_some(()));
+    h.stop("b");
+    assert_eq!(exit_code(b), Some(0));
+}
+
+/// Section 3's jobserver checks, on the cargo that runs this suite: cargo given a grant's FIFO takes
+/// its jobs from it rather than from its own `-j` (here `CARGO_BUILD_JOBS=8` beside a FIFO of 1
+/// byte), and gives every token back. Four crates' build scripts record how many of them run at once.
+/// Measured on 2026-12-21 with cargo 1.100.1 by the probe this test replaces: 0 bytes ran 1 at a
+/// time, 3 bytes 4, and 7 bytes with `CARGO_BUILD_JOBS=2` ran 6, so the FIFO's tokens are the bound.
+#[test]
+fn cargo_takes_its_jobs_from_the_grants_fifo_and_gives_them_back() {
+    let h = Host::new("build-cargo-js");
+    let ws = h.path("ws");
+    for d in ["running", "seen"] {
+        std::fs::create_dir_all(ws.join(d)).expect("mkdir");
+    }
+    let mut members = Vec::new();
+    for i in 1..=4 {
+        let c = ws.join(format!("c{i}"));
+        std::fs::create_dir_all(c.join("src")).expect("crate dir");
+        std::fs::write(c.join("Cargo.toml"), format!("[package]\nname = \"c{i}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"))
+            .expect("manifest");
+        std::fs::write(c.join("src/lib.rs"), "").expect("lib");
+        std::fs::write(c.join("build.rs"), BUILD_RS).expect("build.rs");
+        members.push(format!("\"c{i}\""));
+    }
+    std::fs::write(ws.join("Cargo.toml"), format!("[workspace]\nmembers = [{}]\nresolver = \"2\"\n", members.join(", ")))
+        .expect("workspace");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let script = format!(
+        "cd ws && echo $$ > c.pid && js=${{MAKEFLAGS##*fifo:}} && printf %s \"$js\" > ../js.path && CARGO_TARGET_DIR=../target CARGO_BUILD_JOBS=8 '{cargo}' build -q --offline; echo $? > ../built; while [ ! -e ../c.stop ]; do sleep 0.02; done"
+    );
+    let w = h.run("c", &["--tool", "cargo", "--kind", "build", "--cores-min", "2", "--cores-max", "2"], &script);
+    let fifo = PathBuf::from(wait("the FIFO's path", || h.read("js.path").filter(|p| !p.is_empty())));
+    let built = wait("cargo to finish", || h.read("built").filter(|s| s.ends_with('\n')));
+    assert_eq!(built.trim(), "0", "{}", h.read("c.log").unwrap_or_default());
+    assert_eq!(fifo_bytes(&fifo), 1, "cargo gave its token back");
+    h.stop("c");
+    assert_eq!(exit_code(w), Some(0));
+    let most = std::fs::read_dir(ws.join("seen"))
+        .expect("seen")
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok()?.trim().parse::<u32>().ok())
+        .max()
+        .expect("the build scripts ran");
+    assert!(most <= 2, "a grant of 2 (1 byte and the implicit token) ran {most} jobs at once");
+    wait("the grant to end", || h.try_queue().filter(|q| entries(q).is_empty()));
+    assert!(!fifo.exists(), "the FIFO goes with its grant");
+}
+
+/// A build script that records how many of the workspace's build scripts run beside it.
+const BUILD_RS: &str = r#"use std::{fs, path::Path, time::Duration};
+fn main() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned();
+    let me = root.join("running").join(env!("CARGO_PKG_NAME"));
+    fs::write(&me, "").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let n = fs::read_dir(root.join("running")).unwrap().count();
+    fs::write(root.join("seen").join(env!("CARGO_PKG_NAME")), n.to_string()).unwrap();
+    fs::remove_file(&me).unwrap();
+}
+"#;
+
+#[test]
+fn run_exits_69_without_running_the_command_when_no_daemon_answers() {
+    let dir = Scratch::short("build-down");
+    let out = Command::new(BIN)
+        .args(["build", "--state-dir"])
+        .arg(dir.path())
+        .args(["run", "--lane", "x", "--", "sh", "-c", "echo ran > ran"])
+        .current_dir(dir.path())
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(69), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!dir.join("ran").exists());
+    let q = Command::new(BIN).args(["build", "--state-dir"]).arg(dir.path()).arg("queue").output().expect("queue");
+    assert_eq!(q.status.code(), Some(69));
+}
+
+#[test]
+fn a_second_daemon_on_the_same_state_dir_exits_0_and_leaves_the_first_serving() {
+    let h = Host::new("build-one");
+    let out = Command::new(BIN).args(["build", "--state-dir"]).arg(h.dir.path()).args(["serve", "--cores", "2"]).output().expect("serve");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(h.queue()["budget"], 8, "the first daemon still answers");
+}
+
+/// The FIFO read-only and write-only, as a build opens it; macOS counts bytes only on the first.
+fn open_fifo(p: &Path) -> (std::fs::File, std::fs::File) {
+    use rustix::fs::{Mode, OFlags};
+    let open = |f| std::fs::File::from(rustix::fs::open(p, f | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).expect("open fifo"));
+    let r = open(OFlags::RDONLY);
+    (r, open(OFlags::WRONLY))
+}
+
+fn fifo_bytes(p: &Path) -> u64 {
+    rustix::io::ioctl_fionread(open_fifo(p).0).expect("FIONREAD")
+}

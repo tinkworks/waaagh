@@ -42,6 +42,10 @@
 # Every gate runs with lane-private build output (#213): ORCHESTRATE_LANE_BUILD_DIR, and TMPDIR,
 # XDG_CACHE_HOME and per-tool flags pointed into it from the build-dirs table (_build_dirs.sh;
 # ORCHESTRATE_BUILD_DIRS=off disables), exported before the gate environment is sourced.
+# ORCHESTRATE_BUILD_DAEMON=1 (_build_daemon.sh): the build daemon schedules the gate instead
+# (`waaagh build run`, its classes as `class:NAME` resources, the gate environment sourced by the
+# grant's launcher); Gradle, Xcode and fastlane keep heavy-build-slot.sh's slot until their adapters
+# exist. When the daemon is unavailable (69) the slots are taken as without the flag.
 # Exit: CMD's exit code | 75 no slot within --wait | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -50,6 +54,8 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_slots.sh"
 # shellcheck source=_build_dirs.sh
 source "$here/_build_dirs.sh"
+# shellcheck source=_build_daemon.sh
+source "$here/_build_daemon.sh"
 
 slots=${ORCHESTRATE_GATE_SLOTS:-4} wait_s=${ORCHESTRATE_GATE_WAIT:-1800} label=gate env_file=${ORCHESTRATE_GATE_ENV:-}
 orig=("$@")
@@ -144,6 +150,20 @@ for c in $(printf '%s\n' $classes | LC_ALL=C sort -u); do
   slot_class_held "$c" || take+=("$c")
 done
 set +f
+
+if [[ "${ORCHESTRATE_BUILD_DAEMON:-}" == 1 ]]; then
+  native=no
+  for word in "$@"; do
+    case "$(basename -- "${word%% *}")" in gradle | gradlew | xcodebuild | fastlane) native=yes ;; esac
+  done
+  if [[ "$native" == no ]]; then
+    res=()
+    for c in ${take[@]+"${take[@]}"}; do res+=(--resource "class:$c"); done
+    [[ -z "$env_file" ]] || export ORCHESTRATE_GRANT_ENV_FILE="$env_file"
+    build_daemon_run "$wait_s" ${res[@]+"${res[@]}"} -- "$@"
+    unset ORCHESTRATE_GRANT_ENV_FILE
+  fi
+fi
 
 # classes_try: take every class in take (sorted, so two gates never cross); on a miss, release the
 # ones taken and say which class is busy in $busy.

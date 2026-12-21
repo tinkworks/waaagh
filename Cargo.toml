@@ -26,6 +26,7 @@ waaagh-client = { path = "crates/waaagh-client", version = "=0.1.0" }
 waaagh-telemetry = { path = "crates/waaagh-telemetry", version = "=0.1.0" }
 waaagh-db = { path = "crates/waaagh-db", version = "=0.1.0" }
 waaagh-jobs = { path = "crates/waaagh-jobs", version = "=0.1.0" }
+waaagh-builds = { path = "crates/waaagh-builds", version = "=0.1.0" }
 
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio", "matched-path"] }
@@ -75,6 +76,12 @@ webpki-roots = "1"
 # The process table (pid, parent, group, start time, CPU time, RSS) for the build scheduler
 # (docs/build-scheduler.md). Not on crates.io yet: pinned to a commit until 0.1.0 is published.
 kae-spectra-proc = { git = "https://github.com/tinkworks/kae-spectra-proc", rev = "753f98680ba205e79b867efd6789a245492e1823", default-features = false }
+# The host's busy cores between two readings, for the build scheduler's external load
+# (docs/build-scheduler.md, section 8). Not on crates.io yet: pinned to a commit.
+kae-spectra-host = { git = "https://github.com/tinkworks/kae-spectra-host", rev = "0eb3e7fa01e71b60c213479f857e0576bbef6e48", default-features = false }
+# System calls without `unsafe` of ours for the build daemon: flock, mkfifo (Linux), FIONREAD,
+# killpg, statvfs and the nice value (docs/build-scheduler.md, section 8).
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
 # Property and model tests (dev-dependency only): tear's engine, with shrinking and `tpbt2_`
 # replay tokens (docs/development.md#property-and-model-tests). Not on crates.io: pinned to a
 # commit, and Dependabot bumps the rev. Dev-dependencies without a version are dropped on publish.

@@ -37,6 +37,11 @@
 # that follows. Called from inside a command boot-slot.sh is already running (a matrix script
 # wrapped whole, wrapping each boot again), it runs CMD in the slot already held, with no wait.
 # A slot whose holder died is reclaimed; nothing is killed, and no device is shut down here.
+# ORCHESTRATE_BUILD_DAEMON=1 (_build_daemon.sh): the build daemon holds the boot instead (`waaagh build
+# run`, one core, the exclusive resource `class:boot`, kept --settle seconds after CMD succeeds). The
+# load factor, the device counts and whole-host claims are not checked on that path: the daemon gets
+# spectra's device signals in milestone 3. When the daemon is unavailable (69) the slot is taken as
+# without the flag.
 # Exit: CMD's exit code | 75 not started within --wait | 3 the load could not be read | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -45,6 +50,10 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 # shellcheck source=_slots.sh
 source "$here/_slots.sh"
+# shellcheck source=_build_dirs.sh
+source "$here/_build_dirs.sh"
+# shellcheck source=_build_daemon.sh
+source "$here/_build_daemon.sh"
 
 lock_name=${ORCHESTRATE_DEVICE_LOCK_NAME:-}
 factor=${ORCHESTRATE_BOOT_LOAD_FACTOR:-3} max_booted=${ORCHESTRATE_BOOT_MAX_BOOTED:-4} max_boots=${ORCHESTRATE_BOOT_MAX_RECENT:-3} settle=${ORCHESTRATE_BOOT_SETTLE:-30} wait_s=${ORCHESTRATE_BOOT_WAIT:-900} label=boot
@@ -74,6 +83,9 @@ if [[ -n "$held" && "$held" == "$(slot_root)"/boot/slot-* && -f "$held/holder" ]
   echo "boot-slot: already inside a boot slot; running in it" >&2
   exec "$@"
 fi
+export ORCHESTRATE_GRANT_SETTLE=$settle
+build_daemon_run "$wait_s" --tool generic --kind device --cores-min 1 --cores-max 1 --resource class:boot -- "$@"
+unset ORCHESTRATE_GRANT_SETTLE
 
 # This lane's worktree, so host-load.sh's devices-root row counts the devices it started.
 lane_wt=$(git rev-parse --show-toplevel 2>/dev/null) || lane_wt=""

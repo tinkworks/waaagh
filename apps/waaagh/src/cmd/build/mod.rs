@@ -1,0 +1,200 @@
+//! `waaagh build`: the local build scheduler (docs/build-scheduler.md). `serve` is the daemon; `run`
+//! asks it for cores and runs a command in the grant; `status`, `queue`, `cancel`, `history` and
+//! `shutdown` are the operations table's other rows, one subcommand each
+//! (`waaagh_builds::ops::OPS`).
+//!
+//! The daemon's files are under `<state dir>/build/`, a 0700 directory: `lock` (held for the
+//! daemon's life), `sock`, `js/<id>` (jobserver FIFOs) and `history.jsonl`.
+
+mod client;
+mod daemon;
+mod fifo;
+mod sys;
+mod wrapper;
+
+use std::path::PathBuf;
+
+use waaagh_builds::protocol::{ClientMsg, Entry, GrantId, ServerMsg, Target};
+use waaagh_builds::{EXIT_UNAVAILABLE, EXIT_USAGE};
+
+use client::Conn;
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct Args {
+    /// The orchestrate state directory; the daemon's files are under its `build/`
+    /// (default: ~/.claude/orchestrate).
+    #[arg(long, env = "ORCHESTRATE_STATE_DIR", global = true)]
+    state_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Run the daemon: one per state directory (a second exits 0).
+    Serve(daemon::Args),
+    /// Run CMD in a grant: ask, wait, start it in its own process group, end. Exits with CMD's
+    /// code, 75 when not granted within --wait, 69 when the daemon is unavailable, 2 on usage.
+    Run(wrapper::Args),
+    /// One grant or waiter, by id, or every one of a lane.
+    Status(TargetArgs),
+    /// Every grant and waiter, the budget and the daemon's own cost.
+    Queue {
+        /// The daemon's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a waiter or a grant not yet started; a running grant is never killed.
+    Cancel(TargetArgs),
+    /// Learned time and peak per key.
+    History {
+        /// Only this repository's keys (`owner/name`).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Only keys whose name contains this.
+        #[arg(long)]
+        key: Option<String>,
+        /// The daemon's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the daemon.
+    Shutdown {
+        /// Once no grant or waiter is left.
+        #[arg(long)]
+        when_idle: bool,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+struct TargetArgs {
+    /// A grant's or waiter's id (`boot-seq`).
+    #[arg(conflicts_with = "lane", required_unless_present = "lane")]
+    id: Option<GrantId>,
+    /// Every grant and waiter of this lane.
+    #[arg(long)]
+    lane: Option<String>,
+    /// The daemon's answer as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+impl TargetArgs {
+    fn target(&self) -> Target {
+        match (&self.id, &self.lane) {
+            (Some(id), _) => Target::Id(id.clone()),
+            (None, lane) => Target::Lane(lane.clone().unwrap_or_default()),
+        }
+    }
+}
+
+/// The daemon's files.
+pub(super) struct Paths {
+    dir: PathBuf,
+    lock: PathBuf,
+    sock: PathBuf,
+    js: PathBuf,
+    history: PathBuf,
+}
+
+impl Paths {
+    fn new(state_dir: Option<PathBuf>) -> Paths {
+        let root = state_dir.unwrap_or_else(|| {
+            std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from).join(".claude").join("orchestrate")
+        });
+        let dir = root.join("build");
+        Paths { lock: dir.join("lock"), sock: dir.join("sock"), js: dir.join("js"), history: dir.join("history.jsonl"), dir }
+    }
+}
+
+/// Runs `waaagh build ...` and returns its exit code.
+pub(crate) async fn run(a: Args) -> anyhow::Result<i32> {
+    let paths = Paths::new(a.state_dir);
+    match a.command {
+        Command::Serve(s) => daemon::serve(&paths, s).await,
+        Command::Run(r) => Ok(wrapper::run(&paths, r).await),
+        Command::Status(t) => Ok(one(&paths, &ClientMsg::Status { target: t.target() }, t.json).await),
+        Command::Queue { json } => Ok(one(&paths, &ClientMsg::Queue, json).await),
+        Command::Cancel(t) => Ok(one(&paths, &ClientMsg::Cancel { target: t.target() }, t.json).await),
+        Command::History { repo, key, json } => Ok(one(&paths, &ClientMsg::History { repo, key }, json).await),
+        Command::Shutdown { when_idle } => Ok(one(&paths, &ClientMsg::Shutdown { when_idle }, false).await),
+    }
+}
+
+/// Sends one operation and prints its answer: JSON with `--json`, else a line per entry.
+async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
+    let mut conn = match Conn::open(&paths.sock).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("waaagh build: the daemon is unavailable ({})", e.0);
+            return EXIT_UNAVAILABLE;
+        }
+    };
+    let Some(answer) = conn.call(msg).await else {
+        eprintln!("waaagh build: the daemon closed the connection");
+        return EXIT_UNAVAILABLE;
+    };
+    if json {
+        println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        return if matches!(answer, ServerMsg::Error { .. }) { EXIT_USAGE } else { 0 };
+    }
+    match answer {
+        ServerMsg::Ok => println!("ok"),
+        ServerMsg::Running { id } => println!("{id} is running: the daemon never kills"),
+        ServerMsg::Status { entries } => entries.iter().for_each(print_entry),
+        ServerMsg::Queue { entries, budget, free, daemon_cpu_ms, daemon_rss_mb } => {
+            println!("budget {budget} cores, {free} free; daemon {daemon_cpu_ms} ms CPU, {daemon_rss_mb} MB resident");
+            entries.iter().for_each(print_entry);
+        }
+        ServerMsg::History { entries } => {
+            for e in entries {
+                println!("{}\truns {}\tp50 {:.1}s wall, {:.1}s CPU\tpeak {} MB", e.key, e.runs, e.p50_wall_s, e.p50_cpu_s, e.peak_rss_mb);
+            }
+        }
+        ServerMsg::Error { message } => {
+            eprintln!("waaagh build: {message}");
+            return EXIT_USAGE;
+        }
+        other => println!("{}", serde_json::to_string(&other).unwrap_or_default()),
+    }
+    0
+}
+
+fn print_entry(e: &Entry) {
+    let pos = e.position.map_or_else(String::new, |p| format!(" #{p}"));
+    let why = e.reason.as_deref().map_or_else(String::new, |r| format!(": {r}"));
+    println!("{}\t{}\t{}{pos}\t{} cores{why}", e.id, e.lane, e.state, e.cores);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Subcommand as _;
+
+    /// The CLI's actions match the operations table 1:1 (section 2): every row the CLI sends has its
+    /// subcommand, and the only other one is `serve`, the daemon itself.
+    #[test]
+    fn the_subcommands_are_the_operations_tables_rows() {
+        let cmd = Command::augment_subcommands(clap::Command::new("build"));
+        let mut have: Vec<String> = cmd.get_subcommands().map(|s| s.get_name().to_owned()).collect();
+        have.sort();
+        let mut want: Vec<String> = waaagh_builds::ops::OPS
+            .iter()
+            .filter_map(|op| op.cli.strip_prefix("waaagh build ")?.split_whitespace().next().map(str::to_owned))
+            .chain(["serve".to_owned()])
+            .collect();
+        want.sort();
+        want.dedup();
+        assert_eq!(have, want);
+    }
+
+    #[test]
+    fn the_files_are_under_the_state_dirs_build_folder() {
+        let p = Paths::new(Some(PathBuf::from("/s")));
+        assert_eq!((p.sock.as_path(), p.lock.as_path()), (std::path::Path::new("/s/build/sock"), std::path::Path::new("/s/build/lock")));
+        assert_eq!(
+            (p.js.as_path(), p.history.as_path()),
+            (std::path::Path::new("/s/build/js"), std::path::Path::new("/s/build/history.jsonl"))
+        );
+    }
+}

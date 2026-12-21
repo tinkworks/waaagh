@@ -23,7 +23,7 @@
 #   devices  <booted> <booted recently> <window seconds>   booted simulators and running emulators
 #            (spectra's devices block, kaeawc/spectra#602; omitted when spectra has none to report)
 #   devices-root  <root> <booted> <booted recently>   the devices the --worktree-root started
-#   cause    indexing|lanes|other|idle|<spectra's kind>  <what leads, from spectra>
+#   cause    indexing|lanes|other|idle|unattributed|<spectra's kind>  <what leads, from spectra>
 #   hint     <what to do about it>
 #   top-cpu|top-rss  <pid>  <cpu%>  <rss MB>  <command>  <worktree name or ->
 #   family   <name>  <kind>  <members>  <cpu%>  <rss MB>   (process families: xcode, simulator, ...)
@@ -31,6 +31,8 @@
 # "indexing" is fseventsd / Spotlight (mds, mds_stores, mdworker) leading the CPU table: the cure
 # is fewer worktrees (wt-cleanup.sh) and an owner action, not waiting. "lanes" is a worktree under
 # the root leading it (spectra's cause "roots").
+# "unattributed" is a daemon's ADMIT answered without a young process table (spectra#1364): no rows,
+# no hint that blames anything, and the verdict is never changed by it.
 # Free memory is spectra's available memory; unknown when it could not be read (no memory hold).
 # Lag re-check (#445), opt in with --lag-admit (or HOST_LOAD_LAG_ADMIT=1; the callers that decide
 # whether to start new work pass it): the 1-minute load lags, so a HOLD that rests on load alone
@@ -164,6 +166,7 @@ case "$kind" in
   lanes) hint="lane processes lead${lead:+ (worktree $lead)}: start no lane; check gate-slot.sh is used and that finished lanes stopped the PIDs they started" ;;
   ci-runner) hint="a CI runner on this host leads: lower the lane cap for its duration; do not look for a runaway lane" ;;
   idle) hint="nothing leads the CPU table: the load is falling or brief" ;;
+  unattributed) hint="processes not sampled on this call (a daemon ADMIT answers without a process table): nothing is attributed to a lane or an outside process; the verdict stands" ;;
   *) hint="a process outside the lanes leads: tell the owner what it is; do not stop it yourself" ;;
 esac
 # rustc leading the CPU table (#450): cargo gave each build every core; name it, whatever the cause.

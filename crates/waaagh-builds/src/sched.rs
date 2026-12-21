@@ -549,16 +549,7 @@ impl State {
     /// RSS and FIFO bytes.
     pub fn observe(&mut self, now: Instant, obs: &Observation) {
         let first = *self.first_sample.get_or_insert(now);
-        for (id, o) in &obs.grants {
-            if let Some(g) = self.grants.get_mut(id) {
-                g.group_alive = o.group_alive;
-                g.live = o.live.max(0.0);
-                g.rss_mb = o.rss_mb;
-                if let Some(b) = o.fifo_bytes {
-                    g.fifo_bytes = b;
-                }
-            }
-        }
+        self.observe_grants(obs);
         let live: f64 = self.grants.values().map(|g| g.live).sum();
         self.e_samples.push_back((now, sub_f(obs.host_busy, live), obs.host_busy.max(0.0)));
         while self.e_samples.front().is_some_and(|(t, _, _)| now.saturating_duration_since(*t) >= self.cfg.e_window) {
@@ -579,6 +570,32 @@ impl State {
                 self.halted = false;
             }
         }
+        self.observe_memory(obs);
+    }
+
+    /// The sample when the host's busy cores could not be read (waaagh#853): memory, disk and each
+    /// grant's group, RSS and FIFO bytes are recorded, and `freed_rss_mb` reset, as in `observe`; `E`
+    /// and the halt take no sample, so they keep their last values.
+    pub fn observe_without_busy(&mut self, obs: &Observation) {
+        self.observe_grants(obs);
+        self.observe_memory(obs);
+    }
+
+    fn observe_grants(&mut self, obs: &Observation) {
+        for (id, o) in &obs.grants {
+            if let Some(g) = self.grants.get_mut(id) {
+                g.group_alive = o.group_alive;
+                g.live = o.live.max(0.0);
+                g.rss_mb = o.rss_mb;
+                if let Some(b) = o.fifo_bytes {
+                    g.fifo_bytes = b;
+                }
+            }
+        }
+    }
+
+    /// The sample's memory and disk replace the last; its RSS of each grant now counts the ended ones.
+    fn observe_memory(&mut self, obs: &Observation) {
         self.mem_available_mb = obs.mem_available_mb;
         self.freed_rss_mb = 0;
         self.disk.clone_from(&obs.disk);
@@ -1316,6 +1333,30 @@ mod tests {
             o.grants.insert((*id).clone(), GrantObservation { group_alive: true, live: 1.0, rss_mb: *rss_mb, fifo_bytes: None });
         }
         s.observe(now, &o);
+    }
+
+    /// waaagh#853: a sample whose busy cores could not be read still reads memory, so the RSS of a
+    /// build that ended stops counting in `mem_room` (it is in `available` now). Before, the daemon
+    /// skipped `observe` and `freed_rss_mb` kept it until a busy sample came.
+    #[test]
+    fn a_failed_busy_sample_still_records_memory_and_resets_freed_rss() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let mut a = spec("a", "k-a");
+        a.peak_mb = 5_000;
+        s.request(a, clock.now());
+        let a = grant_all(&mut s, clock.now()).pop().expect("a fits");
+        s.start(&a, 4242);
+        sample(&mut s, clock.now(), 20_000, &[(&a, 5_000)]);
+        let room = s.mem_room_mb();
+        s.end(&a);
+        assert_eq!(s.mem_room_mb(), room, "the ended build's RSS counts until the next sample");
+        clock.advance(Duration::from_secs(1));
+        let mut o = obs(0.0);
+        o.mem_available_mb = Some(25_000);
+        s.observe_without_busy(&o);
+        assert_eq!(s.mem_available_mb(), Some(25_000), "memory read");
+        assert_eq!(s.mem_room_mb(), Some(25_000 - i128::from(s.cfg.floor_mem_mb)), "freed RSS reset");
     }
 
     /// waaagh#852, the second review's probe: the daemon admits on `end` at once, before it samples

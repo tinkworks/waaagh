@@ -827,6 +827,9 @@ impl Daemon {
         if let Some(busy) = self.busy.sample() {
             obs.host_busy = busy;
             self.state.observe(now, &obs);
+        } else {
+            // No busy sample, but memory and each grant's RSS are read: waaagh#853.
+            self.state.observe_without_busy(&obs);
         }
         let moves = self.state.tick(now);
         self.apply_end_moves(&moves);

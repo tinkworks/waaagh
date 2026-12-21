@@ -1,0 +1,471 @@
+# A local build scheduler
+
+Status: agreed, 2026-12-20 (the owner's decisions are in section 8), for [#815](https://github.com/tinkworks/waaagh/issues/815), revised after
+its concept review. Nothing here is built yet. It replaces the scheduling part of
+[#813](https://github.com/tinkworks/waaagh/issues/813); [#812](https://github.com/tinkworks/waaagh/issues/812)'s
+pruning ships first as scripts (section 6).
+
+The owner's words: a daemon, a CLI and an MCP tool "that local worklanes can request scheduled builds
+on with details", for "cargo, gradle, bazel, xcodebuild, whatever", with heuristics for "whether a
+build can start overlapping an already running build", and state "centralized in memory and kept up
+to date with real time extremely low resource cost tooling". Builds should use every core, stay
+incremental, and not grow the disk without pruning.
+
+## Why
+
+What the file-lock slots of `skills/orchestrate/scripts/` can't do, measured on 2026-12-20 on the
+owner's 16-core Mac (#813, #812):
+
+- Six lanes drove the 1-minute load from about 4 to 32 within minutes and a mek test timed out.
+  Cargo was limited to 3 builds of 8 jobs, but test threads had no bound and timing runs didn't wait.
+- Build folders held 404 GB across about 70 worktrees, 246 GB of it in 61 worktrees whose pull
+  request had closed and that no build had touched for 6 hours, with the volume 94% full.
+
+The local copy of `heavy-build-slot.sh` now has a cargo core budget (one token per CPU, at least 4
+per build, test threads set to the tokens, starts 20 s apart under a load of 1.25 × CPUs, `nice 5`,
+`trial-slot.sh --alone` takes every token; `cargo-cores.bats`). It is not upstream, and it already
+removes the incident's two causes: unbounded test threads and timing runs that didn't wait. What the
+daemon adds is a queue, priority, memory admission, tools other than cargo and a record of how long
+each build took. Its throughput gain is unproven: milestone 0 measures the baseline it must beat.
+
+## 1. Where it lives
+
+**Decision: its own code in this workspace, in the `waaagh` program; spectra is an optional source
+for slow signals, not the process source.**
+
+- A new crate `crates/waaagh-builds`: the admission rule, the adapters, history, the operations
+  table. No I/O: the clock (`waaagh_core::clock::Clock`), the process table, the FIFOs and the
+  socket are traits, so the rules run as model tests on a fake clock and a fake process table.
+- A boundary crate `crates/waaagh-proc` (docs/unsafe-boundaries.md): the process table through
+  `libc`'s `proc_listallpids`/`proc_pidinfo` and `mach_timebase_info` on macOS (`libc` is already in
+  `Cargo.lock`; no bindgen), `mkfifo`, `flock` and `statvfs`.
+- `apps/waaagh/src/cmd/build.rs`: `waaagh build serve` (the daemon) and the client commands.
+
+Why not inside spectra: spectra diagnoses and never acts (`host-load.sh`: "The admission rules are
+waaagh's and stay here"); its daemon samples every 15 s and spends about 5.5 ms of CPU a second while
+idle (spectra `docs/research/process-data-push.md`, measured 2026-11-25), where the scheduler needs
+1 Hz while busy and nothing while idle; and spectra is optional (`host-load.sh` exits 5 without it).
+From milestone 3 the scheduler asks spectra's daemon, at most once every 30 s while busy, for thermal
+state and booted devices; without spectra those factors are 1.
+
+### How the daemon runs
+
+- **Started outside the lanes** (Q1): by a launchd agent or by the orchestrator, never by the first
+  client. A daemon a lane starts inherits that lane's sandbox, environment and kill scope, the
+  scripts' Gradle-daemon lesson (#318), and a 2 s start misses at a load of 32.
+- **One instance:** the daemon takes `flock(LOCK_EX|LOCK_NB)` on `build/lock` and holds it for its
+  lifetime; only the holder unlinks a stale socket and binds. A second daemon that can't take the lock
+  exits 0. Binding is never the lock: two clients removing each other's "stale" socket would leave two
+  daemons.
+- A Unix socket, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build/sock`, in a 0700 directory;
+  the daemon also checks the peer's uid. No network port.
+- It stays up while idle, blocked in `accept` with no timer (section 5).
+
+### When it is down
+
+`waaagh build run` exits **69** (unavailable) without running the command, and the scripts take
+their own file-lock slots, as today: the cargo budget, `--slots`, `--alone`. Never no limit.
+
+So that a lane on the fallback sees the daemon's builds, **a daemon grant also holds the scripts'
+slots**: the wrapper claims as many of the cargo pool's token slots (`_slots.sh`) as the grant has
+`cores` (its own, never borrowed ones: section 4, Lending), and a `--alone` grant all of them, with the build's process-group leader as holder. Without
+this a fallback lane would find 16 free tokens beside 16 granted cores, behind only the lagging load
+gate. Builds of a fallback lane or an older copy of the scripts count as external load.
+
+Slot mirroring is try-only: a grant takes whichever of the scripts' cargo slot files are free and
+never waits for one, since two granted wrappers each blocking on a partial set of tokens would
+deadlock. `_slots.sh` reclaims a crashed holder's slots by PID and start time.
+
+Under a launchd-owned socket (Q1) a connect succeeds even while the daemon is still starting, so the
+client waits for the daemon's answer to its `hello` for 2 s and exits **69** if none comes.
+
+## 2. Protocol
+
+Newline-delimited JSON over the socket, one request per line, at most 64 KiB a line (checked; the
+parser module denies `arithmetic_side_effects`). Every message carries `"v": 1`.
+
+### The wrapper and the grant's lifetime
+
+`waaagh build run -- CMD` asks, waits, and on a grant starts CMD in **its own process group**
+(`setpgid`), with the grant's environment, and sends `start {id, pgid}`. It forwards SIGINT, SIGTERM
+and SIGHUP to the group and exits with CMD's code.
+
+A grant is freed by `end`, or when **its connection is closed and its process group is empty**. `end` frees the grant even if processes remain in the group: the daemon never kills, it logs
+them. Only a lost connection without `end` waits for the group to be empty. A killed
+wrapper leaves cargo running, and its children reparent to PID 1, out of any tree walked from the
+wrapper; the group keeps them. A process that leaves the group (`setsid`) counts as external load
+from then on. A grant not started within 30 s is withdrawn. There is no heartbeat.
+
+**Nesting** (as #313): the wrapper exports `WAAAGH_BUILD_GRANT=<id>`; a `waaagh build run` started
+inside a live grant runs its command in that grant without asking, as `slot_held` does for the
+scripts. A nested run doesn't call `setpgid`: its command stays in the outer grant's group.
+
+**Queue place across reconnects:** the Bash tool kills a call at 10 minutes, so an agent's wait is
+cut and rerun. A waiter is keyed by `(lane, key)` (key as in History, section 4); when its connection
+closes it keeps its place for 120 s, and a request with the same `(lane, key)` in that time takes it
+back. The CLI's `--wait` defaults to 9 minutes so the wrapper, not the Bash tool, ends the wait and
+exits 75.
+
+A waiter disconnected within its 120 s grace keeps its place but is never granted, never reserved as
+the queue's head, and never starts an `alone` drain: there is no one to start the command. Expiry of
+`wait_s` (exit 75) also keeps the place for the grace.
+
+### The operations table
+
+One table in `waaagh-builds`, served to the CLI and, from milestone 5, to MCP (stdio, the
+template's method table). **MCP is read-only plus `cancel`**: an agent can't hold a connection open
+or know a PID, so it asks through `waaagh build run` in its shell.
+
+| Op | CLI | MCP tool | In | Out |
+|---|---|---|---|---|
+| `request` | `waaagh build run -- CMD` (does request, start, end) | (none) | the request below | `granted` or `queued` |
+| `start` | (by `run`) | (none) | `id`, `pgid` | `ok` |
+| `end` | (by `run`) | (none) | `id`, `exit_code` | `ok`, the run's record |
+| `cancel` | `waaagh build cancel ID\|--lane L` | `build_cancel` | `id` or `lane` | `ok`; a running grant answers `running` (the daemon never kills) |
+| `status` | `waaagh build status ID\|--lane L` | `build_status` | `id` or `lane` | one grant or waiter |
+| `queue` | `waaagh build queue [--json]` | `build_queue` | | every grant and waiter, the budget, the daemon's own cost |
+| `history` | `waaagh build history [--repo R]` | `build_history` | `repo`, `key` | learned time and peak per key |
+| `shutdown` | `waaagh build shutdown [--when-idle]` | (none) | `when_idle` | `ok` |
+
+`request` fields (only `argv`, `cwd` and `lane` are required; the adapter fills the rest):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `argv` | string list | the command as the lane will run it |
+| `cwd`, `worktree`, `repo`, `lane` | string | where, which checkout, `owner/name`, the lane's id |
+| `tool` | `cargo\|nextest\|gradle\|xcodebuild\|make\|generic` | else from `argv` |
+| `kind` | `check\|build\|test\|lint\|doc\|bench\|device\|other` | else from `argv` |
+| `priority` | `red-main\|review\|normal\|speculative` | default `normal` |
+| `cores_max`, `cores_min` | int | default: the CPU count, and the adapter's minimum |
+| `mem_peak_mb` | int | default: history, else the adapter's setting |
+| `alone` | bool | a timing run: the host alone |
+| `resources` | string list | exclusive names (`device:<id>`, `port:5432`, `class:<name>`); `gate-slot.sh --class` maps here |
+| `serial_key` | string | default: the adapter's (the target dir, the Gradle project, the derived-data path) |
+| `wait_s` | int | give up after this; the CLI exits 75, as the scripts do |
+| `adopt` | `{id, pgid, cores}` | a build still running under an earlier daemon's grant (section 5) |
+
+`granted`: `id`, `cores`, `env` (map), `nice`, `jobserver` (a FIFO path or null). `queued`: `id`,
+`position`, `reason` (one line: "14 of 16 cores busy, needs 4", "serial behind grant 7 on the same
+target dir", "alone run draining"), `est_wait_s` (null without history). The CLI prints one line when
+it starts waiting and one when granted, both to stderr.
+
+`waaagh build run` exits with the command's code, 75 when not granted within `--wait`, 69 when the
+daemon is unavailable, 2 on usage.
+
+## 3. Adapters
+
+**Caps go in the environment, on every grant, never in `argv`:** lanes run `just`, hooks and
+`sh -c`, and an added flag reaches only the outermost command. Every grant exports every variable of
+the table, whatever the tool, plus `WAAAGH_BUILD_CORES=N`, so a cargo call three levels down inside a
+`just test` grant is bounded too.
+
+| Tool | Kind from | Cores set by (env) | Serial key | Jobserver | Milestone |
+|---|---|---|---|---|---|
+| cargo build/check/clippy/doc | subcommand after `+toolchain`/flags | `CARGO_BUILD_JOBS`, `CARGO_MAKEFLAGS` | target dir: `--target-dir`, `CARGO_TARGET_DIR`, `.cargo/config.toml`, else `<workspace>/target` | yes | 1 |
+| cargo test | `test` | build: as above; run: `RUST_TEST_THREADS` | target dir | build phase only | 1 |
+| cargo nextest | `nextest run` | build: as above; run: `NEXTEST_TEST_THREADS` | target dir | build phase only | 1 |
+| make | any | `MAKEFLAGS=-jN --jobserver-auth=fifo:PATH` | `cwd` | yes | 1 |
+| generic | `--kind`, else `other` | `WAAAGH_BUILD_CORES` and the rest; else the grant is a reservation | `--serial-key`, else none | no | 1 |
+| Gradle | tasks: `assemble`, `test`, `check`, `lint`, … | `GRADLE_OPTS=-Dorg.gradle.workers.max=N -Dorg.gradle.daemon=false` (to verify) | root project dir (`settings.gradle*`) | no | 3 |
+| xcodebuild | `build`, `test`, `build-for-testing`, `test-without-building` | no environment variable known; `-jobs N` and `-parallel-testing-worker-count N` only when it is the granted command itself, else a reservation | `-derivedDataPath` | no | 3 |
+
+Deferred, in no milestone: Bazel, ninja and npm/pnpm.
+
+Defaults per adapter (`cores_min`; `mem_peak_mb` before there is history): cargo 4 cores (today's
+`ORCHESTRATE_CARGO_MIN_JOBS`); Gradle and xcodebuild 4; generic 1. The memory defaults are settings,
+not measurements: 4,096 MB for cargo, 6,144 for Gradle and xcodebuild, 2,048 for the rest, replaced by
+each key's measured peak after its first run. Lane-private output (`_build_dirs.sh`, #213) stays the
+scripts' job.
+
+### The jobserver
+
+Each jobserver grant gets its own FIFO, `build/js/<id>`, in GNU make's `fifo:` form. A client holds
+one implicit token, so a grant whose `allot` is N has N − 1 bytes in its FIFO. A grant's idle bytes
+can be lent (section 4, Lending): the daemon reads them without blocking and writes them into another
+grant's FIFO. The jobserver can't revoke a token, so a loan comes back from the borrower's idle bytes
+or when the borrower's grant ends, not when the lender asks.
+
+This workspace's `Cargo.lock` has no `jobserver` crate; the daemon doesn't need it (it writes bytes
+to a FIFO). The newest copy in the local registry, `jobserver` 0.1.35, reads `CARGO_MAKEFLAGS`, then
+`MAKEFLAGS`, then `MFLAGS` (`src/lib.rs`, `from_env`) and parses `--jobserver-auth=fifo:PATH` (its
+`unix.rs`, with a test of `fifo:/myfifo`); which version cargo 1.100.1 links isn't checked here. To
+verify in milestone 1, with a test each: that cargo given the FIFO uses it rather than its own server,
+which bound wins when `-j` or `CARGO_BUILD_JOBS` is also set, that it returns tokens as jobs finish,
+and that rustc's codegen units take tokens from it.
+
+## 4. Overlap heuristics
+
+### Sampling
+
+Once a second, only while a grant or a waiter exists: one pass over the process table (pid, ppid,
+pgid, CPU time, resident size); each grant's process group and its descendants; its CPU use as
+Δ CPU time / Δ wall time over 3 s; the tree's resident size. Host-wide: busy cores from
+`host_statistics(HOST_CPU_LOAD_INFO)`, available memory, free disk on each build volume. Not the
+1-minute load: it lags (#445). macOS only; a Linux sampler (`/proc`) is deferred.
+
+**Units:** `proc_pidinfo`'s `pti_total_user` and `pti_total_system` are Mach absolute-time ticks, not
+nanoseconds, and are multiplied by `mach_timebase_info`'s numer/denom (125/3 on Apple Silicon, 1/1 on
+Intel). Measured on 2026-12-21 at 01:55 UTC on the owner's Mac (Apple M3 Max, macOS 26.6.2) with a
+throwaway C program that spins and then reads both for itself: `getrusage` said 0.378 s,
+`pti_total_user + pti_total_system` was 9,076,888, which is 0.009 s read as nanoseconds and 0.378 s
+times 125/3. The cost numbers below are unaffected: the probe sums those fields only to keep them
+alive and takes its own cost from `getrusage`.
+
+**Cost**, measured on 2026-12-21 at 01:50 UTC, on the same Mac (1-minute load about 4), with the
+probe in the appendix (`cc -O2 -o sample sample.c && ./sample 200`, three runs of 200 samples): one
+sample of every process, 739 pids, costs **0.58 ms of CPU**. 444 of them were read in full; the other
+295 are root's and other users', which `proc_pidinfo` refuses in both flavors, so they never belong
+to a lane's tree and count only in the host-wide busy cores. A variant five minutes earlier, at 775 to
+788 pids, took 0.81 to 0.87 ms. The same reading through `ps -A -o pid=,ppid=,%cpu=,rss=` cost
+**14 ms** a call (10 calls, 0.14 s user + system, `/usr/bin/time -p`). At 1 Hz the sample is under
+0.1% of one core.
+
+### Admission
+
+The budget is cores: `B = floor(C × thermal)`, `C` the logical CPU count, `thermal` 1, 0.75
+(serious) or 0.5 (critical), from milestone 3 (1 before). A battery factor is deferred. External load
+`E` is what runs beside the grants: the owner's apps, simulators, databases tests start, detached
+servers, a fallback lane.
+
+```
+claim(g) = g.allot                                   if g.kind is test, g.age < 10 s, or g is not a jobserver grant
+         = max(g.tokens_in_use, ceil(g.live) + 1)    a jobserver grant otherwise
+E        = max(0, host_busy − Σ g.live)  averaged over 10 s
+free     = B − E − Σ claim(g)
+mem_free = available − Σ max(0, g.peak − g.rss) − floor_mem       (floor_mem: 8 GB, host-load's)
+disk_ok(w) = free_disk(volume of w.serial_key) ≥ disk_floor        (section 6)
+
+order waiters by (priority, est_time(w) ascending, arrival)
+for w in order:
+  if a grant is alone: stop                                  # nothing beside a timing run
+  if w.alone: if no grants: grant(w, B) else draining = true; stop
+  if draining: stop                                          # an alone run waits: start nothing
+  if w.serial_key held, or any of w.resources held: skip
+  if not disk_ok(w): skip, reason "disk"
+  if mem_free < w.peak: skip, reason "memory"
+  if grants and now − last_start < 2 s: stop                 # one start per 2 s: see the effect
+  n = min(w.cores_max, free)
+  if n < w.cores_min:
+    if w is the head and has waited ≥ 60 s: stop             # reserve: freed cores go to the head
+    skip
+  grant(w, n); free −= n; mem_free −= w.peak; last_start = now
+```
+
+A test-kind grant is never lent from: nextest and libtest take no tokens, so a jobserver claim would
+fall to about 1 just as N test threads start. `tokens_in_use` is `allot − 1` minus the bytes the
+daemon finds in its FIFO; `ceil(live) + 1` keeps a build whose threads run without tokens from
+being counted idle. The bound is today's `ORCHESTRATE_CARGO_MAX_LOAD`: if live CPU exceeds
+`1.25 × C` for 5 s, nothing new starts and no loan is made until it is under `C`; repayments go on.
+Nothing is killed or reniced after the start; grants start at `nice 5`, as today.
+
+Without aging, a stream of higher-priority work can starve a `speculative` waiter; aging is deferred
+until the measurement shows it happens.
+
+### Lending
+
+In milestone 1 (Q3); its gain is capped by the core-seconds that sat idle while a waiter waited,
+which milestone 2 measures. Only jobserver grants that are not `test` lend or borrow.
+
+- **Ledger.** Per grant: `cores` (its own, from the pool of unheld tokens), `lent` and `borrowed`
+  (outstanding, per lender and borrower pair), and `allot = cores − lent + borrowed`. Its FIFO holds
+  at most `allot − 1` bytes; `tokens_in_use` and the fixed claim are computed from `allot`, so a
+  lender doesn't read as busy when its bytes are taken.
+- **Demand.** A lender's FIFO always keeps one spare byte: at most its bytes minus one are lent. An
+  empty FIFO means it wants tokens: its claim rises to `allot`, it lends nothing more, and it is
+  repaid first.
+- **No minting.** Every FIFO read is `O_NONBLOCK`. A new grant's bytes come from the pool, then from
+  lenders' FIFOs; it and every loan are sized from the bytes actually read, never from `free`. A
+  grant that gets fewer than its `cores_min` puts them back and waits.
+- **Take-back.** The jobserver has no revocation, and a 1 Hz read loses to a busy borrower. A lender
+  that wants its tokens is repaid from the borrower's idle bytes first, and the rest is credited to it
+  (written into its FIFO) when the borrower's grant ends. Until then the lender waits with what it
+  has; the daemon never writes it bytes it doesn't hold. To bound that wait, a grant borrows only when
+  its `est_time` at its `allot` is at most **120 s** (a setting); a key without history doesn't
+  borrow. A lender repaid lends nothing for 10 s, so tokens don't swing between two grants. A grant
+  with `borrowed > 0` lends nothing, so a loan never passes through a second grant.
+- **Ends.** When the borrower ends, its own `cores` go back to the pool and each loan to its lender.
+  When the lender ends first, its loans stay with the borrower and in the borrower's claim; they go
+  to the pool when the borrower ends.
+- **The halt** at `1.25 × C` stops new loans, not repayments.
+
+`rebalance(state) -> Vec<TokenMove>` proposes the tick's moves, a `TokenMove` being
+`{from, to, n, why}`: `from` and `to` each a grant or the pool, `why` one of `lend`, `repay`, `end`.
+The daemon reads up to `n` bytes without blocking, writes what it read, and reports the count back;
+the ledger records only that count. An `end` move is the exception: the group is empty, so a killed
+build's unwritten tokens can't be read back, and the ledger credits its own count instead.
+
+### History
+
+Per key `(repo, tool, kind, argv with paths and test filters removed, warm|cold)`: wall time, CPU
+seconds, peak tree RSS, peak parallelism, the cores granted, the exit code, the last 20 runs. A run
+is cold when its target dir is missing or its lock file changed since the key's last run.
+`est_time(n) = max(p50_wall_at_C, p50_cpu_s / n)`; with no history, the kind's default (check 60 s,
+build 300 s, test 600 s: settings, replaced by the first run). `w.peak` is the max of the last 20
+peaks × 1.2.
+
+### Sharing
+
+Two grants with the same serial key don't overlap: cargo blocks on the target dir's lock anyway,
+Gradle on its project lock, and the blocked one would hold cores doing nothing. The second waits with
+reason "serial behind grant N". Builds sharing only a cache (sccache, Gradle's build cache) may
+overlap (Q4).
+
+### The model
+
+`waaagh-builds` keeps the rule pure: `admit(state, now) -> Vec<Grant>` and
+`rebalance(state) -> Vec<TokenMove>`. Its `model` module drives it with a fake clock and a fake
+process table, where each build is a list of phases `(seconds, parallelism, rss, takes_tokens)` (for
+a cargo build: fan-out at C, a serial tail at 1, a link at 1, tests at C without tokens), and checks
+after every step:
+
+1. At every grant, `E + Σ claim ≤ B`.
+2. Live CPU stays under `1.25 × C` except while `E` alone exceeds it.
+3. No two grants share a serial key or a resource; nothing runs beside an alone grant.
+4. Within one priority, every waiter is granted within a bound given by the work ahead of it.
+5. A grant is freed in the tick after its connection is closed and its group is empty, and not before.
+6. A waiter that reconnects within 120 s keeps its place.
+7. With nothing granted or waiting, no timer is armed.
+8. On generated workloads, the makespan is no worse than today's token rule run on the same model.
+9. At every step the tokens held (FIFO bytes, implicit tokens and tokens in use) sum to at most `B`.
+10. Every loan is repaid to a live lender by the end of the borrower's grant.
+11. No oscillation: no grant lends within 10 s of being repaid.
+
+A bug the model finds gets a named regression test (docs/development.md).
+
+## 5. State
+
+**In memory only:** the waiters, the grants with their groups, live CPU and RSS, the last start.
+
+**Daemon restart:** a wrapper whose connection drops reconnects for up to its `--wait`. A waiter asks
+again and takes its place back by `(lane, key)` if within 120 s, else joins at the back. A running
+build is re-registered with `adopt {id, pgid, cores}`; the daemon checks the group is alive, keeps
+the FIFO by path, and records the claim as the full `cores`. The ledger of loans is gone with the
+old daemon: an adopted grant gets `allot = cores`, no refill, and neither lends nor borrows until it
+ends. Bytes it held on loan stay in its FIFO, so a borrower may run with more than its `cores` and its
+lender with fewer; only their sum is conserved, since nothing was minted. A group whose wrapper died
+with the daemon is not adopted and counts as external load.
+
+After a restart the daemon admits nothing until it has a full 10 s window of live CPU for `E`, since
+without it `E` would read 0. Grant ids are unique across restarts (a boot id prefix, for example), so
+a new grant never refills the live FIFO of an old one.
+
+**Persisted: history only**, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build/history.jsonl`,
+one JSON line per ended run, appended, capped at 10,000 lines (past that, the newest 5,000 are
+rewritten to a temporary file and renamed into place). The daemon reads it once at start.
+
+**PID watching:** the 1-second sample lists every PID with its pgid and start time, so a group is
+empty when no sampled process has its pgid, and a reused PID is told apart by its start time, as
+`_slots.sh` does.
+
+**Idle costs nothing:** the sampler's timer is armed when the first grant or waiter arrives and
+dropped when the last ends. An idle daemon waits in `accept` with no timer.
+
+**The daemon's own budget:** under 1% of one core while busy (the sample is under 0.1%), zero while
+idle, under 30 MB resident. It reads its own `getrusage` each tick and `queue` reports it. Checked by
+the model's property 7, an e2e test that runs the daemon on a fake process table for ten fake idle
+minutes and counts zero samples, and in milestone 2 by `ps -o time=,rss= -p <pid>` before and after
+the run and after an idle hour.
+
+## 6. Disk (#812), as scripts first
+
+Pruning needs no daemon and the disk was 94% full, so it ships in milestone 0 as scripts:
+`host-load.sh` gets the floor row and a new `build-prune.sh` the rules below. The orchestrator's
+tick passes the branches whose pull request merged or closed, as `worktree-gc.sh` reads them today.
+Once the daemon exists, `disk_ok` reads the same floor.
+
+- **Floor:** no build starts below `disk_floor` free on the folder's volume, 100 GB or 5% of it,
+  whichever is larger (Q5), with the reason named.
+- **Prunable folder:** not an active lane's (`lanes.tsv`), not the orchestrator's checkout, no slot
+  or grant on it, no live process with its working directory inside it, nothing in it changed for
+  6 hours, and its branch's pull request merged or closed, or none.
+- **What is deleted:** only the build folder (`target/`, Gradle's `build/` and `.gradle/`, derived
+  data), never the worktree or its uncommitted changes, and nothing in a repository another
+  orchestrator owns (a configured list).
+- **Order:** below the floor plus 50 GB, the oldest idle folders first until back above it; at any
+  time, folders whose pull request closed more than 24 hours ago. A dry run unless `--apply`; the
+  tick's report names what it freed.
+- Removing old artifacts inside an active lane's target is measured before it is a rule (Q6).
+
+## 7. Rollout
+
+Each its own pull request, with its tests (fake clock, fake process table; the rules as model tests):
+
+0. **No daemon.** Upstream the cargo budget of `heavy-build-slot.sh` with `cargo-cores.bats`; ship
+   the disk floor and `build-prune.sh` (section 6); run the baseline measurement below on the
+   scripts.
+1. **Daemon and CLI.** `waaagh-builds` (operations table, admission, lending as in section 4
+   and never from a `test` grant (Q3), history), `waaagh-proc`, the daemon (Q1's start, the lifetime flock), the wrapper (`setpgid`,
+   signals, nesting, reconnect), the cargo, nextest, make and generic adapters with env caps and
+   per-grant jobserver FIFOs, the slot mirroring of section 1, and the jobserver checks of section 3.
+   `gate-slot.sh`, `heavy-build-slot.sh`, `trial-slot.sh --alone` and `boot-slot.sh` use
+   `waaagh build run` behind a flag (`ORCHESTRATE_BUILD_DAEMON=1`) and fall back to their slots on 69.
+2. **Measure** the flag on against milestone 0's baseline, idle core-seconds included.
+3. Gradle and xcodebuild adapters; spectra's thermal and device signals.
+4. MCP: the read-only operations and `cancel` over stdio.
+
+Deferred, in no milestone: the Linux sampler, the battery factor, aging, Bazel, ninja, npm/pnpm.
+
+### Measuring throughput
+
+In milestone 0 (the scripts) and milestone 2 (the flag on), on the owner's 16-core Mac, with the host
+otherwise idle and spectra's daemon running:
+
+- **Workload:** ten lanes, each a worktree of a public repository at a fixed commit (five of this
+  workspace, five of mek), each running the same script: a cold `cargo build`, `cargo nextest run`,
+  then three times: touch one source file, `cargo build`, `cargo nextest run`. Lanes start 30 s apart.
+- **Recorded:** the 1-minute load and busy cores every 5 s; every test that timed out; each lane's
+  total time and the makespan of all ten; each build's wait and run time; the core-seconds idle while
+  a build waited (what lending could take); peak memory used; the daemon's CPU time and RSS.
+- **Runs:** three per arm, alternating arms, each after a `cargo clean` of every lane.
+- **Pass:** median 1-minute load ≤ 17.6 (1.1 × 16) and 95th percentile ≤ 20 (1.25 × 16); no test
+  timed out from load; median makespan no later than the scripts' arm; the daemon within its budget.
+  The results go in this doc, with the date and the commands.
+
+## 8. The owner's decisions (2026-12-20)
+
+- **Q1, who starts the daemon:** a launchd agent the plugin installs, with a `Sockets` entry, started on
+  the first connect ("launchd on first use").
+- **Q2, the `unsafe` boundary:** a small crate of our own on `libc`. The owner also wants parts of
+  spectra split into small crates and repositories that tools compose; this process-reading crate is
+  a natural first one. How to split is a separate proposal, not settled here.
+- **Q3, lending:** build it now, not after a threshold ("Build it now"). Milestone 2 still records
+  the idle core-seconds while builds wait, so the gain is known.
+- **Q4, builds that share a cache:** overlap them; measure sccache in the throughput run.
+- **Q5, the disk floor:** 100 GB or 5%, whichever is larger.
+- **Q6, pruning inside an active lane's target:** never, until measured.
+- **Q7, priorities:** any lane may ask for them; the tick's report shows who did.
+
+## Appendix: the sample probe
+
+The program behind the cost in section 4 (macOS; `cc -O2 -o sample sample.c && ./sample 200`). It
+reads the task times without converting them, since it only keeps them alive in `sink`:
+
+```c
+#include <libproc.h>
+#include <sys/resource.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static double cpu(void) { struct rusage r; getrusage(RUSAGE_SELF, &r);
+  return r.ru_utime.tv_sec + r.ru_utime.tv_usec / 1e6 + r.ru_stime.tv_sec + r.ru_stime.tv_usec / 1e6; }
+int main(int argc, char **argv) {
+  int rounds = argc > 1 ? atoi(argv[1]) : 200, n = 0, ok = 0, denied = 0;
+  static pid_t pids[8192]; unsigned long long sink = 0;
+  double w0 = now(), c0 = cpu();
+  for (int r = 0; r < rounds; r++) {
+    n = proc_listallpids(pids, sizeof pids); ok = denied = 0;
+    for (int i = 0; i < n; i++) {
+      if (pids[i] <= 0) continue;
+      struct proc_taskallinfo ti; struct proc_bsdinfo bi;
+      if (proc_pidinfo(pids[i], PROC_PIDTASKALLINFO, 0, &ti, sizeof ti) == sizeof ti) {
+        ok++; sink += ti.ptinfo.pti_total_user + ti.ptinfo.pti_total_system + ti.ptinfo.pti_resident_size + ti.pbsd.pbi_ppid;
+      } else if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &bi, sizeof bi) == sizeof bi) {
+        denied++; sink += bi.pbi_ppid;
+      }
+    }
+  }
+  printf("pids=%d full=%d bsd-only=%d cpu_ms_per_sample=%.3f wall_ms_per_sample=%.3f (%llu)\n",
+         n, ok, denied, (cpu() - c0) * 1000 / rounds, (now() - w0) * 1000 / rounds, sink % 7);
+}
+```

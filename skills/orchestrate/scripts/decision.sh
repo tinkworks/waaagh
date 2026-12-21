@@ -4,7 +4,7 @@
 # Format and rules: owner-decisions.md.
 #
 # Usage: decision.sh record --issue N --text TEXT [--step TEXT]... [--date YYYY-MM-DD]
-#                           [--id rN | --question Q | --all]
+#                           [--id rN | --question Q | --all] [--blocks REFS]
 #                           [--label L] [--repo OWNER/REPO] [--dry-run] [--kind scope]
 #        decision.sh batch [--here] [--file PATH] [--repo OWNER/REPO]
 #        decision.sh default [--issue N] --question Q --default D [--date YYYY-MM-DD] [--file PATH]
@@ -28,6 +28,8 @@
 #           With more than one open line on the issue, say which one the owner decided: --id rN, or
 #           --question Q for a line without an id, or --all. Without that it is refused (exit 3).
 #           Only that line is ticked, and label L stays while another one is open.
+#           Then, as answer does, it lists the issues that wait on the decision with the unblock to
+#           propose (below); --blocks REFS ("#N" or "OWNER/REPO#N") adds to its line's "blocks".
 #   batch   prints ONE question for every open "- [ ]" line of decisions.md (default <state
 #           dir>/decisions.md): option 1 applies every recommendation and lists each, option 2 goes
 #           one at a time, option 3 leaves them. A line names its recommendation in a
@@ -75,6 +77,10 @@
 #           line, a session the question was not sent to, an --irreversible question, a --chose
 #           that can't be checked against the message sent, and an answer unlike the recorded one
 #           (both are printed, for the owner). The same answer again changes nothing.
+#   unblock (after record and answer, #823): every #N or OWNER/REPO#N in the "blocks" field of the
+#           lines it ticked, read once each, as "- #N: PROPOSAL": remove `blocked` (once nothing else
+#           blocks it), or add the blocked_by link the answer implies; closed, or could not be read.
+#           It changes nothing on them: the owner's yes applies it (issue-triage's plan).
 #   withdraw  closes a question nobody needs answered and prints the message that says so
 #   gone    the named session no longer exists: its open questions become "unsent" and stay in
 #           decisions.md, batch asks here again, and send refuses until the owner names a session.
@@ -272,6 +278,7 @@ record() {
   fi
   printf '%s\tdecision\tissue=%s\tsteps=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$issue" "${#steps[@]}" "$text" >>"$state/decisions.log"
   echo "recorded decision on $issue"
+  unblock_proposal "$picked"
   if [[ "$kind" == scope ]]; then scope_checklist; fi
 }
 
@@ -453,6 +460,34 @@ answer_question() {
   tick_lines "$q_line" " — answered ($date, relayed)"
   relay_done "$id" "recorded on #$issue"
   echo "recorded relayed decision $id on $issue"
+  blocks="" unblock_proposal "$q_line"
+}
+
+# unblock_proposal LINES: the issues that wait on the decision just recorded, from the "blocks"
+# field of LINES (decisions.md lines) and --blocks, each with the unblock to propose. Reads each one
+# once; writes nothing. Nothing is printed when nothing waits.
+unblock_proposal() {
+  local refs="" r rp n info out=""
+  for r in $( (printf '%s\n' "$1" | awk '{ n = split($0, f, " — "); for (i = 2; i <= n; i++) if (f[i] ~ /^blocks /) print substr(f[i], 8) }'
+    printf '%s\n' "$blocks") | grep -oE '([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+' || true); do
+    [[ "$r" != "$repo#"* ]] || r=${r#"$repo"}
+    [[ " $refs " == *" $r "* ]] || refs+="${refs:+ }$r"
+  done
+  [[ -n "$refs" ]] || return 0
+  for r in $refs; do
+    rp=${r%%#*} n=${r#*#}
+    [[ -n "$rp" ]] || rp=$repo
+    if ! info=$(exec 8>&-; orch_read_retry 3 gh issue view "$n" --repo "$rp" --json state,labels 2>/dev/null); then
+      out+=$'\n'"- $r: could not be read; check it by hand"
+    elif [[ "$(jq -r '.state // "OPEN"' <<<"$info")" == CLOSED ]]; then
+      out+=$'\n'"- $r: closed; nothing to unblock"
+    elif jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null; then
+      out+=$'\n'"- $r: remove \`blocked\` if nothing else blocks it (open-blockers.sh --repo $rp $n)"
+    else
+      out+=$'\n'"- $r: no \`blocked\` label; add the blocked_by link the answer implies, if it makes $r wait on other work"
+    fi
+  done
+  printf 'waiting on this decision (propose; apply only with the owner'"'"'s yes):%s\n' "$out"
 }
 
 withdraw_question() {

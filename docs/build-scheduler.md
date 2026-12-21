@@ -72,6 +72,13 @@ cores, and a `--alone` grant all of them, with the build's process-group leader 
 this a fallback lane would find 16 free tokens beside 16 granted cores, behind only the lagging load
 gate. Builds of a fallback lane or an older copy of the scripts count as external load.
 
+Slot mirroring is try-only: a grant takes whichever of the scripts' cargo slot files are free and
+never waits for one, since two granted wrappers each blocking on a partial set of tokens would
+deadlock. `_slots.sh` reclaims a crashed holder's slots by PID and start time.
+
+Under a launchd-owned socket (Q1) a connect succeeds even while the daemon is still starting, so the
+client waits for the daemon's answer to its `hello` for 2 s and exits **69** if none comes.
+
 ## 2. Protocol
 
 Newline-delimited JSON over the socket, one request per line, at most 64 KiB a line (checked; the
@@ -83,20 +90,25 @@ parser module denies `arithmetic_side_effects`). Every message carries `"v": 1`.
 (`setpgid`), with the grant's environment, and sends `start {id, pgid}`. It forwards SIGINT, SIGTERM
 and SIGHUP to the group and exits with CMD's code.
 
-A grant is freed when **its connection is closed and its process group is empty**, both. A killed
+A grant is freed by `end`, or when **its connection is closed and its process group is empty**. `end` frees the grant even if processes remain in the group: the daemon never kills, it logs
+them. Only a lost connection without `end` waits for the group to be empty. A killed
 wrapper leaves cargo running, and its children reparent to PID 1, out of any tree walked from the
 wrapper; the group keeps them. A process that leaves the group (`setsid`) counts as external load
 from then on. A grant not started within 30 s is withdrawn. There is no heartbeat.
 
 **Nesting** (as #313): the wrapper exports `WAAAGH_BUILD_GRANT=<id>`; a `waaagh build run` started
 inside a live grant runs its command in that grant without asking, as `slot_held` does for the
-scripts.
+scripts. A nested run doesn't call `setpgid`: its command stays in the outer grant's group.
 
 **Queue place across reconnects:** the Bash tool kills a call at 10 minutes, so an agent's wait is
 cut and rerun. A waiter is keyed by `(lane, key)` (key as in History, section 4); when its connection
 closes it keeps its place for 120 s, and a request with the same `(lane, key)` in that time takes it
 back. The CLI's `--wait` defaults to 9 minutes so the wrapper, not the Bash tool, ends the wait and
 exits 75.
+
+A waiter disconnected within its 120 s grace keeps its place but is never granted, never reserved as
+the queue's head, and never starts an `alone` drain: there is no one to start the command. Expiry of
+`wait_s` (exit 75) also keeps the place for the grace.
 
 ### The operations table
 
@@ -298,6 +310,10 @@ never holds a grant's tokens, so a restart loses none. From milestone 4 the toke
 are gone with it; an adopted grant gets no refill and keeps claiming its full `cores` until it ends,
 so it may run with fewer cores than it was given, never more. A group whose wrapper died with the
 daemon is not adopted and counts as external load.
+
+After a restart the daemon admits nothing until it has a full 10 s window of live CPU for `E`, since
+without it `E` would read 0. Grant ids are unique across restarts (a boot id prefix, for example), so
+a new grant never refills the live FIFO of an old one.
 
 **Persisted: history only**, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build/history.jsonl`,
 one JSON line per ended run, appended, capped at 10,000 lines (past that, the newest 5,000 are

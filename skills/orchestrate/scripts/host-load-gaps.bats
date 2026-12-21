@@ -73,6 +73,17 @@ calls() { cat "$BATS_TEST_TMPDIR/spectra-calls"; }
   [ "$(printf '%s\n' "$output" | grep -c '^top-\|^family' || true)" -eq 0 ]
 }
 
+@test "cause unattributed (a daemon ADMIT without a process table): no lane or outside process is blamed, verdict unchanged" {
+  echo '{"cause": {"kind": "unattributed"}, "process_count": 0, "top_cpu": [], "top_rss": [], "families": []}' >"$BATS_TEST_TMPDIR/spectra-load.json"
+  run "$SCRIPTS/host-load.sh"
+  [ "$status" -eq 0 ]
+  [ "$(row verdict | cut -f1)" = ADMIT ]
+  [ "$(row cause | cut -f1)" = unattributed ]
+  [[ "$(row hint)" == "processes not sampled on this call"* ]]
+  [[ "$output" != *"outside the lanes"* && "$output" != *"lane processes"* && "$output" != *worktree* ]]
+  [ "$(printf '%s\n' "$output" | grep -c '^top-\|^family' || true)" -eq 0 ]
+}
+
 @test "device rows come from spectra's devices block, even with --top 0; none when spectra has none (#334)" {
   run "$SCRIPTS/host-load.sh" --top 0
   [[ "$output" != *devices* ]]

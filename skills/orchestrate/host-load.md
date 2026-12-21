@@ -50,6 +50,7 @@ HOLD or BACKOFF turns the `dispatch=<n>` reason into `host-hold`.
 | `ci-runner` | A self-hosted CI runner on this host leads (spectra names it since v0.1.0, kaeawc/spectra#603) | Lower the lane cap while it runs; do not look for a runaway lane. |
 | `other` | Something outside the lanes leads (a backup, a browser, an IDE) | Tell the owner what it is. Do not stop it. |
 | `idle` | Nothing leads the CPU table | The load is falling or was brief: read it again before holding. |
+| `unattributed` | spectra's daemon answered an ADMIT without a young process table (tinkworks/spectra#1364): no rows, nothing sampled | Nothing to do: the ADMIT stands and no lane or process is blamed. A HOLD or BACKOFF always names a real cause. |
 
 These are owner actions or waits. Nothing in this file kills, renices or quits a process.
 

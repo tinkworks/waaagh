@@ -39,8 +39,8 @@ for slow signals, not the process source.**
   table. No I/O: the clock (`waaagh_core::clock::Clock`), the process table, the FIFOs and the
   socket are traits, so the rules run as model tests on a fake clock and a fake process table.
 - No `unsafe` of ours (section 8, 2026-12-21): the process table from `kae-spectra-proc`
-  (`proc_listallpids`/`proc_pidinfo` and `mach_timebase_info` on macOS), host CPU load from a new
-  crate `kae-spectra-host` (not built yet), and `mkfifo`, `killpg` and `statvfs` through `rustix`.
+  (`proc_listallpids`/`proc_pidinfo` and `mach_timebase_info` on macOS), host CPU load from
+  `kae-spectra-host`, a new repository, tinkworks/kae-spectra-host, for macOS and Linux, and `mkfifo`, `killpg`, `statvfs` and `flock` through `rustix`.
   `waaagh-builds` takes all of them as plain values (a process table, busy cores, free disk), so it
   depends on none but `kae-spectra-proc`'s types.
 - `apps/waaagh/src/cmd/build.rs`: `waaagh build serve` (the daemon) and the client commands.
@@ -206,7 +206,7 @@ Once a second for as long as the daemon is up, idle or not (section 8, 2026-12-2
 the process table (pid, ppid,
 pgid, CPU time, resident size); each grant's process group and its descendants; its CPU use as
 Δ CPU time / Δ wall time over 3 s; the tree's resident size. Host-wide: busy cores from
-`kae-spectra-host` (`host_statistics(HOST_CPU_LOAD_INFO)` on macOS), available memory, free disk on each build volume. Not the
+`kae-spectra-host` (`host_processor_info` on macOS, `/proc/stat` on Linux), available memory, free disk on each build volume. Not the
 1-minute load: it lags (#445). macOS only; a Linux sampler (`/proc`) is deferred.
 
 **Units:** `proc_pidinfo`'s `pti_total_user` and `pti_total_system` are Mach absolute-time ticks, not
@@ -463,8 +463,9 @@ otherwise idle and spectra's daemon running:
   invariant 1: tokens in use plus outside load stay within `C` for every grant (section 4).
 - **The sampler never stops:** it runs at 1 Hz whenever the daemon is up, idle included, so the
   10 s load window is waited for only after a restart (sections 4 and 5).
-- **System calls and host load:** the daemon uses `rustix` for `mkfifo`, `killpg` and `statvfs`, and
-  a new crate `kae-spectra-host` (not built yet) for host CPU load; the process table stays on
+- **System calls and host load:** the daemon uses `rustix` for `mkfifo`, `killpg`, `statvfs` and `flock`, and
+  `kae-spectra-host`, a new repository (tinkworks/kae-spectra-host) for the host's CPU load on
+  macOS and Linux; the process table stays on
   `kae-spectra-proc` (section 1). `waaagh-builds` assumes neither: it takes busy cores and free disk
   as numbers in an `Observation`.
 - **`p50_wall_at_C` without a run at `C`:** the median wall time of all the key's runs stands

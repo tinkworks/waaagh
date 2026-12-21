@@ -1544,6 +1544,8 @@ mod tests {
         t.alone = true;
         let id = s.request(t, clock.now());
         let mut c = spec("c", "c");
+        // A waiter that could start on its own: only the alone run's wait holds it.
+        c.cores_min = 1;
         c.cores_max = 2;
         s.request(c, clock.now());
         // External load of 1.0 over a full window: not under one core.

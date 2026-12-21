@@ -182,7 +182,8 @@ struct Daemon {
 }
 
 /// Runs the daemon until `shutdown`, SIGTERM or SIGINT. Returns 0 at once when another daemon
-/// holds the lock.
+/// holds the lock, or when launchd owns the socket and its daemon answers `hello`; 69 when launchd
+/// owns it and no daemon answers (waaagh#832).
 pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
     make_private_dir(&paths.dir)?;
     let lock = OpenOptions::new().create(true).truncate(false).write(true).open(&paths.lock)?;
@@ -197,8 +198,8 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         // the socket over would delete launchd's and leave it unreachable until the agent reloads.
         None if listening(&paths.sock) => {
             drop(lock);
-            report_launchd_daemon(&paths.sock).await;
-            return Ok(0);
+            let answered = report_launchd_daemon(&paths.sock).await;
+            return Ok(if answered { 0 } else { waaagh_builds::EXIT_UNAVAILABLE });
         }
         None => (bind(&paths.sock)?, false),
     };
@@ -322,18 +323,19 @@ fn listening(sock: &Path) -> bool {
 }
 
 /// `serve` found the socket served by launchd's agent: says so, with the daemon launchd started
-/// for the connect, once it answers.
-async fn report_launchd_daemon(sock: &Path) {
-    let who = match super::client::Conn::open(sock).await {
-        Ok(c) => format!("its daemon answered, boot {}", c.boot),
-        Err(e) => format!("its daemon has not answered yet: {}", e.why),
+/// for the connect, once it answers. True when a daemon answered `hello`.
+async fn report_launchd_daemon(sock: &Path) -> bool {
+    let (answered, who) = match super::client::Conn::open(sock).await {
+        Ok(c) => (true, format!("its daemon answered, boot {}", c.boot)),
+        Err(e) => (false, format!("no daemon answered: {}", e.why)),
     };
     eprintln!(
         "waaagh build serve: {} is launchd's, for the agent {}; not starting another ({who}). `waaagh build uninstall` removes the agent.",
         sock.display(),
         super::agent::LABEL,
     );
-    tracing::info!(sock = %sock.display(), "build.serve.launchd_owns_socket");
+    tracing::info!(sock = %sock.display(), answered, "build.serve.launchd_owns_socket");
+    answered
 }
 
 /// Binds the daemon's own socket at `sock`, this user's only. Only the lock's holder removes one
@@ -786,9 +788,16 @@ impl Daemon {
         let now = self.now();
         let dt = self.last_tick.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
         self.last_tick = Some(now);
-        match kae_spectra_proc::snapshot() {
-            Ok(table) => self.sampler.observe(now, table),
-            Err(e) => tracing::debug!(error = %e, "build.sample.process_table"),
+        // The process table is read only for grants: with none, the tick needs the host's CPU
+        // times alone for `E`, and skipping the table is most of the idle cost (section 8). The
+        // sampler forgets its tables, so a grant's live CPU is never averaged across the gap.
+        if self.state.grants().next().is_some() {
+            match kae_spectra_proc::snapshot() {
+                Ok(table) => self.sampler.observe(now, table),
+                Err(e) => tracing::debug!(error = %e, "build.sample.process_table"),
+            }
+        } else {
+            self.sampler.clear();
         }
         let mut obs = Observation { mem_available_mb: self.memory.available_mb(), ..Observation::default() };
         for g in self.state.grants() {

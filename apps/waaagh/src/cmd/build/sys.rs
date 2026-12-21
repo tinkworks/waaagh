@@ -48,13 +48,14 @@ pub(super) fn process_alive(n: u32) -> bool {
     }
 }
 
-/// Sends `sig` (SIGINT, SIGTERM or SIGHUP, by number) to the group `pgid`. An empty group is no error.
+/// Sends `sig` (SIGINT, SIGTERM, SIGHUP or SIGKILL, by number) to the group `pgid`. An empty group is no error.
 pub(super) fn signal_group(pgid: u32, sig: i32) {
     let Some(p) = pid(pgid) else { return };
     let sig = match sig {
         2 => Signal::INT,
         15 => Signal::TERM,
         1 => Signal::HUP,
+        9 => Signal::KILL,
         _ => return,
     };
     let _ = rustix::process::kill_process_group(p, sig);

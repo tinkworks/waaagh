@@ -6,7 +6,7 @@
 //!
 //! The daemon's files are under `<state dir>/build-daemon/`, a 0700 directory: `lock` (held for the
 //! daemon's life), `sock`, `js/<id>` (jobserver FIFOs), `history.jsonl`, and the launchd agent's
-//! `agent.lock`, `agent.loaded` and `agent.sock-too-long`.
+//! `agent.lock`, `agent.loaded`, `agent.sock-too-long` and `agent.foreign`.
 
 mod agent;
 mod client;
@@ -130,7 +130,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<i32> {
     }
 }
 
-/// Sends one operation and prints its answer: JSON with `--json`, else a line per entry.
+/// Sends one operation and prints its answer: JSON with `--json`, else a line per entry. 69 when
+/// the daemon is down, or gives no answer within [`client::CALL_WAIT`].
 async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
     let mut conn = match Conn::open(&paths.sock).await {
         Ok(c) => c,
@@ -139,9 +140,16 @@ async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
             return EXIT_UNAVAILABLE;
         }
     };
-    let Some(answer) = conn.call(msg).await else {
-        eprintln!("waaagh build: the daemon closed the connection");
-        return EXIT_UNAVAILABLE;
+    let answer = match tokio::time::timeout(client::CALL_WAIT, conn.call(msg)).await {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            eprintln!("waaagh build: the daemon closed the connection");
+            return EXIT_UNAVAILABLE;
+        }
+        Err(_) => {
+            eprintln!("waaagh build: no answer from the daemon within {}s", client::CALL_WAIT.as_secs());
+            return EXIT_UNAVAILABLE;
+        }
     };
     if json {
         println!("{}", serde_json::to_string(&answer).unwrap_or_default());

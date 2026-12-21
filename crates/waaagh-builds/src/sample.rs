@@ -65,6 +65,11 @@ impl GroupSampler {
         }
     }
 
+    /// Forgets every table, as before the first: the daemon reads none while it holds no grant.
+    pub fn clear(&mut self) {
+        self.snaps.clear();
+    }
+
     /// Whether any process of the newest table has `pgid`; `None` before the first table.
     pub fn group_alive(&self, pgid: u32) -> Option<bool> {
         self.snaps.back().map(|s| s.pgids.contains(&pgid))
@@ -151,6 +156,21 @@ mod tests {
         assert_eq!(s.group_alive(10), Some(true));
         s.observe(t0 + Duration::from_secs(1), vec![p(12, 1, 12, 1, 0)]);
         assert_eq!(s.group_alive(10), Some(false));
+    }
+
+    /// waaagh#830: the daemon reads no table while idle and clears the sampler; the first grant
+    /// after the gap reads 0 live until a second table, never CPU averaged over the idle spell.
+    #[test]
+    fn a_cleared_sampler_knows_nothing_until_two_new_tables() {
+        let t0 = Fake::default().now();
+        let mut s = GroupSampler::default();
+        s.observe(t0, vec![p(10, 1, 10, 1, 0)]);
+        s.clear();
+        assert_eq!(s.group_alive(10), None, "as before the first table");
+        s.observe(t0 + Duration::from_secs(600), vec![p(10, 1, 10, 1, 600_000)]);
+        assert_eq!(s.group(10).live, 0.0, "one table: no live CPU yet");
+        s.observe(t0 + Duration::from_secs(601), vec![p(10, 1, 10, 1, 600_500)]);
+        assert!((s.group(10).live - 0.5).abs() < 1e-9, "over the last second, not the idle ten minutes: {}", s.group(10).live);
     }
 
     #[test]

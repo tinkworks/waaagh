@@ -74,7 +74,12 @@ class Limited(Exception):
 
 
 class Failed(Exception):
-    pass
+    """A failed call; str() is the message cut to its first and last 300 characters (the error is often
+    at the end, after other stderr output), .text the whole of it."""
+
+    def __init__(self, msg, text=None):
+        super().__init__(msg)
+        self.text = msg if text is None else text
 
 
 def stop(code, *lines):
@@ -91,7 +96,8 @@ def run(args, stdin=None):
         msg = (r.stderr + r.stdout).strip()
         if r.returncode == 75 or re.search(r"rate limit|HTTP 429|abuse detection", msg, re.I):
             raise Limited(msg[:300])
-        raise Failed(msg[:600] or f"{args[0]} exited {r.returncode}")
+        short = msg if len(msg) <= 600 else f"{msg[:300]} ... {msg[-300:]}"
+        raise Failed(short or f"{args[0]} exited {r.returncode}", msg)
     return r.stdout
 
 
@@ -143,9 +149,11 @@ def ref_of(node):
 
 def refused(e):
     """GitHub refusing GraphQL itself, as Claude Code cloud sessions do for every call (an HTTP 403 whose
-    message names GraphQL; _lib.sh, orch_gh_refused), not a failed query."""
-    msg = str(e)
-    return "GraphQL" in msg and bool(re.search(r"HTTP 403|forbidden", msg, re.I))
+    message names GraphQL; _lib.sh, orch_gh_refused), not a failed query. Any line of the whole message:
+    the refusal may come after other stderr output (a shell trace), past the cut str(e) shows, and both
+    marks on one line keep an unrelated 403 beside a line that names GraphQL from counting."""
+    return any("GraphQL" in line and re.search(r"HTTP 403|forbidden", line, re.I)
+               for line in getattr(e, "text", str(e)).splitlines())
 
 
 def api_mode():
@@ -238,7 +246,9 @@ def read_issues_rest(repo):
                     raise
                 up = None
         subs = (x.get("sub_issues_summary") or {}).get("total")
-        blocked = (x.get("issue_dependencies_summary") or {}).get("blocked_by")
+        # total_blocked_by counts closed blockers too (blocked_by only open ones), as GraphQL's blockedBy
+        # lists them; without the summary, read the list.
+        blocked = (x.get("issue_dependencies_summary") or {}).get("total_blocked_by")
         last = []
         if x["comments"]:
             # One page, never --paginate: the page before the last only when the last has fewer than 3.

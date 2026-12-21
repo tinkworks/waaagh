@@ -238,9 +238,9 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
     has "$B" "$w"
   done
   # No command line in the brief writes: no apply with --yes, no push without --scan.
-  ! grep -E 'apply[^`]*--yes [^`]' "$B" || return 1
-  ! grep -E 'travel-store.sh" push --store' "$B" || return 1
-  ! grep -F "the session's read-only token" "$B" || return 1
+  [ "$(grep -cE 'apply[^`]*--yes [^`]' "$B" || true)" -eq 0 ]
+  [ "$(grep -cE 'travel-store.sh" push --store' "$B" || true)" -eq 0 ]
+  [ "$(grep -cF "the session's read-only token" "$B" || true)" -eq 0 ]
   # The routine names the local command whole: PLAN, the pushed snapshot and the id.
   has "$ROOT/skills/orchestrate/routines.md" "triage/snapshots/<date> --yes <id>"
   # Each subcommand and flag the brief names is in triage.py's usage, and the store command exists.

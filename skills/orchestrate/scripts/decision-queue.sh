@@ -16,10 +16,12 @@
 #         it: "already STATE: ..." and exit 0.
 #   list  one line per decision in queue order: "qN<TAB>STATE<TAB>RANK<TAB>OWNER/REPO#N<TAB>QUESTION".
 #   ask   asks the top pending decision: through `decision.sh send` to the decision session the
-#         owner named, and marks it asked with the relay id; with --here it marks it asked here and
-#         prints the question for this chat (record the answer with decision.sh record). Refused
-#         (exit 3) while another one is asked and not answered: one at a time. A send that is
-#         refused marks nothing and passes its output and exit code on.
+#         owner named, and marks it asked with the relay id; with --here through `decision.sh send
+#         --here`, which writes its decisions.md line and prints the question for this chat, and
+#         prints the `decision.sh record` command that records the answer. Refused (exit 3) while
+#         another one is asked and not answered (one at a time), and when the repository's
+#         decisions.md has the question already, on any issue: it was asked another way. A send
+#         that is refused marks nothing and passes its output and exit code on.
 #   mark  records the answer (--answered: after decision.sh record or answer put it on the issue) or
 #         drops a decision nobody needs to ask (--dropped). Either is final.
 # The file (PATH; issue-triage keeps it as STATE/decisions-queue.md): lines starting with "#" and
@@ -27,10 +29,11 @@
 # (exit 4), never skipped. A decision is
 #   - [S] qN OWNER/REPO#N — QUESTION — options: NAME: COST | NAME: COST — blocks: REFS — meanwhile: TEXT[ — STATUS]...
 # S is " " pending, ">" asked, "x" answered, "-" dropped. STATUS is "asked (DATE, rN)" or
-# "asked (DATE, here)", then "answered (DATE)" or "dropped (DATE): WHY". No field holds " — ", no
-# option " | ". RANK is the number of issues in REFS: how much work the answer unblocks. Every write
-# puts the open decisions first (asked, then pending by RANK, most first, then by id), then the
-# closed ones by id.
+# "asked (DATE, here)", then "answered (DATE)" or "dropped (DATE): WHY". No field holds " — ",
+# ends in " —" or starts with "— " (or is "—"); no option holds " | " or ends in " |", and an
+# option's NAME holds no ":". RANK is the number of issues in REFS: how much work the answer
+# unblocks. Every write puts the open decisions first (asked, then pending by RANK, most first,
+# then by id), then the closed ones by id.
 # Exit: 0 ok | 2 usage | 3 refused | 4 malformed queue (nothing written) | 7 another run holds the
 #       queue's lock (nothing written; try again) | 5 ask: decision.sh send printed no id | other: decision.sh send's
 set -euo pipefail
@@ -67,10 +70,14 @@ while (($#)); do
   esac
 done
 refuse() { echo "decision-queue.sh: $*" >&2; exit 3; }
-# field_ok TEXT...: each fits one field of a line: not empty, no newline, no " — ".
+# field_ok TEXT...: each fits one field of a line: not empty, no newline or tab, no " — ", and
+# neither ending in " —" nor starting with "—" and a space or its end, which would make " — " with
+# the separator after it or the "options: " or "meanwhile: " before it.
 field_ok() {
   local v
-  for v in "$@"; do [[ -n "$v" && "$v" != *" — "* && "$v" != *[$'\n\r\t']* ]] || return 1; done
+  for v in "$@"; do
+    [[ -n "$v" && "$v" != *" — "* && "$v" != *" —" && "$v" != "—" && "$v" != "— "* && "$v" != *[$'\n\r\t']* ]] || return 1
+  done
 }
 [[ -n "$file" ]] || usage
 [[ -z "$date" || "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || usage
@@ -81,7 +88,8 @@ case "$cmd" in
     field_ok "$question" "${options[@]}" || usage
     [[ -z "$meanwhile" ]] || field_ok "$meanwhile" || usage
     for o in "${options[@]}"; do
-      [[ "$o" == ?*": "?* && "$o" != *" | "* ]] || { echo "decision-queue.sh: --option is \"NAME: what it costs\", without \" | \": $o" >&2; exit 2; }
+      [[ "$o" == ?*": "?* && "${o%%: *}" != *:* && "$o" != *" | "* && "$o" != *" |" ]] ||
+        { echo "decision-queue.sh: --option is \"NAME: what it costs\": no \":\" in NAME, no \" | \", not ending in \" |\": $o" >&2; exit 2; }
     done
     refs=""
     for r in ${blocks//,/ }; do
@@ -176,8 +184,23 @@ store() {
   mv "$file.tmp.$$" "$file"
 }
 
+# in_decisions REPO Q: prints the line of REPO's decisions.md (<state root>/OWNER__REPO) that has
+# the question Q, on any issue and in any state; returns 1 when none has it.
+in_decisions() {
+  local want l lq dfile
+  want=$(same_question "$2")
+  dfile="$(orch_state_root)/${1//\//__}/decisions.md"
+  [[ -f "$dfile" ]] || return 1
+  while IFS= read -r l || [[ -n "$l" ]]; do
+    [[ "$l" == "- ["[\ x]"] "* ]] || continue
+    lq=${l:6} lq=${lq%% — *} lq=${lq#\#* }
+    if [[ "$(same_question "$lq")" == "$want" ]]; then printf '%s\n' "$l"; return 0; fi
+  done <"$dfile"
+  return 1
+}
+
 add() {
-  local want r st rp q dfile l lq opts="" o next
+  local want r st rp q l opts="" o next
   load
   want=$(same_question "$question")
   while IFS=$'\t' read -r r st rp _ q _; do
@@ -187,14 +210,7 @@ add() {
       return 0
     fi
   done <<<"$recs"
-  dfile="$(orch_state_root)/${repo//\//__}/decisions.md"
-  if [[ -f "$dfile" ]]; then
-    while IFS= read -r l || [[ -n "$l" ]]; do
-      [[ "$l" == "- ["[\ x]"] "* ]] || continue
-      lq=${l:6} lq=${lq%% — *} lq=${lq#\#* }
-      if [[ "$(same_question "$lq")" == "$want" ]]; then echo "already in decisions.md: $l"; return 0; fi
-    done <"$dfile"
-  fi
+  if l=$(in_decisions "$repo" "$question"); then echo "already in decisions.md: $l"; return 0; fi
   for o in "${options[@]}"; do opts+="${opts:+ | }$o"; done
   next=$(printf '%s\n' "$recs" | awk -F'\t' 'NF { n = substr($1, 2) + 0; if (n > m) m = n } END { print "q" m + 1 }')
   recs+="${recs:+$'\n'}$next"$'\t'pending$'\t'"$repo"$'\t'"$issue"$'\t'"$question"$'\t'"$opts"$'\t'"$refs"$'\t'"${meanwhile:-what waits on it does not start}"$'\t\t'"$(wc -w <<<"$refs" | tr -d ' ')"$'\t'
@@ -220,39 +236,40 @@ set_rec() {
 }
 
 ask() {
-  local top r st rp n q opts bl mw out rc=0 rid i=0 o msg
+  local top r st rp n q opts bl mw out rc=0 rid o l hint="; with no decision session, ask here: --here"
   load
   r=$(printf '%s\n' "$recs" | awk -F'\t' '$2 == "asked" { print $1 "\t" $3 "#" $4 "\t" $5; exit }')
   [[ -z "$r" ]] || refuse "one at a time: ${r//$'\t'/ } is asked and not answered yet (decision-queue.sh mark --id ${r%%$'\t'*} --answered once it is recorded)"
   top=$(printf '%s\n' "$recs" | awk -F'\t' 'NF && $2 == "pending" { printf "%06d\t%06d\t%s\n", 999999 - $10, substr($1, 2) + 0, $0 }' | sort -t$'\t' -k1,1n -k2,2n | awk 'NR == 1' | cut -f3-)
   [[ -n "$top" ]] || { echo "nothing to ask"; return 0; }
   IFS=$'\t' read -r r st rp n q opts bl mw _ <<<"$top"
-  [[ -n "$date" ]] || date=$(today)
-  if [[ "$ask_here" == yes ]]; then
-    set_rec "$r" asked "asked ($date, here)"
-    store
-    msg="Owner decision needed: https://github.com/$rp/issues/$n"$'\n'"Question: $q"$'\n\nOptions:'
-    while IFS= read -r o; do
-      i=$((i + 1))
-      if ((i == 1)); then o="${o%%: *} (recommended): ${o#*: }"; fi
-      msg+=$'\n'"$i. $o"
-    done < <(printf '%s\n' "$opts" | awk '{ n = split($0, a, / \| /); for (i = 1; i <= n; i++) print a[i] }')
-    msg+=$'\n\n'"Blocks: $bl"$'\n'"Meanwhile: $mw"
-    echo "$r asked here; ask the owner this, then decision.sh record --repo $rp --issue $n --question \"$q\" --text \"<the owner's words>\" --blocks \"$bl\":"
-    printf '%s\n' "$msg"
-    return 0
+  # Asked since it was queued, another way (the audit's decisions, decision.sh send or default):
+  # the owner is not asked again, on this issue or another.
+  if l=$(in_decisions "$rp" "$q"); then
+    refuse "$r is not asked: decisions.md has its question already: $l"$'\n'"If it is the same decision: decision-queue.sh mark --id $r --dropped --why \"asked in decisions.md\""
   fi
+  [[ -n "$date" ]] || date=$(today)
   local args=(send --repo "$rp" --issue "$n" --question "$q" --blocks "$bl" --meanwhile "$mw")
   while IFS= read -r o; do args+=(--option "$o"); done < <(printf '%s\n' "$opts" | awk '{ n = split($0, a, / \| /); for (i = 1; i <= n; i++) print a[i] }')
+  if [[ "$ask_here" == yes ]]; then args+=(--here) hint=""; fi
   out=$(exec 8>&-; ORCHESTRATE_LEDGER_LOCK_PID=${slot_me:-} orch_run decision.sh "${args[@]}" 2>&1) || rc=$?
   rid=${out%%$'\n'*} rid=${rid%% *}
-  if ((rc != 0)) || [[ ! "$rid" =~ ^r[0-9]+$ ]]; then
+  if [[ "$ask_here" == yes && "$rc" -eq 0 ]]; then
+    rid=here
+  elif ((rc != 0)) || [[ ! "$rid" =~ ^r[0-9]+$ ]]; then
     printf '%s\n' "$out" >&2
-    echo "decision-queue.sh: $r not marked: decision.sh send did not send it (exit $rc); with no decision session, ask here: --here" >&2
+    echo "decision-queue.sh: $r not marked: decision.sh send did not send it (exit $rc)$hint" >&2
     exit $((rc == 0 ? 5 : rc))
   fi
   set_rec "$r" asked "asked ($date, $rid)"
   store
+  if [[ "$rid" == here ]]; then
+    printf '%s asked here; ask the owner this, then record their words with:\n' "$r"
+    printf '%q ' decision.sh record --repo "$rp" --issue "$n" --question "$q" --text
+    printf '"<the owner'"'"'s words>"\n'
+    printf '%s\n' "${out#*$'\n'}"
+    return 0
+  fi
   echo "$r asked as $rid"
   printf '%s\n' "$out"
 }

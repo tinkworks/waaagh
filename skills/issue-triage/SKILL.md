@@ -136,9 +136,12 @@ are asked the same way, after the queue's top one if it unblocks more.
   --from SESSION --said "WORDS"`, quoted exactly, as the session passed them on: never a paraphrase
   or a summary, and `--chose` only when the session says the owner picked an option without words of
   their own. A relayed answer is not the owner's yes to close an issue.
-- **Here**, when no session is named: `ask --here` marks it asked and prints the question. Record
-  what the user said with `decision.sh record --question Q --text "WORDS" --blocks "REFS"`, in the
-  user's words.
+- **Here**, when no session is named: `ask --here` marks it asked, writes its `decisions.md` line,
+  and prints the question and the `decision.sh record` command for it. Run that command with what
+  the user said, in the user's words, for `<the owner's words>`.
+
+`ask` refuses a question that `decisions.md` has already, on any issue: it was asked another way
+since it was queued. If it is the same decision, drop it from the queue (`mark --dropped`).
 
 Then `"$D/decision-queue.sh" mark --file "$STATE/decisions-queue.md" --id qN --answered`, or
 `--dropped --why TEXT` for one nobody needs answered. `record` and `answer` list the issues that wait

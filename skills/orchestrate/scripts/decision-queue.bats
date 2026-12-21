@@ -49,6 +49,24 @@ items() { grep -c '^- \[' "$Q"; }
   [ "$status" -eq 2 ]
   run qadd "a — b?" "#1"
   [ "$status" -eq 2 ]
+  run dq add --repo o/r --bogus x
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"unknown argument: --bogus"* ]]
+  run dq list --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Usage: decision-queue.sh add"* ]]
+  # What the parser would split wrongly: a field ending in " —" (it makes " — — " with the
+  # separator) or starting with "— " (with "meanwhile: "), an option ending in " |", a ":" in an
+  # option's NAME. Nothing is written.
+  qadd "kept?" "#2" >/dev/null
+  cp "$Q" "$BATS_TEST_TMPDIR/before"
+  for a in "--question|which one —" "--option|five: more load —" "--option|five: more load |" "--option|fi:ve: more load" \
+    "--meanwhile|wait —" "--meanwhile|— wait" "--meanwhile|—"; do
+    run dq add --repo o/r --question "q?" --option "three: x" --blocks "#1" --option "five: y" "${a%%|*}" "${a#*|}"
+    [ "$status" -eq 2 ] || { echo "accepted: $a"; false; }
+    cmp -s "$Q" "$BATS_TEST_TMPDIR/before"
+  done
+  rm "$Q"
   run qadd "q?" ""
   [ "$status" -eq 2 ]
   [[ "$output" == *'"decision:" issue'* ]]
@@ -96,7 +114,10 @@ items() { grep -c '^- \[' "$Q"; }
   qadd "which port?" "#4 #5" >/dev/null
   run dq ask --here
   [ "$status" -eq 0 ]
-  [ "${lines[0]}" = 'q2 asked here; ask the owner this, then decision.sh record --repo o/r --issue 4 --question "which port?" --text "<the owner'"'"'s words>" --blocks "#4 #5":' ]
+  [ "${lines[0]}" = "q2 asked here; ask the owner this, then record their words with:" ]
+  [ "${lines[1]}" = 'decision.sh record --repo o/r --issue 4 --question which\ port\? --text "<the owner'"'"'s words>"' ]
+  # Its decisions.md line, which that record command ticks (decision-unblock.bats runs it).
+  [ "$(cat "$ST/decisions.md")" = "- [ ] #4 which port? — three / five — recommend: three — blocks #4 #5 — meanwhile: what waits on it does not start — asked here (2026-11-08)" ]
   [[ "$output" == *$'Question: which port?\n\nOptions:\n1. three (recommended): slower recovery\n2. five: more load\n\nBlocks: #4 #5'* ]]
   [ "$(sed -n 2p "$Q")" = "- [>] q2 o/r#4 — which port? — options: three: slower recovery | five: more load — blocks: #4 #5 — meanwhile: what waits on it does not start — asked (2026-11-08, here)" ]
   run dq ask --here
@@ -134,6 +155,48 @@ items() { grep -c '^- \[' "$Q"; }
   [[ "$output" == *"Question: which retry cap?"*"1. three (recommended): slower recovery"*"Blocks: #31 #32"*"Meanwhile: three, easy to change"* ]]
   [[ "$(cat "$Q")" == *" — asked (2026-11-08, r1)" ]]
   [ "$(cat "$ST/decisions.md")" = "- [ ] #31 which retry cap? — three / five — recommend: three — blocks #31 #32 — meanwhile: three, easy to change — sent (2026-11-08, r1)" ]
+  [ ! -e "$FX/calls" ]
+}
+
+@test "a question asked another way since it was queued is not asked again, on any issue" {
+  qadd "Which port?" "#4" >/dev/null
+  # The audit path asks the same question for #5 through the decision session.
+  name_it
+  "$SCRIPTS/decision.sh" send --repo o/r --issue 5 --question "which port" --option "a: x" --option "b: y" \
+    --blocks "#5" --meanwhile "m" >/dev/null
+  for how in "" --here; do
+    # shellcheck disable=SC2086
+    run dq ask $how
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"q1 is not asked: decisions.md has its question already: - [ ] #5 which port — "*"mark --id q1 --dropped"* ]]
+    [ "$(dq list | cut -f2)" = pending ]
+  done
+  [ "$("$SCRIPTS/decision.sh" sent --repo o/r | cut -f1)" = r1 ]
+  # Dropped as the refusal says, the next one is asked; and one asked here is not sent or asked
+  # here again.
+  dq mark --id q1 --dropped --why "asked in decisions.md" >/dev/null
+  qadd "Which log level?" "#6" >/dev/null
+  run dq ask --here
+  [ "$status" -eq 0 ]
+  for how in "" --here; do
+    # shellcheck disable=SC2086
+    run "$SCRIPTS/decision.sh" send --repo o/r --issue 6 --question "which log level?" --option "a: x" --option "b: y" --blocks "#6" --meanwhile "m" $how
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"already asked here: #6 Which log level?"* ]]
+  done
+  [ ! -e "$FX/calls" ]
+}
+
+@test "the other order: one the queue asked is not sent again for another issue" {
+  name_it
+  qadd "Which port?" "#4" >/dev/null
+  run dq ask
+  [ "${lines[0]}" = "q1 asked as r1" ]
+  run "$SCRIPTS/decision.sh" send --repo o/r --issue 5 --question "which  PORT" --option "a: x" --option "b: y" --blocks "#5" --meanwhile "m"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"already asked on #4 (sent): r1 Which port?"* ]]
+  [ "$("$SCRIPTS/decision.sh" sent --repo o/r | cut -f1 | tr '\n' ' ')" = "r1 " ]
+  [ "$(grep -c '^- ' "$ST/decisions.md")" -eq 1 ]
   [ ! -e "$FX/calls" ]
 }
 
@@ -230,4 +293,42 @@ items() { grep -c '^- \[' "$Q"; }
     got=$(dq list 2>&1 | awk -F'\t' '$1 ~ /^q/ { print $1, $2, $5 }' | sort)
     [ "$got" = "$(printf '%s' "$want" | sort)" ] || { echo "step $step"; echo "got: $got"; echo "want: $want"; false; }
   done
+}
+
+# Property: whatever add accepts, from fields made of the separators' characters, reads back the
+# same (ask --here prints each field as it was given) and leaves a queue every command still
+# reads; whatever it refuses leaves the file as it was.
+@test "property: anything add accepts is read back unchanged, through ask and mark" {
+  local seed=${DQ_SEED:-$RANDOM} step parts=("a" "b" "c d" "e" "x y" " " "—" "|" ":" ": " "?" " — " " | " "\"\$(x)") f=() i j accepted=0
+  RANDOM=$seed
+  echo "seed $seed (DQ_SEED=$seed to repeat)"
+  for step in $(seq 30); do
+    f=()
+    for i in 0 1 2 3; do
+      f[i]=""
+      # Plain words twice as often as the characters of the separators.
+      for ((j = RANDOM % 4; j >= 0; j--)); do f[i]+=${parts[RANDOM % (RANDOM % 2 ? 5 : ${#parts[@]})]}; done
+    done
+    # Most options keep the NAME: COST shape, so that some get through.
+    if ((RANDOM % 4)); then f[1]="n$step: ${f[1]}"; fi
+    if ((RANDOM % 4)); then f[2]="m$step: ${f[2]}"; fi
+    Q="$BATS_TEST_TMPDIR/p$step/o__r/decisions-queue.md"
+    export ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/p$step/state"
+    qadd "first?" "#1" >/dev/null
+    cp "$Q" "$BATS_TEST_TMPDIR/before"
+    run dq add --repo o/r --question "q$step ${f[0]}" --option "${f[1]}" --option "${f[2]}" --meanwhile "${f[3]}" --blocks "#2 #3"
+    if ((status != 0)); then
+      [ "$status" -eq 2 ] || { echo "step $step: exit $status: ${f[*]}"; false; }
+      cmp -s "$Q" "$BATS_TEST_TMPDIR/before"
+      continue
+    fi
+    accepted=$((accepted + 1))
+    run dq ask --here
+    [ "$status" -eq 0 ] || { echo "step $step: ask: $output"; false; }
+    [[ "$output" == *$'\nQuestion: q'"$step ${f[0]}"$'\n\nOptions:\n1. '"${f[1]%%: *} (recommended): ${f[1]#*: }"$'\n2. '"${f[2]}"$'\n\nBlocks: #2 #3\nMeanwhile: '"${f[3]}" ]] ||
+      { echo "step $step: fields [${f[0]}] [${f[1]}] [${f[2]}] [${f[3]}]"; echo "$output"; false; }
+    dq mark --id q2 --dropped --why "not needed" >/dev/null || { echo "step $step: mark"; false; }
+    [ "$(dq list | cut -f1,2 | tr '\t\n' '  ')" = "q1 pending q2 dropped " ] || { echo "step $step: list"; false; }
+  done
+  echo "accepted $accepted of 30"
 }

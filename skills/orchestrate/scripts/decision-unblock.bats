@@ -86,3 +86,28 @@ waiting on this decision (propose; apply only with the owner's yes):
   run dq ask
   [ "$output" = "nothing to ask" ]
 }
+
+@test "asked here: the record command ask --here prints is run as printed, and records the right line" {
+  # Another open question on #31, so that record must be told which one the owner decided.
+  mkdir -p "$ST"
+  echo "- [ ] #31 which log level? — info / debug — recommend: info — blocks #31 — meanwhile: info" >"$ST/decisions.md"
+  q='retry "three" or $(echo five)?'
+  dq add --repo o/r --question "$q" --option "three: slower recovery" --option "five: more load" --blocks "#31 #32" >/dev/null
+  run dq ask --here
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "q1 asked here; ask the owner this, then record their words with:" ]
+  [[ "$output" == *"Question: $q"* ]]
+  # The printed line, with the script's path for its name and the owner's words for the placeholder.
+  cmd=${lines[1]%'"<the owner'*}
+  [ "$cmd" != "${lines[1]}" ]
+  run eval "\"\$SCRIPTS/decision.sh\" ${cmd#decision.sh } 'Three, for now'"
+  [ "$status" -eq 0 ]
+  [[ "$output" == "recorded decision on 31"$'\n'*"- #31: remove \`blocked\`"*"- #32: no \`blocked\` label"* ]]
+  [[ "$(jq -r '.[0].body' "$FX/comments")" == "Owner decision (2026-11-08): Three, for now"* ]]
+  # Its own line is ticked, the other one stays open, and so does needs-decision.
+  [ "$(grep -c '^- \[x\] #31 retry "three" or $(echo five)? — three / five — ' "$ST/decisions.md")" -eq 1 ]
+  [ "$(grep -c '^- \[ \] #31 which log level?' "$ST/decisions.md")" -eq 1 ]
+  [ ! -e "$FX/edits" ]
+  dq mark --id q1 --answered >/dev/null
+  [ "$(dq list | cut -f2)" = answered ]
+}

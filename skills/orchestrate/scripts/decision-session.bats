@@ -104,7 +104,7 @@ comments() { jq length "$FX/comments"; }
   [[ "$output" == *"#12 has an open question already: r1"*"--another"* ]]
   run ask 12 "how many retries?" --another
   [ "$status" -eq 0 ]
-  run ask 120
+  run ask 120 "which log level?"
   [ "$status" -eq 0 ]
   [ "$(d sent | cut -f1,2 | tr '\t\n' '  ')" = "r1 #12 r2 #12 r3 #120 " ]
 }
@@ -531,7 +531,7 @@ slow_relay() {
   name_it
   ask >/dev/null
   ask 12 "how many retries?" --another >/dev/null
-  ask 120 >/dev/null
+  ask 120 "which log level?" >/dev/null
   run d record --issue 12 --all --text "three and two"
   [ "$status" -eq 0 ]
   [[ "$output" == *"ANSWERED r1"*"ANSWERED r2"* ]]

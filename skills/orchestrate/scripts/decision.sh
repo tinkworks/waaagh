@@ -11,7 +11,7 @@
 #        decision.sh defaults [--file PATH]
 #        decision.sh steps --issues N[,M] [--repo OWNER/REPO]
 #        decision.sh send --issue N --question Q --option "NAME: COST" --option "NAME: COST"...
-#                         --blocks TEXT --meanwhile TEXT [--irreversible] [--another]
+#                         --blocks TEXT --meanwhile TEXT [--irreversible] [--another] [--here]
 #        decision.sh sent
 #        decision.sh answer --id rN --from SESSION (--said WORDS | --chose NAME) --covers SCOPE
 #                           [--open TEXT] [--date YYYY-MM-DD] [--step TEXT]... [--label L] [--dry-run]
@@ -64,10 +64,14 @@
 # the name is the owner setting decisions-go-to (tick.sh set decisions-go-to NAME --quote WORDS).
 #   send    prints ONE self-contained message for that session (the recommended option first) and
 #           marks the question's decisions.md line "— sent (DATE, rN)"; rN is its relay.sh id. No
-#           GitHub call. Refused (exit 3): no session named or it is gone, a question already sent
-#           or answered, and another open question on the issue unless --another. --irreversible:
+#           GitHub call. Refused (exit 3): no session named or it is gone, a question already sent,
+#           asked here or answered, on this issue or another (case, spacing and the end mark aside),
+#           and another open question on the issue unless --another. --irreversible:
 #           the step can't be undone or reaches outsiders, so no relayed answer can allow it. A
-#           question sent again after "gone" keeps it.
+#           question sent again after "gone" keeps it. --here asks in this chat instead, with no
+#           decision session (decision-queue.sh ask --here): the line gets "— asked here (DATE)" in
+#           place of "sent", the message is printed for this chat, and `record --question Q`
+#           records the answer; refused like send, and when it was asked here already.
 #   sent    lists the questions: "rN #ISSUE sent|answered|withdrawn|unsent QUESTION", tabs between
 #   answer  records a relayed answer on the issue, "Owner decision (DATE), relayed: ...": the
 #           owner's words (--said), or an offered option (--chose, marked as not the owner's words),
@@ -313,7 +317,7 @@ questions() {
   [[ -f "$state/decisions.md" ]] || return 0
   awk '
     /^- \[[ x]\] / {
-      state = index($0, " — sent (") ? "sent" : "unsent"
+      state = index($0, " — sent (") ? "sent" : index($0, " — asked here (") ? "here" : "unsent"
       if ($0 ~ /^- \[x\]/) state = index($0, " — withdrawn (") ? "withdrawn" : "answered"
       id = "-"; rest = $0
       while (match(rest, / — (sent|not delivered) \([0-9-]+, r[0-9]+\)/)) {
@@ -340,15 +344,24 @@ same_question() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | awk '{ $1 = $1
 
 send_question() {
   local want r n st q queued="" out msg o i=0 names="" line=""
-  session_read
-  [[ -n "$session" ]] || refuse "the owner named no decision session; once they do: tick.sh set decisions-go-to NAME --quote \"OWNER WORDS\""
-  [[ "$is_gone" == no ]] || refuse "the decision session \"$session\" is gone; queue the question in decisions.md (decision.sh default) and ask the owner to name a session"
+  if [[ "$ask_here" == no ]]; then
+    session_read
+    [[ -n "$session" ]] || refuse "the owner named no decision session; once they do: tick.sh set decisions-go-to NAME --quote \"OWNER WORDS\""
+    [[ "$is_gone" == no ]] || refuse "the decision session \"$session\" is gone; queue the question in decisions.md (decision.sh default) and ask the owner to name a session"
+  fi
   want=$(same_question "$question")
   while IFS=$'\t' read -r r n st q; do
-    [[ "$n" == "#$issue" ]] || continue
+    if [[ "$n" != "#$issue" ]]; then
+      # The same question asked on another issue is the same decision: the owner is not asked twice.
+      case "$st" in
+        sent | answered | here) [[ "$(same_question "$q")" != "$want" ]] || refuse "already asked on $n ($st): $r $q" ;;
+      esac
+      continue
+    fi
     if [[ "$(same_question "$q")" == "$want" ]]; then
       case "$st" in
         sent | answered) refuse "already $st: $r $n $q" ;;
+        here) refuse "already asked here: $n $q (decision.sh record --question Q records the answer)" ;;
         unsent) queued=$q ;;
       esac
     elif [[ "$st" == sent && "$another" == no ]]; then
@@ -369,12 +382,17 @@ send_question() {
     msg+=$'\n'"$i. $o"
   done
   msg+=$'\n\n'"Blocks: $blocks"$'\n'"Meanwhile: $meanwhile"
-  if [[ "$irreversible" == yes ]]; then
+  if [[ "$irreversible" == yes && "$ask_here" == no ]]; then
     msg+=$'\n\n'"This step can't be undone or reaches outsiders, so a relayed answer is not enough: do it yourself after the owner's yes, at a commit you name, or ask the owner to say it in the working session."
   fi
-  out=$(exec 8>&-; relay send --repo "$repo" --to "$(peer_of "$session")" --intent decision --ref "$issue" --text "$msg")
-  id=${out%%$'\n'*}
-  line+=" — sent ($(today), $id)"
+  if [[ "$ask_here" == yes ]]; then
+    out=$'here\n'"$msg"
+    line+=" — asked here ($(today))"
+  else
+    out=$(exec 8>&-; relay send --repo "$repo" --to "$(peer_of "$session")" --intent decision --ref "$issue" --text "$msg")
+    id=${out%%$'\n'*}
+    line+=" — sent ($(today), $id)"
+  fi
   if [[ -n "$queued" ]]; then
     P="- [ ] #$issue $queued" ADD="$line" awk '
       !done && ($0 == ENVIRON["P"] || index($0, ENVIRON["P"] " — ") == 1) { $0 = $0 ENVIRON["ADD"]; done = 1 }
@@ -385,7 +403,11 @@ send_question() {
     printf -- '- [ ] #%s %s — %s — recommend: %s — blocks %s — meanwhile: %s%s\n' \
       "$issue" "$question" "$names" "${o%%: *}" "$blocks" "$meanwhile" "$line" >>"$state/decisions.md"
   fi
-  echo "$id to session \"$session\"; pass it this message unchanged:"
+  if [[ "$ask_here" == yes ]]; then
+    echo "asked here; ask the owner this, then record their words with decision.sh record --issue $issue --question Q:"
+  else
+    echo "$id to session \"$session\"; pass it this message unchanged:"
+  fi
   printf '%s\n' "${out#*$'\n'}"
 }
 

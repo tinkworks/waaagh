@@ -20,6 +20,12 @@ pub(super) fn try_lock(file: &File) -> io::Result<bool> {
     }
 }
 
+/// Takes `flock(LOCK_EX)` on `file`, waiting for another holder to let go. The lock lasts as long
+/// as the file stays open.
+pub(super) fn lock(file: &File) -> io::Result<()> {
+    rustix::fs::flock(file, FlockOperation::LockExclusive).map_err(io::Error::from)
+}
+
 fn pid(n: u32) -> Option<Pid> {
     i32::try_from(n).ok().and_then(Pid::from_raw)
 }

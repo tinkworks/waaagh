@@ -470,9 +470,21 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
   - Removing it: `waaagh build uninstall` boots it out (stopping its daemon) and deletes the plist;
     with no agent it says so and exits 0. Turning the flag off doesn't remove it, and an agent whose
     daemon nobody connects to costs nothing.
+  - Guards (waaagh#832). Two `run`s on first use: `ensure` holds `flock` on
+    `build-daemon/agent.lock`, and each load's time goes in `build-daemon/agent.loaded`; a `run`
+    whose connect failed before another loaded the agent leaves it loaded instead of booting out
+    the other's agent because nothing listened yet. A plist at the agent's path whose `Label` is
+    not the agent's (or has none) is never rewritten, booted out or deleted: install and `uninstall`
+    say whose it is and stop. A socket path of 104 bytes or more (`sun_path` on macOS, its NUL
+    included) installs nothing, since launchd could never bind it: `run` falls back to the slots
+    (69) and says why once per path (`build-daemon/agent.sock-too-long`).
   - Tests never touch the real agent: `WAAAGH_LAUNCH_AGENTS_DIR`, `WAAAGH_LAUNCHD_LABEL` and
-    `WAAAGH_LAUNCHCTL` (test-only) point the plist, the label and launchctl elsewhere, and the e2e
-    tests turn the flag off for every other `waaagh` they run. The ignored live test
+    `WAAAGH_LAUNCHCTL` point the plist, the label and launchctl elsewhere, and the e2e tests turn
+    the flag off for every other `waaagh` they run. They stay in release builds, because the e2e
+    tests (Cargo's and Bazel's) run the binary that ships, not a test build; instead the label
+    must be reverse-DNS characters only (`[A-Za-z0-9.-]`, no empty part, so no `/` or `..`) and
+    either the agent's own or a throwaway `com.github.tinkworks.waaagh.test.*` one, so no variable
+    makes waaagh write, boot out or delete another app's agent. The ignored live test
     `the_wrapper_replaces_a_stale_launchd_agent_and_uninstall_removes_it` loads a throwaway agent
     (`com.github.tinkworks.waaagh.test.install.<pid>`, plist in its scratch directory) whose binary is
     gone, checks that `run` replaces it and the daemon answers through launchd, then that `uninstall`

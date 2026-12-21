@@ -5,7 +5,8 @@
 //! `run` installs on first use with `ORCHESTRATE_BUILD_DAEMON=1` on macOS.
 //!
 //! The daemon's files are under `<state dir>/build-daemon/`, a 0700 directory: `lock` (held for the
-//! daemon's life), `sock`, `js/<id>` (jobserver FIFOs) and `history.jsonl`.
+//! daemon's life), `sock`, `js/<id>` (jobserver FIFOs), `history.jsonl`, and the launchd agent's
+//! `agent.lock`, `agent.loaded` and `agent.sock-too-long`.
 
 mod agent;
 mod client;

@@ -97,12 +97,14 @@ pub(super) async fn run(paths: &Paths, args: Args) -> i32 {
     let req = request(&args);
     let wait = args.wait;
     let deadline = Instant::now() + wait;
+    // Before the connect: an agent another `run` loads after this time is fresh, never reloaded.
+    let asked = waaagh_core::clock::Clock::unix(&waaagh_core::clock::System);
     let mut conn = match Conn::open(&paths.sock).await {
         Ok(c) => c,
         Err(e) => {
             // No daemon: on first use (the flag on, macOS) install the launchd agent, or bring it
             // up to date, and connect once more, which starts the daemon.
-            let again = if agent::first_use(paths, e.listening) { Conn::open(&paths.sock).await } else { Err(e) };
+            let again = if agent::first_use(paths, e.listening, asked) { Conn::open(&paths.sock).await } else { Err(e) };
             match again {
                 Ok(c) => c,
                 Err(e) => {

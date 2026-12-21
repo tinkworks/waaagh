@@ -44,9 +44,12 @@
 #     $ORCHESTRATE_CARGO_MAX_LOAD (default 1.25 x CPUs). With no build running it starts at once. The
 #     check, the take and the new start's stamp are one critical section (the cargo-start pool lock),
 #     so two waiters never pass the same stagger.
+#   - an older copy's cargo build counts as a start: its slot file's mtime is the last start.
 #   - the build runs under nice $ORCHESTRATE_CARGO_NICE (default 5), so the desktop stays responsive.
 #   - trial-slot.sh --alone takes every token, so a timing run never shares the host with a build;
-#     while it waits it holds the cargo-drain slot, and no build takes new tokens meanwhile.
+#     while it waits it holds the cargo-drain slot, and no build takes new tokens meanwhile. A cargo
+#     build inside its command is nested (it exports the marker of one of its tokens): it runs in the
+#     trial's tokens at once, with CARGO_BUILD_JOBS and the test threads at the whole budget.
 # Gradle and Xcode still run one at a time.
 # Exit: CMD's exit code | 75 not started within --wait | 2 usage
 set -euo pipefail
@@ -161,6 +164,11 @@ cargo_tokens_take() {
         elif ((busy + old > 0)); then
           last=$(cat "$stamp" 2>/dev/null || echo 0)
           [[ "$last" =~ ^[0-9]+$ ]] || last=0
+          # An older copy writes no stamp: its holder file's mtime is when its build started.
+          if ((old > 0)); then
+            d=$(stat -f %m "$(slot_root)/heavy/slot-1/holder" 2>/dev/null || stat -c %Y "$(slot_root)/heavy/slot-1/holder" 2>/dev/null || echo 0)
+            [[ "$d" =~ ^[0-9]+$ ]] && ((d > last)) && last=$d
+          fi
           l=$(load1) || l=""
           if (($(date +%s) - last < stagger)); then
             why="staggered: a cargo build started $(($(date +%s) - last))s ago (every ${stagger}s)"

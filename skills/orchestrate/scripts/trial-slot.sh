@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run a trial, benchmark, fuzz or replay binary: a few at a time on this host, and only once the load admits it.
-# Cargo commands go through gate-slot.sh instead; never nest the two.
+# Cargo commands go through gate-slot.sh instead; a cargo build inside an --alone command runs in its tokens.
 #
 # Usage: trial-slot.sh [--wait SECONDS] [--alone] -- CMD...
 #   --wait   longest wait for a slot, then again for the load (default 3600); then exit 75, CMD not run
@@ -80,6 +80,10 @@ if [[ $alone == yes ]]; then
     [[ $said == yes ]] || { echo "trial-slot: waiting for cargo builds to end ($(slot_busy cargo "$budget") of $budget cores busy)" >&2; said=yes; }
     slot_sleep
   done
+  # A cargo build inside CMD (cargo bench, a script that builds then times) is nested in these
+  # tokens as in a build's: heavy-build-slot.sh and gate-slot.sh find the marker and run in them.
+  export ORCHESTRATE_SLOT_HELD="${cores[0]}" ORCHESTRATE_SLOT_HOLDER=$$
+  export CARGO_BUILD_JOBS=$budget NEXTEST_TEST_THREADS=$budget RUST_TEST_THREADS=$budget
   run "$@"
 fi
 while :; do

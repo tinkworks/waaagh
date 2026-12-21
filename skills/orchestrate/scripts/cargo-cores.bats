@@ -236,3 +236,28 @@ cores_held() { find "$ORCHESTRATE_SLOT_DIR/cargo" -name holder 2>/dev/null | wc 
   wait "${bg_pids[0]}"
   bg_pids=()
 }
+
+@test "regression (review p3 4): a cargo build inside trial-slot.sh --alone runs at once in the trial's tokens, at the whole budget" {
+  export ORCHESTRATE_TRIAL_LOCK="$BATS_TEST_TMPDIR/trial.lock" ORCHESTRATE_TRIAL_MAX_LOAD=999
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- "$SCRIPTS/gate-slot.sh" --wait 3 -- cargo bench
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already inside a heavy slot; running in it"* ]]
+  [[ "$output" == *"jobs=16|nextest=16|rust=16|"* ]]
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- "$SCRIPTS/heavy-build-slot.sh" --wait 3 -- cargo build
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"jobs=16|"* ]]
+  [ "$(cores_held)" -eq 0 ]
+}
+
+@test "regression (review p3 2): an older copy's cargo build counts as a start for the stagger" {
+  sh -c 'while :; do sleep 0.2; done' heavy-build-slot.sh -- cargo build &
+  holder_pid=$!
+  mkdir -p "$ORCHESTRATE_SLOT_DIR/heavy/slot-1"
+  printf '%s\n%s\nheavy-build\n' "$holder_pid" "$(ps -o lstart= -p "$holder_pid" | sed 's/^ *//; s/ *$//; s/  */ /g')" \
+    >"$ORCHESTRATE_SLOT_DIR/heavy/slot-1/holder"
+  ORCHESTRATE_CARGO_STAGGER=600 run "$SCRIPTS/gate-slot.sh" --wait 1 -- cargo build
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"staggered: a cargo build started"* ]]
+  ORCHESTRATE_CARGO_STAGGER=0 run "$SCRIPTS/gate-slot.sh" --wait 1 -- cargo build
+  [ "$status" -eq 0 ]
+}

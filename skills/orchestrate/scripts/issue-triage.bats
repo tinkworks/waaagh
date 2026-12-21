@@ -21,7 +21,18 @@ all=$(printf '%s ' "$@" | tr '\n' ' ')
 printf '%s%s\n' "$all" "$in" >>"$GH_LOG"
 if [[ "$all" == *"$LIMIT_ON"* && "$LIMIT_ON" != - ]]; then echo "API rate limit exceeded" >&2; exit 1; fi
 if [[ "$all" == *"$FAIL_ON"* && "$FAIL_ON" != - ]]; then echo "HTTP 500" >&2; exit 1; fi
+# A Claude Code cloud session: every GraphQL call (gh repo list too) is an HTTP 403 that names GraphQL.
+if [[ -n "${REFUSE:-}" && ( "$all" == *graphql* || "$all" == "repo list "* ) ]]; then
+  echo "gh: GitHub GraphQL is not available in this session (HTTP 403)" >&2; exit 1
+fi
 case "$all" in
+  "api -X GET repos/o/api " | "api -X GET repos/o/web ") r=${all#*repos/o/}; r=${r% }
+    echo "{\"full_name\":\"o/$r\",\"visibility\":\"$([[ $r == api ]] && echo public || echo private)\",\"default_branch\":\"main\"}" ;;
+  *"repos/o/api/issues?state=open"*) cat "$FIX/api-rest.json" ;;
+  *"repos/o/web/issues?state=open"*) cat "$FIX/web-rest.json" ;;
+  *"orgs/o/repos?"*) echo '[{"full_name":"o/api"},{"full_name":"o/web"},{"full_name":"o/old","archived":true}]' ;;
+  *"repos/o/api/issues/1/sub_issues?"*) echo '[{"number":6,"state":"open","repository_url":"https://api.github.com/repos/o/api"}]' ;;
+  *"repos/o/api/issues/5/dependencies/blocked_by?"*) echo '[{"number":2,"state":"open","repository_url":"https://api.github.com/repos/o/api"}]' ;;
   "repo list "*) echo '[{"nameWithOwner":"o/api"},{"nameWithOwner":"o/web"}]' ;;
   *graphql*name=api*) cat "$FIX/api.json" ;;
   *graphql*name=web*) cat "$FIX/web.json" ;;
@@ -73,6 +84,29 @@ PY
 }
 
 snap() { "$PY" -I "$T" snapshot out o/api o/web >/dev/null && : >"$GH_LOG"; }
+# rest_fixtures: fix/*-rest.json, the GraphQL fixtures as GET /repos/R/issues answers them (one pull
+# request among them), with the summaries that say which issues have sub-issues and blockers.
+# o/api#6 has no parent_issue_url, so its parent is read from /parent.
+rest_fixtures() {
+  "$PY" -I - "$FIX" <<'PY'
+import json, sys
+for name in ("api", "web"):
+    repo = json.load(open(f"{sys.argv[1]}/{name}.json"))["data"]["repository"]
+    out = [{"number": 99, "title": "a pull request", "pull_request": {}}]
+    for n in repo["issues"]["nodes"]:
+        x = {"number": n["number"], "title": n["title"], "body": n["body"], "created_at": n["createdAt"],
+             "updated_at": n["updatedAt"], "user": n["author"], "labels": n["labels"]["nodes"],
+             "milestone": n["milestone"], "comments": 0,
+             "sub_issues_summary": {"total": n["subIssues"]["totalCount"]},
+             "issue_dependencies_summary": {"blocked_by": n["blockedBy"]["totalCount"]}}
+        if n["number"] != 6:
+            p = n["parent"]
+            x["parent_issue_url"] = (f"https://api.github.com/repos/{p['repository']['nameWithOwner']}/issues/{p['number']}"
+                                     if p else None)
+        out.append(x)
+    json.dump(out, open(f"{sys.argv[1]}/{name}-rest.json", "w"))
+PY
+}
 check() { "$PY" -I "$T" apply plan.json --snapshot out "$@"; }
 id() { check "$@" | sed -n 's/.*Plan id: //p'; }
 
@@ -107,6 +141,39 @@ id() { check "$@" | sed -n 's/.*Plan id: //p'; }
   # What the audit proposes is a plan that apply accepts.
   "$PY" -I "$T" merge plan.json out/mechanical.json
   check
+}
+
+@test "snapshot: GraphQL refused (a cloud session) reads over REST, the same snapshot, and audit names what it skipped (#824)" {
+  "$PY" -I "$T" snapshot gql o/api o/web >/dev/null
+  rest_fixtures
+  : >"$GH_LOG"
+  REFUSE=1 run "$PY" -I "$T" snapshot out 'o/*'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"GitHub refused GraphQL; reading over REST"* ]]
+  [[ "$output" == *"o/api: 7 open issues, no checkout, over REST (no merged_prs)"* ]]
+  [[ "$output" == *"8 open issues in 2 repositories"* ]]
+  grep -q "orgs/o/repos?" "$GH_LOG"
+  grep -q "repos/o/api/issues/6/parent" "$GH_LOG"
+  ! grep -q "repos/o/api/issues/2/parent" "$GH_LOG" || return 1   # its parent_issue_url said: none
+  ! grep -q "issues/2/sub_issues" "$GH_LOG" || return 1
+  # The same issues and repositories as GraphQL gave, but for what REST can't read.
+  jq -e --slurpfile g gql/snapshot.json '.issues == $g[0].issues
+    and (.repos | map_values(del(.partial))) == ($g[0].repos | map_values(del(.partial)))
+    and ([.repos[].partial] | unique) == [["merged_prs"]] and ([$g[0].repos[].partial] | unique) == [[]]' out/snapshot.json
+  "$PY" -I "$T" audit out >/dev/null
+  [[ "$(cat out/audit.md)" == *"Read over REST, which has no pull request that closes an issue: o/api, o/web. Check skipped: 'done lead' from a merged pull request; and with no checkout, the whole 'done lead' check: o/api, o/web."* ]]
+  "$PY" -I "$T" audit gql >/dev/null
+  [[ "$(cat gql/audit.md)" != *"over REST"* ]]
+  # The refusal is remembered: the next snapshot asks GraphQL nothing.
+  [ -s "$ORCHESTRATE_STATE_DIR/gh-no-graphql" ]
+  : >"$GH_LOG"
+  REFUSE=1 "$PY" -I "$T" snapshot out o/api >/dev/null
+  ! grep -q graphql "$GH_LOG" || return 1
+  # ORCHESTRATE_GH_API=graphql never falls back: the refusal is exit 4.
+  rm "$ORCHESTRATE_STATE_DIR/gh-no-graphql"
+  REFUSE=1 ORCHESTRATE_GH_API=graphql run "$PY" -I "$T" snapshot out o/api
+  [ "$status" -eq 4 ]
+  [[ "$output" == *"GraphQL is not available"* ]]
 }
 
 @test "snapshot: a partial read is an error, not a small tracker" {
@@ -146,6 +213,38 @@ id() { check "$@" | sed -n 's/.*Plan id: //p'; }
   run check
   [ "$status" -eq 3 ]
   [[ "$output" == *"its parent is 'o/api#1'"* ]]
+}
+
+@test "apply: a plan a cloud pass pushed with its snapshot applies locally on the same id; a changed snapshot is refused (#824)" {
+  git init -q --bare -b main store.git
+  git clone -q store.git cloud 2>/dev/null
+  git -C cloud commit -q --allow-empty -m init && git -C cloud push -q origin HEAD:main
+  git clone -q store.git home 2>/dev/null
+  # The cloud pass (briefs/triage.md): GraphQL refused, a fresh store with no plans/ yet.
+  rest_fixtures
+  REFUSE=1 "$PY" -I "$T" snapshot out o/api >/dev/null
+  "$PY" -I "$T" audit out >/dev/null
+  C=cloud/o__api/triage
+  "$PY" -I "$T" merge "$C/plans/d.json" out/mechanical.json
+  mkdir -p "$C/snapshots/d" && cp out/snapshot.json "$C/snapshots/d/"
+  cid=$("$PY" -I "$T" apply "$C/plans/d.json" --snapshot "$C/snapshots/d" | sed -n 's/.*Plan id: //p')
+  [ -n "$cid" ]
+  "$BATS_TEST_DIRNAME/travel-store.sh" push --scan --store "$PWD/cloud" --repo o/api >/dev/null
+  # The local session: the store's plan and snapshot, the cloud's id, and the writes go out.
+  git -C home pull -q
+  H=home/o__api/triage
+  : >"$GH_LOG"
+  run "$PY" -I "$T" apply "$H/plans/d.json" --snapshot "$H/snapshots/d" --yes "$cid"
+  [ "$status" -eq 0 ]
+  grep -q "sub_issues" "$GH_LOG"
+  # A snapshot changed after the id was given is another plan: nothing is written.
+  rm "$H/plans/d.json.applied.jsonl"
+  jq '.issues["o/api#2"].title = "changed"' "$H/snapshots/d/snapshot.json" >x && mv x "$H/snapshots/d/snapshot.json"
+  : >"$GH_LOG"
+  run "$PY" -I "$T" apply "$H/plans/d.json" --snapshot "$H/snapshots/d" --yes "$cid"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"is for another plan, snapshot or --only"* ]]
+  ! grep -q -- "-X POST" "$GH_LOG" || return 1
 }
 
 @test "apply: without --yes it asks GitHub nothing" {

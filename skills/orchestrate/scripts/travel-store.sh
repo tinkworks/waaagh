@@ -17,7 +17,8 @@
 #   lease release --holder H                 write holder=none if H holds it, journal, push
 #   journal --actor A --action X [--detail TEXT] [--push]
 #                            append `iso<TAB>A<TAB>X<TAB>TEXT` to journal.tsv and commit (and push)
-#   push                     commit any pending change under the repository's folder and push
+#   push [--scan]            commit any pending change under the repository's folder and push.
+#                            --scan: scan that folder first, and on a hit push nothing (exit 3)
 #   scan [DIR]               look for anything that resembles a credential under DIR (default the
 #                            repository's folder); print each hit as `path:line: <kind>`, exit 3 on any
 # Every command first brings the checkout up to its remote: a fast-forward, or, when it has commits
@@ -40,7 +41,7 @@ case "$cmd" in -h | --help) orch_usage; exit 0 ;; esac
 shift
 sub=""
 if [[ "$cmd" == lease ]]; then sub=${1:-}; shift || true; fi
-store=${ORCHESTRATE_STATE_DIR:-} repo="" holder="" ttl=5400 actor="" action="" detail="" push=no mode_arg="" scan_dir=""
+store=${ORCHESTRATE_STATE_DIR:-} repo="" holder="" ttl=5400 actor="" action="" detail="" push=no mode_arg="" scan_dir="" scan=no
 case "$cmd" in set-mode) mode_arg=${1:-}; shift || true ;; scan) [[ "${1:-}" == -* || -z "${1:-}" ]] || { scan_dir=$1; shift; } ;; esac
 while (($#)); do
   case "$1" in
@@ -52,11 +53,13 @@ while (($#)); do
     --action) action=${2:-}; shift 2 ;;
     --detail) detail=${2:-}; shift 2 ;;
     --push) push=yes; shift ;;
+    --scan) scan=yes; shift ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "travel-store.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 case "$cmd" in mode | set-mode | lease | journal | push | scan) ;; *) usage ;; esac
+[[ "$scan" == no || "$cmd" == push ]] || { echo "travel-store.sh: --scan goes with push" >&2; exit 2; }
 [[ "$cmd" != lease ]] || case "$sub" in show | take | renew | release) ;; *) usage ;; esac
 [[ "$cmd" != set-mode ]] || case "$mode_arg" in local | traveling) ;; *) echo "travel-store.sh: set-mode needs local or traveling" >&2; exit 2 ;; esac
 [[ "$ttl" =~ ^[1-9][0-9]*$ ]] || { echo "travel-store.sh: bad --ttl: $ttl" >&2; exit 2; }
@@ -133,16 +136,29 @@ read_lease() { # sets cur_holder cur_expires
 }
 write_lease() { printf 'holder=%s expires=%s since=%s\n' "$1" "$2" "$iso" >"$dir/LEASE"; }
 
+# scan_hits DIR: `path:line` of each line under DIR that resembles a credential.
+scan_hits() {
+  grep -rInE --exclude-dir=.git \
+    -e 'gh[pousr]_[A-Za-z0-9]{30,}' -e 'github_pat_[A-Za-z0-9_]{30,}' -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' \
+    -e 'xox[abposr]-[A-Za-z0-9-]{10,}' -e 'AKIA[0-9A-Z]{16}' -e 'sk-ant-[A-Za-z0-9_-]{20,}' -e 'sk-[A-Za-z0-9]{40,}' \
+    "$1" 2>/dev/null | cut -d: -f1,2 || true
+}
 if [[ "$cmd" == scan ]]; then
   target=${scan_dir:-$dir}
   [[ -d "$target" ]] || { echo "travel-store.sh: no such directory: $target" >&2; exit 2; }
-  hits=$(grep -rInE --exclude-dir=.git \
-    -e 'gh[pousr]_[A-Za-z0-9]{30,}' -e 'github_pat_[A-Za-z0-9_]{30,}' -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' \
-    -e 'xox[abposr]-[A-Za-z0-9-]{10,}' -e 'AKIA[0-9A-Z]{16}' -e 'sk-ant-[A-Za-z0-9_-]{20,}' -e 'sk-[A-Za-z0-9]{40,}' \
-    "$target" 2>/dev/null | cut -d: -f1,2 || true)
+  hits=$(scan_hits "$target")
   [[ -n "$hits" ]] || { echo "clean"; exit 0; }
   sed 's/$/: looks like a credential/' <<<"$hits"
   exit 3
+fi
+# push --scan: before anything is committed, so a hit never leaves the checkout.
+if [[ "$scan" == yes && -d "$dir" ]]; then
+  hits=$(scan_hits "$dir")
+  if [[ -n "$hits" ]]; then
+    sed 's/$/: looks like a credential/' <<<"$hits"
+    echo "travel-store.sh: nothing pushed; remove each hit and push again" >&2
+    exit 3
+  fi
 fi
 
 # apply: make this command's change on the checkout as it is now and commit it. Run again from the

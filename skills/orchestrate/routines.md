@@ -1,7 +1,7 @@
 # Traveling-mode routines: create, refine, tear down
 
 Traveling mode (`traveling-mode.md`) runs a repository's delivery loop from Claude Code cloud
-routines while the owner's host is off. Each repository has five routines, and a `ci-tick.yml` workflow that starts the orchestrator when CI finishes:
+routines while the owner's host is off. Each repository has five routines (and an optional sixth, the issue-triage routine below), and a `ci-tick.yml` workflow that starts the orchestrator when CI finishes:
 
 | Role | Trigger | Model | Sources | What it does |
 |---|---|---|---|---|
@@ -38,8 +38,19 @@ store and waaagh; model Sonnet. Its prompt:
 Follow skills/orchestrate/briefs/triage.md from {{WAAAGH}}'s main for {{REPO}}; the state store is {{STORE}}, the waaagh checkout {{WAAAGH}}.
 ```
 
-It ends with `triage plan <id>`: the owner reviews the plan and runs `apply --yes <id>` in a local
-session (`skills/issue-triage/SKILL.md`). No step needs the App broker (tinkworks/waaagh#811).
+It ends with `triage plan <id>` and pushes the plan, the snapshot it was checked against and a
+report to the store, under `<owner>__<repo>/triage/` (PLAN is `plans/<date>.json`, its snapshot
+`snapshots/<date>/`). The owner reviews the plan, and a local session applies it with that
+snapshot, so the id matches (`skills/issue-triage/SKILL.md`):
+
+```bash
+git -C STORE pull -q
+python3 -I skills/issue-triage/scripts/triage.py apply STORE/<owner>__<repo>/triage/plans/<date>.json \
+  --snapshot STORE/<owner>__<repo>/triage/snapshots/<date> --yes <id>
+```
+
+A changed plan or snapshot is another id (exit 3), and a snapshot older than 24 hours writes nothing:
+then take a new one, check again and ask again. No step needs the App broker (tinkworks/waaagh#811).
 
 ## Ground rules
 

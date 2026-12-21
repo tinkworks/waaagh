@@ -232,16 +232,25 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
   run cd_ briefs install --kind triage --base main
   [ "$status" -eq 2 ]
   for w in 'snapshot "$OUT"' 'audit "$OUT"' 'merge "STATE/plans' 'apply "STATE/plans' "never with \`--yes\`" \
-    "Plan id:" "triage plan <id> for REPO" "You post" "tinkworks/waaagh#811" "travel-store.sh"; do
+    "Plan id:" "triage plan <id> for REPO" "You post" "tinkworks/waaagh#811" "travel-store.sh" \
+    '--snapshot "STATE/snapshots/<date>"' 'cp "$OUT/snapshot.json" STATE/snapshots/<date>/' "push --scan" \
+    "mkdir -p STATE/plans" "the session's" "is not"; do
     has "$B" "$w"
   done
+  # No command line in the brief writes: no apply with --yes, no push without --scan.
+  ! grep -E 'apply[^`]*--yes [^`]' "$B" || return 1
+  ! grep -E 'travel-store.sh" push --store' "$B" || return 1
+  ! grep -F "the session's read-only token" "$B" || return 1
+  # The routine names the local command whole: PLAN, the pushed snapshot and the id.
+  has "$ROOT/skills/orchestrate/routines.md" "triage/snapshots/<date> --yes <id>"
   # Each subcommand and flag the brief names is in triage.py's usage, and the store command exists.
-  U=$(python3 -I "$ROOT/skills/issue-triage/scripts/triage.py" --help)
+  # The interpreter itself: a pyenv shim is a bash script that fails under an exported nounset.
+  U=$(env -u SHELLOPTS python3 -I "$ROOT/skills/issue-triage/scripts/triage.py" --help)
   for w in "triage.py snapshot" "triage.py audit OUT [--since" "triage.py merge" "triage.py apply PLAN --snapshot"; do
     [[ "$U" == *"$w"* ]] || { echo "triage.py --help lacks: $w"; return 1; }
   done
   run "$SCRIPTS/travel-store.sh" --help
-  [[ "$output" == *"scan [DIR]"* && "$output" == *"push "* ]]
+  [[ "$output" == *"scan [DIR]"* && "$output" == *"push [--scan]"* ]]
   # Pointers: the routine, the Hive skill, the Brain, the create skill and both roles name it.
   has "$ROOT/skills/orchestrate/routines.md" "travel: issue-triage (owner/repo)"
   has "$ROOT/skills/orchestrate/routines.md" "briefs/triage.md"

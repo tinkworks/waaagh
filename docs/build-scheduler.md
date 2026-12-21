@@ -281,7 +281,8 @@ which milestone 2 measures. Only jobserver grants that are not `test` lend or bo
   (written into its FIFO) when the borrower's grant ends. Until then the lender waits with what it
   has; the daemon never writes it bytes it doesn't hold. To bound that wait, a grant borrows only when
   its `est_time` at its `allot` is at most **120 s** (a setting); a key without history doesn't
-  borrow. A lender repaid lends nothing for 10 s, so tokens don't swing between two grants.
+  borrow. A lender repaid lends nothing for 10 s, so tokens don't swing between two grants. A grant
+  with `borrowed > 0` lends nothing, so a loan never passes through a second grant.
 - **Ends.** When the borrower ends, its own `cores` go back to the pool and each loan to its lender.
   When the lender ends first, its loans stay with the borrower and in the borrower's claim; they go
   to the pool when the borrower ends.
@@ -290,7 +291,8 @@ which milestone 2 measures. Only jobserver grants that are not `test` lend or bo
 `rebalance(state) -> Vec<TokenMove>` proposes the tick's moves, a `TokenMove` being
 `{from, to, n, why}`: `from` and `to` each a grant or the pool, `why` one of `lend`, `repay`, `end`.
 The daemon reads up to `n` bytes without blocking, writes what it read, and reports the count back;
-the ledger records only that count.
+the ledger records only that count. An `end` move is the exception: the group is empty, so a killed
+build's unwritten tokens can't be read back, and the ledger credits its own count instead.
 
 ### History
 
@@ -326,7 +328,7 @@ after every step:
 8. On generated workloads, the makespan is no worse than today's token rule run on the same model.
 9. At every step the tokens held (FIFO bytes, implicit tokens and tokens in use) sum to at most `B`.
 10. Every loan is repaid to a live lender by the end of the borrower's grant.
-11. No oscillation: no token moves back to a grant it left within 10 s.
+11. No oscillation: no grant lends within 10 s of being repaid.
 
 A bug the model finds gets a named regression test (docs/development.md).
 

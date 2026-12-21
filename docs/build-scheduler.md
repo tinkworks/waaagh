@@ -1,6 +1,6 @@
 # A local build scheduler
 
-Status: proposed, 2026-12-20, for [#815](https://github.com/tinkworks/waaagh/issues/815), revised after
+Status: agreed, 2026-12-20 (the owner's decisions are in section 8), for [#815](https://github.com/tinkworks/waaagh/issues/815), revised after
 its concept review. Nothing here is built yet. It replaces the scheduling part of
 [#813](https://github.com/tinkworks/waaagh/issues/813); [#812](https://github.com/tinkworks/waaagh/issues/812)'s
 pruning ships first as scripts (section 6).
@@ -180,9 +180,9 @@ scripts' job.
 ### The jobserver
 
 Each jobserver grant gets its own FIFO, `build/js/<id>`, in GNU make's `fifo:` form. A client holds
-one implicit token, so a grant of N cores puts N − 1 bytes in its FIFO. Until milestone 4 the daemon
-never touches a FIFO after filling it: the grant is fixed, and the tokens stay between the FIFO and
-the build.
+one implicit token, so a grant of N cores puts N − 1 bytes in its FIFO. A grant whose claim is
+below its cores lends the difference (section 4): the daemon reads the idle bytes back and writes
+them into another grant's FIFO, and gives them back when the lender's claim rises.
 
 This workspace's `Cargo.lock` has no `jobserver` crate; the daemon doesn't need it (it writes bytes
 to a FIFO). The newest copy in the local registry, `jobserver` 0.1.35, reads `CARGO_MAKEFLAGS`, then
@@ -227,9 +227,8 @@ The budget is cores: `B = floor(C × thermal)`, `C` the logical CPU count, `ther
 servers, a fallback lane.
 
 ```
-claim(g) = g.cores                                   until milestone 4 (fixed grants)
-         = g.cores                                   from 4, if g.kind is test, g.age < 10 s, or g is not a jobserver grant
-         = max(g.tokens_in_use, ceil(g.live) + 1)    from 4, a jobserver grant otherwise
+claim(g) = g.cores                                   if g.kind is test, g.age < 10 s, or g is not a jobserver grant
+         = max(g.tokens_in_use, ceil(g.live) + 1)    a jobserver grant otherwise
 E        = max(0, host_busy − Σ g.live)  averaged over 10 s
 free     = B − E − Σ claim(g)
 mem_free = available − Σ max(0, g.peak − g.rss) − floor_mem       (floor_mem: 8 GB, host-load's)
@@ -254,8 +253,8 @@ for w in order:
 A test-kind grant is never lent from: nextest and libtest take no tokens, so a jobserver claim would
 fall to about 1 just as N test threads start. `tokens_in_use` is the grant's N − 1 minus the bytes
 the daemon finds in its FIFO; `ceil(live) + 1` keeps a build whose threads run without tokens from
-being counted idle. Lending (milestone 4) waits for the baseline: its gain is capped by the
-core-seconds that sat idle while a waiter waited. When it comes, the bound is today's
+being counted idle. Lending is in milestone 1 (Q3); its gain is capped by the core-seconds that sat
+idle while a waiter waited, which milestone 2 measures. The bound is today's
 `ORCHESTRATE_CARGO_MAX_LOAD`: if live CPU exceeds `1.25 × C` for 5 s, nothing new starts and no
 grant gets tokens until it is under `C`. Nothing is killed or reniced after the start; grants start
 at `nice 5`, as today.
@@ -281,7 +280,7 @@ overlap (Q4).
 
 ### The model
 
-`waaagh-builds` keeps the rule pure: `admit(state, now) -> Vec<Grant>`, and from milestone 4
+`waaagh-builds` keeps the rule pure: `admit(state, now) -> Vec<Grant>` and
 `rebalance(state) -> Vec<TokenMove>`. Its `model` module drives it with a fake clock and a fake
 process table, where each build is a list of phases `(seconds, parallelism, rss, takes_tokens)` (for
 a cargo build: fan-out at C, a serial tail at 1, a link at 1, tests at C without tokens), and checks
@@ -305,8 +304,7 @@ A bug the model finds gets a named regression test (docs/development.md).
 **Daemon restart:** a wrapper whose connection drops reconnects for up to its `--wait`. A waiter asks
 again and takes its place back by `(lane, key)` if within 120 s, else joins at the back. A running
 build is re-registered with `adopt {id, pgid, cores}`; the daemon checks the group is alive, keeps
-the FIFO by path, and records the claim as the full `cores`. Refill: until milestone 4 the daemon
-never holds a grant's tokens, so a restart loses none. From milestone 4 the tokens it had read back
+the FIFO by path, and records the claim as the full `cores`. Refill: the tokens it had read back from a lender
 are gone with it; an adopted grant gets no refill and keeps claiming its full `cores` until it ends,
 so it may run with fewer cores than it was given, never more. A group whose wrapper died with the
 daemon is not adopted and counts as external load.
@@ -359,16 +357,15 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
 0. **No daemon.** Upstream the cargo budget of `heavy-build-slot.sh` with `cargo-cores.bats`; ship
    the disk floor and `build-prune.sh` (section 6); run the baseline measurement below on the
    scripts.
-1. **Daemon and CLI, fixed grants.** `waaagh-builds` (operations table, admission without lending,
-   history), `waaagh-proc`, the daemon (Q1's start, the lifetime flock), the wrapper (`setpgid`,
+1. **Daemon and CLI.** `waaagh-builds` (operations table, admission with lending under the claim rule
+   of section 4 and never from a `test` grant (Q3), history), `waaagh-proc`, the daemon (Q1's start, the lifetime flock), the wrapper (`setpgid`,
    signals, nesting, reconnect), the cargo, nextest, make and generic adapters with env caps and
-   fixed jobserver FIFOs, the slot mirroring of section 1, and the jobserver checks of section 3.
+   per-grant jobserver FIFOs, the slot mirroring of section 1, and the jobserver checks of section 3.
    `gate-slot.sh`, `heavy-build-slot.sh`, `trial-slot.sh --alone` and `boot-slot.sh` use
    `waaagh build run` behind a flag (`ORCHESTRATE_BUILD_DAEMON=1`) and fall back to their slots on 69.
-2. **Measure** the flag on against milestone 0's baseline.
+2. **Measure** the flag on against milestone 0's baseline, idle core-seconds included.
 3. Gradle and xcodebuild adapters; spectra's thermal and device signals.
-4. Lending, only if milestone 2 shows idle core-seconds worth taking (Q3).
-5. MCP: the read-only operations and `cancel` over stdio.
+4. MCP: the read-only operations and `cancel` over stdio.
 
 Deferred, in no milestone: the Linux sampler, the battery factor, aging, Bazel, ninja, npm/pnpm.
 
@@ -388,42 +385,19 @@ otherwise idle and spectra's daemon running:
   timed out from load; median makespan no later than the scripts' arm; the daemon within its budget.
   The results go in this doc, with the date and the commands.
 
-## 8. Questions for the owner
+## 8. The owner's decisions (2026-12-20)
 
-**Q1. Who starts the daemon.** Not the first client (section 1). (a) A launchd agent the plugin
-installs, with a `Sockets` entry: launchd owns the socket and starts the daemon on the first connect,
-in launchd's environment, outside every lane's sandbox and kill scope. (b) The orchestrator starts
-`waaagh build serve --detach` at its first tick and restarts it when `queue` fails; nothing is
-installed, but the daemon shares the orchestrator session's sandbox and dies when that session's
-process group is killed, and lanes run without an orchestrator get the fallback. *Recommended: (a)*:
-it is the only option that starts the daemon outside any agent's scope, and costs nothing idle; the
-lifetime flock still keeps it to one instance.
-
-**Q2. The `unsafe` boundary.** The process table needs FFI on macOS, and this workspace has no
-boundary crate yet. (a) A small `waaagh-proc` boundary crate on `libc`. (b) The `libproc` crate
-(bindgen and libclang at build time). (c) The `sysinfo` crate (reads more than needed per refresh).
-(d) Ask spectra's daemon for trees. *Recommended: (a)*: no new dependency, the fastest sample, and
-the glue gated per platform with the logic shared.
-
-**Q3. When lending is worth building.** (a) Milestone 4 only if, in milestone 2, the idle
-core-seconds while a build waited exceed 10% of the run's total core-seconds. (b) Another threshold
-of your choice. (c) Never: grants stay fixed. *Recommended: (a)*: below 10% lending can't shorten
-the makespan by much, and it is where overcommit comes back.
-
-**Q4. Builds that share a cache.** (a) Overlap them like any others. (b) Prefer them in sequence.
-(c) Turn on sccache for dependencies across worktrees. *Recommended: (a) now, and measure (c) in
-milestone 2* (sccache doesn't cache incremental crates, so it complements per-lane targets).
-
-**Q5. The disk floor.** (a) 100 GB or 5%, whichever is larger. (b) 5% only. (c) A fixed number of
-your choice. *Recommended: (a)*, #812's figures from the day the disk was 94% full.
-
-**Q6. Pruning inside an active lane's target.** (a) Never: only whole idle folders. (b) Remove
-artifacts untouched for 7 days, `cargo sweep`-style. *Recommended: (a)* until (b) is measured: how
-much it frees, and how much it slows the next build.
-
-**Q7. Priorities.** Who may ask for `red-main` and `review`? (a) Anyone; the tick's report shows
-who did. (b) Only the orchestrator, by the lane's record. *Recommended: (a)*; lanes are the owner's
-own agents, and the report makes misuse visible.
+- **Q1, who starts the daemon:** a launchd agent the plugin installs, with a `Sockets` entry, started on
+  the first connect ("launchd on first use").
+- **Q2, the `unsafe` boundary:** a small crate of our own on `libc`. The owner also wants parts of
+  spectra split into small crates and repositories that tools compose; this process-reading crate is
+  a natural first one. How to split is a separate proposal, not settled here.
+- **Q3, lending:** build it now, not after a threshold ("Build it now"). Milestone 2 still records
+  the idle core-seconds while builds wait, so the gain is known.
+- **Q4, builds that share a cache:** overlap them; measure sccache in the throughput run.
+- **Q5, the disk floor:** 100 GB or 5%, whichever is larger.
+- **Q6, pruning inside an active lane's target:** never, until measured.
+- **Q7, priorities:** any lane may ask for them; the tick's report shows who did.
 
 ## Appendix: the sample probe
 

@@ -12,6 +12,11 @@ use waaagh_builds::protocol::{ClientMsg, LineBuf, ServerMsg, decode_server, enco
 /// succeeds while the daemon is still starting (section 1).
 pub(super) const HELLO_WAIT: Duration = Duration::from_secs(2);
 
+/// How long `status`, `queue`, `cancel`, `history` and `shutdown` wait for the answer after
+/// `hello` (waaagh#830): the daemon answers them from memory within a tick, so a daemon that
+/// doesn't is stuck, and the caller (host-load.sh among them) falls back.
+pub(super) const CALL_WAIT: Duration = Duration::from_secs(2);
+
 /// One connection to the daemon.
 pub(super) struct Conn {
     read: OwnedReadHalf,

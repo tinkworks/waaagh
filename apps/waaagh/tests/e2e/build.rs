@@ -38,7 +38,7 @@ const DISK: &str = "1000000000000 2000000000000";
 /// launchctl (test-only overrides) point at nothing. A test of the agent sets its own.
 fn waaagh() -> Command {
     let mut c = Command::new(&*BIN);
-    c.env_remove("ORCHESTRATE_BUILD_DAEMON").env_remove("WAAAGH_LAUNCHD_LABEL");
+    c.env_remove("ORCHESTRATE_BUILD_DAEMON").env_remove("ORCHESTRATE_BUILD_AGENT").env_remove("WAAAGH_LAUNCHD_LABEL");
     c.env("WAAAGH_LAUNCH_AGENTS_DIR", "/nonexistent/LaunchAgents").env("WAAAGH_LAUNCHCTL", "/nonexistent/launchctl");
     c
 }
@@ -828,22 +828,117 @@ fn a_socket_path_too_long_for_launchd_installs_nothing_and_says_so_once() {
     assert_eq!(l.calls(), "", "launchctl not run");
 }
 
-/// waaagh#830: `serve` while something else listens on the socket without the lock (launchd, for
-/// its agent) leaves that socket alone, says whose it is and exits 0.
-#[test]
-fn serve_leaves_a_socket_another_listener_owns() {
+/// A listener on `<dir>/build-daemon/sock` that holds no lock, as launchd's for its agent: with
+/// `hello`, each connection's first line is answered with a daemon's `hello` and the rest go
+/// unanswered, as a stuck daemon's; without, nothing is ever answered. Its thread ends with the test.
+fn foreign_listener(dir: &Path, hello: bool) -> PathBuf {
+    use std::io::{BufRead as _, Write as _};
     use std::os::unix::fs::DirBuilderExt as _;
-    let dir = Scratch::short("build-owned");
     let state = dir.join("build-daemon");
     std::fs::DirBuilder::new().mode(0o700).create(&state).expect("the daemon's directory");
     let sock = state.join("sock");
-    let theirs = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
-    let out = waaagh().args(["build", "--state-dir"]).arg(dir.path()).args(["serve", "--cores", "2"]).output().expect("serve");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            let mut r = std::io::BufReader::new(stream.try_clone().expect("clone"));
+            if hello && r.read_line(&mut line).is_ok_and(|n| n > 0) {
+                let msg = waaagh_builds::protocol::encode(&waaagh_builds::protocol::ServerMsg::Hello { boot: "f00d".into() });
+                let _ = (&stream).write_all(&msg);
+            }
+            held.push((stream, r));
+        }
+    });
+    sock
+}
+
+/// waaagh#830 and #832: `serve` while something else listens on the socket without the lock
+/// (launchd, for its agent) leaves that socket alone and says whose it is. It exits 0 when a daemon
+/// answers `hello` there, and 69 when none does.
+#[test]
+fn serve_leaves_a_socket_another_listener_owns() {
+    for (hello, code, said) in [(false, 69, "no daemon answered"), (true, 0, "its daemon answered, boot f00d")] {
+        let dir = Scratch::short("build-owned");
+        let sock = foreign_listener(dir.path(), hello);
+        let out = waaagh().args(["build", "--state-dir"]).arg(dir.path()).args(["serve", "--cores", "2"]).output().expect("serve");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "hello {hello}: {err}");
+        assert!(err.contains("launchd's") && err.contains("not starting another") && err.contains(said), "{err}");
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok(), "the socket is still the listener's");
+    }
+}
+
+/// waaagh#830: `queue --json` (and every one-shot operation) gives up when the daemon answers
+/// `hello` but not the operation: 69, so host-load.sh falls back without its own timer.
+#[test]
+fn queue_gives_up_on_a_daemon_that_answers_hello_and_nothing_else() {
+    let dir = Scratch::short("build-mute");
+    foreign_listener(dir.path(), true);
+    let out = waaagh().args(["build", "--state-dir"]).arg(dir.path()).args(["queue", "--json"]).output().expect("queue");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "{err}");
-    assert!(err.contains("launchd's") && err.contains("not starting another"), "{err}");
-    assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok(), "the socket is still the listener's");
-    drop(theirs);
+    assert_eq!(out.status.code(), Some(69), "{err}");
+    assert!(err.contains("no answer from the daemon within 2s"), "{err}");
+    assert!(out.stdout.is_empty(), "no JSON: {}", String::from_utf8_lossy(&out.stdout));
+}
+
+/// The trial by hand: `ORCHESTRATE_BUILD_DAEMON=1` with `ORCHESTRATE_BUILD_AGENT=0` uses a `serve`
+/// started by hand and never installs the agent. With no daemon `run` falls back (69); with one it
+/// runs in its grant. Neither runs launchctl or writes the agents directory, and stopping the
+/// daemon removes its socket.
+#[test]
+fn with_the_agent_off_run_uses_a_hand_started_daemon_and_never_runs_launchctl() {
+    let l = StubLaunchd::new("agent-hand");
+    let mut h = Host::new("build-hand");
+    let run = |state: &Path| l.command(true, state, RUN_TRUE).env("ORCHESTRATE_BUILD_AGENT", "0").output().expect("run");
+    let none = run(&l.dir.join("state"));
+    assert_eq!(none.status.code(), Some(69), "no daemon: {}", String::from_utf8_lossy(&none.stderr));
+    let served = run(h.dir.path());
+    assert_eq!(served.status.code(), Some(0), "the hand-started daemon: {}", String::from_utf8_lossy(&served.stderr));
+    assert_eq!(l.calls(), "", "launchctl not run");
+    assert!(!l.agents().exists(), "no LaunchAgents written");
+    let sock = h.dir.join("build-daemon/sock");
+    assert!(sock.exists());
+    assert_eq!(h.build(&["shutdown"]).status.code(), Some(0));
+    let (child, _dog, _lifeline) = h.daemon.take().expect("the daemon");
+    assert!(child.wait_with_output().expect("the daemon exits").status.success());
+    assert!(!sock.exists(), "a hand-started daemon removes its socket when it stops");
+}
+
+/// waaagh#832: a launchctl that hangs under the agent's lock is stopped after 5 s (its process
+/// group, the stub's `sleep` included), and `run` falls back to the slots instead of waiting.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_hung_launchctl_is_stopped_and_run_falls_back() {
+    let l = StubLaunchd::with_bootstrap("agent-hang", "echo $$ > hung.pid; exec sleep 60;");
+    let out = l.build(true, RUN_TRUE);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(69), "{err}");
+    assert!(err.contains("did not exit within 5s"), "{err}");
+    let pid: u32 = std::fs::read_to_string(l.dir.join("hung.pid")).expect("the stub's pid").trim().parse().expect("pid");
+    let gone =
+        || i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw).is_none_or(|p| rustix::process::test_kill_process(p).is_err());
+    wait("the hung launchctl to be gone", || gone().then_some(()));
+}
+
+/// waaagh#832: an agent serving another state directory is left alone, and `run` says so once,
+/// naming `waaagh build uninstall`; the next `run` says nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn another_state_directorys_agent_is_named_once_with_uninstall() {
+    let l = StubLaunchd::new("agent-other");
+    std::fs::create_dir_all(l.agents()).expect("LaunchAgents");
+    let theirs = "<plist><dict><key>Label</key><string>io.github.tinkworks.waaagh.build</string>\n<key>SockPathName</key><string>/elsewhere/build-daemon/sock</string></dict></plist>\n";
+    std::fs::write(l.plist(), theirs).expect("plist");
+    let first = l.build(true, RUN_TRUE);
+    let err = String::from_utf8_lossy(&first.stderr);
+    assert_eq!(first.status.code(), Some(69), "{err}");
+    assert!(err.contains("another state directory") && err.contains("`waaagh build uninstall`"), "{err}");
+    let second = l.build(true, RUN_TRUE);
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert!(!err.contains("another state directory"), "said once: {err}");
+    assert_eq!(std::fs::read_to_string(l.plist()).expect("plist"), theirs, "left alone");
+    assert!(!l.calls().contains("boot"), "{}", l.calls());
 }
 
 /// The live install (docs/build-scheduler.md, section 1): a throwaway agent with a binary that is

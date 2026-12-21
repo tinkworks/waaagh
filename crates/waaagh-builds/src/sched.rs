@@ -47,6 +47,9 @@ pub struct Config {
     pub halt_after: Duration,
     /// An alone grant waits until external load is under this many cores.
     pub alone_max_external: f64,
+    /// A waiter held for memory is passed by at most this many later arrivals; then nothing behind
+    /// it starts until memory lets it (waaagh#830).
+    pub mem_pass_max: u32,
 }
 
 impl Config {
@@ -67,6 +70,7 @@ impl Config {
             e_window: Duration::from_secs(10),
             halt_after: Duration::from_secs(5),
             alone_max_external: 1.0,
+            mem_pass_max: 3,
         }
     }
 
@@ -117,6 +121,8 @@ pub struct Waiter {
     /// `Some(when)` while its connection is closed: it keeps its place for the grace, but is never
     /// granted, never the reserving head and never starts an alone drain.
     pub left_at: Option<Instant>,
+    /// How many waiters that came after it were granted while memory held it.
+    pub mem_passed: u32,
 }
 
 /// A granted request: its tokens, its process group and what was last sampled of it.
@@ -423,7 +429,7 @@ impl State {
             return w.id.clone();
         }
         let id = self.new_id();
-        self.waiters.push(Waiter { id: id.clone(), spec, arrival: now, left_at: None });
+        self.waiters.push(Waiter { id: id.clone(), spec, arrival: now, left_at: None, mem_passed: 0 });
         id
     }
 
@@ -692,6 +698,14 @@ impl State {
             return Err(Shortfall { put_back: put_back(read) });
         }
         let w = self.waiters.remove(pos);
+        // Every earlier waiter memory holds has now been passed once more.
+        if let Some(mem_free) = self.mem_free_mb() {
+            for o in
+                self.waiters.iter_mut().filter(|o| o.left_at.is_none() && o.arrival < w.arrival && mem_free < i128::from(o.spec.peak_mb))
+            {
+                o.mem_passed = o.mem_passed.saturating_add(1);
+            }
+        }
         self.pool = self.pool.saturating_sub(from_pool);
         let mut borrowed: BTreeMap<GrantId, u32> = BTreeMap::new();
         for (l, n) in loans {
@@ -807,7 +821,9 @@ fn put_back(read: &[(GrantId, u32)]) -> Vec<TokenMove> {
 ///   if w.alone: if no grants and E < 1: grant(w, B) else draining = true; stop
 ///   if w.serial_key held, or any of w.resources held: skip
 ///   if not disk_ok(w): skip
-///   if mem_free < w.peak: skip         (memory unknown: no memory check)
+///   if mem_free < w.peak:              (memory unknown: no memory check)
+///     if w was passed mem_pass_max (3) times while memory held it: stop
+///     skip
 ///   if grants and now − last_start < 2 s: stop
 ///   n = min(w.cores_max, free)
 ///   if n < w.cores_min (or fewer tokens can be had):
@@ -906,7 +922,13 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
         if let Some(mem_free) = mem_free
             && mem_free < i128::from(w.spec.peak_mb)
         {
-            say(w, format!("memory: {} MB free beside the floor, needs {}", mem_free.max(0), w.spec.peak_mb));
+            let short = format!("memory: {} MB free beside the floor, needs {}", mem_free.max(0), w.spec.peak_mb);
+            if w.mem_passed >= state.cfg.mem_pass_max {
+                stop = Some(format!("behind {}, which memory holds and {} later builds passed", w.id, w.mem_passed));
+                say(w, format!("{short}; passed {} times, so nothing behind it starts", w.mem_passed));
+                continue;
+            }
+            say(w, short);
             continue;
         }
         if !state.grants.is_empty() && state.last_start.is_some_and(|t| now.saturating_duration_since(t) < state.cfg.start_gap) {
@@ -1179,6 +1201,44 @@ mod tests {
         clock.advance(Duration::from_secs(60));
         s.observe(clock.now(), &obs(0.0));
         assert_eq!(admit(&s, clock.now()), [], "the head reserves");
+    }
+
+    /// waaagh#830: a memory-heavy waiter is passed by at most `mem_pass_max` builds that came after
+    /// it; then nothing behind it starts until memory frees, and it goes first.
+    #[test]
+    fn a_waiter_held_for_memory_is_passed_at_most_three_times() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let mut o = obs(0.0);
+        o.mem_available_mb = Some(20_000);
+        s.observe(clock.now(), &o);
+        let mut big = spec("big", "k-big");
+        big.peak_mb = 30_000;
+        big.cores_max = 2;
+        big.cores_min = 2;
+        let big = s.request(big, clock.now());
+        let mut granted = Vec::new();
+        for i in 0..5 {
+            clock.advance(Duration::from_secs(3));
+            let mut small = spec(&format!("s{i}"), &format!("k{i}"));
+            small.peak_mb = 100;
+            small.cores_max = 1;
+            small.cores_min = 1;
+            s.request(small, clock.now());
+            for g in admit(&s, clock.now()) {
+                let made = s.apply_grant(&g, &[], clock.now()).expect("grant");
+                granted.push(made.id);
+            }
+        }
+        assert_eq!(granted.len(), 3, "three later builds pass it, no more: {granted:?}");
+        let (_, why) = admit_explained(&s, clock.now());
+        assert!(why[&big].contains("passed 3 times"), "{}", why[&big]);
+        let next = s.waiters().iter().find(|w| w.id != big).expect("a small waiter").id.clone();
+        assert!(why[&next].contains("which memory holds"), "{}", why[&next]);
+        o.mem_available_mb = Some(64_000);
+        s.observe(clock.now(), &o);
+        let g = admit(&s, clock.now());
+        assert_eq!(g.first().map(|g| &g.waiter), Some(&big), "memory freed: the held one goes first");
     }
 
     #[test]

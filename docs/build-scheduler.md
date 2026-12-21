@@ -86,7 +86,10 @@ never waits for one, since two granted wrappers each blocking on a partial set o
 deadlock. `_slots.sh` reclaims a crashed holder's slots by PID and start time.
 
 Under a launchd-owned socket (Q1) a connect succeeds even while the daemon is still starting, so the
-client waits for the daemon's answer to its `hello` for 2 s and exits **69** if none comes.
+client waits for the daemon's answer to its `hello` for 2 s and exits **69** if none comes. After
+`hello`, `status`, `queue`, `cancel`, `history` and `shutdown` wait 2 s more for their answer, which
+the daemon gives from memory, and exit 69 without one (waaagh#830), so `host-load.sh` falls back on
+a stuck daemon without a timer of its own.
 
 ## 2. Protocol
 
@@ -262,7 +265,9 @@ for w in order:
   if draining: stop                                          # an alone run waits: start nothing
   if w.serial_key held, or any of w.resources held: skip
   if not disk_ok(w): skip, reason "disk"
-  if mem_free < w.peak: skip, reason "memory"
+  if mem_free < w.peak:
+    if 3 later arrivals were granted while memory held w: stop   # a bound on passing (waaagh#830)
+    skip, reason "memory"
   if grants and now − last_start < 2 s: stop                 # one start per 2 s: see the effect
   n = min(w.cores_max, free)
   if n < w.cores_min:
@@ -445,8 +450,27 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
   stops, so the next connection starts it again; `NotLaunchedByLaunchd` and `NoSuchSocket` (a job
   with no `Listeners` entry) mean it binds its own. A `serve` from a shell that finds something
   listening on the socket without holding the lock (launchd, for the agent) leaves that socket
-  alone, says whose it is and which daemon answered, and exits 0: taking it over would delete
-  launchd's socket and leave the agent unreachable until it is reloaded (waaagh#830).
+  alone and says whose it is: it refuses rather than hands over, because taking the socket would
+  delete launchd's and leave the agent unreachable until it is reloaded, and launchd already starts
+  a daemon on that socket's next connection (waaagh#830). It exits 0 when a daemon answers `hello`
+  there, and 69 when none does (waaagh#832), so a script can tell a served socket from a broken agent.
+- **By hand, without launchd** (the owner's decision, 2026-12-21, for the first trial):
+  `ORCHESTRATE_BUILD_AGENT=0` beside `ORCHESTRATE_BUILD_DAEMON=1` keeps everything the flag turns on
+  but never installs, loads or reloads the agent: `run` never calls launchctl or writes a plist. The
+  wrappers use whichever `serve` answers on the state directory's socket, and with none they exit 69
+  and the scripts take their slots. A separate variable rather than a new value of the flag, because
+  the scripts (`_build_daemon.sh`, `gate-slot.sh`, `host-load.sh`, `trial-slot.sh`) test the flag for
+  exactly `1`, and a value such as `manual` would turn the daemon off for all of them. Start and stop:
+
+  ```bash
+  export ORCHESTRATE_BUILD_DAEMON=1 ORCHESTRATE_BUILD_AGENT=0   # in every lane's environment
+  waaagh build serve                 # in its own terminal; the state dir is $ORCHESTRATE_STATE_DIR
+  waaagh build shutdown --when-idle  # or `shutdown`, or Ctrl-C (SIGINT) / SIGTERM in that terminal
+  ```
+
+  Stopped, a hand-started daemon removes its socket; what stays is in `<state dir>/build-daemon/`
+  only (`lock`, `history.jsonl`, an empty `js/`). An agent installed earlier is untouched by the
+  variable: `waaagh build uninstall` removes it.
 - **The launchd agent** (the owner's decision, 2026-12-21): one per user, label
   `io.github.tinkworks.waaagh.build`, plist `~/Library/LaunchAgents/io.github.tinkworks.waaagh.build.plist`.
   It is installed only with `ORCHESTRATE_BUILD_DAEMON=1` and only on macOS, by `waaagh build run` the
@@ -469,7 +493,9 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
     ends it, and the next `run` moves the agent to the new binary.
   - Removing it: `waaagh build uninstall` boots it out (stopping its daemon) and deletes the plist;
     with no agent it says so and exits 0. Turning the flag off doesn't remove it, and an agent whose
-    daemon nobody connects to costs nothing.
+    daemon nobody connects to costs nothing. With the flag still at 1, the next `run` that finds no
+    daemon installs the agent again (waaagh#832): to keep it off, unset the flag, or set
+    `ORCHESTRATE_BUILD_AGENT=0`, before or right after `uninstall`.
   - Guards (waaagh#832). Two `run`s on first use: `ensure` holds `flock` on
     `build-daemon/agent.lock`, and each load's time goes in `build-daemon/agent.loaded`; a `run`
     whose connect failed before another loaded the agent leaves it loaded instead of booting out
@@ -477,7 +503,11 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
     not the agent's (or has none) is never rewritten, booted out or deleted: install and `uninstall`
     say whose it is and stop. A socket path of 104 bytes or more (`sun_path` on macOS, its NUL
     included) installs nothing, since launchd could never bind it: `run` falls back to the slots
-    (69) and says why once per path (`build-daemon/agent.sock-too-long`).
+    (69) and says why once per path (`build-daemon/agent.sock-too-long`). An agent for another
+    state directory is said once per socket too (`build-daemon/agent.foreign`), naming
+    `waaagh build uninstall`. Each launchctl call runs in a process group of its own and is ended
+    after 5 s, so a hung launchctl never holds `agent.lock` past it; that `run` falls back. A load
+    time in `agent.loaded` later than now (the clock stepped back) is stale, not fresh.
   - Tests never touch the real agent: `WAAAGH_LAUNCH_AGENTS_DIR`, `WAAAGH_LAUNCHD_LABEL` and
     `WAAAGH_LAUNCHCTL` point the plist, the label and launchctl elsewhere, and the e2e tests turn
     the flag off for every other `waaagh` they run. They stay in release builds, because the e2e
@@ -492,7 +522,10 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
     `WAAAGH_LIVE_LAUNCHD=1 cargo nextest run -p waaagh --run-ignored only -E 'test(/launchd/)'`,
     which also runs `a_launchd_agent_starts_the_daemon_on_its_first_connection` (label
     `com.github.tinkworks.waaagh.test.<pid>`). Both passed on 2026-12-21 on the owner's Mac (macOS
-    26.6.2); `launchctl bootout` returns before launchd drops the job, so the test waits for
+    26.6.2). The stub tests of `run`'s install (`with_the_flag_on_...`, `two_runs_on_first_use_...`,
+    `a_socket_path_too_long_...`, `a_hung_launchctl_...`, `another_state_directorys_agent_...`) are
+    `cfg(target_os = "macos")`, since `run` installs nothing elsewhere: CI is Linux, so they run
+    only where `cargo t` runs on a Mac (each lane's gates, before a push); `launchctl bootout` returns before launchd drops the job, so the test waits for
     `launchctl print` to stop finding it.
 - The jobserver FIFOs come from `kae-spectra-sys` (section 8, 2026-12-21): `create_fifo_in` makes a
   new grant's in `js/` and opens both its ends, `open_fifo_in` opens one an earlier daemon left
@@ -515,14 +548,17 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
   10 s after start and 600 s later read 0:00.02 and 7,744 KB, then 0:01.59 and 9,520 KB. That is
   1.57 s of CPU in 600 s, about 0.26 % of one core, and under 10 MB resident. A review's run on the
   same Mac (04:56:45 to 05:01:45 UTC, 1-minute load 4.7 to 6, same command) read 1.14 s in 300 s,
-  0.38 %. **Both are over section 5's idle budget of 0.1 % of one core**, by three to four times; the
-  1 Hz decision stands. The sample alone is 0.58 ms (section 4), about 0.06 %; the rest is the work
-  around it each tick, not measured apart: building the full process table through
-  `kae-spectra-proc`, the host's CPU times, the runtime's wakeups. What
-  would bring it down, at 1 Hz: skip the process table while no grant is held (an idle daemon needs
-  only the host's CPU times for `E`; groups are read only for grants), reuse the table's buffers from
-  tick to tick, and run on a current-thread runtime. Section 5's e2e check of the idle sample (ten
-  fake minutes on a fake process table) is not written yet.
+  0.38 %. Both were over section 5's idle budget of 0.1 % of one core, by three to four times. Most
+  of it was the full process table read through `kae-spectra-proc` each tick, which an idle daemon
+  doesn't need: groups are read only for grants, and `E` needs only the host's CPU times. Since
+  waaagh#830 the daemon reads the table only while it holds a grant, and clears the sampler while it
+  holds none, so a grant's live CPU is never averaged across an idle spell. Measured 2026-12-21
+  13:05:01 to 13:15:11 UTC on the same Mac (1-minute load 5.3 falling to 2.6), two release builds
+  side by side on temporary state dirs, `waaagh build --state-dir DIR serve` with no build and
+  `ps -o time=,rss= -p PID` 10 s and 610 s after start: with the table every tick 0:00.03 then
+  0:01.50 (1.47 s in 600 s, 0.25 %, 9.5 MB); without it while idle 0:00.01 then 0:00.09 (0.08 s
+  in 600 s, **0.013 %**, 5 MB), within the budget at 1 Hz. Section 5's e2e check of the idle sample
+  (ten fake minutes on a fake process table) is not written yet.
 - A group is judged alive by its pgid alone (in the sample, else `kill(-pgid, 0)`), not yet by the
   start time section 5 names: a group that empties and whose pgid is reused within one tick would
   be counted alive. The risk is small, and the start-time check is still to do.

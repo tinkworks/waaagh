@@ -3,7 +3,8 @@
 //! `Sockets` entry so launchd starts the daemon on the first connection and no `KeepAlive`.
 //!
 //! `waaagh build run` installs it, or brings it up to date, when it finds no daemon, only with
-//! `ORCHESTRATE_BUILD_DAEMON=1` and only on macOS. The plist on disk is compared byte for byte
+//! `ORCHESTRATE_BUILD_DAEMON=1`, only on macOS, and never with `ORCHESTRATE_BUILD_AGENT=0` (a `serve`
+//! started by hand). The plist on disk is compared byte for byte
 //! with the one this binary would write: equal is left alone; different (another binary's path,
 //! as after a plugin update, an older waaagh's keys, another log path) is replaced and reloaded;
 //! one whose socket is another state directory's is someone else's agent and is left alone.
@@ -35,6 +36,12 @@ use super::sys;
 pub(super) const LABEL: &str = "io.github.tinkworks.waaagh.build";
 /// Turns the daemon on for the scripts and the wrapper; the agent is installed only with it set to 1.
 pub(super) const FLAG_VAR: &str = "ORCHESTRATE_BUILD_DAEMON";
+/// `0`: the daemon is used (with [`FLAG_VAR`] at 1) but its agent is never installed or loaded: a
+/// `serve` started by hand serves the wrappers, and with none they take the slots.
+pub(super) const AGENT_VAR: &str = "ORCHESTRATE_BUILD_AGENT";
+/// How long one launchctl call may take before its process group is ended: `ensure` makes it under
+/// the agent's lock, which other `run`s wait on.
+pub(super) const LAUNCHCTL_WAIT: Duration = Duration::from_secs(5);
 /// For tests only: the directory the plist goes in instead of `~/Library/LaunchAgents`.
 pub(super) const DIR_VAR: &str = "WAAAGH_LAUNCH_AGENTS_DIR";
 /// For tests only: the agent's label instead of [`LABEL`], so a live test never touches the real agent.
@@ -69,9 +76,10 @@ pub(super) fn sock_fits(sock: &str) -> bool {
     sock.len() < SUN_PATH_LEN
 }
 
-/// Whether the wrapper may install the agent: the flag is `1` and the system is macOS.
-pub(super) fn wanted(flag: Option<&OsStr>, os: &str) -> bool {
-    flag.is_some_and(|f| f == "1") && os == "macos"
+/// Whether the wrapper may install the agent: the flag is `1`, [`AGENT_VAR`] isn't `0` and the
+/// system is macOS.
+pub(super) fn wanted(flag: Option<&OsStr>, agent: Option<&OsStr>, os: &str) -> bool {
+    flag.is_some_and(|f| f == "1") && agent.is_none_or(|a| a != "0") && os == "macos"
 }
 
 /// What the plist says, every path absolute and UTF-8.
@@ -199,33 +207,50 @@ impl Launchctl {
         Launchctl(std::env::var_os(LAUNCHCTL_VAR).map_or_else(|| PathBuf::from("/bin/launchctl"), PathBuf::from))
     }
 
+    /// Runs launchctl with `args` in a process group of its own, its stderr kept: one that hasn't
+    /// exited within [`LAUNCHCTL_WAIT`] has its group ended and is an error, so a hung launchctl
+    /// never holds the agent's lock past it (waaagh#832).
     #[expect(
         clippy::disallowed_methods,
         reason = "launchctl is the interface to launchd jobs; run only on first use and by uninstall, never per build"
     )]
+    fn run(&self, args: &[&OsStr]) -> io::Result<(std::process::ExitStatus, String)> {
+        use std::io::Read as _;
+        use std::os::unix::process::CommandExt as _;
+        let line = || args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<String>>().join(" ");
+        let mut child =
+            Command::new(&self.0).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).process_group(0).spawn()?;
+        let budget = waaagh_core::wait::Budget { cap: LAUNCHCTL_WAIT, poll: Duration::from_millis(10) };
+        let waited = waaagh_core::wait::until_blocking(&System, std::thread::sleep, "launchctl", budget, || child.try_wait().transpose());
+        let Ok(status) = waited else {
+            sys::signal_group(child.id(), 9);
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("launchctl {} did not exit within {}s; stopped it", line(), LAUNCHCTL_WAIT.as_secs()),
+            ));
+        };
+        let status = status?;
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut err);
+        }
+        Ok((status, err))
+    }
+
     fn call(&self, args: &[&OsStr]) -> io::Result<()> {
-        let out = Command::new(&self.0).args(args).stdin(Stdio::null()).output()?;
-        if out.status.success() {
+        let (status, err) = self.run(args)?;
+        if status.success() {
             return Ok(());
         }
         let line: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        Err(io::Error::other(format!("launchctl {}: {}", line.join(" "), String::from_utf8_lossy(&out.stderr).trim())))
+        Err(io::Error::other(format!("launchctl {}: {}", line.join(" "), err.trim())))
     }
 }
 
 impl Launchd for Launchctl {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "launchctl is the interface to launchd jobs; run only on first use and by uninstall, never per build"
-    )]
     fn loaded(&self, target: &str) -> bool {
-        Command::new(&self.0)
-            .args(["print", target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        self.run(&[OsStr::new("print"), OsStr::new(target)]).is_ok_and(|(s, _)| s.success())
     }
 
     fn bootstrap(&self, domain: &str, plist: &Path) -> io::Result<()> {
@@ -288,9 +313,11 @@ pub(super) struct Loads {
 }
 
 impl Loads {
+    /// The last load came after `asked`, and not after now: a time in the future (the clock stepped
+    /// back since) is stale, so a broken agent is never kept loaded until time catches up.
     fn fresh(&self) -> bool {
         let at = std::fs::read_to_string(&self.stamp).ok().and_then(|t| t.trim().parse::<u128>().ok());
-        at.is_some_and(|at| at >= self.asked.as_micros())
+        at.is_some_and(|at| at >= self.asked.as_micros() && at <= self.clock.unix().as_micros())
     }
 
     fn mark(&self) -> io::Result<()> {
@@ -435,7 +462,7 @@ fn first_time(marker: &Path, key: &str) -> bool {
 /// up to date, and says so on stderr. True when launchd should now answer a second connect.
 /// `listening`: the first connect succeeded but no `hello` came. `asked`: the wall time before it.
 pub(super) fn first_use(paths: &Paths, listening: bool, asked: Duration) -> bool {
-    if !wanted(std::env::var_os(FLAG_VAR).as_deref(), std::env::consts::OS) {
+    if !wanted(std::env::var_os(FLAG_VAR).as_deref(), std::env::var_os(AGENT_VAR).as_deref(), std::env::consts::OS) {
         return false;
     }
     let ensured = Agent::from_env().and_then(|agent| {
@@ -464,7 +491,9 @@ pub(super) fn first_use(paths: &Paths, listening: bool, asked: Duration) -> bool
             false
         }
         Ok((Ensured::Foreign { sock }, plist)) => {
-            eprintln!("waaagh build: {} serves another state directory ({sock}); left alone", plist.display());
+            if first_time(&paths.dir.join("agent.foreign"), &sock) {
+                eprintln!("{}", foreign_message(&plist, &sock));
+            }
             false
         }
         Ok((done, plist)) => {
@@ -476,6 +505,15 @@ pub(super) fn first_use(paths: &Paths, listening: bool, asked: Duration) -> bool
             false
         }
     }
+}
+
+/// What `run` says, once per socket, when the agent serves another state directory.
+fn foreign_message(plist: &Path, sock: &str) -> String {
+    format!(
+        "waaagh build: the launchd agent {} serves another state directory ({sock}); left alone, and builds here take \
+         the slots. `waaagh build uninstall` removes it, and the next `run` installs one for this state directory. (Said once.)",
+        plist.display()
+    )
 }
 
 fn describe(e: &Ensured) -> &'static str {
@@ -636,10 +674,13 @@ mod tests {
 
     #[test]
     fn it_installs_only_with_the_flag_on_and_on_macos() {
-        assert!(wanted(Some(OsStr::new("1")), "macos"));
-        assert!(!wanted(None, "macos"), "flag unset");
-        assert!(!wanted(Some(OsStr::new("0")), "macos"), "flag off");
-        assert!(!wanted(Some(OsStr::new("1")), "linux"), "not macOS");
+        let on = Some(OsStr::new("1"));
+        assert!(wanted(on, None, "macos"));
+        assert!(wanted(on, Some(OsStr::new("1")), "macos"));
+        assert!(!wanted(None, None, "macos"), "flag unset");
+        assert!(!wanted(Some(OsStr::new("0")), None, "macos"), "flag off");
+        assert!(!wanted(on, None, "linux"), "not macOS");
+        assert!(!wanted(on, Some(OsStr::new("0")), "macos"), "ORCHESTRATE_BUILD_AGENT=0: a hand-started serve, no agent");
     }
 
     #[test]
@@ -730,6 +771,34 @@ mod tests {
         let later =
             Loads { stamp: dir.join("agent.loaded"), asked: waaagh_core::clock::Clock::unix(&clock), clock: std::sync::Arc::new(clock) };
         assert_eq!(a.ensure(&s, true, &later).expect("later"), Ensured::Reloaded);
+    }
+
+    /// waaagh#832: a load stamped after now (the clock stepped back since) is stale, so the agent
+    /// it names is reloaded instead of kept.
+    #[test]
+    fn a_load_in_the_future_is_stale() {
+        let dir = Scratch::new("agent-future");
+        let clock = waaagh_core::clock::Fake::default();
+        let now = waaagh_core::clock::Clock::unix(&clock);
+        let l = Loads { stamp: dir.join("agent.loaded"), asked: now, clock: std::sync::Arc::new(clock.clone()) };
+        std::fs::write(&l.stamp, format!("{}\n", now.as_micros())).expect("stamp");
+        assert!(l.fresh(), "a load at the time asked is fresh");
+        std::fs::write(&l.stamp, format!("{}\n", (now + Duration::from_secs(3600)).as_micros())).expect("stamp");
+        assert!(!l.fresh(), "an hour ahead of the clock is stale");
+        clock.advance(Duration::from_secs(3600));
+        assert!(l.fresh(), "once the clock has caught up it is a load after the ask again");
+    }
+
+    /// waaagh#832: the "another state directory" message names `waaagh build uninstall` and is said
+    /// once per socket.
+    #[test]
+    fn the_foreign_agent_message_names_uninstall_and_is_said_once() {
+        let m = foreign_message(Path::new("/la/a.plist"), "/other/build-daemon/sock");
+        assert!(m.contains("`waaagh build uninstall`") && m.contains("/other/build-daemon/sock") && m.contains("Said once"), "{m}");
+        let dir = Scratch::new("agent-foreign-once");
+        let marker = dir.join("agent.foreign");
+        assert!(first_time(&marker, "/other/build-daemon/sock"));
+        assert!(!first_time(&marker, "/other/build-daemon/sock"), "not on the next run");
     }
 
     #[test]

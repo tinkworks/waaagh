@@ -107,6 +107,7 @@ None yet: no crate may use `unsafe`.
 ## Map
 
 - `apps/waaagh` — CLI; one module per subcommand under `src/cmd/`. `serve` is what Fly runs.
+- `crates/waaagh-builds` — the local build scheduler's rules (docs/build-scheduler.md): admission, lending ledger, adapters, history, socket protocol; no I/O. Process table from `kae-spectra-proc`.
 - `crates/waaagh-classify` — which CI jobs a change needs (`changes.sh`'s rules), per-job inputs, audit of files tests read (`ci/runtime-reads.txt`).
 - `crates/waaagh-client` — `HttpClient` (custom TCP+TLS connector, ALPN h2), `loadgen`.
 - `crates/waaagh-core` — clock, idgen, random, retry, circuitbreaker, ratelimit, kv, eventbus, paginator, stats, wait.

@@ -1,11 +1,13 @@
 //! `waaagh build`: the local build scheduler (docs/build-scheduler.md). `serve` is the daemon; `run`
 //! asks it for cores and runs a command in the grant; `status`, `queue`, `cancel`, `history` and
 //! `shutdown` are the operations table's other rows, one subcommand each
-//! (`waaagh_builds::ops::OPS`).
+//! (`waaagh_builds::ops::OPS`); `uninstall` removes the daemon's launchd agent (`agent.rs`), which
+//! `run` installs on first use with `ORCHESTRATE_BUILD_DAEMON=1` on macOS.
 //!
 //! The daemon's files are under `<state dir>/build-daemon/`, a 0700 directory: `lock` (held for the
 //! daemon's life), `sock`, `js/<id>` (jobserver FIFOs) and `history.jsonl`.
 
+mod agent;
 mod client;
 mod daemon;
 mod fifo;
@@ -65,6 +67,8 @@ enum Command {
         #[arg(long)]
         when_idle: bool,
     },
+    /// Boot out the daemon's launchd agent and delete its plist; with no agent, say so. Exits 0.
+    Uninstall,
 }
 
 #[derive(clap::Args, Debug)]
@@ -91,6 +95,8 @@ impl TargetArgs {
 
 /// The daemon's files.
 pub(super) struct Paths {
+    /// The state directory.
+    state: PathBuf,
     dir: PathBuf,
     lock: PathBuf,
     sock: PathBuf,
@@ -104,7 +110,7 @@ impl Paths {
             std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from).join(".claude").join("orchestrate")
         });
         let dir = root.join("build-daemon");
-        Paths { lock: dir.join("lock"), sock: dir.join("sock"), js: dir.join("js"), history: dir.join("history.jsonl"), dir }
+        Paths { lock: dir.join("lock"), sock: dir.join("sock"), js: dir.join("js"), history: dir.join("history.jsonl"), dir, state: root }
     }
 }
 
@@ -119,6 +125,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<i32> {
         Command::Cancel(t) => Ok(one(&paths, &ClientMsg::Cancel { target: t.target() }, t.json).await),
         Command::History { repo, key, json } => Ok(one(&paths, &ClientMsg::History { repo, key }, json).await),
         Command::Shutdown { when_idle } => Ok(one(&paths, &ClientMsg::Shutdown { when_idle }, false).await),
+        Command::Uninstall => Ok(agent::uninstall()),
     }
 }
 
@@ -127,7 +134,7 @@ async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
     let mut conn = match Conn::open(&paths.sock).await {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("waaagh build: the daemon is unavailable ({})", e.0);
+            eprintln!("waaagh build: the daemon is unavailable ({})", e.why);
             return EXIT_UNAVAILABLE;
         }
     };

@@ -33,6 +33,16 @@ const CAP: Budget = Budget { cap: Duration::from_secs(20), ..Budget::TEST };
 /// What the daemon reads as its builds' disk, free and total bytes: far over the 100 GB floor.
 const DISK: &str = "1000000000000 2000000000000";
 
+/// `waaagh`, which never installs or removes this user's launchd agent, whatever environment the
+/// tests run in: the flag that lets `run` install it is off, and the agent's directory and
+/// launchctl (test-only overrides) point at nothing. A test of the agent sets its own.
+fn waaagh() -> Command {
+    let mut c = Command::new(&*BIN);
+    c.env_remove("ORCHESTRATE_BUILD_DAEMON").env_remove("WAAAGH_LAUNCHD_LABEL");
+    c.env("WAAAGH_LAUNCH_AGENTS_DIR", "/nonexistent/LaunchAgents").env("WAAAGH_LAUNCHCTL", "/nonexistent/launchctl");
+    c
+}
+
 fn wait<T>(what: &str, check: impl FnMut() -> Option<T>) -> T {
     until_blocking(&System, std::thread::sleep, what, CAP, check).unwrap_or_else(|e| panic!("{e}"))
 }
@@ -94,7 +104,7 @@ impl Host {
     }
 
     fn start_daemon(&mut self) {
-        let mut cmd = Command::new(&*BIN);
+        let mut cmd = waaagh();
         cmd.args(["build", "--state-dir"]).arg(self.dir.path()).args(["serve", "--cores", "8", "--lifeline-stdin", "--busy-from"]);
         cmd.arg(self.dir.join("busy")).arg("--disk-from").arg(self.dir.join("disk")).arg("--memory-from").arg(self.dir.join("memory"));
         cmd.args(["--tick-ms", "50", "--window-ms", "200", "--start-gap-ms", "50", "--young-ms", "200"]);
@@ -125,7 +135,7 @@ impl Host {
     }
 
     fn build(&self, args: &[&str]) -> Output {
-        Command::new(&*BIN).args(["build", "--state-dir"]).arg(self.dir.path()).args(args).output().expect("waaagh build")
+        waaagh().args(["build", "--state-dir"]).arg(self.dir.path()).args(args).output().expect("waaagh build")
     }
 
     fn try_queue(&self) -> Option<Value> {
@@ -145,7 +155,7 @@ impl Host {
     /// Starts `waaagh build run --lane NAME OPTS -- sh -c SCRIPT` in the scratch directory, its
     /// stderr in NAME.log. It waits a minute for a grant unless OPTS say otherwise.
     fn run(&self, name: &str, opts: &[&str], script: &str) -> GroupChild {
-        let mut cmd = Command::new(&*BIN);
+        let mut cmd = waaagh();
         cmd.args(["build", "--state-dir"]).arg(self.dir.path()).args(["run", "--lane", name]).args(opts);
         if !opts.contains(&"--wait") {
             cmd.args(["--wait", "60s"]);
@@ -410,7 +420,7 @@ fn main() {
 #[test]
 fn run_exits_69_without_running_the_command_when_no_daemon_answers() {
     let dir = Scratch::short("build-down");
-    let out = Command::new(&*BIN)
+    let out = waaagh()
         .args(["build", "--state-dir"])
         .arg(dir.path())
         .args(["run", "--lane", "x", "--unavailable-file"])
@@ -422,7 +432,7 @@ fn run_exits_69_without_running_the_command_when_no_daemon_answers() {
     assert_eq!(out.status.code(), Some(69), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!dir.join("ran").exists());
     assert_eq!(std::fs::read_to_string(dir.join("down")).ok().as_deref(), Some("unavailable\n"), "the file says not run");
-    let q = Command::new(&*BIN).args(["build", "--state-dir"]).arg(dir.path()).arg("queue").output().expect("queue");
+    let q = waaagh().args(["build", "--state-dir"]).arg(dir.path()).arg("queue").output().expect("queue");
     assert_eq!(q.status.code(), Some(69));
 }
 
@@ -481,7 +491,7 @@ fn a_daemon_on_a_lifeline_exits_when_its_stdin_closes() {
 #[test]
 fn a_second_daemon_on_the_same_state_dir_exits_0_and_leaves_the_first_serving() {
     let h = Host::new("build-one");
-    let out = Command::new(&*BIN).args(["build", "--state-dir"]).arg(h.dir.path()).args(["serve", "--cores", "2"]).output().expect("serve");
+    let out = waaagh().args(["build", "--state-dir"]).arg(h.dir.path()).args(["serve", "--cores", "2"]).output().expect("serve");
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(h.queue()["budget"], 8, "the first daemon still answers");
 }
@@ -598,8 +608,7 @@ fn a_launchd_agent_starts_the_daemon_on_its_first_connection() {
     let out = Command::new("/bin/launchctl").arg("bootstrap").arg(format!("gui/{uid}")).arg(&plist).output().expect("launchctl");
     assert!(out.status.success(), "launchctl bootstrap: {}", String::from_utf8_lossy(&out.stderr));
     assert!(launchd_pid(&label).is_none(), "nothing runs before the first connection");
-    let build =
-        |args: &[&str]| Command::new(&*BIN).args(["build", "--state-dir"]).arg(dir.path()).args(args).output().expect("waaagh build");
+    let build = |args: &[&str]| waaagh().args(["build", "--state-dir"]).arg(dir.path()).args(args).output().expect("waaagh build");
     for round in ["first", "second"] {
         let q = wait(&format!("the {round} daemon to answer queue"), || {
             let out = build(&["queue", "--json"]);
@@ -618,4 +627,214 @@ fn a_launchd_agent_starts_the_daemon_on_its_first_connection() {
     let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default();
     assert_eq!(log.matches("launchd=true").count(), 2, "{log}");
     drop(agent);
+}
+
+/// A scratch `LaunchAgents` directory and a launchctl stub that logs its calls and keeps one job's
+/// loaded state in a file: `print` succeeds while it is loaded.
+struct StubLaunchd {
+    dir: Scratch,
+}
+
+impl StubLaunchd {
+    fn new(tag: &str) -> StubLaunchd {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Scratch::short(tag);
+        let stub = dir.join("launchctl");
+        let (log, loaded) = (dir.join("launchctl.log"), dir.join("loaded"));
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$1\" in\n  print) [ -e '{loaded}' ] ;;\n  bootstrap) : > '{loaded}' ;;\n  bootout) rm -f '{loaded}' ;;\nesac\n",
+                log = log.display(),
+                loaded = loaded.display(),
+            ),
+        )
+        .expect("stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        StubLaunchd { dir }
+    }
+
+    fn agents(&self) -> PathBuf {
+        self.dir.join("LaunchAgents")
+    }
+
+    fn plist(&self) -> PathBuf {
+        self.agents().join("io.github.tinkworks.waaagh.build.plist")
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.dir.join("launchctl.log")).unwrap_or_default()
+    }
+
+    /// `waaagh build --state-dir <scratch> ARGS` with the stub and the scratch `LaunchAgents`.
+    fn build(&self, flag: bool, args: &[&str]) -> Output {
+        let mut c = waaagh();
+        c.env("WAAAGH_LAUNCH_AGENTS_DIR", self.agents()).env("WAAAGH_LAUNCHCTL", self.dir.join("launchctl"));
+        if flag {
+            c.env("ORCHESTRATE_BUILD_DAEMON", "1");
+        }
+        c.args(["build", "--state-dir"]).arg(self.dir.join("state")).args(args).current_dir(self.dir.path()).output().expect("waaagh build")
+    }
+}
+
+const RUN_TRUE: &[&str] = &["run", "--lane", "x", "--wait", "5s", "--tool", "generic", "--", "true"];
+
+/// Without `ORCHESTRATE_BUILD_DAEMON=1` the wrapper finds no daemon, exits 69 and installs nothing.
+#[test]
+fn with_the_flag_off_the_wrapper_installs_no_agent() {
+    let l = StubLaunchd::new("agent-off");
+    let out = l.build(false, RUN_TRUE);
+    assert_eq!(out.status.code(), Some(69), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!l.agents().exists(), "no LaunchAgents written");
+    assert_eq!(l.calls(), "", "launchctl not run");
+}
+
+/// With the flag on, the first `run` that finds no daemon installs the agent: its plist names this
+/// binary, the state directory, launchd's socket and the logs, and launchctl loads it.
+#[cfg(target_os = "macos")]
+#[test]
+fn with_the_flag_on_the_wrapper_installs_the_agent_on_first_use() {
+    let l = StubLaunchd::new("agent-on");
+    let out = l.build(true, RUN_TRUE);
+    let err = String::from_utf8_lossy(&out.stderr);
+    // The stub starts no daemon: the second connect fails too, and the scripts fall back.
+    assert_eq!(out.status.code(), Some(69), "{err}");
+    assert!(err.contains("installed"), "{err}");
+    let plist = std::fs::read_to_string(l.plist()).expect("the plist");
+    let state = l.dir.join("state");
+    for want in [BIN.display().to_string(), state.display().to_string(), state.join("build-daemon/sock").display().to_string()] {
+        assert!(plist.contains(&format!("<string>{want}</string>")), "{want} in {plist}");
+    }
+    assert!(plist.contains("<key>Listeners</key>") && !plist.contains("KeepAlive"), "{plist}");
+    let uid = rustix::process::getuid().as_raw();
+    assert_eq!(l.calls(), format!("print gui/{uid}/io.github.tinkworks.waaagh.build\nbootstrap gui/{uid} {}\n", l.plist().display()));
+    let again = l.build(true, RUN_TRUE);
+    assert_eq!(again.status.code(), Some(69));
+    assert_eq!(std::fs::read_to_string(l.plist()).expect("the plist"), plist, "the same plist is left as it is");
+}
+
+/// Not macOS: no launchd, so the flag installs nothing.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn off_macos_the_flag_installs_no_agent() {
+    let l = StubLaunchd::new("agent-linux");
+    assert_eq!(l.build(true, RUN_TRUE).status.code(), Some(69));
+    assert!(!l.agents().exists());
+    assert_eq!(l.calls(), "");
+}
+
+/// `waaagh build uninstall` with no agent says so and exits 0; with one it boots it out and deletes
+/// its plist.
+#[test]
+fn uninstall_removes_the_agent_and_without_one_says_so() {
+    let l = StubLaunchd::new("agent-rm");
+    let none = l.build(false, &["uninstall"]);
+    assert_eq!(none.status.code(), Some(0), "{}", String::from_utf8_lossy(&none.stderr));
+    assert!(String::from_utf8_lossy(&none.stdout).contains("nothing to remove"));
+    assert!(!l.calls().contains("bootout"));
+    std::fs::create_dir_all(l.agents()).expect("LaunchAgents");
+    std::fs::write(l.plist(), "<plist/>").expect("plist");
+    std::fs::write(l.dir.join("loaded"), "").expect("loaded");
+    let out = l.build(false, &["uninstall"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("removed"));
+    let uid = rustix::process::getuid().as_raw();
+    assert!(l.calls().contains(&format!("bootout gui/{uid}/io.github.tinkworks.waaagh.build")), "{}", l.calls());
+    assert!(!l.plist().exists());
+}
+
+/// waaagh#830: `serve` while something else listens on the socket without the lock (launchd, for
+/// its agent) leaves that socket alone, says whose it is and exits 0.
+#[test]
+fn serve_leaves_a_socket_another_listener_owns() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let dir = Scratch::short("build-owned");
+    let state = dir.join("build-daemon");
+    std::fs::DirBuilder::new().mode(0o700).create(&state).expect("the daemon's directory");
+    let sock = state.join("sock");
+    let theirs = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+    let out = waaagh().args(["build", "--state-dir"]).arg(dir.path()).args(["serve", "--cores", "2"]).output().expect("serve");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("launchd's") && err.contains("not starting another"), "{err}");
+    assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok(), "the socket is still the listener's");
+    drop(theirs);
+}
+
+/// The live install (docs/build-scheduler.md, section 1): a throwaway agent with a binary that is
+/// gone, as after a plugin update, is found when its socket starts nothing, replaced by this
+/// binary's and reloaded; the daemon then answers through launchd, and `uninstall` removes it all.
+/// Label `com.github.tinkworks.waaagh.test.install.<pid>`, plist in the scratch directory, booted
+/// out and deleted however the test ends.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "loads a throwaway launchd agent: WAAAGH_LIVE_LAUNCHD=1 and --run-ignored"]
+fn the_wrapper_replaces_a_stale_launchd_agent_and_uninstall_removes_it() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    assert!(
+        std::env::var_os("WAAAGH_LIVE_LAUNCHD").is_some_and(|v| v == "1"),
+        "set WAAAGH_LIVE_LAUNCHD=1 to load a throwaway launchd agent"
+    );
+    let dir = Scratch::short("build-li");
+    let agents = dir.join("la");
+    std::fs::create_dir(&agents).expect("LaunchAgents");
+    let label = format!("com.github.tinkworks.waaagh.test.install.{}", std::process::id());
+    let plist = agents.join(format!("{label}.plist"));
+    let state = dir.join("build-daemon");
+    std::fs::DirBuilder::new().mode(0o700).create(&state).expect("the daemon's directory");
+    let sock = state.join("sock");
+    let uid = rustix::process::getuid().as_raw();
+    std::fs::write(
+        &plist,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key><array><string>/nonexistent/old-plugin/waaagh</string><string>build</string><string>serve</string></array>
+  <key>Sockets</key>
+  <dict><key>Listeners</key><dict><key>SockPathName</key><string>{sock}</string><key>SockPathMode</key><integer>384</integer></dict></dict>
+  <key>ThrottleInterval</key><integer>1</integer>
+</dict>
+</plist>
+"#,
+            sock = xml(&sock),
+        ),
+    )
+    .expect("stale plist");
+    let guard = Agent { target: format!("gui/{uid}/{label}"), plist: plist.clone() };
+    let out = Command::new("/bin/launchctl").arg("bootstrap").arg(format!("gui/{uid}")).arg(&plist).output().expect("launchctl");
+    assert!(out.status.success(), "launchctl bootstrap: {}", String::from_utf8_lossy(&out.stderr));
+    let build = |flag: bool, args: &[&str]| {
+        let mut c = Command::new(&*BIN);
+        c.env("WAAAGH_LAUNCH_AGENTS_DIR", &agents).env("WAAAGH_LAUNCHD_LABEL", &label).env_remove("WAAAGH_LAUNCHCTL");
+        if flag {
+            c.env("ORCHESTRATE_BUILD_DAEMON", "1");
+        } else {
+            c.env_remove("ORCHESTRATE_BUILD_DAEMON");
+        }
+        c.args(["build", "--state-dir"]).arg(dir.path()).args(args).current_dir(dir.path()).output().expect("waaagh build")
+    };
+    let out = build(true, &["run", "--lane", "live", "--wait", "5s", "--tool", "generic", "--cores-max", "1", "--", "true"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(69), "the daemon answered after the replace: {err}");
+    assert!(err.contains("replaced"), "{err}");
+    let now = std::fs::read_to_string(&plist).expect("the plist");
+    assert!(now.contains(&format!("<string>{}</string>", xml(&BIN))), "{now}");
+    let pid = wait("launchd to name the daemon's pid", || launchd_pid(&label));
+    let _dog = Watchdog::on(pid);
+    let q = build(false, &["queue", "--json"]);
+    assert!(q.status.success(), "{}", String::from_utf8_lossy(&q.stderr));
+    let log = std::fs::read_to_string(state.join("daemon.err.log")).unwrap_or_default();
+    assert!(log.contains("launchd=true"), "{log}");
+    let rm = build(false, &["uninstall"]);
+    assert_eq!(rm.status.code(), Some(0), "{}", String::from_utf8_lossy(&rm.stderr));
+    assert!(!plist.exists());
+    // bootout returns before launchd has dropped the job: wait for `print` to stop finding it.
+    wait("launchd to drop the agent", || {
+        let print = Command::new("/bin/launchctl").args(["print", &guard.target]).output().expect("launchctl print");
+        (!print.status.success()).then_some(())
+    });
+    drop(guard);
 }

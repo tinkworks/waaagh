@@ -261,3 +261,29 @@ cores_held() { find "$ORCHESTRATE_SLOT_DIR/cargo" -name holder 2>/dev/null | wc 
   ORCHESTRATE_CARGO_STAGGER=0 run "$SCRIPTS/gate-slot.sh" --wait 1 -- cargo build
   [ "$status" -eq 0 ]
 }
+
+@test "regression (review 817-c 2): a gradle build or a plain gate inside trial-slot.sh --alone still waits for the heavy slot, and has no cargo budget" {
+  export ORCHESTRATE_TRIAL_LOCK="$BATS_TEST_TMPDIR/trial.lock" ORCHESTRATE_TRIAL_MAX_LOAD=999
+  printf '#!/bin/sh\necho "gradle jobs=${CARGO_BUILD_JOBS:-}|rust=${RUST_TEST_THREADS:-}|opts=${GRADLE_OPTS:-}"\n' >"$BATS_TEST_TMPDIR/bin/gradle"
+  chmod +x "$BATS_TEST_TMPDIR/bin/gradle"
+  # With no other build: a gradle build runs in its own slot, without the trial's budget.
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- "$SCRIPTS/gate-slot.sh" --wait 3 -- gradle build
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"already inside"* ]]
+  [[ "$output" == *"gradle jobs=|rust=|opts="*"workers.max="* ]]
+  # Another lane's heavy build holds the slot.
+  sh -c 'while :; do sleep 0.2; done' heavy-build-slot.sh -- gradle build &
+  holder_pid=$!
+  mkdir -p "$ORCHESTRATE_SLOT_DIR/heavy/slot-1"
+  printf '%s\n%s\nheavy-build\n' "$holder_pid" "$(ps -o lstart= -p "$holder_pid" | sed 's/^ *//; s/ *$//; s/  */ /g')" \
+    >"$ORCHESTRATE_SLOT_DIR/heavy/slot-1/holder"
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- "$SCRIPTS/gate-slot.sh" --wait 1 -- gradle build
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"heavy"* ]]
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- "$SCRIPTS/heavy-build-slot.sh" --wait 1 -- gradle build
+  [ "$status" -eq 75 ]
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- "$SCRIPTS/gate-slot.sh" --wait 1 -- true
+  [ "$status" -eq 75 ]
+  [[ "$output" != *"already inside"* ]]
+  [ "$(cores_held)" -eq 0 ]
+}

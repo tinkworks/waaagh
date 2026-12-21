@@ -166,8 +166,15 @@ cargo_tokens_take() {
           [[ "$last" =~ ^[0-9]+$ ]] || last=0
           # An older copy writes no stamp: its holder file's mtime is when its build started.
           if ((old > 0)); then
-            d=$(stat -f %m "$(slot_root)/heavy/slot-1/holder" 2>/dev/null || stat -c %Y "$(slot_root)/heavy/slot-1/holder" 2>/dev/null || echo 0)
-            [[ "$d" =~ ^[0-9]+$ ]] && ((d > last)) && last=$d
+            # GNU first: its `stat -f` reads %m as a file and prints a report. Only all digits counts.
+            h="$(slot_root)/heavy/slot-1/holder" d=""
+            for fmt in "-c %Y" "-f %m"; do
+              # shellcheck disable=SC2086  # fmt is two words
+              d=$(stat $fmt "$h" 2>/dev/null) || d=""
+              [[ "$d" =~ ^[0-9]+$ ]] && break
+              d=""
+            done
+            [[ -z "$d" ]] || { ((d <= last)) || last=$d; }
           fi
           l=$(load1) || l=""
           if (($(date +%s) - last < stagger)); then
@@ -198,11 +205,14 @@ cargo_tokens_take() {
 }
 
 held=$(slot_held) || held=""
-if [[ "$held" == heavy || "$held" == cargo ]]; then
+if [[ "$held" == heavy || ( "$held" == cargo && "$pool" == cargo ) ]]; then
   # Nested in a heavy build: its slot, its worker cap. Waiting here would wait on this process's
   # own ancestor until --wait ran out, with every other lane's build queued behind it.
   echo "heavy-build-slot: already inside a heavy slot; running in it" >&2
 else
+  # Not cargo inside a cargo build or a timing run (--alone): it takes its slot and caps as usual,
+  # without the budget the cargo build or the trial exported.
+  [[ "$held" != cargo ]] || unset CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
   trap 'tokens_release; slot_release "$slot" $$; [[ -z "$parked" || "$(cat "$parked" 2>/dev/null || true)" != $$ ]] || rm -f "$parked"' EXIT
   if [[ "$held" == gate ]]; then
     parked="$ORCHESTRATE_SLOT_HELD/parked"

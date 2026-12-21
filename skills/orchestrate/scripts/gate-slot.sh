@@ -212,7 +212,14 @@ for word in "$@"; do
   esac
 done
 
-if held=$(slot_held); then
+held=$(slot_held) || held=""
+# The marker of a cargo build or a timing run (--alone) covers cargo commands only (they went to
+# heavy-build-slot.sh above): any other gate takes its slot, with no cargo budget.
+if [[ "$held" == cargo ]]; then
+  held=""
+  unset CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
+fi
+if [[ -n "$held" ]]; then
   # Nested: waiting for a slot would wait on this process's own ancestor (a gate inside a heavy
   # build never starts; a gate inside a gate can use up every slot).
   echo "gate-slot: already inside a $held slot; running in it" >&2

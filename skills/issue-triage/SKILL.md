@@ -36,7 +36,7 @@ user's account. A yes covers the plan you showed and nothing added later.
 4. **Judge the shards.** Do one or two yourself. With more, start one subagent per shard, at most 6 at
    once (Sonnet is enough). Each gets its shard, `overview.tsv`, `taxonomy.md`, `plan-schema.md`, the
    repository's own label rules and "What to look for", and returns a plan fragment. They write nothing
-   to GitHub.
+   to GitHub. Beside them, start the decision-finder ("Decisions nobody asked", below).
 5. **Look across, yourself.** With all fragments side by side: duplicates in two shards or two
    repositories, a blocker in another repository, two issues that claim the same work, one
    milestone under two names.
@@ -106,13 +106,48 @@ and closed issues first. None is a good answer.
 Write short, plain sentences, the result first: `## What`, `## Why`, `## Done when` (checkboxes),
 `## Relations`. A bug has the steps, what was expected, what happened, and the commit.
 
+## Decisions nobody asked
+
+`D` is orchestrate's `scripts/` (`../orchestrate/scripts/` from this file). The audit finds the
+decisions an issue shows already. The decision-finder finds the rest: one subagent with the brief in
+`decision-finder.md`. It reads the snapshot, the recent diff and the state, writes nothing, and
+returns each open decision that has no issue and no `decisions.md` line, with its options, the
+recommended default first, and the issues it blocks. Check each one's evidence yourself, then queue it:
+
+```bash
+"$D/decision-queue.sh" add --file "$STATE/decisions-queue.md" --repo OWNER/REPO --question "Q" \
+  --option "RECOMMENDED: what it costs" --option "OTHER: what it costs" --blocks "#12 #14" [--meanwhile M]
+```
+
+The queue's format is in the script's header. It keeps every decision it was given, asked, answered
+or dropped, so `add` refuses one it has in any state, or one the repository's `decisions.md` has, and
+nothing is asked twice. It is ordered by how many issues the answer unblocks. A line it can't read
+stops every command (exit 4) until it is fixed: none is skipped.
+
 ## Asking for decisions
 
 Ask one at a time, the one that unblocks the most first, with the recommended option first. Read the
-issue's newest comments before: it may be settled. If the user named another session for decisions,
-send them there instead (orchestrate's `decision.sh send`). Record what the user said to you with
-`decision.sh record`, and an answer that another session passed on with `decision.sh answer`: that
-one is not the owner's yes to close an issue.
+issue's newest comments before: it may be settled. Decisions the audit found that have no queue line
+are asked the same way, after the queue's top one if it unblocks more.
+
+- **Through the decision session**, when the user named one: `"$D/decision-queue.sh" ask --file
+  "$STATE/decisions-queue.md"` sends the top one with `decision.sh send` and marks it asked. The next
+  waits until this one is answered. Relay the owner's own words with `decision.sh answer --id rN
+  --from SESSION --said "WORDS"`, quoted exactly, as the session passed them on: never a paraphrase
+  or a summary, and `--chose` only when the session says the owner picked an option without words of
+  their own. A relayed answer is not the owner's yes to close an issue.
+- **Here**, when no session is named: `ask --here` marks it asked, writes its `decisions.md` line,
+  and prints the question and the `decision.sh record` command for it. Run that command with what
+  the user said, in the user's words, for `<the owner's words>`.
+
+`ask` refuses a question that `decisions.md` has already, on any issue: it was asked another way
+since it was queued. If it is the same decision, drop it from the queue (`mark --dropped`).
+
+Then `"$D/decision-queue.sh" mark --file "$STATE/decisions-queue.md" --id qN --answered`, or
+`--dropped --why TEXT` for one nobody needs answered. `record` and `answer` list the issues that wait
+on the decision, each with the unblock to propose: remove `blocked` once nothing else blocks it, or
+add the `blocked_by` link the answer implies. They change none of them: put those in the next plan,
+and apply it only with a yes.
 
 ## Rules
 

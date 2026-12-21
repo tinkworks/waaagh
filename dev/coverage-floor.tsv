@@ -21,6 +21,7 @@ skills/orchestrate/scripts/ci-backlog.sh	85
 skills/orchestrate/scripts/claim-check.sh	95
 skills/orchestrate/scripts/cloud-dispatch.sh	96
 skills/orchestrate/scripts/counters.sh	91
+skills/orchestrate/scripts/decision-queue.sh	94
 skills/orchestrate/scripts/decision.sh	95
 skills/orchestrate/scripts/device-lock.sh	95
 skills/orchestrate/scripts/device-recheck.sh	98

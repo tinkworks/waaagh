@@ -4,14 +4,14 @@
 # Format and rules: owner-decisions.md.
 #
 # Usage: decision.sh record --issue N --text TEXT [--step TEXT]... [--date YYYY-MM-DD]
-#                           [--id rN | --question Q | --all]
+#                           [--id rN | --question Q | --all] [--blocks REFS]
 #                           [--label L] [--repo OWNER/REPO] [--dry-run] [--kind scope]
 #        decision.sh batch [--here] [--file PATH] [--repo OWNER/REPO]
 #        decision.sh default [--issue N] --question Q --default D [--date YYYY-MM-DD] [--file PATH]
 #        decision.sh defaults [--file PATH]
 #        decision.sh steps --issues N[,M] [--repo OWNER/REPO]
 #        decision.sh send --issue N --question Q --option "NAME: COST" --option "NAME: COST"...
-#                         --blocks TEXT --meanwhile TEXT [--irreversible] [--another]
+#                         --blocks TEXT --meanwhile TEXT [--irreversible] [--another] [--here]
 #        decision.sh sent
 #        decision.sh answer --id rN --from SESSION (--said WORDS | --chose NAME) --covers SCOPE
 #                           [--open TEXT] [--date YYYY-MM-DD] [--step TEXT]... [--label L] [--dry-run]
@@ -28,6 +28,8 @@
 #           With more than one open line on the issue, say which one the owner decided: --id rN, or
 #           --question Q for a line without an id, or --all. Without that it is refused (exit 3).
 #           Only that line is ticked, and label L stays while another one is open.
+#           Then, as answer does, it lists the issues that wait on the decision with the unblock to
+#           propose (below); --blocks REFS ("#N" or "OWNER/REPO#N") adds to its line's "blocks".
 #   batch   prints ONE question for every open "- [ ]" line of decisions.md (default <state
 #           dir>/decisions.md): option 1 applies every recommendation and lists each, option 2 goes
 #           one at a time, option 3 leaves them. A line names its recommendation in a
@@ -62,10 +64,14 @@
 # the name is the owner setting decisions-go-to (tick.sh set decisions-go-to NAME --quote WORDS).
 #   send    prints ONE self-contained message for that session (the recommended option first) and
 #           marks the question's decisions.md line "— sent (DATE, rN)"; rN is its relay.sh id. No
-#           GitHub call. Refused (exit 3): no session named or it is gone, a question already sent
-#           or answered, and another open question on the issue unless --another. --irreversible:
+#           GitHub call. Refused (exit 3): no session named or it is gone, a question already sent,
+#           asked here or answered, on this issue or another (case, spacing and the end mark aside),
+#           and another open question on the issue unless --another. --irreversible:
 #           the step can't be undone or reaches outsiders, so no relayed answer can allow it. A
-#           question sent again after "gone" keeps it.
+#           question sent again after "gone" keeps it. --here asks in this chat instead, with no
+#           decision session (decision-queue.sh ask --here): the line gets "— asked here (DATE)" in
+#           place of "sent", the message is printed for this chat, and `record --question Q`
+#           records the answer; refused like send, and when it was asked here already.
 #   sent    lists the questions: "rN #ISSUE sent|answered|withdrawn|unsent QUESTION", tabs between
 #   answer  records a relayed answer on the issue, "Owner decision (DATE), relayed: ...": the
 #           owner's words (--said), or an offered option (--chose, marked as not the owner's words),
@@ -75,6 +81,10 @@
 #           line, a session the question was not sent to, an --irreversible question, a --chose
 #           that can't be checked against the message sent, and an answer unlike the recorded one
 #           (both are printed, for the owner). The same answer again changes nothing.
+#   unblock (after record and answer, #823): every #N or OWNER/REPO#N in the "blocks" field of the
+#           lines it ticked, read once each, as "- #N: PROPOSAL": remove `blocked` (once nothing else
+#           blocks it), or add the blocked_by link the answer implies; closed, or could not be read.
+#           It changes nothing on them: the owner's yes applies it (issue-triage's plan).
 #   withdraw  closes a question nobody needs answered and prints the message that says so
 #   gone    the named session no longer exists: its open questions become "unsent" and stay in
 #           decisions.md, batch asks here again, and send refuses until the owner names a session.
@@ -272,6 +282,7 @@ record() {
   fi
   printf '%s\tdecision\tissue=%s\tsteps=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$issue" "${#steps[@]}" "$text" >>"$state/decisions.log"
   echo "recorded decision on $issue"
+  unblock_proposal "$picked"
   if [[ "$kind" == scope ]]; then scope_checklist; fi
 }
 
@@ -306,7 +317,7 @@ questions() {
   [[ -f "$state/decisions.md" ]] || return 0
   awk '
     /^- \[[ x]\] / {
-      state = index($0, " — sent (") ? "sent" : "unsent"
+      state = index($0, " — sent (") ? "sent" : index($0, " — asked here (") ? "here" : "unsent"
       if ($0 ~ /^- \[x\]/) state = index($0, " — withdrawn (") ? "withdrawn" : "answered"
       id = "-"; rest = $0
       while (match(rest, / — (sent|not delivered) \([0-9-]+, r[0-9]+\)/)) {
@@ -333,15 +344,24 @@ same_question() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | awk '{ $1 = $1
 
 send_question() {
   local want r n st q queued="" out msg o i=0 names="" line=""
-  session_read
-  [[ -n "$session" ]] || refuse "the owner named no decision session; once they do: tick.sh set decisions-go-to NAME --quote \"OWNER WORDS\""
-  [[ "$is_gone" == no ]] || refuse "the decision session \"$session\" is gone; queue the question in decisions.md (decision.sh default) and ask the owner to name a session"
+  if [[ "$ask_here" == no ]]; then
+    session_read
+    [[ -n "$session" ]] || refuse "the owner named no decision session; once they do: tick.sh set decisions-go-to NAME --quote \"OWNER WORDS\""
+    [[ "$is_gone" == no ]] || refuse "the decision session \"$session\" is gone; queue the question in decisions.md (decision.sh default) and ask the owner to name a session"
+  fi
   want=$(same_question "$question")
   while IFS=$'\t' read -r r n st q; do
-    [[ "$n" == "#$issue" ]] || continue
+    if [[ "$n" != "#$issue" ]]; then
+      # The same question asked on another issue is the same decision: the owner is not asked twice.
+      case "$st" in
+        sent | answered | here) [[ "$(same_question "$q")" != "$want" ]] || refuse "already asked on $n ($st): $r $q" ;;
+      esac
+      continue
+    fi
     if [[ "$(same_question "$q")" == "$want" ]]; then
       case "$st" in
         sent | answered) refuse "already $st: $r $n $q" ;;
+        here) refuse "already asked here: $n $q (decision.sh record --question Q records the answer)" ;;
         unsent) queued=$q ;;
       esac
     elif [[ "$st" == sent && "$another" == no ]]; then
@@ -362,12 +382,17 @@ send_question() {
     msg+=$'\n'"$i. $o"
   done
   msg+=$'\n\n'"Blocks: $blocks"$'\n'"Meanwhile: $meanwhile"
-  if [[ "$irreversible" == yes ]]; then
+  if [[ "$irreversible" == yes && "$ask_here" == no ]]; then
     msg+=$'\n\n'"This step can't be undone or reaches outsiders, so a relayed answer is not enough: do it yourself after the owner's yes, at a commit you name, or ask the owner to say it in the working session."
   fi
-  out=$(exec 8>&-; relay send --repo "$repo" --to "$(peer_of "$session")" --intent decision --ref "$issue" --text "$msg")
-  id=${out%%$'\n'*}
-  line+=" — sent ($(today), $id)"
+  if [[ "$ask_here" == yes ]]; then
+    out=$'here\n'"$msg"
+    line+=" — asked here ($(today))"
+  else
+    out=$(exec 8>&-; relay send --repo "$repo" --to "$(peer_of "$session")" --intent decision --ref "$issue" --text "$msg")
+    id=${out%%$'\n'*}
+    line+=" — sent ($(today), $id)"
+  fi
   if [[ -n "$queued" ]]; then
     P="- [ ] #$issue $queued" ADD="$line" awk '
       !done && ($0 == ENVIRON["P"] || index($0, ENVIRON["P"] " — ") == 1) { $0 = $0 ENVIRON["ADD"]; done = 1 }
@@ -378,7 +403,11 @@ send_question() {
     printf -- '- [ ] #%s %s — %s — recommend: %s — blocks %s — meanwhile: %s%s\n' \
       "$issue" "$question" "$names" "${o%%: *}" "$blocks" "$meanwhile" "$line" >>"$state/decisions.md"
   fi
-  echo "$id to session \"$session\"; pass it this message unchanged:"
+  if [[ "$ask_here" == yes ]]; then
+    echo "asked here; ask the owner this, then record their words with decision.sh record --issue $issue --question Q:"
+  else
+    echo "$id to session \"$session\"; pass it this message unchanged:"
+  fi
   printf '%s\n' "${out#*$'\n'}"
 }
 
@@ -453,6 +482,34 @@ answer_question() {
   tick_lines "$q_line" " — answered ($date, relayed)"
   relay_done "$id" "recorded on #$issue"
   echo "recorded relayed decision $id on $issue"
+  blocks="" unblock_proposal "$q_line"
+}
+
+# unblock_proposal LINES: the issues that wait on the decision just recorded, from the "blocks"
+# field of LINES (decisions.md lines) and --blocks, each with the unblock to propose. Reads each one
+# once; writes nothing. Nothing is printed when nothing waits.
+unblock_proposal() {
+  local refs="" r rp n info out=""
+  for r in $( (printf '%s\n' "$1" | awk '{ n = split($0, f, " — "); for (i = 2; i <= n; i++) if (f[i] ~ /^blocks /) print substr(f[i], 8) }'
+    printf '%s\n' "$blocks") | grep -oE '([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+' || true); do
+    [[ "$r" != "$repo#"* ]] || r=${r#"$repo"}
+    [[ " $refs " == *" $r "* ]] || refs+="${refs:+ }$r"
+  done
+  [[ -n "$refs" ]] || return 0
+  for r in $refs; do
+    rp=${r%%#*} n=${r#*#}
+    [[ -n "$rp" ]] || rp=$repo
+    if ! info=$(exec 8>&-; orch_read_retry 3 gh issue view "$n" --repo "$rp" --json state,labels 2>/dev/null); then
+      out+=$'\n'"- $r: could not be read; check it by hand"
+    elif [[ "$(jq -r '.state // "OPEN"' <<<"$info")" == CLOSED ]]; then
+      out+=$'\n'"- $r: closed; nothing to unblock"
+    elif jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null; then
+      out+=$'\n'"- $r: remove \`blocked\` if nothing else blocks it (open-blockers.sh --repo $rp $n)"
+    else
+      out+=$'\n'"- $r: no \`blocked\` label; add the blocked_by link the answer implies, if it makes $r wait on other work"
+    fi
+  done
+  printf 'waiting on this decision (propose; apply only with the owner'"'"'s yes):%s\n' "$out"
 }
 
 withdraw_question() {

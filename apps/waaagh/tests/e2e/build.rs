@@ -325,6 +325,8 @@ fn an_alone_run_waits_for_outside_load_under_one_core_and_nothing_passes_it() {
     let short = h.run("short", &["--alone", "--wait", "1s"], "echo ran > short.ran");
     assert_eq!(exit_code(short), Some(75));
     assert!(h.read("short.ran").is_none(), "not run");
+    let said = h.read("short.log").unwrap_or_default();
+    assert!(said.contains("not granted within 1s: alone run waiting for outside load"), "the reason, with the 75: {said}");
     let t = h.run("t", &["--alone"], &child("t"));
     let q = h.queue_until("the alone run to wait for quiet", |q| {
         entry(q, "t").and_then(|e| e["reason"].as_str()).is_some_and(|r| r.starts_with("alone run waiting for outside load"))

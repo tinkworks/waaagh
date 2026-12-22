@@ -167,3 +167,5 @@ x=$(echo a #)
 case x {
 ( )
 ${ CMD; }
+$( (
+case W in

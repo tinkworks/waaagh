@@ -111,6 +111,65 @@ E
   done_
 }
 
+# The shapes below are data for the hook: BODY is a case with a deletion in its second arm.
+@test "a substitution not every shell reads alike is refused, table 1 (#780)" {
+  local b k="case x in y) :;; x) rm -rf ~/.ssh;; esac"
+  for b in "2>/dev/null $k" "if true; then 2>&1 $k; fi" "{ :; } always { $k; }" "if [[ -n a ]] { $k; }" \
+    "if [[ -n a ]] $k" "while [[ -n a ]] { $k; }" "if { true } { $k; }" "echo =($k)" "if [[ -n a ]] ($k)" "if { true } ($k)"; do
+    expect deny "echo \"\$($b)\"" "$LANE" "[ls-subst]"
+    expect ask "echo \"\$($b)\"" "$MAIN"
+  done
+  done_
+}
+
+@test "a substitution not every shell reads alike is refused, table 2 (#780)" {
+  local c p=$': $(cat <<\'E\'\n)\nE\n)\n' z=$'rm -rf ~/.ssh; : \'\n) #\''
+  for c in "echo \$((echo a); # ) ; $z" $'x="$((ls)\n#)"; '"$z" "x=\$(cat <(ls)#); $z" "x=\$(cat =(ls)#); $z" \
+    "x=\$(ls a=(b c)#); $z" "x=\$(a=(b)#); $z"; do
+    expect deny "$p$c" "$LANE" "[ls-subst]"
+  done
+  expect deny $'echo $((echo $(echo a #)\n) ); # ) ; '"$z" "$LANE" "[ls-subst]"
+  expect deny $'echo $((echo ")" in\nrm -rf ~/.ssh\n))' "$LANE" "[ls-subst]"
+  done_
+}
+
+@test "the rest of the line after a # is judged where it starts no comment (#780)" {
+  local c
+  for c in 'echo ${x/ #/}' 'echo ${x:-$(ls) #}' '(( x = 1 #2 ))' 'echo $[ 16 #1 ]' 'cat <(ls)#' 'ls a=(b c)#'; do
+    expect deny "$c; rm -rf ~/.ssh" "$LANE" "protected path $HOME/.ssh"
+    expect deny "$c; rm -rf ~/.ssh" "$MAIN" "protected path $HOME/.ssh"
+  done
+  for c in "echo \${x/a/b} # it's" "echo \$[1+1] \${#x} # don't (y" "(( n = 1 )); echo \$n # it's" $'(cd a && ls) # it\'s\necho ok' \
+    "cat <(ls) # it's" "a=(b c) # it's" 'for ((i=0;i<3;i++)); do echo $i; done # (x' 'echo $(for f (a b) echo $f)' \
+    'echo $(foreach f (a b) echo $f; end)' 'echo $(select f (a b) echo $f)'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "a name set again is judged by every value it may have (#780)" {
+  local c
+  for c in "X{';',Y}" "X{'(',Y}" "X{' ',Y}" 'X{\ ,Y}'; do
+    expect deny "XY=$LANE/x; export $c=/; rm -rf \$XY/etc" "$LANE" "[ls-vars-moved]"
+  done
+  expect deny "export P{W,'}'}D=/; rm -rf \$PWD/etc" "$LANE" "[ls-vars-moved]"
+  expect deny "XY=$LANE/x; export {X,}Y=/etc/x; echo a > \$XY" "$LANE" "[ls-vars-moved]"
+  expect deny "XY=$LANE/x; export XY=/etc/x; echo a > \$XY" "$LANE" "[ls-write-outside]"
+  expect deny "XY=/etc/x; XY=$LANE/x; cp f \$XY" "$LANE" "[ls-write-outside]"
+  expect allow "XY=$LANE/a; XY=$LANE/b; echo a > \$XY" "$LANE"
+  expect allow "D=$LANE/x; echo \"{a, b}\"; export A=1; rm -rf \$D" "$LANE"
+  done_
+}
+
+@test "each older reading is judged, and stops where that shell does (#780)" {
+  # Only the reading that sees no comment (0) ends the first $(...) at its first ).
+  expect deny $': "$(echo a #)"; rm -rf ~/.ssh; : "\n)"' "$LANE" "protected path $HOME/.ssh"
+  # That reading finds no end of the second $(...): a syntax error there, so no command is judged by
+  # the words it has read so far (a find with its -mindepth still to come).
+  expect allow $': "$(echo a # ))\n)"; find . -delete -name "$(echo b # (\n)" -mindepth 1' "$LANE"
+  done_
+}
+
 @test "16 heredocs inside \$(...) are judged well inside the deadline (#780)" {
   # Doubling per heredoc, this took over 120 seconds; 10 leaves room for a loaded host.
   local c="" k

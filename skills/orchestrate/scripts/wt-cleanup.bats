@@ -295,3 +295,22 @@ brow() { printf '%s\n' "$output" | awk -F'\t' -v p="$ORCHESTRATE_BUILD_ROOT/$1" 
   run wtc
   [[ "$output" != *$'cargo\t'* ]]
 }
+
+@test "#809: a remote that does not answer in time is asked once; every lane that needed it is kept" {
+  lane p1; commit p1 g one "one"; idle p1
+  lane p2; commit p2 h two "two"; idle p2
+  git -C "$M" push -q origin p1 p2; sync
+  real_git=$(command -v git)
+  cat >"$BIN/git" <<STUB
+#!/bin/sh
+for a in "\$@"; do
+  if [ "\$a" = ls-remote ]; then echo "\$*" >>"\$FX/ls-remotes"; exec sleep 30; fi
+done
+exec "$real_git" "\$@"
+STUB
+  chmod +x "$BIN/git"
+  ORCHESTRATE_GIT_NET_TIMEOUT=1 run wtc --apply
+  [ "$(verdict p1)" = $'keep\tcannot read the remote branch (ls-remote failed)' ]
+  [ "$(verdict p2)" = $'keep\tcannot read the remote branch (ls-remote failed)' ]
+  [ "$(wc -l <"$FX/ls-remotes")" -eq 1 ]
+}

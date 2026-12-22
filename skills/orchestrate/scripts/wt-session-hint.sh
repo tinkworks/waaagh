@@ -14,9 +14,10 @@
 #   pushed ones when the report was made with --pr-closed (every PR for the branch merged or
 #   closed); M counts `likely merged` rows. A repository with no linked worktrees is skipped.
 # Report: <state root>/wt-reports/<repo dir name>-<cksum of the common dir>.tsv, first line
-#   "# wt-cleanup report at=<epoch> pr-closed=yes|no fetch=ok|failed|skipped repo-dir=<dir>", then
+#   "# wt-cleanup report at=<epoch> pr-closed=yes|no fetch=ok|failed|failed-agent|skipped repo-dir=<dir>", then
 #   wt-cleanup.sh's rows. fetch=failed (a failed or timed-out fetch, #539): the rows come from local
-#   refs and the hint says the merged counts may be stale; a report with no fetch= field is as before.
+#   refs and the hint says the merged counts may be stale (failed-agent: because the ssh agent did
+#   not answer, #809, and the hint says so); a report with no fetch= field is as before.
 #   <state root> is ORCHESTRATE_STATE_DIR, else ~/.claude/orchestrate. One refresh at a time per
 #   report (a mkdir lock, taken over after an hour).
 # Env: ORCHESTRATE_WT_REPORT_TTL (seconds, default 43200 = 12h), ORCHESTRATE_WT_REPORT_FETCH=0
@@ -60,7 +61,8 @@ if [[ "${1:-}" == --refresh ]]; then
   if [[ "${ORCHESTRATE_WT_REPORT_FETCH:-1}" != 0 ]]; then
     # shellcheck source=_lib.sh
     source "$here/_lib.sh" || exit 0
-    orch_git_net -C "$dir" fetch -q origin </dev/null >/dev/null 2>&1 && fetch=ok || fetch=failed
+    owner=$(orch_git_net_quiet -C "$dir" fetch -q origin 2>&1 </dev/null >/dev/null) && fetch=ok || fetch=failed
+    [[ "$fetch:$owner" != failed:*agent-not-answering* ]] || fetch=failed-agent
   fi
   # --pr-closed when the repository can be told (one gh read per otherwise-removable tree), else
   # the local proofs only. Through orch_run, so a test can stub wt-cleanup.sh (#233).
@@ -95,7 +97,7 @@ if [[ -f "$report" ]]; then
         at=${verdict#* at=}; at=${at%% *}
         pr=${verdict#* pr-closed=}; pr=${pr%% *}
         fetch=""
-        case "${verdict%% repo-dir=*}" in *" fetch=failed"*) fetch=failed ;; esac
+        case "${verdict%% repo-dir=*}" in *" fetch=failed-agent"*) fetch=failed-agent ;; *" fetch=failed"*) fetch=failed ;; esac
         main_dir=${verdict#* repo-dir=} ;;   # last: it may hold spaces
       remove)
         case "$reason" in
@@ -113,6 +115,7 @@ if [[ "$fresh" == yes ]]; then
     repo_name=${common%/.git}; repo_name=${repo_name##*/}
     stale=""
     [[ "$fetch" != failed ]] || stale="; the last fetch failed, so the merged counts may be stale"
+    [[ "$fetch" != failed-agent ]] || stale="; the last fetch failed because the SSH agent did not answer (unlock or restart 1Password?), so the merged counts may be stale"
     printf 'waaagh: %s merged, %s likely merged worktrees in %s - review with %s/wt-cleanup.sh --repo-dir %s (dry run; removing needs --apply after the owner agrees%s)\n' \
       "$merged" "$likely" "$repo_name" "$here" "${main_dir:-.}" "$stale"
   fi

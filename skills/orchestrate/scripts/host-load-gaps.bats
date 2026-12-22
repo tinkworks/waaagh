@@ -25,7 +25,7 @@ calls() { cat "$BATS_TEST_TMPDIR/spectra-calls"; }
   run "$SCRIPTS/host-load.sh" --top 0
   [ "$status" -eq 0 ]
   [ "$(grep '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" = "load --json --top 1 --max-load-per-cpu 1.5 --min-free-gb 8 --backoff-free-gb 4" ]
-  [ "$(printf '%s\n' "$output" | cut -f1 | tr '\n' ' ')" = "verdict load memory device-slots " ]
+  [ "$(printf '%s\n' "$output" | cut -f1 | tr '\n' ' ')" = "verdict load memory disk device-slots " ]
 }
 
 @test "memory thresholds follow the flags; memory spectra could not read holds nothing" {
@@ -193,7 +193,7 @@ QUEUE='{"op":"queue","entries":[],"budget":4,"free":4,"cpus":4,"load1":1.25,"hos
   [ "$(row load)" = $'1.25\t4 CPUs, limit 6.00' ]
   [ "$(row memory)" = $'20.0\tmin 8, backoff 4' ]
   [ "$(row source)" = $'build-daemon\t1' ]
-  [ "$(printf '%s\n' "$output" | cut -f1 | tr '\n' ' ')" = "verdict load memory device-slots source " ]
+  [ "$(printf '%s\n' "$output" | cut -f1 | tr '\n' ' ')" = "verdict load memory disk device-slots source " ]
   # Memory the daemon could not read holds nothing; too little holds, as spectra's would.
   stub_daemon "$(jq -c '.mem_available_mb = null' <<<"$QUEUE")"
   ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0

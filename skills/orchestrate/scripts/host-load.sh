@@ -7,7 +7,7 @@
 #
 # Usage: host-load.sh [--worktree-root DIR] [--top N] [--load-factor F] [--min-free-gb G]
 #                     [--backoff-gb G] [--third-slot-gb G] [--lag-admit]
-#                     [--recheck-wait SECONDS]
+#                     [--recheck-wait SECONDS] [--min-disk-gb G] [--disk-backoff-gb G]
 #   --worktree-root  where lane worktrees live (default $ORCHESTRATE_WORKTREE_ROOT, else
 #                    ~/worktrees.noindex/<repo> (wt-root.sh, #394), else the legacy
 #                    <main checkout>/.claude/worktrees, when run inside a git checkout)
@@ -15,10 +15,15 @@
 #   admit only when the 1-min load is below F x CPUs (default 1.5) and free memory is at least
 #   --min-free-gb (default 8); below --backoff-gb (default 4) lanes should back off. A third device
 #   slot per platform is allowed only at --third-slot-gb free (default 12).
+#   Free disk (#812) on the volume of the worktree root (of the working directory when there is none):
+#   no new lane below --min-disk-gb (default $ORCHESTRATE_DISK_FLOOR_GB, else the smaller of 100 GB and
+#   5% of the volume); back off below --disk-backoff-gb (default $ORCHESTRATE_DISK_BACKOFF_GB, else half
+#   of the floor), where gate-slot.sh starts no build either. 0 turns one off. Read by df (_disk.sh).
 # Output (TSV), first row the verdict:
 #   verdict  ADMIT|HOLD|BACKOFF  <reason>
 #   load     <1-min>  <cpus> CPUs, limit <F x CPUs>
 #   memory   <free GB>|unknown  min <G>, backoff <G>
+#   disk     <free GB>|unknown  min <G>, backoff <G>, <total GB> GB on <mount point>
 #   device-slots  2|3
 #   devices  <booted> <booted recently> <window seconds>   booted simulators and running emulators
 #            (spectra's devices block, kaeawc/spectra#602; omitted when spectra has none to report)
@@ -49,13 +54,15 @@
 #   source   build-daemon  <busy cores>|unknown  busy cores over the daemon's window
 # and the same verdict. A daemon that is down, or gives no load reading, falls back to spectra.
 # Requires spectra (load) otherwise; without it, exit 5 and one line naming what is missing (_lib.sh).
-# Exit: 0 ADMIT | 3 HOLD (load or memory below --min-free-gb) | 4 BACKOFF (memory) | 2 usage
+# Exit: 0 ADMIT | 3 HOLD (load, or memory or disk below its floor) | 4 BACKOFF (memory or disk) | 2 usage
 #   | 5 spectra missing, or its load reading failed
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_disk.sh
+source "$here/_disk.sh"
 
 root="" top=5 factor=1.5 min_gb=8 backoff_gb=4 third_gb=12 recheck=${HOST_LOAD_RECHECK_WAIT:-2} lag=${HOST_LOAD_LAG_ADMIT:-0} lag_max=${HOST_LOAD_LAG_MAX_BUSY:-0.6}
 num() { [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "host-load.sh: bad $1: $2" >&2; exit 2; }; }
@@ -67,6 +74,8 @@ while (($#)); do
     --min-free-gb) num "$1" "$2"; min_gb=$2; shift 2 ;;
     --backoff-gb) num "$1" "$2"; backoff_gb=$2; shift 2 ;;
     --third-slot-gb) num "$1" "$2"; third_gb=$2; shift 2 ;;
+    --min-disk-gb) num "$1" "$2"; export ORCHESTRATE_DISK_FLOOR_GB=$2; shift 2 ;;
+    --disk-backoff-gb) num "$1" "$2"; export ORCHESTRATE_DISK_BACKOFF_GB=$2; shift 2 ;;
     --lag-admit) lag=1; shift ;;
     --recheck-wait) num "$1" "$2"; recheck=$2; shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
@@ -78,6 +87,8 @@ num HOST_LOAD_LAG_MAX_BUSY "$lag_max"
 [[ "$top" =~ ^[0-9]+$ ]] || { echo "host-load.sh: bad --top: $top" >&2; exit 2; }
 if [[ -z "$root" ]]; then root=$(orch_worktree_root) || root=""
 elif [[ -d "$root" ]]; then root=$(cd "$root" && pwd -P); fi
+disk_read "${root:-$PWD}" || true
+disk_floors
 
 # --- readings (the build daemon, behind ORCHESTRATE_BUILD_DAEMON=1) -------------------------------
 from="" daemon_busy=""
@@ -131,10 +142,20 @@ elif [[ "$free_gb" != unknown ]] && lt "$free_gb" "$min_gb"; then
 else
   verdict=ADMIT rc=0 reason="load $load1 < $limit, free ${free_gb} GB"
 fi
+# Disk last: it can only make a verdict stricter, and --lag-admit never lifts it.
+disk_why="free disk ${DISK_FREE_GB} GB on ${DISK_MOUNT}" disk_fix="worktree-gc.sh targets --all lists build folders to delete"
+if [[ "$verdict" != BACKOFF ]] && disk_below "$DISK_BACKOFF_GB"; then
+  verdict=BACKOFF rc=4 reason="$disk_why < ${DISK_BACKOFF_GB} GB: start nothing; $disk_fix"
+elif [[ "$verdict" == ADMIT ]] && disk_below "$DISK_FLOOR_GB"; then
+  verdict=HOLD rc=3 reason="$disk_why < ${DISK_FLOOR_GB} GB; $disk_fix"
+elif disk_below "$DISK_FLOOR_GB"; then
+  reason="$reason; $disk_why < ${DISK_FLOOR_GB} GB"
+fi
 [[ "$free_gb" == unknown ]] || lt "$free_gb" "$third_gb" || slots=3
 printf 'verdict\t%s\t%s\n' "$verdict" "$reason"
 printf 'load\t%s\t%s CPUs, limit %s\n' "$load1" "$cpus" "$limit"
 printf 'memory\t%s\tmin %s, backoff %s\n' "$free_gb" "$min_gb" "$backoff_gb"
+printf 'disk\t%s\tmin %s, backoff %s, %s GB on %s\n' "$DISK_FREE_GB" "$DISK_FLOOR_GB" "$DISK_BACKOFF_GB" "$DISK_TOTAL_GB" "$DISK_MOUNT"
 printf 'device-slots\t%s\n' "$slots"
 if [[ -n "$from" ]]; then
   printf 'source\t%s\t%s\n' "$from" "$daemon_busy"

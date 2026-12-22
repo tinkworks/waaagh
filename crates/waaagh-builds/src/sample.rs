@@ -30,8 +30,9 @@ pub struct GroupReading {
     pub members: usize,
     /// Cores in use, averaged over up to [`LIVE_WINDOW`]; 0 until two samples exist.
     pub live: f64,
-    /// Resident size of the group and its descendants, in bytes, of those the system reads.
-    pub rss_bytes: u64,
+    /// Resident size of the group and its descendants, in bytes, of those the system reads; `None` when
+    /// it reads none of them, or none is in the table.
+    pub rss_bytes: Option<u64>,
     /// A program of theirs that runs and whose memory neither of the last two tables could read, such as
     /// one under `sudo`: `rss_bytes` is too low by what it uses. One missed in a single table is not named: it
     /// is as if it ran between two tables, and on macOS each `ps`, setuid root, would be one.
@@ -85,7 +86,7 @@ impl GroupSampler {
         }
     }
 
-    /// Forgets every table, as before the first: the daemon reads none while it holds no grant.
+    /// Forgets every table, as before the first: the daemon reads none while it has nothing to watch.
     pub fn clear(&mut self) {
         self.snaps.clear();
     }
@@ -100,7 +101,7 @@ impl GroupSampler {
         let Some(last) = self.snaps.back() else { return GroupReading::default() };
         let procs = tree(&last.table, pgid);
         let members = procs.iter().filter(|p| p.pgid == pgid).count();
-        let rss_bytes = procs.iter().filter_map(|p| p.rss_bytes).fold(0u64, u64::saturating_add);
+        let rss_bytes = procs.iter().filter_map(|p| p.rss_bytes).reduce(u64::saturating_add);
         let before = self.snaps.iter().rev().nth(1);
         let twice = |p: &Process| {
             unread(p) && before.is_some_and(|s| s.table.iter().any(|q| (q.pid, q.start_time) == (p.pid, p.start_time) && unread(q)))
@@ -128,9 +129,13 @@ impl GroupSampler {
 
     /// Who runs outside the groups `held` and their descendants, by program name: the two that use the
     /// most cores, then the two with the most processes, none twice. The count finds a storm of
-    /// processes each too short to be seen using a core.
+    /// processes each too short to be seen using a core. Empty before the second table: one says nothing
+    /// of cores.
     pub fn outside(&self, held: &BTreeSet<u32>) -> Vec<Outside> {
         let (Some(first), Some(last)) = (self.snaps.front(), self.snaps.back()) else { return Vec::new() };
+        if self.snaps.len() < 2 {
+            return Vec::new();
+        }
         let ours: BTreeSet<u32> = held.iter().flat_map(|g| tree(&last.table, *g)).map(|p| p.pid).collect();
         let wall = last.at.saturating_duration_since(first.at).as_secs_f64();
         // Of each name: processes, CPU seconds, processes by group.
@@ -193,7 +198,7 @@ mod tests {
         let g = s.group(10);
         assert_eq!(g.members, 2);
         assert!((g.live - 1.5).abs() < 1e-9, "{g:?}");
-        assert_eq!(g.rss_bytes, 2 << 20);
+        assert_eq!(g.rss_bytes, Some(2 << 20));
     }
 
     #[test]
@@ -216,7 +221,7 @@ mod tests {
         // 12 one in a group of its own, 20 another command of the agent.
         let build = [p(10, 6, 10, 1, 0), p(11, 1, 10, 1, 0), p(12, 10, 12, 1, 0)];
         s.observe(Fake::default().now(), [p(5, 1, 5, 1, 0), p(6, 5, 6, 1, 0), p(20, 5, 20, 1, 0)].into_iter().chain(build).collect());
-        assert_eq!(s.group(10).rss_bytes, 3 << 20, "10, 11 and 12");
+        assert_eq!(s.group(10).rss_bytes, Some(3 << 20), "10, 11 and 12");
     }
 
     fn unreadable(pid: u32, start: u64, reading: Reading) -> Process {
@@ -233,7 +238,7 @@ mod tests {
             for (i, q) in (0u64..).zip(tables) {
                 s.observe(t0 + Duration::from_secs(i), vec![p(10, 1, 10, 1, 0), q.clone()]);
                 let g = s.group(10);
-                assert_eq!(g.rss_bytes >> 20, 1 + u64::from(q.rss_bytes.is_some()));
+                assert_eq!(g.rss_bytes.map(|b| b >> 20), Some(1 + u64::from(q.rss_bytes.is_some())));
                 out.push(g.unread.is_some());
             }
             out
@@ -252,6 +257,7 @@ mod tests {
         }
         assert_eq!(s.group(20).unread, None);
         assert_eq!(s.group(10).unread.as_deref(), Some("sudo"));
+        assert_eq!((s.group(10).rss_bytes, s.group(30).rss_bytes), (None, None), "none read, and none there");
         // One in a group of its own, as `sudo` starts it on a terminal of its own.
         let mut s = GroupSampler::default();
         for i in 0..2 {
@@ -312,6 +318,7 @@ mod tests {
             t
         };
         s.observe(t0, table(0));
+        assert_eq!(s.outside(&BTreeSet::new()), [], "one table has no cores in use yet");
         s.observe(t0 + Duration::from_secs(2), table(1000));
         let got = s.outside(&BTreeSet::from([10]));
         let short: Vec<(&str, usize, u32)> = got.iter().map(|o| (o.command.as_str(), o.processes, o.pgid)).collect();

@@ -36,14 +36,14 @@ pub(crate) fn lanes(text: &str, w: Window, seen: f64) -> (Vec<Lane>, History) {
     for r in before {
         history.record(r);
     }
-    if let Some(r) = runs().filter(|_| w.wrong_record).max_by_key(|r| r.peak_rss_mb) {
+    if let Some(r) = runs().filter(|_| w.wrong_record).max_by_key(|r| r.peak().mb()) {
         history.record(r);
     }
     // The wrong record is a question about the queue, not a build of the window.
-    let largest = runs().map(|r| r.peak_rss_mb).max();
+    let largest = runs().map(|r| r.peak().mb()).max();
     let lanes = runs()
         .filter_map(|r| Some((ended(&r)?, r)))
-        .filter(|(t, r)| (w.from..w.to).contains(t) && Some(r.peak_rss_mb) < largest)
+        .filter(|(t, r)| (w.from..w.to).contains(t) && Some(r.peak().mb()) < largest)
         .enumerate()
         .map(|(i, (t, mut r))| {
             let start = (t - r.wall_s - r.waited_s.unwrap_or(0.0) - w.from).max(0.0);
@@ -56,7 +56,7 @@ pub(crate) fn lanes(text: &str, w: Window, seen: f64) -> (Vec<Lane>, History) {
                 wall_s: r.wall_s,
                 cpu_s: r.cpu_s,
                 peak_cores: r.peak_parallelism,
-                peak_mb: r.peak_rss_mb,
+                peak_mb: r.peak().mb(),
                 cores: r.cores,
                 key: r.key,
             };

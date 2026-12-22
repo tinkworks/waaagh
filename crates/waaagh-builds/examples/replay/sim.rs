@@ -9,9 +9,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use waaagh_builds::adapter;
 use waaagh_builds::history::{Estimate, History, Key, Run, default_time_s};
 use waaagh_builds::protocol::{GrantId, Kind, Priority};
-use waaagh_builds::sched::{Config, GrantObservation, Held, Holder, Observation, Spec, State, TokenMove, admit, rebalance};
+use waaagh_builds::sched::{Config, GrantObservation, Holder, Observation, Spec, State, TokenMove, admit, rebalance};
 use waaagh_core::clock::{Clock, Fake};
 
 /// One step of the machine, in seconds.
@@ -103,32 +104,37 @@ pub(crate) struct Tuning {
     /// Seconds a build without history is taken to need, instead of its kind's 60 to 600; it may then
     /// borrow too.
     pub(crate) unknown_s: Option<f64>,
-    /// A build that so many later ones passed, or that waited so many seconds, goes before the
-    /// others, the first asked for first.
+    /// A build that so many later ones passed, or that waited so many seconds ([`Config::overdue`]),
+    /// goes before the others, the first asked for first. `None`: never.
     pub(crate) bound: Option<Limit>,
-    /// Outside load counts for no more than leaves a cargo build its least cores, so one build can
-    /// always run however busy the host is.
-    pub(crate) room_for_one: bool,
     /// The budget in tokens, over the machine's cores.
     pub(crate) budget: f64,
     /// Memory kept free beside the builds, in MB; `None` is the daemon's 8 GB.
     pub(crate) floor_mb: Option<u64>,
-    /// While a build runs, no other starts from the moment the 1-minute load passes this many
-    /// threads a core until it is under four fifths of that.
+    /// The daemon's halt ([`Config::halt`]) on, at this load a core.
     pub(crate) halt_load: Option<f64>,
     /// The share of a build's CPU time the daemon's sample attributes to it; the rest reads as
     /// external load.
     pub(crate) seen: f64,
 }
 
-impl Default for Tuning {
-    fn default() -> Self {
-        Tuning::SHIPPED
-    }
-}
-
 impl Tuning {
-    pub(crate) const SHIPPED: Tuning = Tuning {
+    /// The daemon as it ships: what [`Config::new`] and the adapter's defaults say.
+    pub(crate) fn ships(cpus: u32) -> Tuning {
+        let cfg = Config::new(cpus);
+        Tuning {
+            start_gap_s: cfg.start_gap.as_secs_f64(),
+            cores_min: adapter::default_cores_min(cpus),
+            cores_max: Some(adapter::default_cores_max(cpus)),
+            young_s: cfg.young.as_secs_f64(),
+            bound: Some(Limit::Seconds(cfg.overdue.as_secs_f64())),
+            budget: f64::from(cfg.budget()) / f64::from(cpus),
+            ..Tuning::BEFORE
+        }
+    }
+
+    /// The daemon of 2026-12-21: a token a core, any build up to the whole host.
+    pub(crate) const BEFORE: Tuning = Tuning {
         start_gap_s: 2.0,
         cores_min: 4,
         young_s: 10.0,
@@ -140,7 +146,6 @@ impl Tuning {
         reserve: true,
         unknown_s: None,
         bound: None,
-        room_for_one: false,
         budget: 1.0,
         floor_mb: None,
         halt_load: None,
@@ -353,8 +358,9 @@ struct Daemon {
     ids: BTreeMap<GrantId, Id>,
     names: BTreeMap<Id, GrantId>,
     waiting: BTreeMap<Id, Build>,
-    /// For each waiting build not yet past [`Tuning::bound`]: its request, when it came, its passes.
-    aging: BTreeMap<Id, (Spec, Instant, u32)>,
+    /// For each waiting build passed fewer times than [`Limit::Passes`] says: its request, its passes.
+    aging: BTreeMap<Id, (Spec, u32)>,
+    load1: f64,
 }
 
 enum Decider {
@@ -369,9 +375,8 @@ struct World {
     decider: Decider,
     running: BTreeMap<Id, Running>,
     started: BTreeMap<Id, f64>,
-    /// The 1-minute load, and whether it holds starts back ([`Tuning::halt_load`]).
+    /// The 1-minute load.
     load1: f64,
-    halted: bool,
 }
 
 /// Runs `lanes` on `machine` under `policy` until every build ended.
@@ -382,7 +387,6 @@ pub(crate) fn run(lanes: &[Lane], machine: Machine, policy: Policy) -> Outcome {
         running: BTreeMap::new(),
         started: BTreeMap::new(),
         load1: machine.external,
-        halted: false,
     };
     let mut out = Outcome::default();
     // When each lane asks for its next build, and which that is.
@@ -506,10 +510,7 @@ impl World {
         self.load1 += (runnable - self.load1) * (1.0 - (-DT / 60.0).exp());
         match &mut self.decider {
             Decider::Scripts(Scripts { budget: Some(b), .. }) => b.load1 = self.load1,
-            Decider::Daemon(d) => {
-                let most = d.tuning.halt_load.map_or(f64::INFINITY, |l| l * f64::from(self.m.cpus));
-                self.halted = self.load1 > if self.halted { 0.8 * most } else { most };
-            }
+            Decider::Daemon(d) => d.load1 = self.load1,
             _ => {}
         }
     }
@@ -544,9 +545,6 @@ impl World {
     }
 
     fn admit(&mut self, step: u64) {
-        if self.halted && !self.running.is_empty() {
-            return;
-        }
         let Decider::Daemon(d) = &mut self.decider else { return };
         for (id, r) in d.admit(&mut self.running) {
             self.start(id, r, step);
@@ -592,7 +590,15 @@ impl Scripts {
 
 impl Daemon {
     fn new(tuning: Tuning, m: Machine) -> Self {
-        let mut cfg = Config::new(threads(f64::from(m.cpus) * tuning.budget));
+        let mut cfg = Config::new(m.cpus);
+        cfg.tokens = threads(f64::from(m.cpus) * tuning.budget);
+        cfg.overdue = match tuning.bound {
+            Some(Limit::Seconds(s)) => Duration::from_secs_f64(s),
+            _ => Duration::from_hours(1000),
+        };
+        if let Some(l) = tuning.halt_load {
+            (cfg.halt, cfg.crowded_load) = (true, l);
+        }
         cfg.start_gap = Duration::from_secs_f64(tuning.start_gap_s);
         cfg.young = Duration::from_secs_f64(tuning.young_s);
         if let Some(mb) = tuning.floor_mb {
@@ -622,6 +628,7 @@ impl Daemon {
             names: BTreeMap::new(),
             waiting: BTreeMap::new(),
             aging: BTreeMap::new(),
+            load1: m.external,
         }
     }
 
@@ -659,8 +666,8 @@ impl Daemon {
             jobserver: b.jobserver,
             est,
         };
-        if self.tuning.bound.is_some() {
-            self.aging.insert(id, (spec.clone(), self.clock.now(), 0));
+        if matches!(self.tuning.bound, Some(Limit::Passes(_))) {
+            self.aging.insert(id, (spec.clone(), 0));
         }
         let name = self.state.request(spec, self.clock.now());
         self.ids.insert(name.clone(), id);
@@ -671,19 +678,11 @@ impl Daemon {
     /// Moves each build past the bound ahead of the rest, through the calls a daemon has: its
     /// connection closes and it asks again at a higher priority, which keeps its place.
     fn age(&mut self) {
-        let Some(bound) = self.tuning.bound else { return };
+        let Some(Limit::Passes(most)) = self.tuning.bound else { return };
         let now = self.clock.now();
-        let past: Vec<Id> = self
-            .aging
-            .iter()
-            .filter(|(_, (_, since, passes))| match bound {
-                Limit::Passes(n) => *passes >= n,
-                Limit::Seconds(s) => now.saturating_duration_since(*since).as_secs_f64() >= s,
-            })
-            .map(|(id, _)| *id)
-            .collect();
+        let past: Vec<Id> = self.aging.iter().filter(|(_, (_, passes))| *passes >= most).map(|(id, _)| *id).collect();
         for id in past {
-            if let Some((mut spec, ..)) = self.aging.remove(&id)
+            if let Some((mut spec, _)) = self.aging.remove(&id)
                 && let Some(name) = self.names.get(&id)
             {
                 self.state.disconnect(name, now);
@@ -738,7 +737,7 @@ impl Daemon {
     fn sample(&mut self, m: Machine, running: &mut BTreeMap<Id, Running>) {
         let now = self.clock.now();
         let mut busy = m.external;
-        let mut obs = Observation::default();
+        let mut obs = Observation { load1: Some(self.load1), ..Observation::default() };
         let mut resident = 0;
         for (id, r) in running.iter_mut() {
             busy += r.used;
@@ -756,10 +755,6 @@ impl Daemon {
             }
         }
         obs.host_busy = busy.min(f64::from(m.cpus));
-        if self.tuning.room_for_one {
-            let live: f64 = obs.grants.values().map(|g| g.live).sum();
-            obs.host_busy = obs.host_busy.min(live + f64::from(m.cpus.saturating_sub(self.tuning.cores_min)));
-        }
         obs.mem_available_mb = Some(m.mem_mb.saturating_sub(resident));
         self.state.observe(now, &obs);
         let freed = self.state.tick(now);
@@ -789,13 +784,13 @@ impl Daemon {
                     continue;
                 }
             };
-            let cores = self.state.grant(&name).map_or(1, Held::allot);
+            let cores = self.state.grant(&name).map_or(1, |g| g.jobs(&self.state.cfg));
             if let Some(id) = self.ids.get(&name).copied()
                 && let Some(b) = self.waiting.remove(&id)
             {
                 self.aging.remove(&id);
                 // It passes every build asked for before it.
-                for (_, (.., passes)) in self.aging.range_mut(..id) {
+                for (_, (_, passes)) in self.aging.range_mut(..id) {
                     *passes += 1;
                 }
                 self.state.start(&name, u32::try_from(id).unwrap_or(u32::MAX));
@@ -861,10 +856,8 @@ impl Measured {
                 if young { r.jobs } else { r.jobs.min(threads(r.live()).saturating_add(1)) }
             })
             .sum();
-        let mut outside = threads(self.m.external.max(0.01)).min(self.m.cpus);
-        if self.tuning.room_for_one {
-            outside = outside.min(self.m.cpus.saturating_sub(self.tuning.cores_min));
-        }
+        // Always room for one build's least cores.
+        let outside = threads(self.m.external.max(0.01)).min(self.m.cpus.saturating_sub(self.tuning.cores_min));
         let free = self.m.cpus.saturating_sub(outside).saturating_sub(claimed);
         let est = |b: &Build| self.history.estimate(&b.key, self.m.cpus).map_or_else(|| default_time_s(b.key.kind), |e| e.at(self.m.cpus));
         let past = |s: u64| matches!(self.tuning.bound, Some(Limit::Seconds(most)) if age(s) >= most);

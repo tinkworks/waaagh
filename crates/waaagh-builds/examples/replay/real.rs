@@ -20,7 +20,7 @@ use waaagh_builds::history::{Key, Run};
 use waaagh_builds::protocol::{Kind, Tool};
 
 use crate::sim::{Bound, Build, Lane, Machine, Phase, Policy, Tuning, run};
-use crate::{Summary, new_settings, quantile, quarter_slots};
+use crate::{Summary, quantile, quarter_slots, ships};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -61,7 +61,7 @@ enum Arm {
     CoreBudget,
     Daemon,
     QuarterSlots,
-    NewSettings,
+    Ships,
 }
 
 impl Arm {
@@ -69,9 +69,9 @@ impl Arm {
         (Arm::NoLimit, "no limit"),
         (Arm::FixedSlots, "fixed slots"),
         (Arm::CoreBudget, "core budget"),
-        (Arm::Daemon, "daemon as shipped"),
+        (Arm::Daemon, "daemon before"),
         (Arm::QuarterSlots, "quarter slots"),
-        (Arm::NewSettings, "daemon, new settings"),
+        (Arm::Ships, "daemon as it ships"),
     ];
 
     fn policy(self, cores: u32) -> Policy {
@@ -79,10 +79,9 @@ impl Arm {
             Arm::NoLimit => Policy::NoLimit,
             Arm::FixedSlots => Policy::FixedSlots,
             Arm::CoreBudget => Policy::CoreBudget,
-            Arm::Daemon => Policy::Daemon(Tuning::SHIPPED),
+            Arm::Daemon => Policy::Daemon(Tuning::BEFORE),
             Arm::QuarterSlots => quarter_slots(cores),
-            // The bound on being passed is not in the daemon, and no build here waits that long.
-            Arm::NewSettings => Policy::Daemon(new_settings(cores, 1.0)),
+            Arm::Ships => Policy::Daemon(ships(cores, 1.0)),
         }
     }
 }
@@ -187,13 +186,11 @@ fn build(o: &Options, arm: Arm, lane: &Path, slots: &AtomicU32) -> Result<f64, E
             c.args(["--wait", "600", "--", "cargo"]);
             c
         }
-        Arm::Daemon | Arm::NewSettings => {
+        Arm::Daemon | Arm::Ships => {
             let mut c = Command::new(&o.waaagh);
             c.args(["build", "run", "--wait", "600s"]);
-            if arm == Arm::NewSettings {
-                let t = new_settings(o.cores, 1.0);
-                let most = t.cores_max.unwrap_or(o.cores).to_string();
-                c.args(["--cores-min", &t.cores_min.to_string(), "--cores-max", &most]);
+            if arm == Arm::Daemon {
+                c.args(["--cores-min", &o.cores.min(4).to_string(), "--cores-max", &o.cores.to_string()]);
             }
             c.args(["--", "cargo"]);
             c
@@ -215,7 +212,7 @@ fn build(o: &Options, arm: Arm, lane: &Path, slots: &AtomicU32) -> Result<f64, E
         Arm::CoreBudget => {
             c.env("ORCHESTRATE_CARGO_CORES", o.cores.to_string()).env("HEAVY_BUILD_CARGO_JOBS", half.to_string());
         }
-        Arm::Daemon | Arm::NewSettings => {}
+        Arm::Daemon | Arm::Ships => {}
     }
     let status = c.stderr(Stdio::null()).status();
     if matches!(arm, Arm::FixedSlots | Arm::QuarterSlots) {
@@ -240,10 +237,10 @@ impl Drop for Served {
 
 fn serve(o: &Options, arm: Arm) -> Result<Served, Error> {
     let mut c = Command::new(&o.waaagh);
-    let tokens = if arm == Arm::NewSettings { 2 * o.cores } else { o.cores };
-    clean_env(&mut c).args(["build", "serve", "--lifeline-stdin", "--cores", &tokens.to_string()]);
-    if arm == Arm::NewSettings {
-        c.args(["--start-gap-ms", "500", "--young-ms", "3000"]);
+    let cores = o.cores.to_string();
+    clean_env(&mut c).args(["build", "serve", "--lifeline-stdin", "--cores", &cores]);
+    if arm == Arm::Daemon {
+        c.args(["--tokens", &cores, "--start-gap-ms", "2000", "--young-ms", "10000"]);
     }
     if o.ignore_outside {
         let busy = o.dir.join("busy");
@@ -270,7 +267,7 @@ fn lap(o: &Options, arm: Arm, lanes: &[PathBuf]) -> Result<Lap, Error> {
             std::fs::remove_dir_all(target)?;
         }
     }
-    let served = if matches!(arm, Arm::Daemon | Arm::NewSettings) { Some(serve(o, arm)?) } else { None };
+    let served = if matches!(arm, Arm::Daemon | Arm::Ships) { Some(serve(o, arm)?) } else { None };
     let slots = AtomicU32::new(if arm == Arm::QuarterSlots { 2 * o.cores / (o.cores / 4).max(2) } else { 3 });
     let start = Instant::now();
     let took: Result<Vec<Vec<f64>>, Error> = std::thread::scope(|s| {

@@ -8,6 +8,7 @@
 //! cargo run --release -p waaagh-builds --example replay -- rank         # if overload costs, if CPU reads low
 //! cargo run --release -p waaagh-builds --example replay -- sweep        # the best of many, on new seeds too
 //! cargo run --release -p waaagh-builds --example replay -- options      # what each choice costs, on two machines
+//! cargo run --release -p waaagh-builds --example replay -- live LOG     # a daemon's log, in the same numbers
 //! cargo run --release -p waaagh-builds --example replay -- real ...     # real builds: real.rs
 //! cargo run --release -p waaagh-builds --example replay -- compare 0.5  # its sample sees half the CPU
 //! ```
@@ -156,29 +157,18 @@ fn each_seed(scene: &Scene, machine: Machine, policy: Policy) -> Vec<Summary> {
     out
 }
 
-/// The settings the measurement found: a build at most a quarter of the cores (2 at least), starts
-/// 0.5 s apart, the whole claim for 3 s, first in line after 5 minutes, and two tokens a core. How
-/// many tokens is the owner's choice ([`options`]).
-fn new_settings(cpus: u32, seen: f64) -> Tuning {
-    Tuning {
-        budget: 2.0,
-        cores_max: Some((cpus / 4).max(2)),
-        cores_min: (cpus / 8).max(1),
-        start_gap_s: 0.5,
-        young_s: 3.0,
-        bound: Some(Limit::Seconds(300.0)),
-        seen,
-        ..Tuning::SHIPPED
-    }
+/// The daemon as it ships, its sample seeing `seen` of a build's CPU time.
+fn ships(cpus: u32, seen: f64) -> Tuning {
+    Tuning { seen, ..Tuning::ships(cpus) }
 }
 
-/// The daemon with waaagh#865's default minimum, a quarter of the cores and 4 at most. In a checkout
-/// that has #865 this is the daemon as it ships; before, it has only the minimum, not the other rules.
+/// The daemon before with waaagh#865's rules: at least a quarter of the cores and 4 at most, first in
+/// line after 5 minutes.
 fn with_865(cpus: u32, seen: f64) -> Tuning {
-    Tuning { cores_min: (cpus / 4).clamp(1, 4), seen, ..Tuning::SHIPPED }
+    Tuning { cores_min: (cpus / 4).clamp(1, 4), bound: Some(Limit::Seconds(300.0)), seen, ..Tuning::BEFORE }
 }
 
-/// The same bound as plain slots: builds of a quarter of the cores, twice the cores in all.
+/// Plain slots: builds of a quarter of the cores, twice the cores in all.
 fn quarter_slots(cpus: u32) -> Policy {
     let cores = (cpus / 4).max(2);
     #[expect(clippy::integer_division, reason = "whole slots")]
@@ -195,11 +185,11 @@ fn compare(rows: &[Row], seen: f64) {
         ("no limit", Policy::NoLimit),
         ("fixed slots", Policy::FixedSlots),
         ("core budget", Policy::CoreBudget),
-        ("daemon as shipped", Policy::Daemon(Tuning { seen, ..Tuning::SHIPPED })),
+        ("daemon before", Policy::Daemon(Tuning { seen, ..Tuning::BEFORE })),
     ];
     for scene in scenes(rows, seen) {
         let c = scene.machine.cpus;
-        let new = [("quarter slots", quarter_slots(c)), ("daemon, new settings", Policy::Daemon(new_settings(c, seen)))];
+        let new = [("quarter slots", quarter_slots(c)), ("daemon as it ships", Policy::Daemon(ships(c, seen)))];
         println!("\n{}\n", scene.name);
         println!(
             "| Policy | All done, s | the same if overload costs 30% | Ask to done, median / p95, s | Short builds' wait, mean / p95, s | Threads over cores, p95 / max | Time over 1.25 | Idle core-s while one waits | Peak MB |"
@@ -229,14 +219,14 @@ fn compare(rows: &[Row], seen: f64) {
 
 /// Many agents, narrow builds and steady outside load: what each change to the scheduler is worth.
 fn crowded(rows: &[Row], seen: f64) {
-    let d = Tuning { seen, ..Tuning::default() };
+    let d = Tuning { seen, ..Tuning::BEFORE };
     let bound = Some(Limit::Seconds(300.0));
-    let both = Tuning { fit: true, cores_min: 2, start_gap_s: 0.5, bound, room_for_one: true, ..d };
+    let both = Tuning { fit: true, cores_min: 2, start_gap_s: 0.5, bound, ..d };
     let arms = [
         ("no limit", Policy::NoLimit),
         ("fixed slots", Policy::FixedSlots),
         ("core budget", Policy::CoreBudget),
-        ("daemon as shipped", Policy::Daemon(d)),
+        ("daemon before", Policy::Daemon(d)),
         ("first come, first served", Policy::Daemon(Tuning { short_first: false, ..d })),
         ("passed 3 times at most", Policy::Daemon(Tuning { bound: Some(Limit::Passes(3)), ..d })),
         ("passed 5 times at most", Policy::Daemon(Tuning { bound: Some(Limit::Passes(5)), ..d })),
@@ -317,8 +307,8 @@ fn rank(rows: &[Row]) {
         println!("|---|---|---|---|---|---|---|");
         for factor in [1.0, 1.5, 2.0] {
             let seen = 1.0 / factor;
-            let d = Tuning { seen, ..Tuning::SHIPPED };
-            let best = Tuning { budget: 1.0, cores_max: None, room_for_one: true, ..new_settings(c, seen) };
+            let d = Tuning { seen, ..Tuning::BEFORE };
+            let best = Tuning { budget: 1.0, cores_max: None, ..ships(c, seen) };
             let seeds = (1..=SEEDS)
                 .map(|s| {
                     crowd.map_or_else(|| workload::heavy(if c > 4 { 10 } else { 4 }, s), |n| workload::crowd(rows, n, 30, 20.0, s, seen))
@@ -330,10 +320,10 @@ fn rank(rows: &[Row]) {
                 ("fixed slots", Policy::FixedSlots),
                 ("quarter slots", quarter_slots(c)),
                 ("core budget", Policy::CoreBudget),
-                ("daemon as shipped", Policy::Daemon(d)),
+                ("daemon before", Policy::Daemon(d)),
                 ("daemon, the lanes' 2 to 6", Policy::Daemon(Tuning { cores_min: 2, wrapper: true, ..d })),
                 ("measured use, settings", Policy::Measured(best)),
-                ("daemon, new settings", Policy::Daemon(new_settings(c, seen))),
+                ("daemon as it ships", Policy::Daemon(ships(c, seen))),
             ] {
                 let with = |penalty| median(&each_seed(&scene, Machine { penalty, ..machine }, policy));
                 let (m, some, much) = (with(0.0), with(0.3), with(1.0));
@@ -374,42 +364,36 @@ fn sweep(rows: &[Row]) {
 fn sweep_on(rows: &[Row], machines: &[(Machine, Option<u32>)]) {
     let seen = 1.0 / 1.5;
     let arms = |c: u32| {
-        let d = Tuning { seen, ..Tuning::SHIPPED };
+        let d = Tuning { seen, ..Tuning::BEFORE };
         let quarter = (c / 4).max(2);
-        let best = Tuning {
-            cores_min: (c / 8).max(1),
-            start_gap_s: 0.5,
-            young_s: 3.0,
-            bound: Some(Limit::Seconds(300.0)),
-            room_for_one: true,
-            ..d
-        };
+        let best = Tuning { cores_min: (c / 8).max(1), start_gap_s: 0.5, young_s: 3.0, bound: Some(Limit::Seconds(300.0)), ..d };
         let mut arms = vec![
             ("no limit".to_owned(), Policy::NoLimit),
             ("fixed slots".to_owned(), Policy::FixedSlots),
             ("core budget".to_owned(), Policy::CoreBudget),
-            ("daemon as shipped".to_owned(), Policy::Daemon(d)),
-            ("daemon, #865's minimum".to_owned(), Policy::Daemon(with_865(c, seen))),
+            ("daemon before".to_owned(), Policy::Daemon(d)),
+            ("daemon, with #865".to_owned(), Policy::Daemon(with_865(c, seen))),
             ("daemon, the lanes' 2 to 6".to_owned(), Policy::Daemon(Tuning { cores_min: 2, wrapper: true, ..d })),
             ("daemon: settings only".to_owned(), Policy::Daemon(best)),
             ("measured use, settings".to_owned(), Policy::Measured(best)),
         ];
-        let full = new_settings(c, seen);
+        let full = ships(c, seen);
         for (name, t) in [
-            ("daemon, new settings", full),
-            ("new settings, no start over a load of 2.5 a core", Tuning { halt_load: Some(2.5), ..full }),
-            ("new settings, no start over a load of 2 a core", Tuning { halt_load: Some(2.0), ..full }),
-            ("new settings, tokens for the cores", Tuning { budget: 1.0, room_for_one: true, ..full }),
-            ("new settings, starts 2 s apart", Tuning { start_gap_s: 2.0, ..full }),
-            ("new settings, starts 1 s apart", Tuning { start_gap_s: 1.0, ..full }),
-            ("new settings, whole claim for 10 s", Tuning { young_s: 10.0, ..full }),
-            ("new settings, no bound on being passed", Tuning { bound: None, ..full }),
-            ("new settings, at least 4 cores or a quarter", Tuning { cores_min: 4, ..full }),
-            ("new settings, no lending", Tuning { lend: false, ..full }),
-            ("new settings, first come, first served", Tuning { short_first: false, bound: None, ..full }),
-            ("shipped, only the budget doubled", Tuning { budget: 2.0, ..d }),
-            ("shipped, only at most a quarter", Tuning { cores_max: Some(quarter), ..d }),
-            ("shipped, budget doubled and at most a quarter", Tuning { budget: 2.0, cores_max: Some(quarter), ..d }),
+            ("daemon as it ships", full),
+            ("as it ships, no start over a load of 2.5 a core", Tuning { halt_load: Some(2.5), ..full }),
+            ("as it ships, no start over a load of 2 a core", Tuning { halt_load: Some(2.0), ..full }),
+            ("as it ships, tokens for the cores", Tuning { budget: 1.0, ..full }),
+            ("as it ships, tokens for 2 x cores", Tuning { budget: 2.0, ..full }),
+            ("as it ships, starts 2 s apart", Tuning { start_gap_s: 2.0, ..full }),
+            ("as it ships, starts 1 s apart", Tuning { start_gap_s: 1.0, ..full }),
+            ("as it ships, whole claim for 10 s", Tuning { young_s: 10.0, ..full }),
+            ("as it ships, no bound on being passed", Tuning { bound: None, ..full }),
+            ("as it ships, at least 4 cores or a quarter", Tuning { cores_min: 4, ..full }),
+            ("as it ships, no lending", Tuning { lend: false, ..full }),
+            ("as it ships, first come, first served", Tuning { short_first: false, bound: None, ..full }),
+            ("before, only the budget doubled", Tuning { budget: 2.0, ..d }),
+            ("before, only at most a quarter", Tuning { cores_max: Some(quarter), ..d }),
+            ("before, budget doubled and at most a quarter", Tuning { budget: 2.0, cores_max: Some(quarter), ..d }),
         ] {
             arms.push((name.to_owned(), Policy::Daemon(t)));
         }
@@ -489,21 +473,27 @@ fn options(rows: &[Row]) {
             "| Policy | Storm outside, 3 threads a core: ask to done, s; threads over cores, max | Agents: ask to done, s | Agents, busy host | Heavy lanes | Threads over cores, agents / busy / heavy, max | Tests under half a core, agents / busy / heavy | Peak MB, agents / heavy | Seeds never finished, agents / busy / heavy |"
         );
         println!("|---|---|---|---|---|---|---|---|---|");
-        let full = new_settings(c, seen);
+        let full = ships(c, seen);
         // A quarter of the machine's memory at most: 4 GB of 16.
         let floor_mb = Some(if c > 4 { 8192 } else { 4096 });
         for (policy_name, policy) in [
             ("no limit", Policy::NoLimit),
             ("fixed slots", Policy::FixedSlots),
-            ("daemon as shipped", Policy::Daemon(Tuning { seen, ..Tuning::SHIPPED })),
-            ("daemon, #865's minimum", Policy::Daemon(with_865(c, seen))),
-            ("#865's minimum, floor a quarter of memory", Policy::Daemon(Tuning { floor_mb, ..with_865(c, seen) })),
-            ("tokens for 1 x cores, the other settings", Policy::Daemon(Tuning { budget: 1.0, room_for_one: true, floor_mb, ..full })),
-            ("tokens for 1.5 x cores", Policy::Daemon(Tuning { budget: 1.5, floor_mb, ..full })),
-            ("tokens for 2 x cores, floor 8 GB", Policy::Daemon(full)),
-            ("tokens for 2 x cores", Policy::Daemon(Tuning { floor_mb, ..full })),
-            ("tokens for 2 x cores, no start over a load of 2.5", Policy::Daemon(Tuning { floor_mb, halt_load: Some(2.5), ..full })),
-            ("tokens for 2 x cores, no start over a load of 2", Policy::Daemon(Tuning { floor_mb, halt_load: Some(2.0), ..full })),
+            ("daemon before", Policy::Daemon(Tuning { seen, ..Tuning::BEFORE })),
+            ("daemon, with #865", Policy::Daemon(with_865(c, seen))),
+            ("with #865, floor a quarter of memory", Policy::Daemon(Tuning { floor_mb, ..with_865(c, seen) })),
+            ("tokens for 1 x cores, the other settings", Policy::Daemon(Tuning { budget: 1.0, floor_mb, ..full })),
+            ("tokens for 1.5 x cores, as it ships", Policy::Daemon(Tuning { floor_mb, ..full })),
+            ("tokens for 2 x cores, floor 8 GB", Policy::Daemon(Tuning { budget: 2.0, ..full })),
+            ("tokens for 2 x cores", Policy::Daemon(Tuning { budget: 2.0, floor_mb, ..full })),
+            (
+                "tokens for 2 x cores, no start over a load of 2.5",
+                Policy::Daemon(Tuning { budget: 2.0, floor_mb, halt_load: Some(2.5), ..full }),
+            ),
+            (
+                "tokens for 2 x cores, no start over a load of 2",
+                Policy::Daemon(Tuning { budget: 2.0, floor_mb, halt_load: Some(2.0), ..full }),
+            ),
             ("quarter slots", quarter_slots(c)),
         ] {
             let on = |crowd: Option<u32>, external: f64| {
@@ -536,11 +526,50 @@ fn options(rows: &[Row]) {
     }
 }
 
+/// What a daemon's JSON log says, in the numbers the simulation gives: the builds that ended and the
+/// `build.load` lines, from `from` to `to` (timestamps as the log writes them, or their first part).
+fn live(log: &str, from: Option<&str>, to: Option<&str>) -> String {
+    let lines: Vec<serde_json::Value> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| {
+            let at = v["timestamp"].as_str().unwrap_or("");
+            from.is_none_or(|f| at >= f) && to.is_none_or(|t| at < t)
+        })
+        .collect();
+    let of = |message: &str, field: &str| -> Vec<f64> {
+        lines.iter().filter(|v| v["message"] == message).filter_map(|v| v[field].as_f64()).collect()
+    };
+    let ended: Vec<(f64, f64)> = lines
+        .iter()
+        .filter(|v| v["message"] == "build.ended")
+        .filter_map(|v| Some((v["waited_s"].as_f64()?, v["wall_s"].as_f64()?)))
+        .collect();
+    let took: Vec<f64> = ended.iter().map(|(w, r)| w + r).collect();
+    let q = |xs: &[f64], at: f64| quantile(&mut xs.to_vec(), at);
+    let waits: Vec<f64> = ended.iter().map(|(w, _)| *w).collect();
+    let mut out = format!(
+        "{} builds; ask to done, mean / median / p95, s: {:.0} / {:.0} / {:.0}; wait, median / p95 / longest, s: {:.0} / {:.0} / {:.0}\n",
+        ended.len(),
+        mean(&took),
+        q(&took, 0.5),
+        q(&took, 0.95),
+        q(&waits, 0.5),
+        q(&waits, 0.95),
+        q(&waits, 1.0)
+    );
+    for field in ["promised", "granted", "used", "busy", "outside", "load1", "running", "waiting"] {
+        let xs = of("build.load", field);
+        out += &format!("{field}: mean {:.1}, p95 {:.1}, most {:.1}\n", mean(&xs), q(&xs, 0.95), q(&xs, 1.0));
+    }
+    out
+}
+
 fn tunings(seen: f64) -> Vec<(&'static str, Tuning)> {
-    let d = Tuning { seen, ..Tuning::default() };
+    let d = Tuning { seen, ..Tuning::BEFORE };
     let both = Tuning { fit: true, cores_min: 2, start_gap_s: 0.5, bound: Some(Limit::Seconds(300.0)), ..d };
     vec![
-        ("as shipped", d),
+        ("as before", d),
         ("starts 0 s apart", Tuning { start_gap_s: 0.0, ..d }),
         ("starts 0.5 s apart", Tuning { start_gap_s: 0.5, ..d }),
         ("starts 1 s apart", Tuning { start_gap_s: 1.0, ..d }),
@@ -568,7 +597,7 @@ fn tunings(seen: f64) -> Vec<(&'static str, Tuning)> {
 /// was better by more than half a percent.
 fn tune(rows: &[Row], seen: f64) {
     for scene in scenes(rows, seen) {
-        let new = ("new settings", new_settings(scene.machine.cpus, seen));
+        let new = ("as it ships", ships(scene.machine.cpus, seen));
         println!("\n{}\n", scene.name);
         println!(
             "| Setting | All done, ratio (seeds better) | Mean ask to done, ratio | p95 ask to done, ratio | Median / p95, s | Short builds' mean wait, s | Time over 1.25 |"
@@ -633,9 +662,18 @@ fn main() -> std::process::ExitCode {
         Some("rank") => rank(&rows),
         Some("sweep") => sweep(&rows),
         Some("options") => options(&rows),
+        Some("live") => {
+            let Some(text) = args.get(1).and_then(|f| std::fs::read_to_string(f).ok()) else {
+                eprintln!("replay live LOG [FROM [TO]]: the daemon's log, `waaagh build serve --log-format json`");
+                return std::process::ExitCode::from(2);
+            };
+            print!("{}", live(&text, args.get(2).map(String::as_str), args.get(3).map(String::as_str)));
+        }
         Some("real") => return real::main(args.get(1..).unwrap_or_default()),
         Some(other) => {
-            eprintln!("replay [compare|tune|crowd] [SEEN], replay rank, replay sweep, replay options or replay real, not {other}");
+            eprintln!(
+                "replay [compare|tune|crowd] [SEEN], replay rank, replay sweep, replay options, replay live LOG or replay real, not {other}"
+            );
             return std::process::ExitCode::from(2);
         }
     }

@@ -5,15 +5,15 @@ use waaagh_builds::protocol::{Kind, Tool};
 
 use crate::sim::{Bound, Build, Lane, Machine, Outcome, Phase, Policy, Tuning, run};
 use crate::workload::{RECORDED, crowd, heavy, recorded, rows, shape};
-use crate::{BIG, summary};
+use crate::{BIG, live, summary};
 
 const EVERY: &[Policy] = &[
     Policy::NoLimit,
     Policy::FixedSlots,
     Policy::CoreBudget,
     Policy::BoundedSlots { slots: 4, cores: 8 },
-    Policy::Daemon(Tuning::SHIPPED),
-    Policy::Measured(Tuning::SHIPPED),
+    Policy::Daemon(Tuning::BEFORE),
+    Policy::Measured(Tuning::BEFORE),
 ];
 
 fn one(work: f64, par: f64) -> Build {
@@ -109,4 +109,36 @@ fn the_same_seed_gives_the_same_lanes_and_another_seed_others() {
     let total = |seed| -> f64 { heavy(3, seed).iter().flat_map(|l| &l.builds).map(|(_, b)| b.alone_s(16)).sum() };
     assert!((total(1) - total(1)).abs() < 1e-12);
     assert!((total(1) - total(2)).abs() > 1.0);
+}
+
+/// What the owner chose on 2026-12-22 is what [`Tuning::ships`] reads from the daemon's defaults.
+#[test]
+fn the_daemon_ships_with_the_settings_the_owner_chose() {
+    for (cpus, tokens, least, most) in [(16, 24, 2, 4), (4, 6, 1, 2)] {
+        let t = Tuning::ships(cpus);
+        assert!((t.budget * f64::from(cpus) - f64::from(tokens)).abs() < 1e-9, "{t:?}");
+        assert_eq!((t.cores_min, t.cores_max), (least, Some(most)));
+        assert!((t.start_gap_s - 0.5).abs() < 1e-9 && (t.young_s - 3.0).abs() < 1e-9, "{t:?}");
+        assert!(t.halt_load.is_none());
+    }
+    let lanes = heavy(10, 1);
+    let o = summary(&run(&lanes, BIG, Policy::Daemon(Tuning::ships(16))));
+    assert!(o.load_max > 1.0 && o.load_max <= 1.5 + 1e-9, "over the cores, within the promise: {o:?}");
+}
+
+#[test]
+fn a_daemons_log_reads_in_the_simulations_numbers() {
+    let log = r#"{"timestamp":"2026-12-22T01:00:00Z","message":"build.ended","waited_s":100.0,"wall_s":1.0}
+not json
+{"timestamp":"2026-12-22T02:00:00Z","message":"build.ended","waited_s":2.0,"wall_s":10.0}
+{"timestamp":"2026-12-22T02:00:01Z","message":"build.ended","waited_s":4.0,"wall_s":20.0}
+{"timestamp":"2026-12-22T02:00:02Z","message":"build.ended","wall_s":9.0}
+{"timestamp":"2026-12-22T02:00:03Z","message":"build.load","promised":24,"granted":8,"used":3.5}
+"#;
+    let said = live(log, Some("2026-12-22T01:30"), None);
+    assert!(
+        said.starts_with("2 builds; ask to done, mean / median / p95, s: 18 / 24 / 24; wait, median / p95 / longest, s: 4 / 4 / 4\n"),
+        "{said}"
+    );
+    assert!(said.contains("granted: mean 8.0") && said.contains("used: mean 3.5"), "{said}");
 }

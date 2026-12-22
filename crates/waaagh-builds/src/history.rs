@@ -49,6 +49,9 @@ pub struct Run {
     pub peak_parallelism: f64,
     pub cores: u32,
     pub exit_code: i32,
+    /// Seconds from asking to the grant; `None` in a line of an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited_s: Option<f64>,
 }
 
 /// The defaults before a key has history: settings, replaced by the first run.
@@ -163,7 +166,7 @@ mod tests {
     }
 
     fn run(wall_s: f64, cpu_s: f64, cores: u32, peak_rss_mb: u64) -> Run {
-        Run { key: key(), wall_s, cpu_s, peak_rss_mb, peak_parallelism: 1.0, cores, exit_code: 0 }
+        Run { key: key(), wall_s, cpu_s, peak_rss_mb, peak_parallelism: 1.0, cores, exit_code: 0, waited_s: None }
     }
 
     #[test]

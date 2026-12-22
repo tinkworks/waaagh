@@ -207,6 +207,9 @@ pub struct Entry {
     /// `granted`, `running`, `waiting` or `disconnected` (a waiter within its 120 s grace).
     pub state: String,
     pub cores: u32,
+    /// Cores a grant used at the last sample; it reads low for short processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,8 +265,21 @@ pub enum ServerMsg {
     /// Every grant and waiter, the budget, the host as the daemon last read it, and its own cost.
     Queue {
         entries: Vec<Entry>,
+        /// The cores the daemon may promise in all.
         budget: u32,
         free: u32,
+        /// The cores the grants' commands were told of.
+        #[serde(default)]
+        granted: u32,
+        /// The cores the grants used at the last sample.
+        #[serde(default)]
+        used: f64,
+        /// Cores other programs keep busy, averaged over the external-load window (10 s).
+        #[serde(default)]
+        outside: f64,
+        /// Who crowds the host from outside the daemon, while it is crowded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
         /// The host's logical cores.
         #[serde(default)]
         cpus: u32,

@@ -138,7 +138,7 @@ the one row the CLI does itself, without the daemon (`ops::LOCAL`).
 | `end` | (by `run`) | (none) | `id`, `exit_code` | `ok`, the run's record |
 | `cancel` | `waaagh build cancel ID\|--lane L` | `build_cancel` | `id` or `lane` | `ok`; a running grant answers `running` (the daemon never kills) |
 | `status` | `waaagh build status ID\|--lane L` | `build_status` | `id` or `lane` | one grant or waiter |
-| `queue` | `waaagh build queue [--json]` | `build_queue` | | every grant and waiter, the budget, the daemon's own cost |
+| `queue` | `waaagh build queue [--json]` | `build_queue` | | every grant and waiter; the cores promised, granted and used; who crowds the host; the daemon's own cost |
 | `history` | `waaagh build history [--repo R]` | `build_history` | `repo`, `key` | learned time and peak per key |
 | `shutdown` | `waaagh build shutdown [--when-idle]` | (none) | `when_idle` | `ok` |
 | `uninstall` | `waaagh build uninstall` | `build_uninstall` | | the launchd agent booted out and its plist deleted, or "nothing to remove"; exit 0 |
@@ -152,7 +152,7 @@ the one row the CLI does itself, without the daemon (`ops::LOCAL`).
 | `tool` | `cargo\|nextest\|gradle\|xcodebuild\|make\|generic` | else from `argv` |
 | `kind` | `check\|build\|test\|lint\|doc\|bench\|device\|other` | else from `argv` |
 | `priority` | `red-main\|review\|normal\|speculative` | default `normal` |
-| `cores_max`, `cores_min` | int | default: the CPU count, and the adapter's minimum |
+| `cores_max`, `cores_min` | int | default: a quarter of the CPUs, at least 2 (all of them for `alone`), and the adapter's minimum, at most an eighth of the CPUs |
 | `mem_peak_mb` | int | default: history, else the adapter's setting |
 | `alone` | bool | a timing run: the host alone |
 | `resources` | string list | exclusive names (`device:<id>`, `port:5432`, `class:<name>`); `gate-slot.sh --class` maps here |
@@ -188,7 +188,7 @@ the table, whatever the tool, plus `WAAAGH_BUILD_CORES=N`, so a cargo call three
 Deferred, in no milestone: Bazel, ninja and npm/pnpm.
 
 Defaults per adapter (`cores_min`; `mem_peak_mb` before there is history): cargo 4 cores (today's
-`ORCHESTRATE_CARGO_MIN_JOBS`); Gradle and xcodebuild 4; each at most a quarter of the host's cores and
+`ORCHESTRATE_CARGO_MIN_JOBS`); Gradle and xcodebuild 4; each at most an eighth of the host's cores and
 at least 1 (4 on a host of 4 kept every cargo build out while anything else ran); generic 1. The memory defaults are settings,
 not measurements: 4,096 MB for cargo, 6,144 for Gradle and xcodebuild, 2,048 for the rest, replaced by
 each key's measured peak after its first run. Lane-private output (`_build_dirs.sh`, #213) stays the
@@ -247,13 +247,14 @@ to a lane's tree and count only in the host-wide busy cores. A variant five minu
 
 ### Admission
 
-The budget is cores: `B = floor(C × thermal)`, `C` the logical CPU count, `thermal` 1, 0.75
-(serious) or 0.5 (critical), from milestone 3 (1 before). A battery factor is deferred. External load
+The budget is promised cores: `B = floor(1.5 × C × thermal)` (section 8, 2026-12-22), `C` the logical CPU count,
+`thermal` 1, 0.75 (serious) or 0.5 (critical), from milestone 3 (1 before). More are promised than there
+are because most builds use one or two of the cores they hold; `serve --tokens N` sets `B`, from `C` to `2 × C`. A battery factor is deferred. External load
 `E` is what runs beside the grants: the owner's apps, simulators, databases tests start, detached
 servers, a fallback lane.
 
 ```
-claim(g) = g.allot                                   if g.kind is test, g.age < 10 s, or g is not a jobserver grant
+claim(g) = g.allot                                   if g.kind is test, g is alone, g.age < 3 s, or g is not a jobserver grant
          = max(g.tokens_in_use, ceil(g.live) + 1)    a jobserver grant otherwise
 E        = max(0, host_busy − Σ g.live)  averaged over 10 s
 free     = B − E − Σ claim(g)
@@ -277,7 +278,7 @@ for w in order:
     skip
   if not disk_ok(w): skip, reason "disk"
   if mem_free < w.peak: skip, reason "memory"                # w.peak > host − floor_mem: only while a grant is held
-  if grants and now − last_start < 2 s: stop                 # one start per 2 s: see the effect
+  if grants and now − last_start < 0.5 s: stop               # one start per 0.5 s: see the effect
   n = min(w.cores_max, free)                                 # with no grants, free ≥ 1 while E < B
   if w is overdue and no one before it lacks only cores:
     if no grants: grant(w, max(n, 1)); stop                   # halted or not
@@ -288,7 +289,8 @@ for w in order:
   grant(w, n); free −= n; mem_free −= w.peak; last_start = now
 ```
 
-An alone grant (`--alone`, a timing run) takes every token, so it waits until no grant is left and
+An alone grant (`--alone`, a timing run) takes every token, so that nothing starts beside it, but its command is
+given the host's `C` real cores, in its environment and in its FIFO. It waits until no grant is left and
 `E` is under one core, up to its `wait_s`; nothing else starts while it waits, except an overdue build while `E` is one core
 or more (Overdue, below). Outside load counts
 in whole cores, so invariant 1 holds for it as for every grant: `⌊E⌋ + B ≤ B`.
@@ -296,9 +298,27 @@ in whole cores, so invariant 1 holds for it as for every grant: `⌊E⌋ + B ≤
 A test-kind grant is never lent from: nextest and libtest take no tokens, so a jobserver claim would
 fall to about 1 just as N test threads start. `tokens_in_use` is `allot − 1` minus the bytes the
 daemon finds in its FIFO; `ceil(live) + 1` keeps a build whose threads run without tokens from
-being counted idle. The bound is today's `ORCHESTRATE_CARGO_MAX_LOAD`: if live CPU exceeds
-`1.25 × C` for 5 s, nothing new starts and no loan is made until it is under `C`; repayments go on.
-Nothing is killed or reniced after the start; grants start at `nice 5`, as today.
+being counted idle. Nothing is killed or reniced after the start; grants start at `nice 5`, as today.
+
+**A crowded host** is said, not acted on (section 8, 2026-12-22). It is crowded from the moment
+
+- the 1-minute load passes `2.5 × C`, until it is under `2 × C`; or
+- for 60 s on end, a build waited while the grants used under a quarter of the busy cores, those being at
+  least half the host's. On 2026-12-21 a storm of forking processes and test programs outside the grants
+  kept a dozen builds waiting for an hour at a load that never passed 27 on 16 cores.
+
+Then the daemon logs `build.crowded` once, and `queue` shows the same line until it is over: the two
+programs outside the grants that use the most cores, and the two with the most processes, each with its
+count, cores and largest process group. The count is what finds a storm: each of its processes is too short
+to be seen using a core. Nothing is killed, and builds still start, since outside load counts for at most
+`C` of the `1.5 × C` tokens. `serve --halt-when-crowded` also holds starts and loans back while the load is over
+the limit and a grant runs; it is off by default because it saves few threads and costs much waiting
+("Milestone 0 as measured").
+
+**To compare with the simulation**, the log has a line a grant (`build.granted`: cores, seconds waited), a line
+an end (`build.ended`: cores, wall, wait, CPU, peak) and, every 30 s while builds run or wait, `build.load`: cores
+promised, granted, used, busy and used outside, the load, and how many run and wait. `history.jsonl` has each
+run's wait too. "Used" reads low for short builds, by about half for builds of 3 s.
 
 A waiter memory holds is passed by at most 3 grants (`mem_pass_max`, waaagh#830 and #852). Every
 grant that starts while memory holds a waiting build counts, whatever its place in the order: a
@@ -393,7 +413,7 @@ which milestone 2 measures. Only jobserver grants that are not `test` lend or bo
 - **Ends.** When the borrower ends, its own `cores` go back to the pool and each loan to its lender.
   When the lender ends first, its loans stay with the borrower and in the borrower's claim; they go
   to the pool when the borrower ends.
-- **The halt** at `1.25 × C` stops new loans, not repayments.
+- **The halt**, where it is on, stops new loans, not repayments.
 
 `rebalance(state) -> Vec<TokenMove>` proposes the tick's moves, a `TokenMove` being
 `{from, to, n, why}`: `from` and `to` each a grant or the pool, `why` one of `lend`, `repay`, `end`.
@@ -427,10 +447,10 @@ a cargo build: fan-out at C, a serial tail at 1, a link at 1, tests at C without
 after every step:
 
 1. At every grant, alone grants included, `⌊E⌋ + Σ claim ≤ B`: tokens in use plus outside load,
-   in whole cores, stay within `C`. Every other grant also keeps `E + Σ claim ≤ B`, since `free`
+   in whole cores, stay within the promised `1.5 × C` (also checked with `C` and `2 × C`). Every other grant also keeps `E + Σ claim ≤ B`, since `free`
    rounds `B − E` down, except a build with no other grant, whose one core counts `E` in whole cores.
    One grant may pass both: an overdue build's one core, with no other grant (to confirm).
-2. Live CPU stays under `1.25 × C` except while `E` alone exceeds it.
+2. (Removed on 2026-12-22 with the halt at `1.25 × C` busy cores, which could never fire.)
 3. No two grants share a serial key or a resource; nothing runs beside an alone grant.
 4. Within one priority, no younger waiter passes one that has waited 5 minutes, and none starts with
    cores that a waiter of a higher priority could have had, or short before it, except for what holds
@@ -966,8 +986,8 @@ cargo build --release && cargo build --release -p waaagh-builds --example replay
 ### 2026-12-21
 
 - **An alone grant waits for a quiet host:** a `--alone` (timing) grant takes every token and waits
-  until outside load is under one core, up to its wait limit. There is no exemption from
-  invariant 1: tokens in use plus outside load stay within `C` for every grant (section 4).
+  until outside load is under one core, up to its wait limit. (Its second half, that tokens in use plus
+  outside load stay within `C` for every grant, is replaced on 2026-12-22, below.)
 - **The sampler never stops:** it runs at 1 Hz whenever the daemon is up, idle included, so the
   10 s load window is waited for only after a restart (sections 4 and 5).
 - **System calls and host load:** the daemon uses `rustix` for `mkfifo` (replaced below), `killpg`, `statvfs` and `flock`, and
@@ -986,13 +1006,22 @@ cargo build --release && cargo build --release -p waaagh-builds --example replay
 - **`p50_wall_at_C` without a run at `C`:** the median wall time of all the key's runs stands
   (section 4, History).
 
+### 2026-12-22
+
+- **How many cores to promise: 1.5 times the machine's**, over 2 times, 1 time and plain slots ("Milestone 0 as
+  measured" has what each costs). Tokens in use plus outside load stay within `1.5 × C`, not `C`, for every
+  grant. With it: a build that names no maximum gets at most a quarter of the cores (at least 2), an alone
+  run gets the real cores, builds start 0.5 s apart, and a crowded host is warned about, with the halt off
+  by default. The owner wants the measured numbers beside the simulated ones: the log and `queue` show promised,
+  granted and used cores.
+
 ### To confirm
 
 - **An overdue build starts beside any outside load** (section 4), with one core at least and no other
-  grant. The decision of 2026-12-21 on alone grants says tokens in use plus outside load stay within
-  `C` for every grant; this passes it by at most one core, so that no build waits for ever on programs
-  the daemon doesn't schedule. An alone grant has no such exception. The other choice: such a build
-  waits until its `--wait` ends (75).
+  grant. With `1.5 × C` tokens, outside load, `C` at most, always leaves some, so this now matters only on a host of
+  one core and with `--tokens` at `C`; there it passes the promise by at most one core, so that no build
+  waits for ever on programs the daemon doesn't schedule. An alone grant has no such exception. The other
+  choice: such a build waits until its `--wait` ends (75).
 
 ## Appendix: the sample probe
 

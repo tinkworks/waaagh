@@ -55,16 +55,16 @@ pub(crate) struct Args {
     /// red-main, review, normal or speculative.
     #[arg(long, value_parser = parse_enum::<Priority>, default_value = "normal")]
     priority: Priority,
-    /// The most cores to take (default: every core).
+    /// The most cores to take (default: a quarter of the host's, at least 2).
     #[arg(long)]
     cores_max: Option<u32>,
-    /// The fewest cores to start with (default: the adapter's).
+    /// The fewest cores to start with (default: the adapter's, at most an eighth of the host's).
     #[arg(long)]
     cores_min: Option<u32>,
     /// The memory peak in MB (default: history, else the adapter's).
     #[arg(long)]
     mem_peak_mb: Option<u64>,
-    /// A timing run: the host alone, once outside load is under one core.
+    /// A timing run: the host alone, with every core, once outside load is under one core.
     #[arg(long)]
     alone: bool,
     /// An exclusive resource (`device:<id>`, `port:5432`, `class:<name>`); repeatable.

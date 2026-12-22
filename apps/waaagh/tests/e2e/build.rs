@@ -92,25 +92,31 @@ type Daemon = (GroupChild, Watchdog, ChildStdin);
 struct Host {
     dir: Scratch,
     daemon: Option<Daemon>,
+    cores: &'static [&'static str],
 }
 
 impl Host {
+    /// A daemon of 8 cores that promises 8, for examples that fill it.
     fn new(tag: &str) -> Host {
+        Host::with(tag, &["--cores", "8", "--tokens", "8"])
+    }
+
+    fn with(tag: &str, cores: &'static [&'static str]) -> Host {
         let dir = Scratch::short(tag);
         std::fs::write(dir.join("busy"), "0").expect("busy file");
         std::fs::write(dir.join("disk"), DISK).expect("disk file");
         std::fs::write(dir.join("memory"), "unknown").expect("memory file");
-        let mut h = Host { dir, daemon: None };
+        let mut h = Host { dir, daemon: None, cores };
         h.start_daemon();
         h
     }
 
     fn start_daemon(&mut self) {
         let mut cmd = waaagh();
-        cmd.args(["build", "--state-dir"]).arg(self.dir.path()).args(["serve", "--cores", "8", "--lifeline-stdin", "--busy-from"]);
+        cmd.args(["build", "--state-dir"]).arg(self.dir.path()).arg("serve").args(self.cores).args(["--lifeline-stdin", "--busy-from"]);
         cmd.arg(self.dir.join("busy")).arg("--disk-from").arg(self.dir.join("disk")).arg("--memory-from").arg(self.dir.join("memory"));
         cmd.args(["--tick-ms", "50", "--window-ms", "200", "--start-gap-ms", "50", "--young-ms", "200"]);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(self.log("daemon"));
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(self.log("daemon")).env("RUST_LOG", "info");
         let mut child = spawn_group(&mut cmd).expect("spawn the daemon");
         let lifeline = child.child().stdin.take().expect("the daemon's stdin");
         let dog = Watchdog::on(child.id());
@@ -241,10 +247,78 @@ fn two_builds_share_the_cores_and_a_third_waits_for_them() {
     assert_eq!((q["budget"].as_u64(), q["free"].as_u64()), (Some(8), Some(8)));
 }
 
-/// A default minimum is a quarter of the cores, 2 of this daemon's 8: with 4, a build waited for as
+/// A caller that names no cores gets a quarter of the host's, at least 2, not the host: 31 jobs once,
+/// on 16 cores. The daemon's own settings promise 1.5 times the cores: 6 on a laptop's 4.
+#[test]
+fn callers_that_name_no_cores_share_one_and_a_half_times_the_host() {
+    let h = Host::with("build-share15", &["--cores", "4"]);
+    assert_eq!((h.queue()["budget"].as_u64(), h.queue()["cpus"].as_u64()), (Some(6), Some(4)));
+    let names = ["a", "b", "c"];
+    let runs = names.map(|n| {
+        let w = h.run(n, &["--tool", "make", "--kind", "build", "--serial-key", n], &child(n));
+        let env = h.env_of(n);
+        for k in ["CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS", "RUST_TEST_THREADS", "WAAAGH_BUILD_CORES"] {
+            assert_eq!(env.get(k).map(String::as_str), Some("2"), "{n}: {k}");
+        }
+        w
+    });
+    let q = h.queue();
+    assert_eq!((q["granted"].as_u64(), q["used"].as_f64().map(|u| u < 6.0)), (Some(6), Some(true)), "{q}");
+    let e = entry(&q, "a").expect("a");
+    assert!(e["used"].is_number(), "{q}");
+    let said = String::from_utf8(h.build(&["queue"]).stdout).expect("utf-8");
+    assert!(said.starts_with("cores: 6 to promise, 6 granted, "), "{said}");
+    for n in names {
+        h.stop(n);
+    }
+    assert_eq!(runs.map(exit_code), [Some(0); 3]);
+    h.queue_until("every grant to end", |q| entries(q).is_empty());
+    let log = h.read("daemon.log").unwrap_or_default();
+    for line in ["build.load", "build.granted", "build.ended"] {
+        assert!(log.contains(line), "{line} in {log}");
+    }
+    assert!(log.contains("promised") && log.contains("waited_s"), "{log}");
+}
+
+/// A timing run on the daemon's own settings: every token, so nothing beside it, and the real cores.
+#[test]
+fn an_alone_run_gets_the_real_cores_not_the_promised_ones() {
+    let h = Host::with("build-alone4", &["--cores", "4"]);
+    let t = h.run("t", &["--alone", "--tool", "make", "--kind", "build"], &child("t"));
+    let env = h.env_of("t");
+    assert_eq!(env.get("RUST_TEST_THREADS").map(String::as_str), Some("4"));
+    let fifo = PathBuf::from(env["MAKEFLAGS"].split("fifo:").nth(1).expect("fifo").to_owned());
+    assert_eq!(fifo_bytes(&fifo), 3);
+    let q = h.queue();
+    assert_eq!((q["granted"].as_u64(), q["free"].as_u64()), (Some(4), Some(0)), "{q}");
+    h.stop("t");
+    assert_eq!(exit_code(t), Some(0));
+}
+
+/// Other programs crowd the host: `queue` and the log say so and name them, builds still start, and
+/// it is over when the load is.
+#[test]
+fn a_crowded_host_is_said_with_who_crowds_it_and_builds_still_start() {
+    let h = Host::with("build-crowd", &["--cores", "4"]);
+    std::fs::write(h.path("busy.load"), "11").expect("load");
+    std::fs::write(h.path("busy"), "4").expect("busy");
+    let a = h.run("a", &["--tool", "generic"], &child("a"));
+    h.env_of("a");
+    let q = h.queue_until("the warning", |q| q["warning"].is_string());
+    let w = q["warning"].as_str().unwrap_or_default().to_owned();
+    assert!(w.starts_with("other programs crowd this host: ") && w.contains(" processes, "), "{w}");
+    std::fs::write(h.path("busy.load"), "7").expect("load");
+    h.queue_until("the warning to end", |q| q["warning"].is_null());
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
+    let log = h.read("daemon.log").unwrap_or_default();
+    assert_eq!((log.matches("build.crowded:").count(), log.matches("build.crowded.over").count()), (1, 1), "said once: {log}");
+}
+
+/// The default minimum is an eighth of the cores, 1 of this daemon's 8: with 4, a build waited for as
 /// long as anything outside used more than 4.
 #[test]
-fn a_build_starts_beside_outside_load_that_leaves_a_quarter_of_the_cores() {
+fn a_build_starts_beside_outside_load_that_leaves_a_few_cores() {
     let h = Host::new("build-quarter");
     std::fs::write(h.path("busy"), "5.5").expect("busy file");
     h.queue_until("the window to hold the load", |q| q["host_busy"].as_f64().is_some_and(|b| b > 5.4));

@@ -32,14 +32,26 @@ use super::sys;
 /// A request without `wait_s` waits this long, the CLI's default (section 2).
 pub(super) const DEFAULT_WAIT: Duration = Duration::from_mins(9);
 
+/// While builds run or wait, the log gets a `build.load` line this often.
+const LOAD_LINE: Duration = Duration::from_secs(30);
+
 /// The `Sockets` entry of the daemon's launchd job whose listening socket it takes (section 1).
 pub(super) const LAUNCHD_SOCKET: &str = "Listeners";
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
-    /// The budget in cores (default: the host's online cores).
+    /// The host's cores (default: those online): what an alone run gets, and what a build's default
+    /// share is a part of.
     #[arg(long)]
     cores: Option<u32>,
+    /// The cores to promise to builds in all (default: 1.5 times the host's; at least the host's, at
+    /// most twice them).
+    #[arg(long)]
+    tokens: Option<u32>,
+    /// While the 1-minute load is over 2.5 threads a core, start nothing beside a running build. Off,
+    /// the daemon only warns.
+    #[arg(long)]
+    halt_when_crowded: bool,
     /// Read the host's busy cores from this file (one number) instead of the host: for tests.
     #[arg(long, hide = true)]
     busy_from: Option<PathBuf>,
@@ -61,15 +73,20 @@ pub(crate) struct Args {
     /// The external-load window in ms (default 10 s).
     #[arg(long, hide = true)]
     window_ms: Option<u64>,
-    /// The least time between two starts in ms (default 2 s).
+    /// The least time between two starts in ms (default 0.5 s).
     #[arg(long, hide = true)]
     start_gap_ms: Option<u64>,
-    /// How long a new grant claims its whole allot, in ms (default 10 s).
+    /// How long a new grant claims its whole allot, in ms (default 3 s).
     #[arg(long, hide = true)]
     young_ms: Option<u64>,
 }
 
 impl Args {
+    fn cpus(&self) -> u32 {
+        let host = || kae_spectra_host::cores().ok().and_then(|n| u32::try_from(n).ok());
+        self.cores.or_else(host).unwrap_or(1)
+    }
+
     fn config(&self, cpus: u32) -> Config {
         let mut c = Config::new(cpus);
         let ms = Duration::from_millis;
@@ -82,6 +99,10 @@ impl Args {
         if let Some(v) = self.young_ms {
             c.young = ms(v);
         }
+        if let Some(n) = self.tokens {
+            c.promise(n);
+        }
+        c.halt = self.halt_when_crowded;
         c
     }
 }
@@ -150,6 +171,8 @@ struct Peer {
 /// What a granted build did, for its history record.
 struct RunAcc {
     key: Key,
+    /// From asking to the grant; `None` for an adopted build.
+    waited: Option<Duration>,
     granted_at: Instant,
     cores: u32,
     cpu_s: f64,
@@ -185,6 +208,9 @@ struct Daemon {
     stale_fifos: Vec<(GrantId, PathBuf)>,
     stale_until: Instant,
     last_tick: Option<Instant>,
+    last_load_line: Option<Instant>,
+    /// The warning last logged: who crowds the host.
+    warning: Option<String>,
     exit_when_idle: bool,
     exit: bool,
 }
@@ -212,10 +238,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         None => (bind(&paths.sock)?, false),
     };
 
-    let cpus = match args.cores {
-        Some(n) => n,
-        None => kae_spectra_host::cores().ok().and_then(|n| u32::try_from(n).ok()).unwrap_or(1),
-    };
+    let cpus = args.cpus();
     let clock: SharedClock = Arc::new(waaagh_core::clock::System);
     let now = clock.now();
     let boot = boot_id(&*clock);
@@ -233,6 +256,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         cfg.host_memory(mb);
     }
     let grace = cfg.grace;
+    let promised = cfg.budget();
     let mut d = Daemon {
         clock: clock.clone(),
         state: State::new(cfg, boot.clone()),
@@ -253,10 +277,12 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         stale_fifos,
         stale_until: now + grace,
         last_tick: None,
+        last_load_line: None,
+        warning: None,
         exit_when_idle: false,
         exit: false,
     };
-    tracing::info!(boot = %boot, cores = cpus, sock = %paths.sock.display(), launchd, "build.serve.started");
+    tracing::info!(boot = %boot, cores = cpus, promised, sock = %paths.sock.display(), launchd, "build.serve.started");
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
     let accept = tokio::spawn(accept_loop(listener, ev_tx));
@@ -521,23 +547,7 @@ impl Daemon {
                     .collect();
                 self.send(c, ServerMsg::Status { entries });
             }
-            ClientMsg::Queue => {
-                let (cpu, rss) = own_cost();
-                self.send(
-                    c,
-                    ServerMsg::Queue {
-                        entries: self.state.entries(now),
-                        budget: self.state.cfg.budget(),
-                        free: self.state.free_cores(now),
-                        cpus: self.state.cfg.cpus,
-                        load1: kae_spectra_host::load_average().ok().map(|l| l.one),
-                        host_busy: self.state.host_busy(),
-                        mem_available_mb: self.state.mem_available_mb(),
-                        daemon_cpu_ms: cpu,
-                        daemon_rss_mb: rss,
-                    },
-                );
-            }
+            ClientMsg::Queue => self.send(c, self.queue(now)),
             ClientMsg::History { repo, key } => {
                 let entries = self
                     .history
@@ -562,6 +572,25 @@ impl Daemon {
         self.state.boot()
     }
 
+    fn queue(&self, now: Instant) -> ServerMsg {
+        let (cpu, rss) = own_cost();
+        ServerMsg::Queue {
+            entries: self.state.entries(now),
+            budget: self.state.cfg.budget(),
+            free: self.state.free_cores(now),
+            granted: self.state.granted(),
+            used: self.state.used(),
+            outside: self.state.external(),
+            warning: self.warning.clone(),
+            cpus: self.state.cfg.cpus,
+            load1: kae_spectra_host::load_average().ok().map(|l| l.one),
+            host_busy: self.state.host_busy(),
+            mem_available_mb: self.state.mem_available_mb(),
+            daemon_cpu_ms: cpu,
+            daemon_rss_mb: rss,
+        }
+    }
+
     /// The scheduler's view of a request: the adapter's plan, overridden by the request's fields,
     /// with history's estimate and peak.
     fn spec(&self, req: &Request) -> (Spec, Key) {
@@ -584,7 +613,10 @@ impl Daemon {
         } else {
             (1, adapter::OTHER_MEM_MB)
         };
-        let cores_max = req.cores_max.unwrap_or(cpus).clamp(1, cpus);
+        // A caller that names no maximum gets a share, not the host; one that names a larger minimum
+        // means it.
+        let share = adapter::default_cores_max(cpus).max(req.cores_min.unwrap_or(1));
+        let cores_max = if req.alone { cpus } else { req.cores_max.unwrap_or(share).clamp(1, cpus) };
         let cores_min = req.cores_min.unwrap_or(default_min.min(adapter::default_cores_min(cpus))).clamp(1, cores_max);
         let serial_key = req.serial_key.clone().or(if same { plan.serial_key } else { None });
         // Cold when the build folder is missing (section 4, History); a changed lock file is not seen yet.
@@ -673,6 +705,7 @@ impl Daemon {
                 self.keys.insert(ad.id.clone(), key.clone());
                 self.runs.entry(ad.id.clone()).or_insert(RunAcc {
                     key,
+                    waited: None,
                     granted_at: now,
                     cores: ad.cores,
                     cpu_s: 0.0,
@@ -763,7 +796,19 @@ impl Daemon {
             peak_parallelism: r.peak_live,
             cores: r.cores,
             exit_code,
+            waited_s: r.waited.map(|w| w.as_secs_f64()),
         };
+        tracing::info!(
+            id = %id,
+            cores = run.cores,
+            wall_s = run.wall_s,
+            waited_s = run.waited_s,
+            cpu_s = run.cpu_s,
+            peak_cores = run.peak_parallelism,
+            peak_rss_mb = run.peak_rss_mb,
+            exit_code,
+            "build.ended"
+        );
         if let Ok(line) = serde_json::to_string(&run) {
             self.append_history(&line);
         }
@@ -800,18 +845,20 @@ impl Daemon {
         let now = self.now();
         let dt = self.last_tick.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
         self.last_tick = Some(now);
-        // The process table is read only for grants: with none, the tick needs the host's CPU
-        // times alone for `E`, and skipping the table is most of the idle cost (section 8). The
-        // sampler forgets its tables, so a grant's live CPU is never averaged across the gap.
-        if self.state.grants().next().is_some() {
+        // The process table is read only for grants, and for waiters, to name who keeps them waiting:
+        // with neither, the tick needs the host's CPU times alone for `E`, and skipping the table is
+        // most of the idle cost (section 8). The sampler forgets its tables, so a grant's live CPU is
+        // never averaged across the gap.
+        let idle = self.state.grants().next().is_none() && self.state.waiters().is_empty();
+        if idle {
+            self.sampler.clear();
+        } else {
             match kae_spectra_proc::snapshot() {
                 Ok(table) => self.sampler.observe(now, table),
                 Err(e) => tracing::debug!(error = %e, "build.sample.process_table"),
             }
-        } else {
-            self.sampler.clear();
         }
-        let mut obs = Observation { mem_available_mb: self.memory.available_mb(), ..Observation::default() };
+        let mut obs = Observation { mem_available_mb: self.memory.available_mb(), load1: self.load1(), ..Observation::default() };
         for g in self.state.grants() {
             let fifo_bytes = self.fifos.get(&g.id).map(Fifo::len);
             let Some(pgid) = g.pgid else {
@@ -849,6 +896,13 @@ impl Daemon {
         self.rebalance(now);
         self.admit(now);
         self.expire(now);
+        self.warn();
+        if idle {
+            self.last_load_line = None;
+        } else if self.last_load_line.is_none_or(|t| now.saturating_duration_since(t) >= LOAD_LINE) {
+            self.last_load_line = Some(now);
+            self.log_load();
+        }
         if now >= self.stale_until && !self.stale_fifos.is_empty() {
             for (id, p) in std::mem::take(&mut self.stale_fifos) {
                 if !self.fifos.contains_key(&id) {
@@ -857,6 +911,56 @@ impl Daemon {
             }
         }
         self.check_idle_exit();
+    }
+
+    /// The 1-minute load; unknown where the tests give the host's busy cores.
+    fn load1(&self) -> Option<f64> {
+        match &self.busy {
+            Busy::Host(_) => kae_spectra_host::load_average().ok().map(|l| l.one),
+            Busy::File(p) => std::fs::read_to_string(p.with_extension("load")).ok()?.trim().parse().ok(),
+        }
+    }
+
+    /// One line of promised, granted and used cores, to compare with the simulation's.
+    fn log_load(&self) {
+        let running = self.state.grants().count();
+        tracing::info!(
+            promised = self.state.cfg.budget(),
+            granted = self.state.granted(),
+            used = self.state.used(),
+            busy = self.state.host_busy(),
+            outside = self.state.external(),
+            load1 = self.load1(),
+            running,
+            waiting = self.state.waiters().len(),
+            "build.load"
+        );
+    }
+
+    /// Says once that programs outside the grants crowd the host, and who; once more when it is over.
+    /// Nothing is stopped.
+    fn warn(&mut self) {
+        match (self.state.crowded(), self.warning.is_some()) {
+            (true, false) => {
+                let held: BTreeSet<u32> = self.state.grants().filter_map(|g| g.pgid).collect();
+                let who: Vec<String> = self
+                    .sampler
+                    .outside(&held)
+                    .iter()
+                    .map(|o| format!("{} ({} processes, {:.1} cores, group {})", o.command, o.processes, o.cores, o.pgid))
+                    .collect();
+                let who = if who.is_empty() { "programs not seen yet".to_owned() } else { who.join(", ") };
+                let w = format!("other programs crowd this host: {who}");
+                let (busy, load1, waiting) = (self.state.host_busy(), self.load1(), self.state.waiters().len());
+                tracing::warn!(busy, load1, waiting, used = self.state.used(), "build.crowded: {w}");
+                self.warning = Some(w);
+            }
+            (false, true) => {
+                tracing::info!("build.crowded.over");
+                self.warning = None;
+            }
+            _ => {}
+        }
     }
 
     /// Free and total bytes of `path`'s volume, or of the file `--disk-from` names.
@@ -898,6 +1002,7 @@ impl Daemon {
         for g in sched::admit(&self.state, now) {
             let Some(w) = self.state.waiters().iter().find(|w| w.id == g.waiter) else { continue };
             let jobserver = w.spec.jobserver;
+            let waited = now.saturating_duration_since(w.arrival);
             let mut fifo = None;
             if jobserver {
                 match Fifo::create(&self.js.join(g.waiter.to_string())) {
@@ -913,7 +1018,7 @@ impl Daemon {
             match self.state.apply_grant(&g, &read, now) {
                 Ok(made) => {
                     self.put_back(&made.put_back);
-                    let cores = self.state.grant(&made.id).map_or(0, sched::Held::allot);
+                    let cores = self.state.grant(&made.id).map_or(0, |g| g.jobs(&self.state.cfg));
                     let path = fifo.as_ref().map(|f| f.path().display().to_string());
                     if let Some(f) = fifo {
                         f.give(cores.saturating_sub(1));
@@ -922,11 +1027,20 @@ impl Daemon {
                     if let Some(key) = self.keys.get(&made.id) {
                         self.runs.insert(
                             made.id.clone(),
-                            RunAcc { key: key.clone(), granted_at: now, cores, cpu_s: 0.0, peak_rss_mb: 0, peak_live: 0.0, adopted: false },
+                            RunAcc {
+                                key: key.clone(),
+                                waited: Some(waited),
+                                granted_at: now,
+                                cores,
+                                cpu_s: 0.0,
+                                peak_rss_mb: 0,
+                                peak_live: 0.0,
+                                adopted: false,
+                            },
                         );
                     }
                     self.deadlines.remove(&made.id);
-                    tracing::info!(id = %made.id, cores, "build.granted");
+                    tracing::info!(id = %made.id, cores, waited_s = waited.as_secs_f64(), "build.granted");
                     self.send_to_owner(
                         &made.id,
                         ServerMsg::Granted {

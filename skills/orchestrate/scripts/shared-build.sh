@@ -25,8 +25,9 @@
 # lane). It is built in <key>.tmp-<PID> and renamed into place after .done is written, so a failed
 # or partial build leaves no marker and the next lane rebuilds.
 # Lock (#523): a kernel flock on <key>.flock (fd 9; the kernel drops it when the run ends, SIGKILL
-# included) and, holding it, the directory <key>.lock with an owner file (pid, start time, lane),
-# which older copies still wait on. Both are held for the whole build. Holding the flock, a run
+# included) and, holding it, the directory <key>.lock with an owner file (pid, start time, lane, and
+# the start time in the form that is compared, whatever the time zone, _proc_start.sh; #870), which
+# older copies still wait on. Both are held for the whole build. Holding the flock, a run
 # removes a <key>.lock whose holder is dead (pid gone, or alive with another start time) or that has
 # no pid and is over 1 minute old, after re-reading pid and start just before the removal; only the
 # flock holder judges or removes it, so two waiters never both break it, and a live holder's lock is
@@ -161,9 +162,9 @@ fi
 mkdir -p "$root"
 
 # The lock (see the header): the flock on $flockf (fd 9), then, holding it, the directory $lock with
-# an owner file (pid, start time, lane; the protocol of device-lock.sh's guard, as in lane-claim.sh
-# and hold.sh). Every slow child run while fd 9 is open closes it (9>&-), CMD above all.
-flockf="$root/$key.flock" locked=no flocked=no mystart="" o_pid="" o_start=""
+# an owner file (pid, start time, lane, start time as compared; the protocol of device-lock.sh's
+# guard, as in lane-claim.sh and hold.sh). Every slow child run while fd 9 is open closes it (9>&-), CMD above all.
+flockf="$root/$key.flock" locked=no flocked=no mystart="" myid="" o_pid="" o_start="" o_id=""
 # flock_try: 0 the flock, 1 another run has it, 2 fd 9 unusable, 3 locked a file no longer at
 # $flockf (the sweep removed it, #533): open the path again and retry.
 flock_try() {
@@ -171,19 +172,18 @@ flock_try() {
     my @a = stat($f); my @b = stat($ARGV[0]); exit 3 unless @b && $a[0] == $b[0] && $a[1] == $b[1]' "$flockf"
 }
 flock_open() { { exec 9>>"$flockf"; } 2>/dev/null || { echo "shared-build.sh: cannot open $flockf" >&2; exit 1; }; }
-# proc_start PID: its start time (ps lstart, spaces squeezed), empty when it is gone.
-proc_start() { ps -o lstart= -p "$1" 2>/dev/null 9>&- | sed 's/^ *//; s/ *$//; s/  */ /g' 9>&- || true; }
-# read_owner: o_pid and o_start, lines 1 and 2 of the owner file (empty when absent).
+# read_owner: o_pid, o_start and o_id, lines 1, 2 and 4 of the owner file (empty when absent).
 read_owner() {
-  o_pid="" o_start=""
-  { { read -r o_pid; read -r o_start; } <"$lock/owner"; } 2>/dev/null || true
+  local lane
+  o_pid="" o_start="" o_id=""
+  { { read -r o_pid; read -r o_start; read -r lane; read -r o_id; } <"$lock/owner"; } 2>/dev/null || true
 }
 own_lock() { read_owner; [[ "$o_pid" == "$$" && "$o_start" == "$mystart" ]]; }
-# owner_alive PID START: PID runs and, when START is known, still has that start time. An older
-# copy's line 2 is the epoch it took the lock, not a start time: there only the pid is checked.
+# owner_alive PID START ID: PID runs and can be the process with these start times (start_same). In the
+# oldest copies line 2 is the epoch it took the lock, not a start time: there only the pid is checked.
 owner_alive() {
   kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1 9>&- || return 1
-  [[ -z "$2" || "$2" =~ ^[0-9]+$ || "$(exec 9>&-; proc_start "$1")" == "$2" ]]
+  [[ "$2" =~ ^[0-9]+$ ]] || (exec 9>&-; start_same "$1" "$2" "$3")
 }
 # lock_busy (with the flock held): 0 while $lock is a live holder's, or pid-less and under 1 minute
 # old; 1 when it is gone or was just removed as dead, so the caller tries mkdir again.
@@ -193,7 +193,7 @@ lock_busy() {
   read_owner; p=$o_pid s=$o_start
   if [[ -z "$p" ]]; then
     [[ -n "$(exec 9>&-; find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]] || return 0
-  elif [[ "$p" =~ ^[0-9]+$ ]] && owner_alive "$p" "$s"; then
+  elif [[ "$p" =~ ^[0-9]+$ ]] && owner_alive "$p" "$s" "$o_id"; then
     return 0
   fi
   # Remove it only while it is still the lock judged, and holds nothing else (else leave it, and wait).
@@ -240,7 +240,7 @@ lock_take() {
   fi
   take_dir || return 1
   locked=yes
-  if printf '%s\n%s\n%s\n' "$$" "$mystart" "$lane" >"$lock/owner" 2>/dev/null && own_lock; then return 0; fi
+  if printf '%s\n%s\n%s\n%s\n' "$$" "$mystart" "$lane" "$myid" >"$lock/owner" 2>/dev/null && own_lock; then return 0; fi
   bury || true; locked=no; echo "shared-build.sh: could not write the owner of $lock" >&2; exit 1
 }
 # lock_release (after the build, and in the EXIT trap): remove the directory (bury) while it is
@@ -257,7 +257,7 @@ reuse() {
   exit 0
 }
 
-mystart=$(proc_start $$)
+mystart=$(proc_start $$) myid=$(proc_id $$)
 flock_open
 stage="$root/$key.tmp-$$"
 trap 'lock_release; [[ -e "$stage" ]] && shared_build_remove "$stage" 9>&-; true' EXIT

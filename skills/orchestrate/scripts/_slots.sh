@@ -26,9 +26,9 @@
 
 slot_root() { echo "${ORCHESTRATE_SLOT_DIR:-${ORCHESTRATE_STATE_DIR:-$HOME/.claude/orchestrate}/slots}"; }
 
-proc_start() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//; s/  */ /g' || true; }
-# proc_start_utc PID: the same whatever the caller's time zone and locale.
-proc_start_utc() { LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//; s/  */ /g' || true; }
+# proc_start, proc_start_utc, proc_id and proc_look: when a process started.
+# shellcheck source=_proc_start.sh
+source "${BASH_SOURCE[0]%/*}/_proc_start.sh"
 
 # start_alike OLD UTC: OLD, a start time in an unknown time zone and locale, can be the time UTC. Zones
 # are quarter hours apart, so the minutes agree modulo 15 and the seconds exactly; the years differ by
@@ -47,12 +47,16 @@ start_alike() {
   ((y >= -1 && y <= 1))
 }
 
-# start_same PID OLD UTC: the live process PID can be the one recorded with these start times (either may
-# be empty; UTC is empty in an older copy's record). A time that cannot be read, then or now, says yes.
+# start_same PID OLD ID: the live process PID can be the one recorded with these start times: OLD as ps
+# printed it in the holder's time zone, ID in either form of _proc_start.sh. Either may be empty; ID is
+# empty in an older copy's record. A time that cannot be read, then or now, says yes.
 start_same() {
   local now
   [[ -n "$2$3" ]] || return 0
-  now=$(proc_start_utc "$1")
+  case "$3" in
+    "boot "*) proc_look "$1" "$3"; now=${look_start:-} ;;
+    *) now=$(proc_start_utc "$1") ;;
+  esac
   [[ -n "$now" ]] || return 0
   if [[ -n "$3" ]]; then [[ "$now" == "$3" ]]; else start_alike "$2" "$now"; fi
 }

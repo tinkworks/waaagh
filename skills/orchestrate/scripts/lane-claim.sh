@@ -56,6 +56,8 @@ set -euo pipefail
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_slots.sh
+source "$here/_slots.sh"
 orch_gh_priority normal
 
 case "${1:-}" in -h | --help) orch_usage; exit 0 ;; -*) echo "lane-claim.sh: unknown argument: $1" >&2; exit 2 ;; esac
@@ -93,24 +95,24 @@ touch "$lanes"
 # The lock (see the header): the flock on $flockf (fd 9), then, holding it, the directory $lock with
 # files pid and start (the protocol of device-lock.sh's guard; approval-refresh.sh takes the same
 # flock). Every child run while it is held closes fd 9 (9>&-, or exec 9>&- first in a $(...)).
-lock="$state/.lanes.lock" flockf="$state/.lanes.flock" locked=no mystart="" o_pid="" o_start=""
+lock="$state/.lanes.lock" flockf="$state/.lanes.flock" locked=no mystart="" myid="" o_pid="" o_start=""
 lock_wait=${ORCHESTRATE_LANE_CLAIM_WAIT:-30}
 case "$cmd" in add | set | rekey)
   [[ "$lock_wait" =~ ^[0-9]+$ ]] && lock_wait=$((10#$lock_wait)) || { echo "lane-claim.sh: ORCHESTRATE_LANE_CLAIM_WAIT must be whole seconds" >&2; exit 2; } ;;
 esac
 flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
-# proc_start PID: its start time (ps lstart, spaces squeezed), empty when it is gone.
-proc_start() { ps -o lstart= -p "$1" 2>/dev/null 9>&- | sed 's/^ *//; s/ *$//; s/  */ /g' 9>&- || true; }
+# read_owner: o_pid, and the two start times of the owner: o_start as ps prints it in the owner's time
+# zone (older copies read only this one), and o_id, the one compared (_proc_start.sh; #870).
 read_owner() {
-  o_pid="" o_start=""
+  o_pid="" o_start="" o_id=""
   { read -r o_pid <"$lock/pid"; } 2>/dev/null || true
-  { read -r o_start <"$lock/start"; } 2>/dev/null || true
+  { { read -r o_start; read -r o_id; } <"$lock/start"; } 2>/dev/null || true
 }
 own_lock() { read_owner; [[ "$o_pid" == "$$" && "$o_start" == "$mystart" ]]; }
-# owner_alive PID START: PID runs and, when START is known, still has that start time.
+# owner_alive PID START ID: PID runs and can be the process with these start times (start_same).
 owner_alive() {
   kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1 9>&- || return 1
-  [[ -z "$2" || "$(exec 9>&-; proc_start "$1")" == "$2" ]]
+  (exec 9>&-; start_same "$1" "$2" "$3")
 }
 # lock_busy (with the flock held): 0 while $lock is a live holder's, or pid-less and under 10
 # minutes old; 1 when it is gone or was just removed as dead, so the caller tries mkdir again.
@@ -120,7 +122,7 @@ lock_busy() {
   read_owner; p=$o_pid s=$o_start
   if [[ -z "$p" ]]; then
     [[ -n "$(exec 9>&-; find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]] || return 0
-  elif [[ "$p" =~ ^[0-9]+$ ]] && owner_alive "$p" "$s"; then
+  elif [[ "$p" =~ ^[0-9]+$ ]] && owner_alive "$p" "$s" "$o_id"; then
     return 0
   fi
   # Remove it only while it is still the lock judged, and holds nothing else (else leave it, and wait).
@@ -164,7 +166,7 @@ take_dir() {
 }
 with_lock() { # serialize writers
   local i rc flocked=no
-  mystart=$(proc_start $$)
+  mystart=$(proc_start $$) myid=$(proc_id $$)
   { exec 9>>"$flockf"; } 2>/dev/null || { echo "lane-claim.sh: cannot open $flockf" >&2; exit 4; }
   trap unlock EXIT
   for ((i = 0; i <= lock_wait * 10; i++)); do
@@ -177,7 +179,7 @@ with_lock() { # serialize writers
       if take_dir; then
         locked=yes
         # start first: a run killed before its pid write leaves a pid-less lock, judged by age.
-        if { printf '%s\n' "$mystart" >"$lock/start" && printf '%s\n' "$$" >"$lock/pid"; } 2>/dev/null && own_lock; then
+        if { printf '%s\n%s\n' "$mystart" "$myid" >"$lock/start" && printf '%s\n' "$$" >"$lock/pid"; } 2>/dev/null && own_lock; then
           "$@"
           return
         fi

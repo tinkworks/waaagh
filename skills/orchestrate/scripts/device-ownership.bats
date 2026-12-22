@@ -116,7 +116,9 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   run lock record --token "$tok" --device "$udid"
   [ "$output" = "recorded $udid" ]
   [[ "$(sed -n 2p "$L")" == "token=$tok start="* ]]
-  [ "$(wc -l <"$L" | tr -d ' ')" -eq 3 ]
+  [ "$(sed -n 3p "$L")" = "devices=$udid" ]
+  [[ "$(sed -n 4p "$L")" == proc=?* ]]
+  [ "$(wc -l <"$L" | tr -d ' ')" -eq 4 ]
   run lock check --token "$tok" --device "$udid" --simulator
   [ "$status" -eq 4 ]
   [ "$output" = "not owned: simctl lists no simulator $udid" ]

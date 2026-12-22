@@ -431,7 +431,7 @@ JSON
   run lock claim --name rival --pid $$
   [ "$status" -eq 3 ]
   # simulate PID reuse: same live PID, different recorded start time
-  sed -i.bak 's/ start=.*/ start=Mon Jan 1 00:00:00 1990/' "$L"
+  sed -i.bak -e 's/ start=.*/ start=Mon Jan 1 00:00:00 1990/' -e 's/^proc=.*/proc=Mon Jan 1 00:00:00 1990/' "$L"
   run lock status
   [[ "$output" == *"live=no"* ]]
   run lock claim --name rival --pid $$

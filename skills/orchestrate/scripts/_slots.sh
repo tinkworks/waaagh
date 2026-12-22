@@ -26,15 +26,15 @@
 
 slot_root() { echo "${ORCHESTRATE_SLOT_DIR:-${ORCHESTRATE_STATE_DIR:-$HOME/.claude/orchestrate}/slots}"; }
 
-proc_start() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//; s/  */ /g' || true; }
-# proc_start_utc PID: the same whatever the caller's time zone and locale.
-proc_start_utc() { LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//; s/  */ /g' || true; }
+# proc_start, proc_start_utc, proc_id and proc_look: when a process started.
+# shellcheck source=_proc_start.sh
+source "${BASH_SOURCE[0]%/*}/_proc_start.sh"
 
 # start_alike OLD UTC: OLD, a start time in an unknown time zone and locale, can be the time UTC. Zones
 # are quarter hours apart, so the minutes agree modulo 15 and the seconds exactly; the years differ by
 # at most one. A reused PID passes by chance once in 900 times: its slot then waits for that process.
 start_alike() {
-  local hms='[0-9]{1,2}[:.]([0-9]{2})[:.]([0-9]{2})' year='(^|[^0-9])([0-9]{4})([^0-9]|$)' m s y
+  local hms='[0-9]{1,2}[:.]([0-9]{2})[:.]([0-9]{2})' year='(^|[^0-9+-])([0-9]{4})([^0-9]|$)' m s y
   [[ "$1" != "$2" ]] || return 0
   [[ "$2" =~ $hms ]] || return 1
   m=${BASH_REMATCH[1]} s=${BASH_REMATCH[2]}
@@ -47,14 +47,21 @@ start_alike() {
   ((y >= -1 && y <= 1))
 }
 
-# start_same PID OLD UTC: the live process PID can be the one recorded with these start times (either may
-# be empty; UTC is empty in an older copy's record). A time that cannot be read, then or now, says yes.
+# start_same PID OLD ID: the live process PID can be the one recorded with these start times: OLD as ps
+# printed it in the holder's time zone, ID in either form of _proc_start.sh. Either may be empty; ID is
+# empty in an older copy's record. A time that cannot be read, then or now, says yes; so does an OLD
+# with no h:m:s in it (ps in Korean) and one that ps prints the same here (a zone off the quarter hours).
 start_same() {
-  local now
+  local now hms='[0-9][:.][0-9]{2}[:.][0-9]{2}'
   [[ -n "$2$3" ]] || return 0
-  now=$(proc_start_utc "$1")
+  case "$3" in
+    "boot "*) proc_look "$1" "$3"; now=${look_start:-} ;;
+    *) now=$(proc_start_utc "$1") ;;
+  esac
   [[ -n "$now" ]] || return 0
-  if [[ -n "$3" ]]; then [[ "$now" == "$3" ]]; else start_alike "$2" "$now"; fi
+  if [[ -n "$3" ]]; then [[ "$now" == "$3" ]]; return; fi
+  [[ "$2" =~ $hms ]] || return 0
+  start_alike "$2" "$now" || [[ "$(proc_start "$1")" == "$2" ]]
 }
 
 # slot_live DIR: the slot's holder is a running process (the same one that claimed it, as far as

@@ -38,8 +38,8 @@
 # to <state dir>/holds.log (`<iso>  pr=N  held|released ...`); never write those lines by hand.
 # Lock (#522): add, release and the releases of check --release write under a kernel flock on
 # <state dir>/holds.flock (fd 9; the kernel drops it when the run ends, SIGKILL included) and,
-# holding it, the directory <state dir>/holds.lock with the holder's pid and start time, which older
-# copies (mkdir holds.lock, never broken) still wait on. Holding the flock, a run removes a
+# holding it, the directory <state dir>/holds.lock with the holder's pid and start times
+# (_proc_start.sh), which older copies (mkdir holds.lock, never broken) still wait on. Holding the flock, a run removes a
 # holds.lock whose holder is dead (pid gone, or alive with another start time) or that has no pid
 # and is over 10 minutes old, after re-reading pid and start just before the removal; only the flock
 # holder ever judges or removes it, so two waiters never both break it (models/hold-lock). An older
@@ -55,6 +55,8 @@ set -euo pipefail
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_slots.sh
+source "$here/_slots.sh"
 orch_gh_priority normal
 
 usage() { orch_usage >&2; exit 2; }
@@ -136,20 +138,20 @@ age_h() {
 
 # The lock (see the header): the flock on $flockf (fd 9), then, holding it, the directory $lockd
 # with files pid and start.
-lockd="$state/holds.lock" flockf="$state/holds.flock" locked=no mystart="" o_pid="" o_start=""
+lockd="$state/holds.lock" flockf="$state/holds.flock" locked=no mystart="" myid="" o_pid="" o_start=""
 flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
-# proc_start PID: its start time (ps lstart, spaces squeezed), empty when it is gone.
-proc_start() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//; s/  */ /g' || true; }
+# read_owner: o_pid, and the two start times of the owner: o_start as ps prints it in the owner's time
+# zone (older copies read only this one), and o_id, the one compared (_proc_start.sh; #870).
 read_owner() {
-  o_pid="" o_start=""
+  o_pid="" o_start="" o_id=""
   { read -r o_pid <"$lockd/pid"; } 2>/dev/null || true
-  { read -r o_start <"$lockd/start"; } 2>/dev/null || true
+  { { read -r o_start; read -r o_id; } <"$lockd/start"; } 2>/dev/null || true
 }
 own_lock() { read_owner; [[ "$o_pid" == "$$" && "$o_start" == "$mystart" ]]; }
-# owner_alive PID START: PID runs and, when START is known, still has that start time.
+# owner_alive PID START ID: PID runs and can be the process with these start times (start_same).
 owner_alive() {
   kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1 || return 1
-  [[ -z "$2" || "$(proc_start "$1")" == "$2" ]]
+  (exec 9>&-; start_same "$1" "$2" "$3")
 }
 # lock_busy (with the flock held): 0 while $lockd is a live holder's, or pid-less and under 2
 # minutes old; 1 when it is gone or was just removed as dead, so the caller tries mkdir again.
@@ -159,7 +161,7 @@ lock_busy() {
   read_owner; p=$o_pid s=$o_start
   if [[ -z "$p" ]]; then
     [[ -n "$(find "$lockd" -maxdepth 0 -mmin +10 2>/dev/null)" ]] || return 0
-  elif [[ "$p" =~ ^[0-9]+$ ]] && owner_alive "$p" "$s"; then
+  elif [[ "$p" =~ ^[0-9]+$ ]] && owner_alive "$p" "$s" "$o_id"; then
     return 0
   fi
   # Remove it only while it is still the lock judged, and holds nothing else (else leave it, and wait).
@@ -194,7 +196,7 @@ unlock() {
 }
 lock() {
   local i rc flocked=no
-  [[ -n "$mystart" ]] || mystart=$(proc_start $$)
+  [[ -n "$mystart" ]] || { mystart=$(proc_start $$); myid=$(proc_id $$); }
   { exec 9>>"$flockf"; } 2>/dev/null || { echo "error: could not open $flockf" >&2; exit 5; }
   trap unlock EXIT
   for ((i = 0; i < 50; i++)); do
@@ -207,7 +209,7 @@ lock() {
       if mkdir "$lockd" 2>/dev/null; then
         locked=yes
         # start first: a run killed before its pid write leaves a pid-less lock, judged by age.
-        { printf '%s\n' "$mystart" >"$lockd/start" && printf '%s\n' "$$" >"$lockd/pid"; } 2>/dev/null && own_lock && return 0
+        { printf '%s\n%s\n' "$mystart" "$myid" >"$lockd/start" && printf '%s\n' "$$" >"$lockd/pid"; } 2>/dev/null && own_lock && return 0
         bury || true; echo "error: could not write the owner of $lockd" >&2; exit 5
       fi
       lock_busy || continue

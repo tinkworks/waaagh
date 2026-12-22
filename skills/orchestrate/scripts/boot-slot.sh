@@ -43,6 +43,8 @@
 # spectra's device signals in milestone 3. When the daemon is unavailable (69) the slot is taken as
 # without the flag.
 # Exit: CMD's exit code | 75 not started within --wait | 3 the load could not be read | 2 usage
+if [ -n "${BASH_VERSION:-}" ]; then set +o posix; else exec bash "$0" "$@"; fi
+# ^ `sh SCRIPT`: an sh that is bash leaves its POSIX mode, any other shell starts bash (#856).
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac

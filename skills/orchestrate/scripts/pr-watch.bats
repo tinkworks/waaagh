@@ -215,6 +215,25 @@ S
   [[ " ${output//$'\n'/ } " != *" $(cat "$FX/ended") "* ]]
 }
 
+@test "a gh whose start time ps could not give is still stopped when the PR leaves the open state" {
+  declare -f pr checks status >"$FX/helpers"
+  # Only the recording shell's call fails.
+  printf '#!/bin/sh\ncase "$*" in "-o lstart= -p "*) exit 1 ;; esac\nexec /bin/ps "$@"\n' >"$BATS_TEST_TMPDIR/bin/ps"
+  chmod +x "$BATS_TEST_TMPDIR/bin/ps"
+  stream 5 <<'S'
+attached; reads 2
+. "$FX/helpers"; pr 5 closed aaaaaaaa clean true; ev state.changed
+hang
+S
+  "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5 >"$BATS_TEST_TMPDIR/out" 2>&1 3>&- &
+  WPID=$!
+  until_ok test -s "$FX/gh-pid"
+  GHPID=$(cat "$FX/gh-pid")
+  until_ok gone "$GHPID"
+  wait "$WPID"
+  [ "$(cat "$BATS_TEST_TMPDIR/out")" = "o/r#5 merged" ]
+}
+
 @test "a PR already merged at the start ends its stream with no subscription" {
   pr 5 closed aaaaaaaa clean true
   run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5

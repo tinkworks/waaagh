@@ -215,17 +215,6 @@ stop_recorded() {
   done
   rm -rf "$dir"
 }
-# stop_listen N: SIGTERM PR N's gh if it still runs. Its stream may have ended minutes ago, while the
-# PR was read again, and its number may be a stranger's by now.
-stop_listen() {
-  local p="" a="" b="" c="" d="" e=""
-  read -r p a b c d e 2>/dev/null <"$pids/listen-$1" || true
-  [[ "$p" =~ ^[1-9][0-9]*$ && -n "$e" ]] || return 0
-  until is_gone "$p" "$a $b $c $d $e"; do
-    if [[ -n "$look_start" ]]; then kill "$p" 2>/dev/null || true; return 0; fi
-    pause 1   # ps failed just now: look again
-  done
-}
 cleanup() {
   trap '' TERM INT HUP
   # Without start times nothing is recorded: stop this shell's own running children.
@@ -474,7 +463,9 @@ follow() {
       due=yes
     done <"$fifo"
     if ((bad)) || left_open; then
-      stop_listen "$n"
+      # Its stream may have ended minutes ago, while the PR was read again, and its number may be a
+      # stranger's by now. gh is this shell's child: `jobs -pr` lists it only while it runs.
+      case " $(jobs -pr | tr '\n' ' ') " in *" $gp "*) kill "$gp" 2>/dev/null || true ;; esac
       wait "$gp" 2>/dev/null || rc=$?
       break
     fi

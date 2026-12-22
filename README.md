@@ -252,6 +252,7 @@ dev/test.sh --bashcov-shellopts   # the same with bashcov's exported errexit/nou
 git config core.hooksPath dev/githooks   # the pre-push check, dev/pre-push.sh: only what the push affects, 120 s cap
 dev/coverage.sh             # line coverage per script (needs: gem install bashcov)
 dev/lane-safety-oracle.sh --cases 2000 --seed 7   # generated commands vs lane-safety.sh, allowed ones run in a sandbox (#490)
+dev/lane-safety-looser.sh --cases 2000   # generated commands: what this lane-safety.sh judges looser than main's is made of the plain forms in lane-safety.md (#780)
 dev/lane-safety-spec.sh     # lane-safety.md's example commands are corpus rows (testdata/lane-safety/) the hook agrees with (#640); --fix-lines after a doc edit
 dev/lane-safety-ast-diff.sh  # lane-safety.sh's tokenizer vs shfmt's AST over testdata/lane-safety (#641; needs shfmt, else skipped)
 dev/lane-safety-mutants.sh --max 10   # weakened copies of lane-safety.sh's refusals vs its suites; survivors are untested sites (#643; all of them nightly, nightly-verify.yml)

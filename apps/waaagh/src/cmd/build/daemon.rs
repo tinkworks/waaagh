@@ -131,6 +131,14 @@ impl Memory {
             Memory::Host => kae_spectra_host::memory().ok()?.available.map(|b| b >> 20),
         }
     }
+
+    /// The host's memory in MB, when known.
+    fn total_mb(&self) -> Option<u64> {
+        match self {
+            Memory::File(_) => None,
+            Memory::Host => kae_spectra_host::memory().ok().map(|m| m.total >> 20),
+        }
+    }
 }
 
 /// One connection's sender and what it asked for.
@@ -219,7 +227,11 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         .flatten()
         .filter_map(|e| Some((e.file_name().to_str()?.parse::<GrantId>().ok()?, e.path())))
         .collect();
-    let cfg = args.config(cpus);
+    let memory = args.memory_from.clone().map_or(Memory::Host, Memory::File);
+    let mut cfg = args.config(cpus);
+    if let Some(mb) = memory.total_mb() {
+        cfg.host_memory(mb);
+    }
     let grace = cfg.grace;
     let mut d = Daemon {
         clock: clock.clone(),
@@ -230,7 +242,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         js: paths.js.clone(),
         sampler: GroupSampler::default(),
         busy: args.busy_from.clone().map_or(Busy::Host(None), Busy::File),
-        memory: args.memory_from.clone().map_or(Memory::Host, Memory::File),
+        memory,
         disk_from: args.disk_from.clone(),
         peers: HashMap::new(),
         owner: BTreeMap::new(),
@@ -573,7 +585,7 @@ impl Daemon {
             (1, adapter::OTHER_MEM_MB)
         };
         let cores_max = req.cores_max.unwrap_or(cpus).clamp(1, cpus);
-        let cores_min = req.cores_min.unwrap_or(default_min).clamp(1, cores_max);
+        let cores_min = req.cores_min.unwrap_or(default_min.min(adapter::default_cores_min(cpus))).clamp(1, cores_max);
         let serial_key = req.serial_key.clone().or(if same { plan.serial_key } else { None });
         // Cold when the build folder is missing (section 4, History); a changed lock file is not seen yet.
         let cold = serial_key.as_deref().is_some_and(|k| !Path::new(k).exists());
@@ -860,6 +872,13 @@ impl Daemon {
 
     fn rebalance(&mut self, now: Instant) {
         for m in sched::rebalance(&self.state, now) {
+            if let (Holder::Pool, Holder::Grant(to), Why::Grow) = (&m.from, &m.to, m.why) {
+                // The pool is a count: its tokens become bytes only here.
+                let put = self.fifos.get(to).map_or(0, |f| f.give(m.n));
+                self.state.apply_move(&m, put, now);
+                tracing::info!(id = %to, cores = put, "build.grew");
+                continue;
+            }
             let (Holder::Grant(from), Holder::Grant(to)) = (&m.from, &m.to) else { continue };
             if !self.fifos.contains_key(to) {
                 continue;
@@ -945,6 +964,11 @@ impl Daemon {
         for id in due {
             self.deadlines.remove(&id);
             if self.state.waiters().iter().any(|w| w.id == id && w.left_at.is_none()) {
+                // Why it waits now, not when it asked: the CLI says it with its exit 75.
+                if let Some(e) = self.state.entries(now).into_iter().find(|e| e.id == id) {
+                    let (position, reason) = (e.position.unwrap_or(0), e.reason.unwrap_or_default());
+                    self.send_to_owner(&id, ServerMsg::Queued { id: id.clone(), position, reason, est_wait_s: None });
+                }
                 self.send_to_owner(&id, ServerMsg::Expired { id: id.clone() });
                 let moves = self.state.disconnect(&id, now);
                 self.apply_end_moves(&moves);

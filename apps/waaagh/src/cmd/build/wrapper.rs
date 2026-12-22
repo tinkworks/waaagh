@@ -115,6 +115,9 @@ pub(super) async fn run(paths: &Paths, args: Args) -> i32 {
         }
     };
     let mut said = false;
+    let mut why = None;
+    // The daemon ends the wait and says why; past this it is taken for stuck.
+    let give_up = deadline + Duration::from_secs(2);
     let granted = 'ask: loop {
         if conn.send(&ClientMsg::Request(Box::new(req.clone()))).await.is_err() {
             match reconnect(&paths.sock, deadline).await {
@@ -122,17 +125,18 @@ pub(super) async fn run(paths: &Paths, args: Args) -> i32 {
                     conn = c;
                     continue 'ask;
                 }
-                None => return not_granted(wait),
+                None => return not_granted(wait, why.as_deref()),
             }
         }
         loop {
-            match tokio::time::timeout_at(deadline, conn.recv()).await {
-                Err(_) | Ok(Some(ServerMsg::Expired { .. })) => return not_granted(wait),
+            match tokio::time::timeout_at(give_up, conn.recv()).await {
+                Err(_) | Ok(Some(ServerMsg::Expired { .. })) => return not_granted(wait, why.as_deref()),
                 Ok(Some(ServerMsg::Queued { id, position, reason, .. })) => {
                     if !said {
                         eprintln!("waaagh build: waiting as {id}, position {position}: {reason}");
                         said = true;
                     }
+                    why = Some(reason);
                 }
                 Ok(Some(g @ ServerMsg::Granted { .. })) => break 'ask g,
                 Ok(Some(ServerMsg::Cancelled { id })) => {
@@ -149,7 +153,7 @@ pub(super) async fn run(paths: &Paths, args: Args) -> i32 {
                         conn = c;
                         continue 'ask;
                     }
-                    None => return not_granted(wait),
+                    None => return not_granted(wait, why.as_deref()),
                 },
             }
         }
@@ -169,8 +173,10 @@ fn unavailable(args: &Args) -> i32 {
     EXIT_UNAVAILABLE
 }
 
-fn not_granted(wait: Duration) -> i32 {
-    eprintln!("waaagh build: not granted within {}s", wait.as_secs());
+/// Exit 75, with the last reason the daemon gave.
+fn not_granted(wait: Duration, why: Option<&str>) -> i32 {
+    let why = why.map_or_else(String::new, |w| format!(": {w}"));
+    eprintln!("waaagh build: not granted within {}s{why}", wait.as_secs());
     EXIT_TEMPFAIL
 }
 

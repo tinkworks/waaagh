@@ -6,8 +6,17 @@
 //!
 //! 1. At every grant, alone grants included, `⌊E⌋ + Σ claim ≤ B`: outside load counts in whole cores,
 //!    so an alone grant, which takes `B`, waits for `E < 1` (the owner's decision of 2026-12-21).
-//!    Every other grant also keeps `E + Σ claim ≤ B`, since `free` rounds `B − E` down.
+//!    Every other grant also keeps `E + Σ claim ≤ B`, since `free` rounds `B − E` down, except one
+//!    core for a build with no other grant. The one grant that may pass `⌊E⌋ + Σ claim ≤ B` is an
+//!    overdue build's, with no other grant and one core. On hosts of 1, 2, 4 and 16 cores.
 //! 3. No two grants share a serial key or a resource; nothing runs beside an alone grant.
+//! 4. Every waiter has one of three priorities. No waiter passes one of its own priority that came
+//!    before it and has waited `Config::overdue`, or one of a higher priority that could have had its
+//!    cores or that it started short before, but for what holds that one alone back: its serial key, a
+//!    resource, memory, or an alone run. And none takes a key or a resource that an overdue one before
+//!    it needs while another grant holds its key or a resource.
+//!    With a stream of short builds that never ends, a long one starts within `overdue` and the time
+//!    what runs then takes to end (`a_long_build_starts_within_a_bound_whatever_stream_and_load_it_meets`).
 //! 5. A grant is freed in the tick after its connection is closed and its group is empty, not before.
 //! 9. The tokens held (FIFO bytes, implicit tokens, tokens in use) and the pool sum to `B`, and each
 //!    grant physically holds what the ledger says it does, adopts included: the same adopt again
@@ -22,9 +31,10 @@
 //!     ([`MEM`] less other programs and the floor), not the scheduler's sum.
 //! 13. Liveness, after the actions: with outside load and memory gone, every waiter that could fit
 //!     on the host runs, the held ones included, and the only ones left waiting need more than
-//!     [`MEM`] less the floor; nothing waits behind them.
+//!     [`MEM`] less the floor; nothing waits behind them. A state told the host's memory (half the
+//!     cases) runs those too, each with no other grant beside it.
 //!
-//! 2, 4, 6, 7 and 8 are about the host and the queue over time; 6 is the unit test
+//! 2, 6, 7 and 8 are about the host and the queue over time; 6 is the unit test
 //! `a_disconnected_waiter_keeps_its_place_for_120_s` and 7 (the sampler runs whenever the daemon is
 //! up) `after_an_idle_spell_external_load_reads_from_a_full_window`; the others wait for the daemon
 //! (milestone 1's rest) and the baseline (milestone 2). Replay a failure with the
@@ -39,7 +49,9 @@ use waaagh_core::clock::{Clock, Fake};
 
 use crate::history::Estimate;
 use crate::protocol::{Adopt, GrantId, Kind, Priority};
-use crate::sched::{AdoptRefused, Config, GrantObservation, Holder, Observation, Spec, State, TokenMove, Why, admit, rebalance};
+use crate::sched::{
+    AdoptRefused, Config, Grant, GrantObservation, Holder, Observation, Spec, State, TokenMove, Waiter, Why, admit, rebalance,
+};
 
 #[derive(Clone, Debug)]
 struct Phase {
@@ -57,6 +69,9 @@ struct BuildSpec {
     cores_min: u32,
     cores_max: u32,
     lane: u32,
+    /// Needs the one port, whatever its lane.
+    port: bool,
+    priority: Priority,
     peak_mb: u64,
     phases: Vec<Phase>,
 }
@@ -100,6 +115,12 @@ fn build() -> Gen<BuildSpec> {
         gens::u32_range(1..=16),
         gens::tuple((
             gens::u32_range(0..=5),
+            gens::frequency([(3, gens::constant(false)), (1, gens::constant(true))]),
+            gens::frequency([
+                (4, gens::constant(Priority::Normal)),
+                (1, gens::constant(Priority::RedMain)),
+                (1, gens::constant(Priority::Speculative)),
+            ]),
             // Most fit beside others, some only alone, a few never: `MEM` less the floor is 31,808.
             gens::frequency([
                 (8, gens::u32_range(200..=4_000)),
@@ -109,7 +130,7 @@ fn build() -> Gen<BuildSpec> {
         )),
         gens::vec(phase(), 1..=4),
     ))
-    .map(|(test, jobserver, history, alone, cores_min, extra, (lane, peak), phases)| BuildSpec {
+    .map(|(test, jobserver, history, alone, cores_min, extra, (lane, port, priority, peak), phases)| BuildSpec {
         test,
         jobserver,
         history,
@@ -117,6 +138,8 @@ fn build() -> Gen<BuildSpec> {
         cores_min,
         cores_max: cores_min.saturating_add(extra).min(16),
         lane,
+        port,
+        priority,
         peak_mb: u64::from(peak),
         phases,
     })
@@ -126,9 +149,12 @@ fn acts() -> Gen<Vec<Act>> {
     let act = gens::frequency([
         (8, build().map(Act::Arrive)),
         (12, gens::u32_range(1..=15).map(Act::Run)),
+        // Long enough for a waiter to be overdue.
+        (1, gens::u32_range(60..=320).map(Act::Run)),
         (2, gens::tuple((gens::u32_range(0..=4), gens::u32_range(0..=4))).map(|(i, s)| Act::Kill(i, s))),
         (2, gens::tuple((gens::u32_range(0..=4), gens::u32_range(0..=200))).map(|(i, s)| Act::Leave(i, s))),
         (2, gens::u32_range(0..=6).map(Act::External)),
+        (1, gens::u32_range(7..=20).map(Act::External)),
         (2, gens::u32_range(0..=16_000).map(Act::ExternalMem)),
         (2, gens::u32_range(0..=3).map(Act::Race)),
         (1, gens::u32_range(0..=2).map(Act::OverRead)),
@@ -232,26 +258,32 @@ struct World {
     adopts_refused: usize,
     held_past_bound: usize,
     never_fit: usize,
+    overdue_granted: usize,
+    /// Builds over [`MEM`] less the floor that ran, once the state knew the host's memory.
+    oversize_ran: usize,
+    grew: usize,
 }
 
-const B: u32 = 16;
+/// The hosts' cores, 16 most of the time.
+const CORES: &[u32] = &[1, 2, 4, 16, 16, 16, 16, 16];
 /// The host's memory, in MB.
 const MEM: u64 = 40_000;
 
 /// One grant's id, allot, cores and group.
 type Ledger = (GrantId, u32, u32, Option<u32>);
 
-fn to_spec(b: &BuildSpec) -> Spec {
+fn to_spec(b: &BuildSpec, cores: u32) -> Spec {
     Spec {
         lane: format!("lane{}", b.lane),
         key: format!("k{}{}", b.lane, b.test),
         kind: if b.test { Kind::Test } else { Kind::Build },
-        priority: Priority::Normal,
-        cores_min: b.cores_min,
-        cores_max: b.cores_max,
+        priority: b.priority,
+        // As the daemon clamps a request's.
+        cores_min: b.cores_min.min(cores),
+        cores_max: b.cores_max.min(cores),
         peak_mb: b.peak_mb,
         alone: b.alone,
-        resources: if b.lane == 0 { vec!["port:5432".into()] } else { Vec::new() },
+        resources: if b.port { vec!["port:5432".into()] } else { Vec::new() },
         serial_key: Some(format!("/w/lane{}/target", b.lane)),
         volume: None,
         jobserver: b.jobserver,
@@ -260,9 +292,13 @@ fn to_spec(b: &BuildSpec) -> Spec {
 }
 
 impl World {
-    fn new() -> Self {
+    fn new(cores: u32, knows_memory: bool) -> Self {
         let clock = Fake::default();
-        let mut state = State::new(Config::new(B), "a1");
+        let mut cfg = Config::new(cores);
+        if knows_memory {
+            cfg.host_memory(MEM);
+        }
+        let mut state = State::new(cfg, "a1");
         // The daemon's first full window.
         state.observe(clock.now(), &Observation { mem_available_mb: Some(MEM), ..Observation::default() });
         clock.advance(Duration::from_secs(10));
@@ -292,6 +328,9 @@ impl World {
             adopts_refused: 0,
             held_past_bound: 0,
             never_fit: 0,
+            overdue_granted: 0,
+            oversize_ran: 0,
+            grew: 0,
         }
     }
 
@@ -312,7 +351,7 @@ impl World {
         let msg = Adopt { id: GrantId::new("a0", self.next_old), pgid: self.next_pgid, cores };
         let mut b = b.clone();
         b.alone = false;
-        let mut spec = to_spec(&b);
+        let mut spec = to_spec(&b, self.state.cfg.cpus);
         // The earlier daemon kept its grants apart: an adopted build has a key and resources of its own.
         spec.serial_key = Some(format!("/w/adopted{}/target", self.next_old));
         spec.resources.clear();
@@ -351,7 +390,7 @@ impl World {
             return Ok(());
         }
         let before = self.ledger();
-        let r = self.state.adopt(to_spec(&b), &msg, self.clock.now());
+        let r = self.state.adopt(to_spec(&b, self.state.cfg.cpus), &msg, self.clock.now());
         if !r.as_ref().is_ok_and(|a| a.again && a.id == msg.id) || self.ledger() != before {
             return Err(format!("step {step}: adopt of {} again answered {r:?}", msg.id));
         }
@@ -382,10 +421,12 @@ impl World {
             cores_min: 1,
             cores_max: 1,
             lane: 9,
+            port: false,
+            priority: Priority::Normal,
             peak_mb: 1000,
             phases: Vec::new(),
         };
-        let r = self.state.adopt(to_spec(&any), &msg, self.clock.now());
+        let r = self.state.adopt(to_spec(&any, self.state.cfg.cpus), &msg, self.clock.now());
         if r.is_ok() || self.ledger() != before {
             return Err(format!("step {step}: an adopt over a held grant ({msg:?}) answered {r:?}"));
         }
@@ -432,8 +473,9 @@ impl World {
         let s = &self.state;
         // 9: tokens conserved, physically and in the ledger.
         let ledger: u32 = s.grants().map(crate::sched::Held::allot).sum::<u32>() + s.pool();
-        if ledger != B {
-            return Err(format!("step {step}: pool {} + Σ allot = {ledger}, not {B}", s.pool()));
+        let b = s.cfg.budget();
+        if ledger != b {
+            return Err(format!("step {step}: pool {} + Σ allot = {ledger}, not {b}", s.pool()));
         }
         for g in s.grants() {
             let Some(b) = self.builds.get(&g.id) else { return Err(format!("step {step}: grant {} has no build", g.id)) };
@@ -442,8 +484,8 @@ impl World {
             }
         }
         let held: u32 = self.builds.iter().filter(|(id, _)| s.grant(id).is_some()).map(|(_, b)| b.held()).sum::<u32>() + s.pool();
-        if held > B {
-            return Err(format!("step {step}: {held} tokens held, over {B}"));
+        if held > b {
+            return Err(format!("step {step}: {held} tokens held, over {b}"));
         }
         // 3: serial keys, resources, alone.
         let mut keys = std::collections::BTreeSet::new();
@@ -495,14 +537,57 @@ impl World {
             .collect()
     }
 
+    /// 4: why `g` may not start now, because of a waiter before it.
+    fn passes_before(&self, g: &Grant) -> Option<String> {
+        let s = &self.state;
+        let now = self.clock.now();
+        let me = s.waiters().iter().find(|w| w.id == g.waiter)?;
+        // Past the memory bound it goes first whatever its place (12).
+        if me.mem_passed >= s.cfg.mem_pass_max {
+            return None;
+        }
+        let reserved: u64 = s.grants().map(|g| g.spec.peak_mb.saturating_sub(g.rss_mb)).sum();
+        let free = s.mem_available_mb().map(|a| i128::from(a) - i128::from(reserved) - i128::from(s.cfg.floor_mem_mb));
+        let shares = |a: &Spec, b: &Spec| {
+            (a.serial_key.is_some() && a.serial_key == b.serial_key) || a.resources.iter().any(|r| b.resources.contains(r))
+        };
+        let late = |w: &Waiter| now.saturating_duration_since(w.arrival) >= s.cfg.overdue;
+        let here = || s.waiters().iter().filter(|w| w.left_at.is_none());
+        let before = |a: &Waiter, b: &Waiter| {
+            a.spec.priority < b.spec.priority || (a.spec.priority == b.spec.priority && late(a) && (a.arrival, &a.id) < (b.arrival, &b.id))
+        };
+        // An alone run holds the others back, except an overdue one of its priority or a higher one
+        // while outside load keeps the alone run itself from starting.
+        let passable = s.external() >= s.cfg.alone_max_external;
+        let behind_alone = |w: &Waiter| here().any(|a| a.spec.alone && !(passable && late(w) && w.spec.priority <= a.spec.priority));
+        for w in here().filter(|w| !w.spec.alone && before(w, me) && !behind_alone(w)) {
+            let held = s.grants().any(|h| shares(&h.spec, &w.spec));
+            if held && late(w) && shares(&w.spec, &me.spec) {
+                return Some(format!("takes what {} needs, which waited over {:?}", w.id, s.cfg.overdue));
+            }
+            let kept = here().any(|o| late(o) && before(o, w) && shares(&o.spec, &w.spec));
+            if held || kept || free.is_some_and(|f| f < i128::from(w.spec.peak_mb)) {
+                continue;
+            }
+            if late(w) {
+                return Some(format!("passes {}, which waited over {:?}", w.id, s.cfg.overdue));
+            }
+            if g.short || g.from_pool >= w.spec.cores_min {
+                return Some(format!("({:?}) starts before {} ({:?})", me.spec.priority, w.id, w.spec.priority));
+            }
+        }
+        None
+    }
+
     /// 13: with outside load and memory gone and no more arrivals, every waiter that could fit runs;
     /// what is left needs more than the host less the floor.
     fn settle(&mut self) -> Result<(), String> {
         self.external = 0;
         self.external_mem = 0;
+        let runs_all = self.state.cfg.mem_total_mb.is_some();
         let fit = MEM.saturating_sub(self.state.cfg.floor_mem_mb);
         for _ in 0..20_000 {
-            if self.builds.is_empty() && self.returns.is_empty() && self.state.waiters().iter().all(|w| w.spec.peak_mb > fit) {
+            if self.builds.is_empty() && self.returns.is_empty() && self.state.waiters().iter().all(|w| !runs_all && w.spec.peak_mb > fit) {
                 return Ok(());
             }
             self.second(usize::MAX)?;
@@ -527,6 +612,15 @@ impl World {
                 read.push((l.clone(), self.read(l, n.saturating_add(self.over_read))));
             }
             let passes = self.passes(&g.waiter);
+            if let Some(why) = self.passes_before(&g) {
+                return Err(format!("step {step}: {} {why}", g.waiter));
+            }
+            let lone = self.state.grants().next().is_none();
+            let late = |w: &Waiter| w.id == g.waiter && now.saturating_duration_since(w.arrival) >= self.state.cfg.overdue;
+            let late = self.state.waiters().iter().any(late);
+            if late {
+                self.overdue_granted += 1;
+            }
             match self.state.apply_grant(&g, &read, now) {
                 Ok(made) => {
                     for (p, why) in passes {
@@ -546,11 +640,13 @@ impl World {
                     let claims: u32 = self.state.grants().map(|h| h.claim(now, &self.state.cfg)).sum();
                     let e = self.state.external();
                     let alone = self.state.grant(&id).is_some_and(|h| h.spec.alone);
-                    if e.floor() + f64::from(claims) > f64::from(B) {
-                        return Err(format!("step {step}: after granting {id}, ⌊E {e}⌋ + Σ claim {claims} > {B}"));
+                    let b = self.state.cfg.budget();
+                    let one = lone && claims == 1;
+                    if e.floor() + f64::from(claims) > f64::from(b) && !(one && late) {
+                        return Err(format!("step {step}: after granting {id}, ⌊E {e}⌋ + Σ claim {claims} > {b}"));
                     }
-                    if !alone && e + f64::from(claims) > f64::from(B) + 1e-9 {
-                        return Err(format!("step {step}: after granting {id}, E {e} + Σ claim {claims} > {B}"));
+                    if !alone && !one && e + f64::from(claims) > f64::from(b) + 1e-9 {
+                        return Err(format!("step {step}: after granting {id}, E {e} + Σ claim {claims} > {b}"));
                     }
                     if alone {
                         self.alone_granted += 1;
@@ -559,6 +655,13 @@ impl World {
                         self.loans_made += 1;
                     }
                     self.grants_made += 1;
+                    let big = |p: u64| p > MEM.saturating_sub(self.state.cfg.floor_mem_mb);
+                    if self.state.grant(&id).is_some_and(|h| big(h.spec.peak_mb)) {
+                        if !lone {
+                            return Err(format!("step {step}: {id}, over the host's memory, beside another grant"));
+                        }
+                        self.oversize_ran += 1;
+                    }
                     let spec = self.waiting.remove(&id).ok_or_else(|| format!("step {step}: granted unknown {id}"))?;
                     let allot = self.state.grant(&id).map_or(0, crate::sched::Held::allot);
                     self.next_pgid += 1;
@@ -590,7 +693,7 @@ impl World {
         self.returns.retain(|(t, _)| *t > self.elapsed);
         for old in back {
             if let Some(spec) = self.waiting.remove(&old) {
-                let s = to_spec(&spec);
+                let s = to_spec(&spec, self.state.cfg.cpus);
                 // Disconnected waiters of the same (lane, key) within their grace (under 120 s, not at
                 // it): any of them is the place it takes back.
                 let grace = self.state.cfg.grace;
@@ -683,6 +786,17 @@ impl World {
         }
         // Lending and repayment, with reads that race the builds.
         for m in rebalance(&self.state, now) {
+            if let (Holder::Pool, Holder::Grant(to), Why::Grow) = (&m.from, &m.to, m.why) {
+                self.state.apply_move(&m, m.n, now);
+                self.builds.get_mut(to).ok_or_else(|| format!("step {step}: {to} grew without a build"))?.fifo += m.n;
+                self.grew += 1;
+                let claims: u32 = self.state.grants().map(|h| h.claim(now, &self.state.cfg)).sum();
+                let (e, b) = (self.state.external(), self.state.cfg.budget());
+                if e + f64::from(claims) > f64::from(b) + 1e-9 {
+                    return Err(format!("step {step}: after {to} grew by {}, E {e} + Σ claim {claims} > {b}", m.n));
+                }
+                continue;
+            }
             let (Holder::Grant(from), Holder::Grant(to)) = (m.from.clone(), m.to.clone()) else {
                 return Err(format!("step {step}: rebalance proposed {m:?}"));
             };
@@ -721,17 +835,18 @@ impl World {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm an action, one label an outcome")]
 #[test]
 fn the_rules_keep_their_invariants() {
-    property(acts(), |cx, acts: Vec<Act>| {
-        let mut w = World::new();
+    property(gens::tuple((gens::u32_range(0..=7), gens::bool(), acts())), |cx, (host, knows, acts): (u32, bool, Vec<Act>)| {
+        let mut w = World::new(CORES[host as usize], knows);
         for (step, act) in acts.iter().enumerate() {
             let r = match act {
                 Act::Arrive(b) => {
                     if b.peak_mb > MEM.saturating_sub(w.state.cfg.floor_mem_mb) {
                         w.never_fit += 1;
                     }
-                    let id = w.state.request(to_spec(b), w.clock.now());
+                    let id = w.state.request(to_spec(b, w.state.cfg.cpus), w.clock.now());
                     // The same (lane, key) within a left waiter's grace takes its place back.
                     w.returns.retain(|(_, r)| r != &id);
                     w.waiting.insert(id, b.clone());
@@ -806,6 +921,12 @@ fn the_rules_keep_their_invariants() {
         if w.adopted_again > 0 {
             cx.collect("adopted again");
         }
+        if w.overdue_granted > 0 {
+            cx.collect("overdue granted");
+        }
+        if w.oversize_ran > 0 {
+            cx.collect("oversize ran");
+        }
         if w.adopts_refused > 0 {
             cx.collect("adopt refused");
         }
@@ -817,7 +938,95 @@ fn the_rules_keep_their_invariants() {
     .cover("alone granted", 1.0)
     .cover("adopted again", 1.0)
     .cover("adopt refused", 1.0)
-    .cover("held past the bound", 1.0)
+    .cover("held past the bound", 0.5)
     .cover("never fits", 1.0)
+    .cover("overdue granted", 0.25)
+    .cover("oversize ran", 1.0)
+    .check();
+}
+
+/// 4, for ever: one build of unknown length (300 s by default) and a stream of short ones, estimated
+/// at 20 s, that never ends, beside outside load up to twice the host's cores, on 1, 2, 4 and 16
+/// cores. Regression: seen on a live daemon on 2026-12-21, where builds were passed until their
+/// `--wait` ended; and on 4 cores with any outside load no build that needs 4 ever started.
+#[test]
+fn a_long_build_starts_within_a_bound_whatever_stream_and_load_it_meets() {
+    let short = gens::tuple((gens::u32_range(1..=8), gens::u32_range(1..=16), gens::u32_range(1..=4)));
+    let host = gens::tuple((gens::u32_range(0..=7), gens::u32_range(0..=200)));
+    property(
+        gens::tuple((short, gens::u32_range(1..=8), host)),
+        |cx, ((secs, par, min), every, (host, load)): ((u32, u32, u32), u32, (u32, u32))| {
+            let cores = CORES[host as usize];
+            let mut w = World::new(cores, false);
+            w.external = cores * load / 100;
+            let build = |lane: u32, history: bool, cores_min: u32, secs: u32| BuildSpec {
+                test: false,
+                jobserver: true,
+                history,
+                alone: false,
+                cores_min,
+                cores_max: 16,
+                lane,
+                port: false,
+                priority: Priority::Normal,
+                peak_mb: 200,
+                phases: vec![Phase { secs, par, tokens: true }],
+            };
+            let arrive = |w: &mut World, b: BuildSpec| {
+                let id = w.state.request(to_spec(&b, cores), w.clock.now());
+                w.waiting.insert(id.clone(), b);
+                id
+            };
+            // The stream is under way when the long build comes.
+            let mut long = None;
+            let (mut waited, mut bound) = (0, 0);
+            for t in 0..2000 {
+                if t % every == 0 {
+                    arrive(&mut w, build(100 + t, true, min, secs));
+                }
+                if t == 30 {
+                    long = Some(arrive(&mut w, build(1, false, 4, 60)));
+                    // `overdue`, then the work ahead of it, one build at a time at worst: each its
+                    // own time and the start gap, and at the end the window that still holds its load.
+                    let ahead = u32::try_from(w.state.waiters().len() + w.builds.len()).unwrap_or(u32::MAX);
+                    bound = 300 + ahead * (secs + 3) + 10;
+                }
+                if let Err(e) = w.second(t as usize) {
+                    prop_assert!(false, "{e}");
+                }
+                if let Some(id) = &long {
+                    if w.state.grant(id).is_some() {
+                        break;
+                    }
+                    waited += 1;
+                    prop_assert!(waited <= bound, "{cores} cores, {} outside: waits {waited} s, bound {bound}", w.external);
+                }
+            }
+            if w.external >= cores {
+                cx.collect("no core left");
+            }
+            // The rest gone, one that started short grows (1 and 9 are checked as it does).
+            w.external = 0;
+            let left: Vec<GrantId> = w.state.waiters().iter().map(|x| x.id.clone()).collect();
+            for id in left {
+                w.state.cancel(Some(&id), None);
+            }
+            for _ in 0..30 {
+                if let Err(e) = w.second(0) {
+                    prop_assert!(false, "{e}");
+                }
+            }
+            if w.grew > 0 {
+                cx.collect("grew");
+            }
+            if waited >= 300 {
+                cx.collect("until overdue");
+            }
+        },
+    )
+    // Many streams do keep it out until then: the bound is what lets it in.
+    .cover("until overdue", 20.0)
+    .cover("no core left", 20.0)
+    .cover("grew", 2.0)
     .check();
 }

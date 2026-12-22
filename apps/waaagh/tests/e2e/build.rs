@@ -39,6 +39,8 @@ const DISK: &str = "1000000000000 2000000000000";
 fn waaagh() -> Command {
     let mut c = Command::new(&*BIN);
     c.env_remove("ORCHESTRATE_BUILD_DAEMON").env_remove("ORCHESTRATE_BUILD_AGENT").env_remove("WAAAGH_LAUNCHD_LABEL");
+    // The tests may themselves run in a build daemon's grant, where a `run` would nest and never ask.
+    c.env_remove("WAAAGH_BUILD_GRANT").env_remove("WAAAGH_BUILD_WRAPPER").env_remove("WAAAGH_BUILD_NESTED");
     c.env("WAAAGH_LAUNCH_AGENTS_DIR", "/nonexistent/LaunchAgents").env("WAAAGH_LAUNCHCTL", "/nonexistent/launchctl");
     c
 }
@@ -239,6 +241,19 @@ fn two_builds_share_the_cores_and_a_third_waits_for_them() {
     assert_eq!((q["budget"].as_u64(), q["free"].as_u64()), (Some(8), Some(8)));
 }
 
+/// A default minimum is a quarter of the cores, 2 of this daemon's 8: with 4, a build waited for as
+/// long as anything outside used more than 4.
+#[test]
+fn a_build_starts_beside_outside_load_that_leaves_a_quarter_of_the_cores() {
+    let h = Host::new("build-quarter");
+    std::fs::write(h.path("busy"), "5.5").expect("busy file");
+    h.queue_until("the window to hold the load", |q| q["host_busy"].as_f64().is_some_and(|b| b > 5.4));
+    let a = h.run("a", &["--tool", "make", "--kind", "build"], &child("a"));
+    assert_eq!(h.env_of("a").get("CARGO_BUILD_JOBS").map(String::as_str), Some("2"));
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
+}
+
 #[test]
 fn a_nested_cargo_runs_in_the_outer_grant_without_asking() {
     let h = Host::new("build-nest");
@@ -310,6 +325,8 @@ fn an_alone_run_waits_for_outside_load_under_one_core_and_nothing_passes_it() {
     let short = h.run("short", &["--alone", "--wait", "1s"], "echo ran > short.ran");
     assert_eq!(exit_code(short), Some(75));
     assert!(h.read("short.ran").is_none(), "not run");
+    let said = h.read("short.log").unwrap_or_default();
+    assert!(said.contains("not granted within 1s: alone run waiting for outside load"), "the reason, with the 75: {said}");
     let t = h.run("t", &["--alone"], &child("t"));
     let q = h.queue_until("the alone run to wait for quiet", |q| {
         entry(q, "t").and_then(|e| e["reason"].as_str()).is_some_and(|r| r.starts_with("alone run waiting for outside load"))

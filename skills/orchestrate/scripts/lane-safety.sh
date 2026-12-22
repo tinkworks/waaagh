@@ -2118,14 +2118,17 @@ tokenize() {
     # printf with its format right after it, and no word a shell reads as a name before a redirection.
     o = K; gsub(/printf[ \t]+[\001A-Za-z%]/, "", o)
     if (index(o, "printf") || K ~ /[}][<>]/) return 0
-    # Each name in its arithmetic is given a number before, and only ever a number.
+    # Each name in its arithmetic is given a number before, and only ever a number: not after && or ||
+    # at a line end, nor in a list or loop another process may run.
+    while (match(K, /[&|][ \t\n]*\n/)) K = substr(K, 1, RSTART + RLENGTH - 2) " " substr(K, RSTART + RLENGTH)
     n = split(NMS, a, " ")
+    if (n && K ~ /[^&<>]&([^&]|$)|(done|fi|[}])[ \t]*[|]/) return 0
     for (k = 1; k <= n; k++) {
       p = substr(a[k], index(a[k], ":") + 1); a[k] = substr(a[k], 1, index(a[k], ":") - 1)
       if (tolower(a[k]) !~ CN) return 0
       o = substr(K, 1, p)
       if (match(o, "[;\n][ \t]*" a[k] "=[0-9]+[ \t]*([;\n]|&&)")) { if (substr(o, 1, RSTART) ~ /[;\n&| \t](if|while|until|for|[{])[ \t\n]/) return 0 }
-      else if (o !~ "([;\n&|{]|do|then|else)[ \t]*for " a[k] " in [0-9 .{}]+[;\n]") return 0
+      else if (!match(o, "([;\n{]|do|then|else)[ \t]*for " a[k] " in [0-9{][0-9 .{}]*[;\n]") || substr(o, 1, RSTART + 1) ~ /[;\n&| \t](if|while|until|[{])[ \t\n]/) return 0
       o = K
       gsub("[$]([{]#?)?" a[k] "[^A-Za-z0-9_]", " ", o)
       gsub("[ \t\n;&|]" a[k] "=[0-9]+[ \t\n;&|]|[ \t\n;&|]for " a[k] " in [0-9 .{}]+[;\n]", " ; ", o)
@@ -5277,19 +5280,26 @@ if ! { wd=$(mktemp -d "${TMPDIR:-/tmp}/lane-safety.XXXXXX" 2>/dev/null) || wd=$(
   exit 0
 fi
 main=$$
-# The worker has a process group of its own.
+# This process alone holds the FIFO open for writing (fd 7), so the watchdog reads an end of file once
+# it is gone, however it ended.
+exec 7<>"$wd/f"
+# The worker and the watchdog have a process group each, so one that kills this process and its group
+# leaves the watchdog to end the worker.
 # The fork's own stderr is dropped: with a process group bash may print a harmless "child setpgid" line.
 set -m
-{ lane_main >"$wd/out" 2>&8 8>&- </dev/null & } 8>&2 2>/dev/null
+{ lane_main >"$wd/out" 2>&8 7>&- 8>&- </dev/null & } 8>&2 2>/dev/null
 worker=$!
-set +m
-# The watchdog reads a FIFO it holds open for writing too: no data, no EOF, only the timeout.
-(
-  [[ -p "$wd/f" ]] || exit 0
-  read -r -t "$deadline" _ <>"$wd/f" || true
-  kill -TERM "$main" 2>/dev/null || true
-) </dev/null >/dev/null 2>&1 &
+{ (
+  exec 6<"$wd/f" 7>&-
+  late=0 SECONDS=0
+  read -r -t "$deadline" _ <&6 || late=$?
+  # bash 3.2 gives a timeout the status of an end of file.
+  if ((late > 128 || SECONDS >= deadline)); then kill -TERM "$main" || true
+  else kill -KILL -- "-$worker" || true; rm -rf "$wd"; fi
+) </dev/null >/dev/null 2>&1 & } 2>/dev/null
 wdog=$!
+set +m
+disown "$wdog" 2>/dev/null || true
 # `|| true`: the watchdog may already be gone, and a failing kill under set -e would turn the
 # deadline's exit 0 into exit 1.
 # Disowned first, so its end prints no job line on the hook's stderr.
@@ -5297,10 +5307,14 @@ stop_worker() {
   [[ -n "$worker" ]] || return 0
   disown "$worker" 2>/dev/null || true
   kill -KILL -- "-$worker" 2>/dev/null || kill -KILL "$worker" 2>/dev/null || true
+  # Once only: its number may soon be another process's.
+  worker=""
 }
-trap 'kill "$wdog" 2>/dev/null || true; stop_worker; rm -rf "$wd"' EXIT
+stop_wdog() { [[ -z "$wdog" ]] || kill "$wdog" 2>/dev/null || true; wdog=""; }
+trap 'stop_wdog; stop_worker; rm -rf "$wd"' EXIT
 timed_out() {
   trap '' TERM
+  stop_wdog
   stop_worker
   local d=ask w="" r=() h=${HOME:-/nonexistent} got="" lk
   # The worker's lookup if it finished ($wd/looked, then $wd/lane), else this process's own (#707):
@@ -5317,7 +5331,7 @@ timed_out() {
       set -m
       { (
         if lane_lookup "${r[0]}" "${r[1]}" "${ORCHESTRATE_STATE_DIR:-$h/.claude/orchestrate}" "$h"; then echo yes; else echo no; fi
-      ) >"$wd/k" </dev/null & } 2>/dev/null
+      ) >"$wd/k" </dev/null 7>&- & } 2>/dev/null
       # The redirect is on the whole subshell: a child the KILL below misses holds the fifo, never the
       # hook's stdout.
       lk=$!

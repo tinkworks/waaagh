@@ -257,7 +257,7 @@ Anything else in the command, and none of it is plain: it is judged as any other
   own, or `for S in 1 2`), and only ever a number.
 - `;`, `&`, `|`, newlines, redirections other than a heredoc or `&>`, with `2>&1` as a word of its own,
   `if`, `while`, `until`, `for NAME in`, `{ ...; }`, `[ ]`, `[[ ]]` without `=~`, a comment that starts a
-  word: they need no look ahead. A test of numbers (`-eq`, `-lt`, ...) holds only digits, `$#` and `$?`.
+  word: they need no look ahead. A test with a bare `-eq`, `-lt`, ... holds only digits, `$#` and `$?`.
 - `set -e`, `set -euo pipefail` and the like, with no other word.
 - Commands from a fixed list (`PC` in `tokenize`: awk, git, cargo, rm, echo, ...), and `printf` with
   its format first, directly after it. `cd` is followed as in any other command.

@@ -91,6 +91,11 @@ E
     expect deny "$c; echo \$(( \$S * 2 ))" "$LANE" "[ls-cmd-expansion]"
   done
   expect deny 'echo $(( $S * 2 )); S=5' "$LANE" "[ls-cmd-expansion]"
+  # An assignment or loop that may not have run in this shell gives none.
+  for c in $'false &&\nS=5' $'true ||\n S=5' $'false |\nS=5' 'S=5 && true & true' 'false && for S in 1 2; do :; done' 'for S in  ; do :; done' \
+    'for S in 1 2; do :; done | cat' 'for S in 1 2; do :; done & true' 'if false; then for S in 1 2; do :; done; fi' 'true | { for S in 1 2; do :; done; }'; do
+    expect deny "$c; echo \$(( \$S * 2 ))" "$LANE" "[ls-cmd-expansion]"
+  done
   # Names bash or zsh give a meaning, or tie to another name.
   for c in PS1 prompt RPS1 PS4 HISTCHARS watch argv status USERNAME BASH_COMMAND OLDPWD REPLY; do
     expect deny "$c=5; echo \$(( \$$c + 1 ))" "$LANE" "[ls-cmd-expansion]"
@@ -132,7 +137,7 @@ E
 }
 
 @test "limits: a command over them is refused, and a call leaves nothing running (#780)" {
-  local pid k out
+  local pid k n out
   # On stdin: Linux takes no argument this long.
   head -c 1000100 /dev/zero | tr '\0' a | jq -Rsc --arg d "$LANE" '{tool_name: "Bash", tool_input: {command: ("echo " + .)}, cwd: $d}' >"$T/long"
   out=$("$SCRIPTS/lane-safety.sh" <"$T/long")
@@ -151,6 +156,21 @@ E
     for ((k = 0; k < 50; k++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
     ((k < 50)) || { kill -KILL "$pid"; echo "awk $pid outlived the call"; return 1; }
   done <"$T/pids"
+  # Nor does anything go on when the hook is killed, alone or with its process group.
+  payload "ls" "$LANE" >"$T/in"
+  for k in "" -; do
+    : >"$T/pids"
+    set -m
+    PATH="$T/stub:$PATH" WAAAGH_LANE_SAFETY_DEADLINE=60 "$SCRIPTS/lane-safety.sh" <"$T/in" >/dev/null 2>&1 3>&- &
+    pid=$!
+    set +m
+    for ((n = 0; n < 200; n++)); do [ ! -s "$T/pids" ] || break; sleep 0.05; done
+    [ -s "$T/pids" ]
+    kill -KILL -- "$k$pid"
+    pid=$(head -n 1 "$T/pids")
+    for ((n = 0; n < 50; n++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    ((n < 50)) || { kill -KILL "$pid"; echo "awk $pid outlived the killed hook ($k)"; return 1; }
+  done
   done_
 }
 

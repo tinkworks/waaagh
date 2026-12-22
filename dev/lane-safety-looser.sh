@@ -197,7 +197,7 @@ sub near {
   }
   else { @l = named(); if (rand() < 0.3) { my $p = int rand @l; $l[$p] = hide($l[$p]) } }
   splice @l, int rand @l, 0, pick(@O) if rand() < 0.4;
-  my $t = shift @l; $t .= pick("; ", "\n", "; ", " && ") . $_ for @l;
+  my $t = shift @l; $t .= pick("; ", "\n", "; ", " && ", " &&\n", " |\n") . $_ for @l;
   return $t;
 }
 sub line {

@@ -34,6 +34,17 @@ pub struct GroupReading {
     pub rss_bytes: u64,
 }
 
+/// The programs of one name that run outside the grants.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outside {
+    pub command: String,
+    pub processes: usize,
+    /// Cores in use over the sampler's window; it misses processes that ended within it.
+    pub cores: f64,
+    /// The process group most of them are in.
+    pub pgid: u32,
+}
+
 /// The last few process tables, enough for live CPU over [`LIVE_WINDOW`].
 #[derive(Debug, Clone, Default)]
 pub struct GroupSampler {
@@ -99,6 +110,41 @@ impl GroupSampler {
             _ => 0.0,
         };
         GroupReading { members, live, rss_bytes }
+    }
+
+    /// Who runs outside the groups `held` and their descendants, by program name: the two that use the
+    /// most cores, then the two with the most processes, none twice. The count finds a storm of
+    /// processes each too short to be seen using a core.
+    pub fn outside(&self, held: &BTreeSet<u32>) -> Vec<Outside> {
+        let (Some(first), Some(last)) = (self.snaps.front(), self.snaps.back()) else { return Vec::new() };
+        let ours: BTreeSet<u32> = held.iter().flat_map(|g| tree(&last.table, *g)).map(|p| p.pid).collect();
+        let wall = last.at.saturating_duration_since(first.at).as_secs_f64();
+        // Of each name: processes, CPU seconds, processes by group.
+        let mut names: BTreeMap<&str, (usize, f64, BTreeMap<u32, usize>)> = BTreeMap::new();
+        for p in last.table.iter().filter(|p| !ours.contains(&p.pid)) {
+            let name = (p.pid, p.start_time);
+            let then = first.cpu.get(&name).copied().unwrap_or_default();
+            let used = last.cpu.get(&name).map_or(0.0, |c| c.saturating_sub(then).as_secs_f64());
+            let n = names.entry(p.command.as_str()).or_default();
+            n.0 += 1;
+            n.1 += used;
+            *n.2.entry(p.pgid).or_default() += 1;
+        }
+        let mut all: Vec<Outside> = names
+            .into_iter()
+            .map(|(command, (processes, cpu, groups))| Outside {
+                command: command.to_owned(),
+                processes,
+                cores: if wall > 0.0 { cpu / wall } else { 0.0 },
+                pgid: groups.into_iter().max_by_key(|(_, n)| *n).map_or(0, |(g, _)| g),
+            })
+            .collect();
+        all.sort_by(|a, b| b.cores.total_cmp(&a.cores).then(b.processes.cmp(&a.processes)));
+        let mut most = all.split_off(all.len().min(2));
+        most.sort_by_key(|o| std::cmp::Reverse(o.processes));
+        most.truncate(2);
+        all.extend(most);
+        all
     }
 }
 
@@ -182,5 +228,25 @@ mod tests {
         }
         assert!(s.snaps.len() <= 5, "{}", s.snaps.len());
         assert!((s.group(10).live - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn who_runs_outside_the_grants_is_named_by_cpu_and_by_count() {
+        let named = |pid: u32, pgid: u32, cpu_ms: u64, command: &str| Process { command: command.into(), ..p(pid, 1, pgid, 100, cpu_ms) };
+        let t0 = Fake::default().now();
+        let mut s = GroupSampler::default();
+        assert_eq!(s.outside(&BTreeSet::new()), []);
+        let table = |ms: u64| {
+            let mut t = vec![named(10, 10, 9 * ms, "rustc"), named(20, 20, 2 * ms, "fuzz"), named(30, 30, ms, "browser")];
+            // A storm: many processes, none seen using a core.
+            t.extend((100..160).map(|pid| named(pid, 99, 0, "sh")));
+            t
+        };
+        s.observe(t0, table(0));
+        s.observe(t0 + Duration::from_secs(2), table(1000));
+        let got = s.outside(&BTreeSet::from([10]));
+        let short: Vec<(&str, usize, u32)> = got.iter().map(|o| (o.command.as_str(), o.processes, o.pgid)).collect();
+        assert_eq!(short, [("fuzz", 1, 20), ("browser", 1, 30), ("sh", 60, 99)], "the grant's rustc is not outside");
+        assert!((got[0].cores - 1.0).abs() < 1e-9, "{got:?}");
     }
 }

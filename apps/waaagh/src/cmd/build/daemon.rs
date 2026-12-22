@@ -3,7 +3,7 @@
 //! One instance per state directory: it holds `flock(LOCK_EX|LOCK_NB)` on `build-daemon/lock` for its whole
 //! life, and only the holder removes a stale socket and binds. Started by launchd (macOS, socket
 //! activation), it takes launchd's listening socket instead and leaves that socket in place. Its state is in memory; only history
-//! is written (`build-daemon/history.jsonl`). Once a tick (1 s), idle or not, it samples the process table
+//! and events are written (`build-daemon/history.jsonl`, `events.jsonl`). Once a tick (1 s), idle or not, it samples the process table
 //! and the host's busy cores, frees what ended, moves idle jobserver tokens and admits waiters.
 //! Connections are read by their own tasks; every decision is made on this task, one event at a time.
 
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -32,14 +33,32 @@ use super::sys;
 /// A request without `wait_s` waits this long, the CLI's default (section 2).
 pub(super) const DEFAULT_WAIT: Duration = Duration::from_mins(9);
 
+/// `events.jsonl` past this many bytes becomes `events.1.jsonl`, in place of the one before.
+const EVENTS_CAP: u64 = 10_000_000;
+/// While builds run or wait, the events get a `load` line this often.
+const LOAD_LINE: Duration = Duration::from_secs(30);
+
 /// The `Sockets` entry of the daemon's launchd job whose listening socket it takes (section 1).
 pub(super) const LAUNCHD_SOCKET: &str = "Listeners";
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
-    /// The budget in cores (default: the host's online cores).
+    /// The host's cores (default: those online): what an alone run gets, and what a build's default
+    /// share is a part of.
     #[arg(long)]
     cores: Option<u32>,
+    /// The cores to promise to builds in all (default: 1.2 times the host's, to the nearest; at
+    /// least the host's, at most twice them).
+    #[arg(long)]
+    tokens: Option<u32>,
+    /// How long a grant uses less than it holds before it gives cores back to waiting builds, in ms
+    /// (default 30 s; 0: never).
+    #[arg(long, hide = true)]
+    idle_after_ms: Option<u64>,
+    /// While the 1-minute load is over 2.5 threads a core, start nothing beside a running build. Off,
+    /// the daemon only warns.
+    #[arg(long)]
+    halt_when_crowded: bool,
     /// Read the host's busy cores from this file (one number) instead of the host: for tests.
     #[arg(long, hide = true)]
     busy_from: Option<PathBuf>,
@@ -61,15 +80,20 @@ pub(crate) struct Args {
     /// The external-load window in ms (default 10 s).
     #[arg(long, hide = true)]
     window_ms: Option<u64>,
-    /// The least time between two starts in ms (default 2 s).
+    /// The least time between two starts in ms (default 0.5 s).
     #[arg(long, hide = true)]
     start_gap_ms: Option<u64>,
-    /// How long a new grant claims its whole allot, in ms (default 10 s).
+    /// How long a new grant claims its whole allot, in ms (default 3 s).
     #[arg(long, hide = true)]
     young_ms: Option<u64>,
 }
 
 impl Args {
+    fn cpus(&self) -> u32 {
+        let host = || kae_spectra_host::cores().ok().and_then(|n| u32::try_from(n).ok());
+        self.cores.or_else(host).unwrap_or(1)
+    }
+
     fn config(&self, cpus: u32) -> Config {
         let mut c = Config::new(cpus);
         let ms = Duration::from_millis;
@@ -81,6 +105,13 @@ impl Args {
         }
         if let Some(v) = self.young_ms {
             c.young = ms(v);
+        }
+        if let Some(n) = self.tokens {
+            c.promise(n);
+        }
+        c.halt = self.halt_when_crowded;
+        if let Some(v) = self.idle_after_ms {
+            c.idle_after = (v > 0).then(|| ms(v));
         }
         c
     }
@@ -131,6 +162,14 @@ impl Memory {
             Memory::Host => kae_spectra_host::memory().ok()?.available.map(|b| b >> 20),
         }
     }
+
+    /// The host's memory in MB, when known.
+    fn total_mb(&self) -> Option<u64> {
+        match self {
+            Memory::File(_) => None,
+            Memory::Host => kae_spectra_host::memory().ok().map(|m| m.total >> 20),
+        }
+    }
 }
 
 /// One connection's sender and what it asked for.
@@ -142,12 +181,17 @@ struct Peer {
 /// What a granted build did, for its history record.
 struct RunAcc {
     key: Key,
+    /// From asking to the grant; `None` for an adopted build.
+    waited: Option<Duration>,
     granted_at: Instant,
     cores: u32,
     cpu_s: f64,
     peak_rss_mb: u64,
     peak_live: f64,
     adopted: bool,
+    lane: String,
+    /// Core-seconds held.
+    held_core_s: f64,
 }
 
 enum Ev {
@@ -162,6 +206,8 @@ struct Daemon {
     history: History,
     history_file: PathBuf,
     history_lines: usize,
+    /// What happened, a JSON line each: in the state directory, so it outlives a restart of the host.
+    events: PathBuf,
     js: PathBuf,
     sampler: GroupSampler,
     busy: Busy,
@@ -177,6 +223,9 @@ struct Daemon {
     stale_fifos: Vec<(GrantId, PathBuf)>,
     stale_until: Instant,
     last_tick: Option<Instant>,
+    last_load_line: Option<Instant>,
+    /// The warning last logged: who crowds the host.
+    warning: Option<String>,
     exit_when_idle: bool,
     exit: bool,
 }
@@ -204,33 +253,30 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         None => (bind(&paths.sock)?, false),
     };
 
-    let cpus = match args.cores {
-        Some(n) => n,
-        None => kae_spectra_host::cores().ok().and_then(|n| u32::try_from(n).ok()).unwrap_or(1),
-    };
+    let cpus = args.cpus();
     let clock: SharedClock = Arc::new(waaagh_core::clock::System);
     let now = clock.now();
     let boot = boot_id(&*clock);
     let text = std::fs::read_to_string(&paths.history).unwrap_or_default();
     let history = History::from_lines(text.lines());
-    let stale_fifos = std::fs::read_dir(&paths.js)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| Some((e.file_name().to_str()?.parse::<GrantId>().ok()?, e.path())))
-        .collect();
-    let cfg = args.config(cpus);
+    let memory = args.memory_from.clone().map_or(Memory::Host, Memory::File);
+    let mut cfg = args.config(cpus);
+    if let Some(mb) = memory.total_mb() {
+        cfg.host_memory(mb);
+    }
     let grace = cfg.grace;
+    let promised = cfg.budget();
     let mut d = Daemon {
         clock: clock.clone(),
         state: State::new(cfg, boot.clone()),
         history,
         history_file: paths.history.clone(),
         history_lines: text.lines().count(),
+        events: paths.dir.join("events.jsonl"),
         js: paths.js.clone(),
         sampler: GroupSampler::default(),
         busy: args.busy_from.clone().map_or(Busy::Host(None), Busy::File),
-        memory: args.memory_from.clone().map_or(Memory::Host, Memory::File),
+        memory,
         disk_from: args.disk_from.clone(),
         peers: HashMap::new(),
         owner: BTreeMap::new(),
@@ -238,13 +284,16 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         fifos: BTreeMap::new(),
         runs: BTreeMap::new(),
         deadlines: BTreeMap::new(),
-        stale_fifos,
+        stale_fifos: fifos_left(&paths.js),
         stale_until: now + grace,
         last_tick: None,
+        last_load_line: None,
+        warning: None,
         exit_when_idle: false,
         exit: false,
     };
-    tracing::info!(boot = %boot, cores = cpus, sock = %paths.sock.display(), launchd, "build.serve.started");
+    tracing::info!(boot = %boot, cores = cpus, promised, sock = %paths.sock.display(), launchd, "build.serve.started");
+    d.note("started", &json!({ "boot": boot, "cores": cpus, "promised": promised }));
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
     let accept = tokio::spawn(accept_loop(listener, ev_tx));
@@ -287,6 +336,12 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
     drop(lock);
     tracing::info!(boot = %boot, "build.serve.stopped");
     Ok(0)
+}
+
+/// The FIFOs an earlier daemon left in `js`, by grant.
+fn fifos_left(js: &Path) -> Vec<(GrantId, PathBuf)> {
+    let files = std::fs::read_dir(js).into_iter().flatten().flatten();
+    files.filter_map(|e| Some((e.file_name().to_str()?.parse::<GrantId>().ok()?, e.path()))).collect()
 }
 
 /// The listening socket launchd made for this job, when launchd started the daemon; `None` when it
@@ -509,23 +564,7 @@ impl Daemon {
                     .collect();
                 self.send(c, ServerMsg::Status { entries });
             }
-            ClientMsg::Queue => {
-                let (cpu, rss) = own_cost();
-                self.send(
-                    c,
-                    ServerMsg::Queue {
-                        entries: self.state.entries(now),
-                        budget: self.state.cfg.budget(),
-                        free: self.state.free_cores(now),
-                        cpus: self.state.cfg.cpus,
-                        load1: kae_spectra_host::load_average().ok().map(|l| l.one),
-                        host_busy: self.state.host_busy(),
-                        mem_available_mb: self.state.mem_available_mb(),
-                        daemon_cpu_ms: cpu,
-                        daemon_rss_mb: rss,
-                    },
-                );
-            }
+            ClientMsg::Queue => self.send(c, self.queue(now)),
             ClientMsg::History { repo, key } => {
                 let entries = self
                     .history
@@ -550,6 +589,25 @@ impl Daemon {
         self.state.boot()
     }
 
+    fn queue(&self, now: Instant) -> ServerMsg {
+        let (cpu, rss) = own_cost();
+        ServerMsg::Queue {
+            entries: self.state.entries(now),
+            budget: self.state.cfg.budget(),
+            free: self.state.free_cores(now),
+            granted: self.state.granted(),
+            used: self.state.used(),
+            outside: self.state.external(),
+            warning: self.warning.clone(),
+            cpus: self.state.cfg.cpus,
+            load1: kae_spectra_host::load_average().ok().map(|l| l.one),
+            host_busy: self.state.host_busy(),
+            mem_available_mb: self.state.mem_available_mb(),
+            daemon_cpu_ms: cpu,
+            daemon_rss_mb: rss,
+        }
+    }
+
     /// The scheduler's view of a request: the adapter's plan, overridden by the request's fields,
     /// with history's estimate and peak.
     fn spec(&self, req: &Request) -> (Spec, Key) {
@@ -572,8 +630,11 @@ impl Daemon {
         } else {
             (1, adapter::OTHER_MEM_MB)
         };
-        let cores_max = req.cores_max.unwrap_or(cpus).clamp(1, cpus);
-        let cores_min = req.cores_min.unwrap_or(default_min).clamp(1, cores_max);
+        // A caller that names no maximum gets a share, not the host; one that names a larger minimum
+        // means it.
+        let share = adapter::default_cores_max(cpus).max(req.cores_min.unwrap_or(1));
+        let cores_max = if req.alone { cpus } else { req.cores_max.unwrap_or(share).clamp(1, cpus) };
+        let cores_min = req.cores_min.unwrap_or(default_min.min(adapter::default_cores_min(cpus))).clamp(1, cores_max);
         let serial_key = req.serial_key.clone().or(if same { plan.serial_key } else { None });
         // Cold when the build folder is missing (section 4, History); a changed lock file is not seen yet.
         let cold = serial_key.as_deref().is_some_and(|k| !Path::new(k).exists());
@@ -661,12 +722,15 @@ impl Daemon {
                 self.keys.insert(ad.id.clone(), key.clone());
                 self.runs.entry(ad.id.clone()).or_insert(RunAcc {
                     key,
+                    waited: None,
                     granted_at: now,
                     cores: ad.cores,
                     cpu_s: 0.0,
                     peak_rss_mb: 0,
                     peak_live: 0.0,
                     adopted: true,
+                    lane: req.lane.clone(),
+                    held_core_s: 0.0,
                 });
                 tracing::info!(id = %ad.id, pgid = a.pgid, cores = ad.cores, again = ad.again, "build.adopt");
                 let path = self.fifos.get(&ad.id).map(|f| f.path().display().to_string());
@@ -751,11 +815,38 @@ impl Daemon {
             peak_parallelism: r.peak_live,
             cores: r.cores,
             exit_code,
+            waited_s: r.waited.map(|w| w.as_secs_f64()),
+            ended_unix: Some(self.clock.unix().as_secs()),
+            held_core_s: Some(r.held_core_s),
+            lane: Some(r.lane.clone()),
         };
+        self.note(
+            "ended",
+            &json!({
+                "id": id, "lane": run.lane, "cores": run.cores, "wall_s": run.wall_s, "waited_s": run.waited_s,
+                "cpu_s": run.cpu_s, "held_core_s": run.held_core_s, "peak_cores": run.peak_parallelism,
+                "peak_rss_mb": run.peak_rss_mb, "exit_code": exit_code,
+            }),
+        );
         if let Ok(line) = serde_json::to_string(&run) {
             self.append_history(&line);
         }
         self.history.record(run);
+    }
+
+    /// Appends one event to `events.jsonl`: `at` in Unix seconds, `event`, and `fields`.
+    fn note(&self, event: &str, fields: &serde_json::Value) {
+        let mut line = json!({ "at": self.clock.unix().as_secs_f64(), "event": event });
+        if let (Some(l), Some(f)) = (line.as_object_mut(), fields.as_object()) {
+            l.extend(f.clone());
+        }
+        if std::fs::metadata(&self.events).is_ok_and(|m| m.len() > EVENTS_CAP) {
+            let _ = std::fs::rename(&self.events, self.events.with_extension("1.jsonl"));
+        }
+        let ok = OpenOptions::new().create(true).append(true).open(&self.events).and_then(|mut f| writeln!(f, "{line}"));
+        if let Err(e) = ok {
+            tracing::warn!(error = %e, "build.events.write");
+        }
     }
 
     fn append_history(&mut self, line: &str) {
@@ -788,18 +879,20 @@ impl Daemon {
         let now = self.now();
         let dt = self.last_tick.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
         self.last_tick = Some(now);
-        // The process table is read only for grants: with none, the tick needs the host's CPU
-        // times alone for `E`, and skipping the table is most of the idle cost (section 8). The
-        // sampler forgets its tables, so a grant's live CPU is never averaged across the gap.
-        if self.state.grants().next().is_some() {
+        // The process table is read only for grants, and for waiters, to name who keeps them waiting:
+        // with neither, the tick needs the host's CPU times alone for `E`, and skipping the table is
+        // most of the idle cost (section 8). The sampler forgets its tables, so a grant's live CPU is
+        // never averaged across the gap.
+        let idle = self.state.grants().next().is_none() && self.state.waiters().is_empty();
+        if idle {
+            self.sampler.clear();
+        } else {
             match kae_spectra_proc::snapshot() {
                 Ok(table) => self.sampler.observe(now, table),
                 Err(e) => tracing::debug!(error = %e, "build.sample.process_table"),
             }
-        } else {
-            self.sampler.clear();
         }
-        let mut obs = Observation { mem_available_mb: self.memory.available_mb(), ..Observation::default() };
+        let mut obs = Observation { mem_available_mb: self.memory.available_mb(), load1: self.load1(), ..Observation::default() };
         for g in self.state.grants() {
             let fifo_bytes = self.fifos.get(&g.id).map(Fifo::len);
             let Some(pgid) = g.pgid else {
@@ -812,6 +905,7 @@ impl Daemon {
             obs.grants.insert(g.id.clone(), GrantObservation { group_alive: alive, live: r.live, rss_mb, fifo_bytes });
             if let Some(acc) = self.runs.get_mut(&g.id) {
                 acc.cpu_s += r.live * dt;
+                acc.held_core_s += f64::from(g.jobs(&self.state.cfg)) * dt;
                 acc.peak_rss_mb = acc.peak_rss_mb.max(rss_mb);
                 acc.peak_live = acc.peak_live.max(r.live);
             }
@@ -837,6 +931,13 @@ impl Daemon {
         self.rebalance(now);
         self.admit(now);
         self.expire(now);
+        self.warn();
+        if idle {
+            self.last_load_line = None;
+        } else if self.last_load_line.is_none_or(|t| now.saturating_duration_since(t) >= LOAD_LINE) {
+            self.last_load_line = Some(now);
+            self.log_load();
+        }
         if now >= self.stale_until && !self.stale_fifos.is_empty() {
             for (id, p) in std::mem::take(&mut self.stale_fifos) {
                 if !self.fifos.contains_key(&id) {
@@ -845,6 +946,54 @@ impl Daemon {
             }
         }
         self.check_idle_exit();
+    }
+
+    /// The 1-minute load; unknown where the tests give the host's busy cores.
+    fn load1(&self) -> Option<f64> {
+        match &self.busy {
+            Busy::Host(_) => kae_spectra_host::load_average().ok().map(|l| l.one),
+            Busy::File(p) => std::fs::read_to_string(p.with_extension("load")).ok()?.trim().parse().ok(),
+        }
+    }
+
+    /// One line of promised, granted and used cores, to compare with the simulation's.
+    fn log_load(&self) {
+        self.note(
+            "load",
+            &json!({
+                "promised": self.state.cfg.budget(), "granted": self.state.granted(), "used": self.state.used(),
+                "busy": self.state.host_busy(), "outside": self.state.external(), "load1": self.load1(),
+                "running": self.state.grants().count(), "waiting": self.state.waiters().len(),
+            }),
+        );
+    }
+
+    /// Says once that programs outside the grants crowd the host, and who; once more when it is over.
+    /// Nothing is stopped.
+    fn warn(&mut self) {
+        match (self.state.crowded(), self.warning.is_some()) {
+            (true, false) => {
+                let held: BTreeSet<u32> = self.state.grants().filter_map(|g| g.pgid).collect();
+                let who: Vec<String> = self
+                    .sampler
+                    .outside(&held)
+                    .iter()
+                    .map(|o| format!("{} ({} processes, {:.1} cores, group {})", o.command, o.processes, o.cores, o.pgid))
+                    .collect();
+                let who = if who.is_empty() { "programs not seen yet".to_owned() } else { who.join(", ") };
+                let w = format!("other programs crowd this host: {who}");
+                let (busy, load1, waiting) = (self.state.host_busy(), self.load1(), self.state.waiters().len());
+                tracing::warn!(busy, load1, waiting, used = self.state.used(), "build.crowded: {w}");
+                self.note("crowded", &json!({ "warning": w, "busy": busy, "load1": load1, "waiting": waiting }));
+                self.warning = Some(w);
+            }
+            (false, true) => {
+                tracing::info!("build.crowded.over");
+                self.note("crowded_over", &json!({}));
+                self.warning = None;
+            }
+            _ => {}
+        }
     }
 
     /// Free and total bytes of `path`'s volume, or of the file `--disk-from` names.
@@ -860,6 +1009,20 @@ impl Daemon {
 
     fn rebalance(&mut self, now: Instant) {
         for m in sched::rebalance(&self.state, now) {
+            if let (Holder::Pool, Holder::Grant(to), Why::Grow) = (&m.from, &m.to, m.why) {
+                // The pool is a count: its tokens become bytes only here.
+                // A grant without a FIFO kept its threads: only the count comes back.
+                let put = self.fifos.get(to).map_or(m.n, |f| f.give(m.n));
+                self.state.apply_move(&m, put, now);
+                self.note("grew", &json!({ "id": to, "cores": put }));
+                continue;
+            }
+            if let (Holder::Grant(from), Holder::Pool, Why::GiveBack) = (&m.from, &m.to, m.why) {
+                let got = self.fifos.get_mut(from).map_or(m.n, |f| f.take(m.n));
+                self.state.apply_move(&m, got, now);
+                self.note("gave_back", &json!({ "id": from, "cores": got }));
+                continue;
+            }
             let (Holder::Grant(from), Holder::Grant(to)) = (&m.from, &m.to) else { continue };
             if !self.fifos.contains_key(to) {
                 continue;
@@ -879,6 +1042,8 @@ impl Daemon {
         for g in sched::admit(&self.state, now) {
             let Some(w) = self.state.waiters().iter().find(|w| w.id == g.waiter) else { continue };
             let jobserver = w.spec.jobserver;
+            let waited = now.saturating_duration_since(w.arrival);
+            let lane = w.spec.lane.clone();
             let mut fifo = None;
             if jobserver {
                 match Fifo::create(&self.js.join(g.waiter.to_string())) {
@@ -894,7 +1059,7 @@ impl Daemon {
             match self.state.apply_grant(&g, &read, now) {
                 Ok(made) => {
                     self.put_back(&made.put_back);
-                    let cores = self.state.grant(&made.id).map_or(0, sched::Held::allot);
+                    let cores = self.state.grant(&made.id).map_or(0, |g| g.jobs(&self.state.cfg));
                     let path = fifo.as_ref().map(|f| f.path().display().to_string());
                     if let Some(f) = fifo {
                         f.give(cores.saturating_sub(1));
@@ -903,11 +1068,23 @@ impl Daemon {
                     if let Some(key) = self.keys.get(&made.id) {
                         self.runs.insert(
                             made.id.clone(),
-                            RunAcc { key: key.clone(), granted_at: now, cores, cpu_s: 0.0, peak_rss_mb: 0, peak_live: 0.0, adopted: false },
+                            RunAcc {
+                                key: key.clone(),
+                                waited: Some(waited),
+                                granted_at: now,
+                                cores,
+                                cpu_s: 0.0,
+                                peak_rss_mb: 0,
+                                peak_live: 0.0,
+                                adopted: false,
+                                lane: lane.clone(),
+                                held_core_s: 0.0,
+                            },
                         );
                     }
                     self.deadlines.remove(&made.id);
                     tracing::info!(id = %made.id, cores, "build.granted");
+                    self.note("granted", &json!({ "id": made.id, "lane": lane, "cores": cores, "waited_s": waited.as_secs_f64() }));
                     self.send_to_owner(
                         &made.id,
                         ServerMsg::Granted {
@@ -945,7 +1122,13 @@ impl Daemon {
         for id in due {
             self.deadlines.remove(&id);
             if self.state.waiters().iter().any(|w| w.id == id && w.left_at.is_none()) {
+                // Why it waits now, not when it asked: the CLI says it with its exit 75.
+                if let Some(e) = self.state.entries(now).into_iter().find(|e| e.id == id) {
+                    let (position, reason) = (e.position.unwrap_or(0), e.reason.unwrap_or_default());
+                    self.send_to_owner(&id, ServerMsg::Queued { id: id.clone(), position, reason, est_wait_s: None });
+                }
                 self.send_to_owner(&id, ServerMsg::Expired { id: id.clone() });
+                self.note("expired", &json!({ "id": id }));
                 let moves = self.state.disconnect(&id, now);
                 self.apply_end_moves(&moves);
             }

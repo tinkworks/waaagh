@@ -5,7 +5,7 @@
 //! `run` installs on first use with `ORCHESTRATE_BUILD_DAEMON=1` on macOS.
 //!
 //! The daemon's files are under `<state dir>/build-daemon/`, a 0700 directory: `lock` (held for the
-//! daemon's life), `sock`, `js/<id>` (jobserver FIFOs), `history.jsonl`, and the launchd agent's
+//! daemon's life), `sock`, `js/<id>` (jobserver FIFOs), `history.jsonl`, `events.jsonl`, and the launchd agent's
 //! `agent.lock`, `agent.loaded`, `agent.sock-too-long` and `agent.foreign`.
 
 mod agent;
@@ -42,7 +42,7 @@ enum Command {
     Run(wrapper::Args),
     /// One grant or waiter, by id, or every one of a lane.
     Status(TargetArgs),
-    /// Every grant and waiter, the budget and the daemon's own cost.
+    /// Every grant and waiter; the cores promised, granted and used; the daemon's own cost.
     Queue {
         /// The daemon's answer as JSON.
         #[arg(long)]
@@ -159,15 +159,34 @@ async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
         ServerMsg::Ok => println!("ok"),
         ServerMsg::Running { id } => println!("{id} is running: the daemon never kills"),
         ServerMsg::Status { entries } => entries.iter().for_each(print_entry),
-        ServerMsg::Queue { entries, budget, free, cpus, load1, host_busy, mem_available_mb, daemon_cpu_ms, daemon_rss_mb } => {
+        ServerMsg::Queue {
+            entries,
+            budget,
+            free,
+            granted,
+            used,
+            outside,
+            warning,
+            cpus,
+            load1,
+            host_busy,
+            mem_available_mb,
+            daemon_cpu_ms,
+            daemon_rss_mb,
+        } => {
             let or_unknown = |v: Option<String>| v.unwrap_or_else(|| "unknown".into());
-            println!("budget {budget} cores, {free} free; daemon {daemon_cpu_ms} ms CPU, {daemon_rss_mb} MB resident");
             println!(
-                "host {cpus} cores, {} busy (10 s), load {}, {} MB available",
+                "cores: {budget} to promise, {granted} granted, {used:.1} used, {free} free; daemon {daemon_cpu_ms} ms CPU, {daemon_rss_mb} MB resident"
+            );
+            println!(
+                "host {cpus} cores, {} busy, {outside:.1} by other programs (10 s), load {}, {} MB available",
                 or_unknown(host_busy.map(|b| format!("{b:.1}"))),
                 or_unknown(load1.map(|l| format!("{l:.2}"))),
                 or_unknown(mem_available_mb.map(|m| m.to_string())),
             );
+            if let Some(w) = warning {
+                println!("warning: {w}");
+            }
             entries.iter().for_each(print_entry);
         }
         ServerMsg::History { entries } => {
@@ -187,7 +206,8 @@ async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
 fn print_entry(e: &Entry) {
     let pos = e.position.map_or_else(String::new, |p| format!(" #{p}"));
     let why = e.reason.as_deref().map_or_else(String::new, |r| format!(": {r}"));
-    println!("{}\t{}\t{}{pos}\t{} cores{why}", e.id, e.lane, e.state, e.cores);
+    let used = e.used.map_or_else(String::new, |u| format!(", {u:.1} used"));
+    println!("{}\t{}\t{}{pos}\t{} cores{used}{why}", e.id, e.lane, e.state, e.cores);
 }
 
 #[cfg(test)]

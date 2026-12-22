@@ -132,6 +132,43 @@ lag_busy() {
   [ ! -e "$BATS_TEST_TMPDIR/busy-args" ]
 }
 
+# with_load JQ: spectra's reading of an idle host, changed by a jq filter.
+with_load() {
+  rm -f "$BATS_TEST_TMPDIR/spectra-load.json"
+  "$SPECTRA" load --json | jq "$1" >"$BATS_TEST_TMPDIR/load.new"
+  mv "$BATS_TEST_TMPDIR/load.new" "$BATS_TEST_TMPDIR/spectra-load.json"
+}
+
+@test "a process storm or a critical alert that holds is a HOLD with spectra's words, --lag-admit or not" {
+  with_load '.process_storm = {detail: "7000 sh\tin /wt/a\nfrom make (pid 42)"} | .cause = {kind: "process-storm", detail: "7000 sh"}'
+  run "$SCRIPTS/host-load.sh"
+  [ "$status" -eq 3 ]
+  [ "$(row verdict)" = $'HOLD\tprocess storm: 7000 sh in /wt/a from make (pid 42)' ]
+  [[ "$(row hint)" == "one job starts processes without end"* ]]
+  # The load would be lifted by --lag-admit; the storm is not.
+  with_load '.process_storm = {} | .load1 = 20'
+  lag_busy 0.5
+  run "$SCRIPTS/host-load.sh" --top 0 --lag-admit
+  [ "$status" -eq 3 ]
+  [ "$(row verdict)" = $'HOLD\tprocess storm: spectra gave no detail' ]
+  # An alert counts when it holds; a stricter verdict stays and says both.
+  with_load '.critical_alerts = [{key: "load.high", holds: false, detail: "load"}, {key: "procs.uid", holds: true, detail: "81% of the process limit"}]'
+  run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 3 ]
+  [ "$(row verdict)" = $'HOLD\tcritical alert: 81% of the process limit' ]
+  with_load '.critical_alerts = [{key: "procs.uid", holds: true}] | .available_gb = 3'
+  run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 4 ]
+  [[ "$(row verdict)" == $'BACKOFF\tfree memory 3.0 GB < 4 GB'*"; critical alert: procs.uid" ]]
+  # Alerts that don't hold, a null storm and a spectra without the fields change nothing.
+  for f in '.critical_alerts = [{key: "disk.free", holds: false}]' '.process_storm = null | .critical_alerts = null' .; do
+    with_load "$f"
+    run "$SCRIPTS/host-load.sh" --top 0
+    [ "$status" -eq 0 ]
+    [[ "$(row verdict)" == ADMIT* ]]
+  done
+}
+
 @test "without --lag-admit there is no re-check and no wait, even with a long --recheck-wait" {
   export SPECTRA_STUB_LOAD1=20
   lag_busy 0

@@ -268,14 +268,16 @@ for w in order:
   if d and w ≠ d: skip, reason "behind d"                    # drain for d: start nothing else
   if a grant is alone: stop                                  # nothing beside a timing run
   if w.alone:
-    if E ≥ 1: skip, and so all after it but those overdue and of its priority or higher
-    else if no grants: grant(w, B) else draining = true; stop
+    if any grants: draining = true; stop
+    if E < 1: grant(w, B); stop
+    if a grant ran in E's window: stop                        # what the sampler missed of it reads as E
+    skip, and so all after it but those overdue and of its priority or higher
   if draining: stop                                          # an alone run waits: start nothing
   if w.serial_key or any of w.resources is held or reserved:
     if w is overdue: reserve them all                         # for w: nothing after it takes one
     skip
   if not disk_ok(w): skip, reason "disk"
-  if mem_free < w.peak: skip, reason "memory"                # w.peak > host − floor_mem: only while a grant is held
+  if mem_free < w.peak: skip, reason "memory"
   if grants and now − last_start < 2 s: stop                 # one start per 2 s: see the effect
   n = min(w.cores_max, free)                                 # with no grants, free ≥ 1 while E < B
   if w is overdue and no one before it lacks only cores:
@@ -288,8 +290,8 @@ for w in order:
 ```
 
 An alone grant (`--alone`, a timing run) takes every token, so it waits until no grant is left and
-`E` is under one core, up to its `wait_s`; nothing else starts while it waits, except an overdue build while `E` is one core
-or more (Overdue, below). Outside load counts
+`E` is under one core, up to its `wait_s`; nothing else starts while it waits, except an overdue build once the host is
+drained and `E` is still one core or more (Overdue, below). Outside load counts
 in whole cores, so invariant 1 holds for it as for every grant: `⌊E⌋ + B ≤ B`.
 
 A test-kind grant is never lent from: nextest and libtest take no tokens, so a jobserver claim would
@@ -344,8 +346,10 @@ since each new one sorts ahead of it. Seen on 2026-12-21 on the owner's Mac (`wa
   `cores_min`, or to its `cores_max` while no one waits, and not while a higher priority waits. Tests and
   builds without a jobserver keep the cores they started with, and so does any build that started with
   its minimum.
-- An alone run that outside load keeps from starting (`E` of a core or more) doesn't hold an overdue
-  build of its priority or a higher one: the alone run couldn't start either way.
+- An alone run drains the host first, as it does without them: no overdue build passes it while a grant
+  runs, or in the 10 s after, because the CPU the sampler misses in the daemon's own builds reads as
+  outside load. If `E` is still a core or more then, outside load alone keeps the alone run out, and an
+  overdue build of its priority or a higher one goes.
 
 The time counts from the first request, through the reconnects that keep its place. It starts again
 when the daemon restarts, and when the wait ran out (75) and the command isn't run again within 120 s.
@@ -358,14 +362,15 @@ every number of passes it tried brought the median to about 130 s.
 
 - A stream of higher-priority work, or a series of alone runs of a higher priority: there is no aging
   across priorities.
-- Memory that other programs hold, or a volume below the disk floor.
+- Memory: what other programs hold, or a peak over what this host can give. Or a volume below the
+  disk floor.
 - What runs already, for as long as it runs: the grant on its serial key or resource, an alone run, or
   the grants whose cores it needs.
 
 **Small hosts.** The memory floor is at most a quarter of the host's memory (8 GB from 32 GB up, as
 before): on 16 GB with 12,000 MB available, 8 GB left no room for a cargo build's 4,096 MB. A build
-whose peak is over the host's memory less the floor could never be admitted; it runs while no other
-grant is held, and nothing starts beside it.
+whose peak is over the host's memory less the floor is not started: it holds nothing up, and its wait
+ends with 75 and the reason. The peak comes from history or `--mem-peak-mb`, which overrides it.
 
 ### Lending
 
@@ -624,7 +629,8 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
 - Slot mirroring is the scripts' launcher, `_build_grant.sh`: the grant's group leader takes free
   `cargo` slot files up to its cores, without waiting, and gives them back when its command ends.
 - An alone run that waits holds its place: a later build of the same or lower priority doesn't pass
-  it, but for an overdue one of the same priority while outside load alone keeps it waiting (the reviews' "shorter builds passing an alone waiter"). The daemon ends a wait at `wait_s`
+  it, but for an overdue one of the same priority while outside load alone keeps it waiting (the
+  reviews' "shorter builds passing an alone waiter"). The daemon ends a wait at `wait_s`
   (default 9 minutes), with `Expired`; `run` exits 75.
 - Idle cost: measured 2026-12-21 04:41 to 04:51 UTC on the owner's 16-core Mac, a release build of
   `waaagh build serve` on a temporary state dir, sampling at 1 Hz with no build: `ps -o time=,rss= -p PID`

@@ -32,12 +32,13 @@ looser() { run "$LOOSER" --base "$T/strict" --cases "$1" --seed "$2"; echo "$out
   [ "$n" -eq 10 ] || [[ "$output" != *"looser 0,"* ]]
 }
 
-@test "three planted mistakes are found (#780)" {
+@test "four planted mistakes are found (#780)" {
   [[ "${SHELLOPTS:-}" != *xtrace* ]] || skip "too slow under xtrace"
-  plant words '!(w[j] in PC) ||' '0 ||'
+  plant words 'else if (!(w[j] in PC)) return 0' 'else if (0) return 0'
   plant arith 'addsub(PL && closer' 'addsub(closer'
-  plant names '      if (!gsub("[ \t\n;&|]" a[k]' '      if (0 && !gsub("[ \t\n;&|]" a[k]'
-  for m in words arith names; do
+  plant format 'if (index(o, "printf") || K' 'if (K'
+  plant names 'if (tolower(a[k]) !~ CN) return 0' 'if (0) return 0'
+  for m in words arith format names; do
     export LANE_SAFETY="$T/$m"
     looser 200 780
     [ "$status" -eq 1 ]

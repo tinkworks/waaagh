@@ -92,7 +92,7 @@ answers:
 | a `$"..."` string (#594 review): zsh, the shell the Bash tool runs, reads a literal `$` then `"..."` (`eval 'rm -rf '$"HOME"` is `rm -rf $HOME`), bash reads `"..."`; it is judged as zsh reads it and refused as well | as zsh reads it; ask | as zsh reads it; deny |
 | an ANSI-C escape the shells decode differently or the hook cannot hold: `\cX` (zsh keeps it), an unknown escape (bash keeps the backslash, zsh drops it), NUL (bash ends the string, zsh keeps it), a byte the hook uses as a mark (`\x01`, `\x1f`, ...), a value over `\377`, a `\u` surrogate or one over U+10FFFF | ask | deny |
 | a heredoc the hook cannot read as every shell does (#644). A delimiter is read as bash and zsh read it, quotes removed and a backslash escaping the next character, so `<<E\ F` ends at a line `E F`. Under an unquoted delimiter a body line ending in a backslash joins the next one, as every shell joins it, and each `$(…)` and backquote in the body is judged as a command, since the shell runs it (#644 review). A heredoc inside `$(…)` is skipped to its delimiter line, as bash 4+ and zsh skip it; where its body holds a `)` or quote that makes bash 3.2 (macOS `/bin/bash`) end the substitution elsewhere, both readings are judged, so a `)` in a commit message is no refusal but a command either shell would run is. A `<<` inside `(( ))`, `$((…))`, `$[…]` or `${…}` is a shift or a pattern, not a heredoc: `echo ${x/<<E/y}` reads no body. Refused, with the rest of the command still judged: a delimiter holding a `$(`, `${` or backquote, an escaped newline or an open quote; a heredoc inside `$(…)` that has no line ending it, or whose body would start past the `)`; a `$(…)` holding a newline while a heredoc on its line waits for its body; a `<<` inside `(( ))`, `$[…]` or `${…}` that is still open at a line end | ask | deny |
-| text not every shell reads alike (#780): the first such place is refused, and the rest still judged. A `$(…)`, `<(…)` or `>(…)` holding a `case` command, or a comment with a quote, a backslash, a `$`, a redirection, a brace or an unpaired parenthesis (`x=$(echo a #)`); a `#` right after a `(`, `)`, `<`, `>`, `{` or `&!`, or that starts a word in `${…}`, `$[…]` or `((…))`; an unquoted `{` in a `${…}`, or a `"` in one that stands in a string; a `{` or `}` with no blank between it and a command's words; an escaped newline after a `$` or `<`; `${ CMD; }`, which only bash 5.3 runs (`echo ${ rm -rf /; }`). A quoted backquote in backquotes is read as a nested substitution too | ask | deny |
+| text not every shell reads alike (#780): the first such place is refused with what to write instead, and the rest still judged | ask | deny |
 | a script a shell reads from stdin (#594): `sh <<E`, `bash -s <<<'...'`, `sh /dev/stdin`, `source /dev/stdin <<<...`, also `0<<E`; a heredoc with a quoted delimiter, or with no backslash, backquote or expansion the hook cannot spell out, and a here-string with none, is judged as the script (as `eval` for `source` and `.`, whose `cd` moves the cwd) | as that script | as that script |
 | the same script from a heredoc or here-string holding such an expansion (`bash <<<"$X"`), a pipe (`curl ... \| sh`, `... \| bash -s`, `... \| (true; sh)`, a command substitution in a piped command), or a process substitution (`sh <(...)`, `. <(...)`, `source <(...)`); a script file (`sh x.sh`, `sh < x.sh`) is not read, as before | ask | deny |
 | a `-c` script (`sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`; also under `find -exec`, `xargs`, `watch`) or `eval` word holding an expansion the hook cannot spell out (`sh -c "$X"`, `bash -c "$(curl ...)"`, `sh -c "rm $X"`, `` eval "`cat f`" ``; not `$HOME`, `$PWD`, `$TMPDIR`, `$$`, `$?`, `$#`, `$!`, `$-`, nor the inner shell's own `'$1'`), which the shell runs as code (#594) | ask | deny |
@@ -242,7 +242,7 @@ file by an earlier command (`git config alias.x ...`) is not seen. Rules 1–7 s
 Plain forms (#780): the hook spells out some words it otherwise refuses only in a command made wholly
 of forms that bash 3.2, bash 5, zsh and dash read alike. In a plain command arithmetic is judged as
 numbers and not as commands, and the braces and globs in its strings and words name no variable.
-Anything else in the command, and none of it is plain. The forms:
+Anything else in the command, and none of it is plain: it is judged as any other command. The forms:
 
 - Words of letters, digits and `_ . / : , = + % @ ~ ^ * ? ! -`, with paired braces: every
   shell ends them at the same place, and none of the characters quotes or starts a substitution.
@@ -251,14 +251,16 @@ Anything else in the command, and none of it is plain. The forms:
 - `$NAME`, `${NAME}`, `${#NAME}`, `$1`, `$?`, `$#`, `$@`, `$*`: they hold no other text to read.
 - `$(...)` of plain words only: its first `)` ends it, as it holds no quote, comment or `case`.
 - `$((...))` of numbers, names, `$(date +%s)`, `$(wc -l < FILE)`, signs and one level of parentheses:
-  with those paired and no bracket, quote or `#` word in it, every shell takes it as arithmetic. Each
-  name is one the command only ever gives a number (`S=5`, `S=$(date +%s)`, `for S in 1 2`), as a
-  shell evaluates the text a name holds.
-- `;`, `&`, `|`, newlines, redirections other than a heredoc, `if`, `while`, `until`, `for NAME in`,
-  `{ ...; }`, `[ ]`, `[[ ]]` without `=~`, a comment that starts a word, `set -euo pipefail`: they need no
-  look ahead.
+  with those paired and no bracket, quote or `#` word in it, every shell takes it as arithmetic. A name
+  is one letter, with or without digits, or a word of a short list (`CN` in `tokenize`: start, end, now,
+  total, count, ...). The command gives it a number before (`S=5`, `S=$(date +%s)`, each a command of its
+  own, or `for S in 1 2`), and only ever a number.
+- `;`, `&`, `|`, newlines, redirections other than a heredoc or `&>`, with `2>&1` as a word of its own,
+  `if`, `while`, `until`, `for NAME in`, `{ ...; }`, `[ ]`, `[[ ]]` without `=~`, a comment that starts a
+  word: they need no look ahead. A test of numbers (`-eq`, `-lt`, ...) holds only digits, `$#` and `$?`.
+- `set -e`, `set -euo pipefail` and the like, with no other word.
 - Commands from a fixed list (`PC` in `tokenize`: awk, git, cargo, rm, echo, ...), and `printf` with
-  its format first: none of them sets a variable of this shell or runs an argument in it.
+  its format first, directly after it. `cd` is followed as in any other command.
 
 `dev/lane-safety-looser.sh` holds the hook to this: it judges generated commands with two versions of
 the hook, and one that became looser and is not made of these forms is a finding. It never runs one.
@@ -324,7 +326,7 @@ or rename an id.
 | `ls-xargs-sh-pass` | refuse | xargs sh -c passing the input on through another expansion |
 | `ls-glob-deep` | refuse | a glob with too many globbed path parts |
 | `ls-glob-many` | refuse | a glob or brace expansion with too many matches |
-| `ls-out-of-time` | refuse | globs or braces left unjudged when the time budget ran out |
+| `ls-out-of-time` | refuse | globs or braces left unjudged when the time budget ran out, or a command too long to check |
 | `ls-word-long` | refuse | a word over 4096 characters |
 | `ls-zsh-glob` | refuse | unquoted zsh glob syntax |
 | `ls-brace-many` | refuse | over 64 braces in one word |
@@ -333,9 +335,9 @@ or rename an id.
 | `ls-nest-deep` | refuse | scripts nested over 3 deep |
 | `ls-ansi-c` | refuse | an ANSI-C string ($'...') with an escape the hook cannot decode |
 | `ls-dollar-quote` | refuse | a $"..." string |
-| `ls-vars-moved` | refuse | a deletion through ~, $HOME, $PWD or $TMPDIR when the command sets that name; or a line that writes, deletes or names a command by a variable, and uses a $NAME it may set again through a brace expansion, a glob, quotes or printf -v |
+| `ls-vars-moved` | refuse | a deletion through ~, $HOME, $PWD or $TMPDIR when the command sets that name; or a line that writes, deletes or names a command by a variable whose value the hook cannot be sure of |
 | `ls-heredoc` | refuse | a heredoc whose delimiter or body the hook cannot read as every shell does |
-| `ls-subst` | refuse | text not every shell reads alike: where a $(...), ${...}, comment or { } starts or ends |
+| `ls-subst` | refuse | text not every shell reads alike |
 | `ls-unspelled` | refuse | a -c, eval, watch, parallel, mise or git-alias script holding an expansion the hook cannot spell out |
 | `ls-cmd-expansion` | refuse | a command named by an expansion the hook cannot spell out |
 | `ls-unseen-setup` | refuse | eval "$(SETUP)" on a line that also writes or deletes |

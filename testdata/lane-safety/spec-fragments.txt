@@ -163,8 +163,6 @@ shfmt --to-json
 <<E\ F
 E F
 (( ))
-x=$(echo a #)
-${ CMD; }
 _ . / : , = + % @ ~ ^ * ? ! -
 $(date +%s)
 $(wc -l < FILE)

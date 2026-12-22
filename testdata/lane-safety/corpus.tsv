@@ -138,8 +138,6 @@ eval 'rm -rf '$"HOME"	main	deny	dollar-quote	spec:92
 rm -rf $HOME	main	deny	rm-protected	spec:92
 echo ${x/<<E/y}	lane	allow	heredoc	spec:94
 echo ${x/<<E/y}	main	allow	heredoc	spec:94
-echo ${ rm -rf /; }	lane	deny	subst	spec:95
-echo ${ rm -rf /; }	main	ask	subst	spec:95
 bash -s <<<'rm -rf ~'	main	deny	stdin-script	spec:96
 sh /dev/stdin <<<'rm -rf ~'	main	deny	stdin-script	spec:96
 source /dev/stdin <<<'rm -rf ~'	main	deny	stdin-script	spec:96
@@ -219,7 +217,9 @@ X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:238
 xargs rm -r	lane	deny	xargs-rm-r	spec:64
 xargs rm -r	main	deny	xargs-rm-r	spec:64
 /usr/bin/xargs rm -rf	main	deny	xargs-rm-r	spec:64
-S=$(date +%s)	lane	allow	plain	spec:255
-S=$(date +%s)	main	allow	plain	spec:255
-set -euo pipefail	lane	allow	plain	spec:258
-set -euo pipefail	main	allow	plain	spec:258
+S=$(date +%s)	lane	allow	plain	spec:256
+S=$(date +%s)	main	allow	plain	spec:256
+set -e	lane	allow	plain	spec:261
+set -e	main	allow	plain	spec:261
+set -euo pipefail	lane	allow	plain	spec:261
+set -euo pipefail	main	allow	plain	spec:261

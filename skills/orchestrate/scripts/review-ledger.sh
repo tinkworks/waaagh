@@ -146,25 +146,80 @@ small=${ORCHESTRATE_DELTA_SMALL:-10}
 # The section starts at a `## Callers of changed functions` heading or (#443) a line that is only that
 # label, optionally bold and with a trailing colon (`Callers of changed functions:`,
 # `**Callers of changed functions:**`, `**Callers of changed functions**:`; indent and `- ` allowed;
-# case-insensitive). It ends at the next Markdown heading or the next whole-line label (`**X:**`,
-# `**X**:`, `X:`); a caller line with text after a colon (`- foo.sh:12: passes ms`) does not end it.
+# case-insensitive). It ends at the next Markdown heading or the next whole-line label: a bold one
+# (`**X:**`, `**X**:`) or a short plain one (`X:`, at most 6 words, no backtick, not a file path).
+# Any other line that ends in a colon, and a label that says "caller" (`Callers checked:`),
+# introduces what follows (#834): it does not end the section and is not a caller itself. The gate
+# refuses when in doubt, so after such a line only a line that names a call site counts (call_site):
+# a file with a line number, or a function and a file with `->` or "passes"; not "`f` now refuses
+# ...", a bare file or "no caller of ...". An introducing line that names another part (findings,
+# bugs, tests, ...) or says there is no caller ends the section. With no introducing line, any text
+# counts, as it always did. A list item and its indented continuation lines never end the section,
+# nor does anything inside a code block opened in it (one that is never closed is ordinary text);
+# the fences are not callers.
 incomplete_ship() {
   awk '
-    decl == "" && tolower($0) ~ /^[[:space:]*-]*input-meaning:/ {
-      decl = tolower($0); sub(/.*input-meaning:[[:space:]]*/, "", decl); sub(/[^a-z].*/, "", decl)
+    function fence(s) { return s ~ /^[[:space:]]*(```|~~~)/ }
+    function denies(s) {
+      return s ~ /^[^a-z0-9]*([0-9]+[.)][^a-z0-9]*)?(no|none|nothing|nobody|n\/a)([^a-z]|$)/ ||
+        s ~ /(^|[^a-z])(no|not|non|none|zero|without|0)[^a-z]+([a-z-]+[^a-z]+)?(callers?|calls?|call sites?)([^a-z]|$)/ ||
+        s ~ /(^|[^a-z])(nothing|nobody) (else )?(calls|uses|passes)/
     }
-    /^#+[[:space:]]/ { insec = (tolower($0) ~ /^#+[[:space:]]+callers of changed functions/); if (insec) sec = 1; next }
-    {
-      line = tolower($0); sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
-      bare = line; sub(/^-[[:space:]]+/, "", bare)
-      if (bare ~ /^(\*\*)?callers of changed functions(:\*\*|\*\*:|:)?$/) { insec = 1; sec = 1; next }
-      if (line ~ /^\*\*[^*]+:\*\*$/ || line ~ /^\*\*[^*]+\*\*:$/ || line ~ /^[^*:[:space:]-][^*:]*:$/) { insec = 0; next }
+    # s is lower case. What precedes the place must not deny it: "no caller of f in a.sh:3".
+    function call_site(s,   t) {
+      gsub(/(^|[^a-z0-9])(i\.e|e\.g)([^a-z0-9]|$)/, " ", s)
+      if (match(s, /[a-z0-9_-]\.[a-z][a-z0-9]*:[0-9]+/) || match(s, /[a-z0-9_-]\/[a-z0-9_.-]+:[0-9]+/)) return !denies(substr(s, 1, RSTART))
+      if (denies(s) || !match(s, /[a-z0-9_-]\.[a-z][a-z0-9]*/)) return 0
+      if (s ~ /(^|[^a-z0-9]):[0-9]+/ || s ~ /(^|[^a-z])lines? [0-9]+/) return 1
+      t = s; gsub(/[a-z0-9_.\/-]*[a-z0-9_-]\.[a-z][a-z0-9]*/, "", t)
+      return (t ~ /`[a-z_][^` ]*`/ || t ~ /[a-z0-9_]\(\)/) && s ~ /->|(^|[^a-z])pass(es)?([^a-z]|$)/ && s !~ /(^|[^a-z])now([^a-z]|$)/
     }
-    insec && $0 ~ /[^[:space:]]/ { callers++ }
+    # A line that ends in a colon: does it introduce callers, or start another part?
+    function introduces(s,   w) {
+      if (denies(s) || s ~ /(^|[^a-z])(findings?|bugs?|issues?|problems?|blockers?|blocking|nits?|verdict|p[0-3])([^a-z0-9]|$)/) return 0
+      if (s ~ /(^|[^a-z])callers?([^a-z]|$)/) return 1
+      if (s ~ /(^|[^a-z])(checks?|checked|fix(es)?|gates?|notes?|questions?|reviewed|tests?|verified|verify)([^a-z]|$)/) return 0
+      return s !~ /\*/ && (s ~ /`/ || s ~ /^[^[:space:]]*[\/.][^[:space:]]*:$/ || split(s, w, /[[:space:]]+/) > 6)
+    }
+    { text[NR] = $0 }
     END {
+      for (i = 1; i <= NR; i++) {
+        raw = text[i]; line = tolower(raw)
+        if (decl == "" && line ~ /^[[:space:]*-]*input-meaning:/) {
+          decl = line; sub(/.*input-meaning:[[:space:]]*/, "", decl); sub(/[^a-z].*/, "", decl)
+        }
+        if (insec && fence(raw)) {
+          if (i == shut) { shut = 0; continue }
+          for (j = i + 1; j <= NR && !fence(text[j]); j++) ;
+          if (j <= NR) shut = j
+          continue
+        }
+        if (i < shut) { if (raw ~ /[^[:space:]]/ && (!led || call_site(line))) callers++; continue }
+        if (raw ~ /^#+[[:space:]]/) {
+          insec = (line ~ /^#+[[:space:]]+callers of changed functions/); led = item = 0
+          if (insec) sec = 1
+          continue
+        }
+        if (raw !~ /[^[:space:]]/) { item = 0; continue }
+        sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
+        bare = line; sub(/^-[[:space:]]+/, "", bare)
+        if (bare ~ /^(\*\*)?callers of changed functions(:\*\*|\*\*:|:)?$/) { insec = sec = 1; led = item = 0; continue }
+        if (!insec) continue
+        bold = (line ~ /^\*\*[^*]+:\*\*$/ || line ~ /^\*\*[^*]+\*\*:$/)
+        bullet = (line ~ /^[-*+][[:space:]]/)
+        if (bold || (line ~ /:$/ && !bullet && !(item && raw ~ /^[[:space:]]/))) {
+          bare = line; sub(/^[0-9]+[.)][[:space:]]+/, "", bare)
+          if (!introduces(bare)) { insec = 0; continue }
+          led = 1; item = 0
+          continue
+        }
+        if (bullet || line ~ /^[0-9]+[.)][[:space:]]/) item = 1
+        else if (raw !~ /^[[:space:]]/) item = 0
+        if (!led || call_site(line)) callers++
+      }
       if (decl != "changed" && decl != "unchanged") print "no input-meaning: changed|unchanged line"
       else if (decl == "changed" && !sec) print "input meaning changed but no Callers of changed functions section; expected a \"## Callers of changed functions\" heading followed by at least one caller"
-      else if (decl == "changed" && !callers) print "the Callers of changed functions section lists no caller"
+      else if (decl == "changed" && !callers) print "the Callers of changed functions section lists no caller" (led ? "; after an introducing line, name each one as file:line" : "")
     }' "$1"
 }
 # ship_headers_why FILE -> why a ship's findings are incomplete, or nothing; exit 4 when unreadable.

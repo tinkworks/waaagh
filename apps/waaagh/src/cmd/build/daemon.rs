@@ -8,7 +8,7 @@
 //! Connections are read by their own tasks; every decision is made on this task, one event at a time.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use waaagh_builds::adapter::{self, Context};
-use waaagh_builds::history::{self, History, Key, Run};
+use waaagh_builds::history::{self, History, Key, Peak, Run};
 use waaagh_builds::protocol::{self, Adopt, ClientMsg, GrantId, Kind, LineBuf, Request, ServerMsg, Target, Tool};
 use waaagh_builds::sample::GroupSampler;
 use waaagh_builds::sched::{self, Cancelled, Config, GrantObservation, Holder, Observation, Spec, State, TokenMove, Why};
@@ -178,6 +178,13 @@ struct Peer {
     ids: BTreeSet<GrantId>,
 }
 
+/// What history knows a waiter or a grant by.
+struct Asked {
+    key: Key,
+    /// The peak it is taken for without history; `None` when the request named its own.
+    default_mb: Option<u64>,
+}
+
 /// What a granted build did, for its history record.
 struct RunAcc {
     key: Key,
@@ -215,7 +222,7 @@ struct Daemon {
     disk_from: Option<PathBuf>,
     peers: HashMap<u64, Peer>,
     owner: BTreeMap<GrantId, u64>,
-    keys: BTreeMap<GrantId, Key>,
+    keys: BTreeMap<GrantId, Asked>,
     fifos: BTreeMap<GrantId, Fifo>,
     runs: BTreeMap<GrantId, RunAcc>,
     deadlines: BTreeMap<GrantId, Instant>,
@@ -524,6 +531,7 @@ impl Daemon {
                     return;
                 }
                 self.record(&id, exit_code, now);
+                self.note_left_running(&id);
                 let moves = self.state.end(&id);
                 self.apply_end_moves(&moves);
                 self.reap();
@@ -572,7 +580,18 @@ impl Daemon {
                     .into_iter()
                     .filter(|e| key.as_deref().is_none_or(|k| e.key.contains(k)))
                     .collect();
-                self.send(c, ServerMsg::History { entries });
+                for page in protocol::history_pages(entries) {
+                    self.send(c, page);
+                }
+            }
+            ClientMsg::Forget { key, over_mb } => {
+                let answer = match self.forget(&key, over_mb) {
+                    Ok(0) => ServerMsg::Error { message: "no such run in history; `waaagh build history` prints the keys' names".into() },
+                    Ok(runs) => ServerMsg::Forgot { runs: runs as u64 },
+                    Err(e) => ServerMsg::Error { message: format!("nothing forgotten: {}: {e}", self.history_file.display()) },
+                };
+                self.send(c, answer);
+                self.admit(now);
             }
             ClientMsg::Shutdown { when_idle } => {
                 self.send(c, ServerMsg::Ok);
@@ -610,7 +629,7 @@ impl Daemon {
 
     /// The scheduler's view of a request: the adapter's plan, overridden by the request's fields,
     /// with history's estimate and peak.
-    fn spec(&self, req: &Request) -> (Spec, Key) {
+    fn spec(&self, req: &Request) -> (Spec, Asked) {
         let cx = Context { cwd: &req.cwd, ..Context::default() };
         let plan = adapter::plan(&req.argv, &cx);
         let tool = req.tool.unwrap_or(plan.tool);
@@ -639,6 +658,7 @@ impl Daemon {
         // Cold when the build folder is missing (section 4, History); a changed lock file is not seen yet.
         let cold = serial_key.as_deref().is_some_and(|k| !Path::new(k).exists());
         let key = Key { repo: req.repo.clone().unwrap_or_default(), tool, kind, argv: adapter::key_argv(&req.argv), cold };
+        let peak = req.mem_peak_mb.map_or_else(|| self.history.peak(&key, default_mem), |mb| Peak { mb, learned: false });
         let spec = Spec {
             lane: req.lane.clone(),
             key: key.name(),
@@ -646,7 +666,8 @@ impl Daemon {
             priority: req.priority,
             cores_min,
             cores_max,
-            peak_mb: req.mem_peak_mb.unwrap_or_else(|| self.history.peak_mb(&key, default_mem)),
+            peak_mb: peak.mb,
+            learned_peak: peak.learned,
             alone: req.alone,
             resources: req.resources.clone(),
             volume: serial_key.clone(),
@@ -654,7 +675,39 @@ impl Daemon {
             jobserver,
             est: self.history.estimate(&key, cpus),
         };
-        (spec, key)
+        (spec, Asked { key, default_mb: req.mem_peak_mb.is_none().then_some(default_mem) })
+    }
+
+    /// Takes the runs of the key named `name` (those over `over_mb` MB only, where it is given) out of
+    /// the file, then learns from what is left: the builds that wait and run get their peaks anew.
+    fn forget(&mut self, name: &str, over_mb: Option<u64>) -> std::io::Result<usize> {
+        let text = std::fs::read_to_string(&self.history_file)?;
+        let (kept, gone) = history::forget(&text, name, over_mb);
+        if gone == 0 {
+            return Ok(0);
+        }
+        write_lines(&self.history_file, &kept)?;
+        self.history_lines = kept.len();
+        self.history = History::from_lines(kept);
+        for (id, a) in &self.keys {
+            if let Some(default_mb) = a.default_mb {
+                let peak = self.history.peak(&a.key, default_mb);
+                self.state.set_peak(id, peak.mb, peak.learned);
+            }
+        }
+        tracing::info!(key = name, runs = gone, "build.history.forgot");
+        self.note("forgot", &json!({ "key": name, "over_mb": over_mb, "runs": gone }));
+        Ok(gone)
+    }
+
+    /// Says so when a build ends and leaves processes in its group: they are its own, but from here on
+    /// their memory and CPU count as other programs' (waaagh#871). Nothing is stopped.
+    fn note_left_running(&self, id: &GrantId) {
+        let Some(g) = self.state.grant(id) else { return };
+        if let Some(pgid) = g.pgid.filter(|p| sys::group_alive(*p)) {
+            tracing::warn!(id = %id, lane = %g.spec.lane, pgid, "build.end.left_running");
+            self.note("left_running", &json!({ "id": id, "lane": g.spec.lane, "group": pgid }));
+        }
     }
 
     fn request(&mut self, c: u64, req: &Request, now: Instant) {
@@ -662,10 +715,10 @@ impl Daemon {
             self.send(c, ServerMsg::Error { message: "a request needs argv and lane".into() });
             return;
         }
-        let (spec, key) = self.spec(req);
+        let (spec, asked) = self.spec(req);
         let id = self.state.request(spec, now);
         self.own(c, &id);
-        self.keys.insert(id.clone(), key);
+        self.keys.insert(id.clone(), asked);
         let wait = req.wait_s.map_or(DEFAULT_WAIT, Duration::from_secs);
         self.deadlines.insert(id.clone(), now + wait);
         self.admit(now);
@@ -701,7 +754,8 @@ impl Daemon {
             self.send(c, ServerMsg::Error { message: format!("process group {} is not running", a.pgid) });
             return;
         }
-        let (spec, key) = self.spec(req);
+        let (spec, asked) = self.spec(req);
+        let key = asked.key.clone();
         let jobserver = spec.jobserver;
         match self.state.adopt(spec, a, now) {
             Ok(ad) => {
@@ -719,7 +773,7 @@ impl Daemon {
                 }
                 self.stale_fifos.retain(|(i, _)| i != &ad.id);
                 self.own(c, &ad.id);
-                self.keys.insert(ad.id.clone(), key.clone());
+                self.keys.insert(ad.id.clone(), asked);
                 self.runs.entry(ad.id.clone()).or_insert(RunAcc {
                     key,
                     waited: None,
@@ -860,17 +914,13 @@ impl Daemon {
         if drop == 0 {
             return;
         }
-        let text = std::fs::read_to_string(&self.history_file).unwrap_or_default();
-        let kept: Vec<&str> = text.lines().skip(drop).collect();
-        let tmp = self.history_file.with_extension("jsonl.tmp");
-        let wrote = File::create(&tmp).and_then(|mut f| {
-            for l in &kept {
-                writeln!(f, "{l}")?;
-            }
-            f.sync_all()
+        let compacted = std::fs::read_to_string(&self.history_file).and_then(|text| {
+            let kept: Vec<&str> = text.lines().skip(drop).collect();
+            write_lines(&self.history_file, &kept).map(|()| kept.len())
         });
-        if wrote.is_ok() && std::fs::rename(&tmp, &self.history_file).is_ok() {
-            self.history_lines = kept.len();
+        match compacted {
+            Ok(n) => self.history_lines = n,
+            Err(e) => tracing::warn!(error = %e, "build.history.compact"),
         }
     }
 
@@ -1065,7 +1115,7 @@ impl Daemon {
                         f.give(cores.saturating_sub(1));
                         self.fifos.insert(made.id.clone(), f);
                     }
-                    if let Some(key) = self.keys.get(&made.id) {
+                    if let Some(Asked { key, .. }) = self.keys.get(&made.id) {
                         self.runs.insert(
                             made.id.clone(),
                             RunAcc {
@@ -1140,6 +1190,30 @@ impl Daemon {
             self.exit = true;
         }
     }
+}
+
+/// Replaces `file` with `lines` in one step: a stop halfway leaves the old one. The daemon is its only
+/// writer (it holds the lock), in a directory of this user's alone.
+fn write_lines(file: &Path, lines: &[&str]) -> std::io::Result<()> {
+    // Where the file is a link, the file it names is replaced, not the link.
+    let file = std::fs::canonicalize(file)?;
+    let tmp = file.with_extension("jsonl.tmp");
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    let wrote = OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| {
+        f.set_permissions(std::fs::metadata(&file)?.permissions())?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    wrote.and_then(|()| std::fs::rename(&tmp, &file)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// The daemon's own CPU time in ms and resident size in MB.

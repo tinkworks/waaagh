@@ -193,6 +193,12 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
+    /// Removes a key's runs from history, those over `over_mb` MB only where it is given.
+    Forget {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        over_mb: Option<u64>,
+    },
     Shutdown {
         #[serde(default)]
         when_idle: bool,
@@ -295,8 +301,16 @@ pub enum ServerMsg {
         daemon_cpu_ms: u64,
         daemon_rss_mb: u64,
     },
+    /// More than fits in one line comes in several ([`history_pages`]).
     History {
         entries: Vec<HistoryEntry>,
+        /// Another follows. Left out where none does, so that a client from before it reads the answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
+    /// `forget`: how many runs went.
+    Forgot {
+        runs: u64,
     },
     Error {
         message: String,
@@ -319,6 +333,29 @@ struct Out<'a, T> {
     v: u32,
     #[serde(flatten)]
     msg: &'a T,
+}
+
+/// The bytes of [`MAX_LINE`] a [`ServerMsg::History`] needs beside its entries, and more.
+const PAGE_FRAME: usize = 256;
+
+/// `entries` as [`ServerMsg::History`] messages, each short enough for a line; at least one.
+pub fn history_pages(entries: Vec<HistoryEntry>) -> Vec<ServerMsg> {
+    let mut pages: Vec<Vec<HistoryEntry>> = vec![Vec::new()];
+    let mut bytes = PAGE_FRAME;
+    for e in entries {
+        // Its JSON and a comma.
+        let len = serde_json::to_vec(&e).map_or(0, |j| j.len()).saturating_add(1);
+        if bytes.saturating_add(len) > MAX_LINE && bytes > PAGE_FRAME {
+            pages.push(Vec::new());
+            bytes = PAGE_FRAME;
+        }
+        bytes = bytes.saturating_add(len);
+        if let Some(p) = pages.last_mut() {
+            p.push(e);
+        }
+    }
+    let last = pages.len().saturating_sub(1);
+    pages.into_iter().enumerate().map(|(i, entries)| ServerMsg::History { entries, more: i < last }).collect()
 }
 
 /// One message as a line: JSON with `"v": 1`, then `\n`.
@@ -441,6 +478,33 @@ mod tests {
         assert_eq!(decode_client(br#"{"v":2,"op":"queue"}"#), Err(ProtocolError::Version(2)));
         assert!(matches!(decode_client(br#"{"op":"queue"}"#), Err(ProtocolError::Bad(_))));
         assert!(matches!(decode_client(br#"{"v":1,"op":"start","id":"a-1","pgid":1,"extra":1}"#), Err(ProtocolError::Bad(_))));
+    }
+
+    /// waaagh#871: 769 keys made a line over the limit, which no client reads.
+    #[test]
+    fn a_long_history_goes_in_pages_that_each_fit_a_line() {
+        let entry = |i: usize, len: usize| HistoryEntry {
+            key: format!("{i} {}", "\"".repeat(len)),
+            runs: 20,
+            p50_wall_s: 1.0 / 3.0,
+            p50_cpu_s: 1e9 / 3.0,
+            peak_rss_mb: u64::MAX,
+        };
+        for (n, len) in [(0, 0), (1, 10), (2_000, 10), (300, 1_000), (3, MAX_LINE / 2 - 300)] {
+            let all: Vec<HistoryEntry> = (0..n).map(|i| entry(i, len)).collect();
+            let pages = history_pages(all.clone());
+            let mut got = Vec::new();
+            for (i, page) in pages.iter().enumerate() {
+                let line = encode(page);
+                assert!(line.len() <= MAX_LINE, "{n} of {len}: {}", line.len());
+                let Ok(ServerMsg::History { entries, more }) = decode_server(&line) else { panic!("{n} of {len}: page {i}") };
+                assert_eq!(more, i + 1 < pages.len());
+                got.extend(entries);
+            }
+            assert_eq!(got, all);
+        }
+        let one = encode(history_pages(vec![entry(0, 0)]).first().expect("a page"));
+        assert!(!String::from_utf8_lossy(&one).contains("more"), "as before it, for an older client");
     }
 
     #[test]

@@ -192,6 +192,18 @@ mod tests {
         assert!((g.live - 1.0).abs() < 1e-9);
     }
 
+    /// waaagh#871: what else the caller of `build run` starts, another command of the same agent, is
+    /// no part of the build: only the group and what descends from it are.
+    #[test]
+    fn a_command_beside_the_wrapper_is_not_counted_and_a_reparented_child_of_the_group_is() {
+        let mut s = GroupSampler::default();
+        // 5 is the agent, 6 its wrapper, 10 the build, 11 the build's child whose parent died,
+        // 12 one in a group of its own, 20 another command of the agent.
+        let build = [p(10, 6, 10, 1, 0), p(11, 1, 10, 1, 0), p(12, 10, 12, 1, 0)];
+        s.observe(Fake::default().now(), [p(5, 1, 5, 1, 0), p(6, 5, 6, 1, 0), p(20, 5, 20, 1, 0)].into_iter().chain(build).collect());
+        assert_eq!(s.group(10).rss_bytes, 3 << 20, "10, 11 and 12");
+    }
+
     #[test]
     fn a_group_is_empty_when_no_process_has_its_pgid() {
         let mut s = GroupSampler::default();

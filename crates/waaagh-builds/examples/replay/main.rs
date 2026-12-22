@@ -10,10 +10,12 @@
 //! cargo run --release -p waaagh-builds --example replay -- options      # what each choice costs, on two machines
 //! cargo run --release -p waaagh-builds --example replay -- giveback     # 1 to 1.5 tokens a core, idle ones given back
 //! cargo run --release -p waaagh-builds --example replay -- live EVENTS  # a daemon's events, in the same numbers
+//! cargo run --release -p waaagh-builds --example replay -- memory HISTORY FROM TO MB BUSY  # one day's runs, their memory records kept
 //! cargo run --release -p waaagh-builds --example replay -- real ...     # real builds: real.rs
 //! cargo run --release -p waaagh-builds --example replay -- compare 0.5  # its sample sees half the CPU
 //! ```
 
+mod memory;
 mod real;
 mod sim;
 #[cfg(test)]
@@ -727,10 +729,29 @@ fn main() -> std::process::ExitCode {
             let at = |i: usize| args.get(i).and_then(|t| t.parse().ok());
             print!("{}", live(&text, at(2), at(3)));
         }
+        Some("memory") => {
+            let text = args.get(1).and_then(|f| std::fs::read_to_string(f).ok());
+            let n = |i: usize| args.get(i).and_then(|t| t.parse::<f64>().ok());
+            let (Some(text), Some(from), Some(to), Some(mb), Some(external)) = (text, n(2), n(3), n(4), n(5)) else {
+                eprintln!(
+                    "replay memory HISTORY FROM TO MB BUSY: a daemon's build-daemon/history.jsonl, times in Unix seconds, on 16 cores with MB available and BUSY cores used by others"
+                );
+                return std::process::ExitCode::from(2);
+            };
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "megabytes from the command line")]
+            let machine = Machine { mem_mb: mb as u64, external, ..BIG };
+            for (name, wrong_record, new_scripts) in [
+                ("as recorded", false, false),
+                ("with the largest record learned last", true, false),
+                ("the same, each script new", true, true),
+            ] {
+                println!("{name}: {}", memory::line(&text, memory::Window { from, to, new_scripts, wrong_record }, machine, 1.0));
+            }
+        }
         Some("real") => return real::main(args.get(1..).unwrap_or_default()),
         Some(other) => {
             eprintln!(
-                "replay [compare|tune|crowd] [SEEN], replay rank, replay sweep, replay options, replay giveback, replay live LOG or replay real, not {other}"
+                "replay [compare|tune|crowd] [SEEN], replay rank, replay sweep, replay options, replay giveback, replay live LOG, replay memory or replay real, not {other}"
             );
             return std::process::ExitCode::from(2);
         }

@@ -24,14 +24,17 @@ Someone else's code stays as it is, and is listed: a folder below the root with 
 its own (a file, not a link), and vendor/, third_party/, third-party/ and node_modules/.
 
 Running it again changes nothing: once .template.toml is there, nothing is renamed. A run that
-stopped halfway is repeated with the same command: it first undoes what that run wrote, and refuses
-if a file has changed since. If only the re-lock was left, it does only that.
+stopped halfway is repeated with the same command: it first takes back what that run wrote, and only
+that; if you changed one of those files since, it refuses and undoes nothing. Every other file stays
+as it is. If only the re-lock was left, it does only that.
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -85,7 +88,6 @@ VENDOR_DIRS = ("vendor", "third_party", "third-party", "node_modules")
 LICENSE_NAME = re.compile(r"(?:LICEN[CS]E|COPYING|UNLICENSE)(?:[-._].*)?")
 LICENSE_NAME_ANY_CASE = re.compile(rf"{LICENSE_NAME.pattern}|(?i:licen[cs]e|copying|unlicense)(?:\.(?:md|txt))?")
 LINK = "120000"  # git's mode for a symbolic link
-TMP_FILE = ".template-init.tmp"
 
 
 def git(*args, capture=True, stdin=None):
@@ -126,6 +128,9 @@ def link_target(path, files):
             with open(path, encoding="utf-8") as fh:
                 to = fh.read()
         path = os.path.normpath(os.path.join(os.path.dirname(path), to))
+        if os.path.isabs(path):
+            real = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+            path = os.path.relpath(real) if real.startswith(os.getcwd() + os.sep) else real
     return path
 
 
@@ -143,13 +148,32 @@ def digest(path):
     return hashlib.sha256(raw).hexdigest()
 
 
-def write_file(path, raw, tmp=TMP_FILE):
+def write_file(path, raw, tmp, mode=None):
     """Replace `path` in one step, so a stopped run leaves the old content or the new."""
     with open(tmp, "wb") as fh:
         fh.write(raw)
-    if os.path.exists(path):
+    if mode is not None:
+        os.chmod(tmp, mode)
+    elif os.path.exists(path):
         shutil.copymode(path, tmp)
     os.replace(tmp, path)
+
+
+def save(path):
+    """What `restore` needs to make the file or link at `path` again."""
+    if os.path.islink(path):
+        return {"link": os.readlink(path)}
+    with open(path, "rb") as fh:
+        return {"raw": base64.b64encode(fh.read()).decode(), "mode": os.stat(path).st_mode & 0o7777}
+
+
+def restore(path, saved, tmp):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    if "link" in saved:
+        os.symlink(saved["link"], tmp)
+        os.replace(tmp, path)
+    else:
+        write_file(path, base64.b64decode(saved["raw"]), tmp, saved["mode"])
 
 
 def remove_empty(d):
@@ -175,52 +199,99 @@ def move(moves):
         remove_empty(os.path.dirname(old))
 
 
+def head_entries(paths):
+    """{path: "mode sha", or None where HEAD has no such file}, for `paths`."""
+    found = {}
+    for entry in git("ls-tree", "-rz", "HEAD").split("\0"):
+        info, _, path = entry.partition("\t")
+        if path in paths:
+            mode, _kind, sha = info.split()
+            found[path] = f"{mode} {sha}"
+    return {p: found.get(p) for p in paths}
+
+
 class Journal:
-    """A file in git's own folder that lasts as long as a run does. It says what each path the run
-    touches may hold, before and after, so the next run can tell a stopped run's work from yours."""
+    """A file in git's own folder that lasts as long as a run does. For each path the run touches it
+    holds what was there and the digests the run may leave there, so the next run can tell a stopped
+    run's work from yours, and take back that and nothing else."""
 
     def __init__(self):
         self.path = git("rev-parse", "--git-path", "template-init.json").strip()
-        self.head = git("rev-parse", "HEAD").strip()
+        # Beside the files, to replace them in one step; no file of yours has this name.
+        self.tmp = f".template-init-{secrets.token_hex(8)}.tmp"
 
-    def write(self, states):
-        """`states`: {path: digests it may have}, or None once only cargo's part is left."""
-        data = {"head": self.head, "states": states}
-        write_file(self.path, json.dumps(data).encode(), tmp=f"{self.path}.tmp")
+    def write(self, states, before):
+        """`states`: {path: digests the run may leave}, `before`: {path: save()} of those that exist."""
+        data = {"tmp": self.tmp, "states": states, "before": before, "head": head_entries(states)}
+        self._write(data)
+
+    def only_cargo_left(self):
+        self._write({"head": git("rev-parse", "HEAD").strip()})
+
+    def _write(self, data):
+        write_file(self.path, json.dumps(data).encode(), f"{self.path}.tmp")
 
     def remove(self):
         if os.path.exists(self.path):
             os.remove(self.path)
 
     def undo(self):
-        """Take back what a stopped run wrote. Exits, with nothing undone, at a change that isn't its.
+        """Take back what a stopped run wrote. Exits, with nothing undone, if one of its files changed.
         True: that run had only cargo's part left, so there is nothing to undo."""
         if not os.path.exists(self.path):
             return False
         with open(self.path, encoding="utf-8") as fh:
             data = json.load(fh)
-        states = data["states"]
-        if data["head"] == self.head and states is None:
-            if set(dirty()) - {TEMPLATE_FILE}:
+        if "states" not in data:
+            if data["head"] == git("rev-parse", "HEAD").strip() and set(dirty()) - {TEMPLATE_FILE}:
                 return True
-        elif data["head"] == self.head:
-            changed = [p for p in dirty() if p != TMP_FILE]
-            yours = [p for p in changed if digest(p) not in states.get(p, ())]
-            if yours:
+            self.remove()
+            return False
+        states, before = data["states"], data["before"]
+        if head_entries(states) != data["head"]:
+            # What the run wrote was committed, or another commit checked out: not ours to take back.
+            if dirty():
                 sys.exit(
-                    f"init: an earlier run stopped halfway, and these changed since: {', '.join(yours)}\n"
-                    "Save what you need of them, then `git reset --hard && git clean -fd` and run this again."
+                    "init: an earlier run stopped halfway, and HEAD has other versions of its files since.\n"
+                    "Go back to the commit it ran on, or commit what is there, then run this again."
                 )
-            if os.path.lexists(TMP_FILE):
-                os.remove(TMP_FILE)
-            if changed:
-                git("reset", "-q", "--hard")
-            for p in dirty():  # what the run made and git doesn't track: moved files, .template.toml
+            self.remove()
+            return False
+        yours = sorted({p for p in states if digest(p) not in (None, *states[p])} | set(staged_only(states, data["head"])))
+        if yours:
+            sys.exit(
+                f"init: an earlier run stopped halfway, and these changed since: {', '.join(yours)}\n"
+                "Nothing was undone. Move your versions out of the project (`git restore --staged` what you staged),\n"
+                "run this again, then put your changes back."
+            )
+        if os.path.lexists(data["tmp"]):
+            os.remove(data["tmp"])
+        for p, saved in before.items():
+            if digest(p) != states[p][0]:
+                restore(p, saved, data["tmp"])
+        for p in states:
+            if p not in before and os.path.lexists(p):
                 os.remove(p)
                 remove_empty(os.path.dirname(p))
-            print("init: undid an earlier run that stopped halfway")
+        # The index entries of these paths, and of no other.
+        none = "0" * len(git("rev-parse", "HEAD").strip())
+        entries = [f"{e}\t{p}" if e else f"0 {none}\t{p}" for p, e in data["head"].items()]
+        git("update-index", "-z", "--index-info", stdin="".join(f"{e}\0" for e in entries))
+        print("init: undid an earlier run that stopped halfway")
         self.remove()
         return False
+
+
+def staged_only(paths, head):
+    """Those of `paths` whose staged content is neither in HEAD nor in the file: only the index has it."""
+    known = {e.split()[1] for e in head.values() if e}
+    unstaged = set(git("diff", "--name-only", "--no-renames", "-z").split("\0"))
+    out = []
+    for entry in git("ls-files", "-sz").split("\0"):
+        info, _, path = entry.partition("\t")
+        if path in paths and path in unstaged and info.split()[1] not in known:
+            out.append(path)
+    return out
 
 
 def dirty():
@@ -346,6 +417,9 @@ def plan_license(choice, files, others, read, edit):
     # The other license file, at the root only, and every link that ends at it.
     drop = [f for f in LICENSE_FILES if f in files and f not in keep]
     gone = set(LICENSE_FILES) - set(keep)
+    for f in keep:
+        if link_target(f, files) in gone:
+            sys.exit(f"init: {f} is a link to {link_target(f, files)}, which --license {choice} removes; make it a file first")
     links = [f for f in files if files[f] == LINK and f not in drop and link_target(f, files) in gone]
     theirs = [f for f in links if f.startswith(others)]
     if theirs:
@@ -414,8 +488,10 @@ def main():
     relock = False
     if not a.dry_run:
         relock = journal.undo()
-        if not relock and dirty():
-            sys.exit("init: the working tree has changes; commit or stash them first")
+        changes = [] if relock else dirty()
+        if changes:
+            more = f" and {len(changes) - 10} more" if len(changes) > 10 else ""
+            sys.exit(f"init: the working tree has changes; commit or stash them first: {', '.join(changes[:10])}{more}")
     if a.license:
         check_license(a.license)
     recorded = recorded_names()
@@ -479,9 +555,14 @@ def main():
     for f in drop:
         moves.pop(f, None)
         edits.pop(f, None)
-    taken = {new for new in moves.values() if os.path.lexists(new) or list(moves.values()).count(new) > 1}
+    # Two names that differ only by case are one file on macOS and Windows.
+    folded = [new.casefold() for new in moves.values()]
+    taken = {new for new in moves.values() if os.path.lexists(new) or folded.count(new.casefold()) > 1}
     if taken:
-        sys.exit(f"init: can't move onto a path that exists: {', '.join(sorted(taken))}")
+        sys.exit(f"init: can't move onto a path that exists, or two files onto one: {', '.join(sorted(taken))}")
+    modules = sorted(f for f in moves if files[f] == "160000")
+    if modules:
+        sys.exit(f"init: can't rename a submodule: {', '.join(modules)}; `git mv` it first")
     changed, removed = len(edits), len(drop)
 
     if a.dry_run:
@@ -517,17 +598,17 @@ def main():
             states[old].append(None)
         if not recorded:
             states[TEMPLATE_FILE] = [hashlib.sha256(b"file " + origin).hexdigest()]
-        journal.write(states)
+        journal.write(states, {f: save(f) for f in {*edits, *moves, *drop}})
         for f, text in edits.items():
-            write_file(f, text.encode())
+            write_file(f, text.encode(), journal.tmp)
         if drop:
             git("rm", "-q", "-f", "--", *drop)
         move(moves)
         if not recorded:
-            write_file(TEMPLATE_FILE, origin)
+            write_file(TEMPLATE_FILE, origin, journal.tmp)
         relock = not recorded and bool(edits or moves) and not a.no_cargo and bool(shutil.which("cargo"))
         if relock:
-            journal.write(None)
+            journal.only_cargo_left()
         else:
             journal.remove()
     failed = bool(problems)

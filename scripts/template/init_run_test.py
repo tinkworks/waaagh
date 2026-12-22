@@ -53,12 +53,13 @@ def wrap(fn, writes=lambda *a: True):
             os._exit(9)
         return fn(*a, **k)
     return call
-for name in ("replace", "rename", "unlink", "remove", "rmdir", "makedirs"):
+for name in ("replace", "rename", "unlink", "remove", "rmdir", "makedirs", "symlink"):
     setattr(os, name, wrap(getattr(os, name)))
 builtins.open = wrap(open, lambda _p, mode="r", *_: "w" in mode)
 subprocess.run = wrap(subprocess.run, lambda cmd, *_: cmd[1] in ("rm", "update-index", "reset"))
 sys.argv = [sys.argv[1], *sys.argv[3:]]
 init.main()
+print("steps", count)
 """
 
 
@@ -90,6 +91,8 @@ class Run(unittest.TestCase):
         full = os.path.join(dir_, path)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         if isinstance(text, tuple):
+            if os.path.lexists(full):
+                os.remove(full)
             os.symlink(text[1], full)
         else:
             with open(full, "w", encoding="utf-8", newline="") as fh:
@@ -161,6 +164,8 @@ class Run(unittest.TestCase):
             "someone else's link would dangle": {"vendor/z/LICENSE": ("link", "../../LICENSE")},
             "someone else's folder has a template name": {"vendor/rb-tree/LICENSE": "theirs\n"},
             "a path to move to is taken": {"crates/acme-core/src/lib.rs": "mine\n"},
+            "two files would get names that differ only by case": {"docs/rust-build.md": "a\n", "docs/rb-tools.MD": "b\n"},
+            "the license to keep is a link to the one removed": {"LICENSE-FSL.md": ("link", "LICENSE")},
         }
         for n, (why, extra) in enumerate(cases.items()):
             with self.subTest(why):
@@ -213,34 +218,83 @@ class Run(unittest.TestCase):
                 self.assertIn("LICENSE", self.init(r, ok=False))
                 self.assertEqual(self.files(r)["LICENSE"], "mine\n")
 
+    def steps(self, dir_):
+        out = subprocess.run([sys.executable, "-c", STOPPER, INIT, "0", *ARGS], cwd=dir_, env=ENV, check=True, text=True, capture_output=True).stdout
+        return int(out.split()[-1])
+
     def stopped(self, dir_, stop):
         cmd = [sys.executable, "-c", STOPPER, INIT, str(stop), *ARGS]
         p = subprocess.run(cmd, cwd=dir_, env=ENV, text=True, capture_output=True, check=False)
         self.assertIn(p.returncode, (0, 9), p.stdout + p.stderr)
         return p.returncode == 9
 
-    def test_a_run_stopped_at_any_step_can_be_repeated(self):
-        # Few files, one of each kind: every step costs several processes.
+    def small(self):
+        """Few files, one of each kind, as every step costs several processes: (copy, state after a run)."""
         some = ("Cargo.toml", "LICENSE", "LICENSE-FSL.md", "crates/rb-core/LICENSE", "crates/rb-core/src/lib.rs")
-        base = self.repo({p: TEMPLATE[p] for p in some}, {"vendor/x/LICENSE": "theirs\n"}, name="base")
+        ignore = {".gitignore": "/rb-notes/\n", "crates/rb-core/.gitignore": "local/\n", "conf.txt": "theirs\n"}
+        base = self.repo({p: TEMPLATE[p] for p in some}, {"vendor/x/LICENSE": "theirs\n"}, ignore, name="base")
+        # An edit git was told to hide, in a file no run touches.
+        self.git(base, "update-index", "--assume-unchanged", "conf.txt")
+        self.write(base, "conf.txt", "mine\n")
 
         def copy(name):
             return shutil.copytree(base, os.path.join(self.tmp, name), symlinks=True)
 
-        def state(r):
-            return self.files(r), self.git(r, "status", "--porcelain")
-
         done = copy("done")
         self.init(done)
-        want = state(done)
+        return copy, self.state(done)
+
+    def state(self, r):
+        return self.files(r), self.git(r, "status", "--porcelain")
+
+    def test_a_run_stopped_at_any_step_can_be_repeated_and_keeps_what_you_wrote_since(self):
+        copy, want = self.small()
+        # Ignored by the rules as the stopped run left them, or not, depending on the step.
+        yours = {f: "written after the stop\n" for f in ("acme-notes/a.txt", "crates/acme-core/local/n.txt", "crates/rb-core/local/n.txt")}
         stop = 1
         while self.stopped(r := copy(f"stop{stop}"), stop):
             with self.subTest(stop=stop):
-                self.stopped(r, 3)  # stopped again while it repeats
+                for path, text in yours.items():
+                    self.write(r, path, text)
+                self.assertIn("acme-notes/a.txt", self.init(r, ok=False))
+                got = self.files(r)
+                self.assertEqual({p: got.get(p) for p in yours}, yours)
+                self.assertEqual(got["conf.txt"], "mine\n")
+                # Everything else is as before the first run; without your files it goes through.
+                self.assertEqual(got["crates/rb-core/src/lib.rs"], "//! rb-core\n")
+                for path in yours:
+                    os.remove(os.path.join(r, path))
                 self.init(r)
-                self.assertEqual(state(r), want)
+                self.assertEqual(self.state(r), want)
             stop += 1
-        self.assertGreater(stop, 10)
+        self.assertGreater(stop, 15)
+
+    def test_an_undo_stopped_at_any_step_can_be_repeated(self):
+        copy, want = self.small()
+        last = self.steps(copy("count"))
+        for stop in range(1, 25):
+            r = copy(f"undo{stop}")
+            self.assertTrue(self.stopped(r, last))
+            with self.subTest(stop=stop):
+                self.assertTrue(self.stopped(r, stop))
+                self.init(r)
+                self.assertEqual(self.state(r), want)
+
+    def test_content_that_only_the_index_has_is_refused_and_kept(self):
+        copy, _ = self.small()
+        r = copy("staged")
+        self.assertTrue(self.stopped(r, 9))
+        left = self.files(r)["Cargo.toml"]
+        self.write(r, "Cargo.toml", "mine\n")
+        self.git(r, "add", "Cargo.toml")
+        self.write(r, "Cargo.toml", left)
+        self.assertIn("Cargo.toml", self.init(r, ok=False))
+        self.assertEqual(self.git(r, "show", ":Cargo.toml"), "mine\n")
+
+    def test_an_absolute_link_to_the_removed_license_goes_with_it(self):
+        r = self.repo(TEMPLATE, {"docs/L": ("link", os.path.join(self.tmp, "r", "LICENSE"))})
+        self.init(r)
+        self.assertNotIn("docs/L", self.files(r))
 
     def test_a_failed_relock_is_retried_and_nothing_else_is(self):
         # A `cargo` that fails until the file `up` is there, and writes down that it ran.
@@ -271,6 +325,10 @@ class Run(unittest.TestCase):
         before = self.files(r)
         self.assertIn("README.md", self.init(r, ok=False))
         self.assertEqual(self.files(r), before)
+        # As the message says: moved away, the run goes through.
+        os.remove(os.path.join(r, "README.md"))
+        self.init(r)
+        self.assertIn("LICENSE-FSL.md", self.files(r)["README.md"])
 
     def test_a_dry_run_writes_nothing_and_says_what_a_run_does(self):
         r = self.repo(TEMPLATE, VENDORED)

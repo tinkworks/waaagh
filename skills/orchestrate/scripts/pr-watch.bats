@@ -392,7 +392,7 @@ arm_hanging() {
   arm_hanging
   read -r pid start <"$SD/pr-watch.pids.$WPID/listen-5"
   [ "$pid" = "$GHPID" ]
-  [ "$start" = "$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$GHPID" | sed 's/ *$//')" ]
+  [ "$start" = "$(LC_ALL=C TZ=UTC ps -o lstart= -p "$GHPID" | sed 's/ *$//')" ]
   kill -TERM "$WPID"
   rc=0; wait "$WPID" || rc=$?
   [ "$rc" -eq 143 ]
@@ -443,6 +443,82 @@ arm_hanging() {
   until_ok gone "$GHPID"
   kill -0 "$LIVE"
   [ -z "$(ls -A "$SD")" ]
+}
+
+# stranger: a process that is not the watch's (LIVE), under another parent than the watch's.
+stranger() {
+  bash -c 'sleep 300 >/dev/null 2>&1 3>&- & echo $!' >"$BATS_TEST_TMPDIR/stranger"
+  LIVE=$(cat "$BATS_TEST_TMPDIR/stranger")
+}
+
+@test "the watch's PID went to a stranger: the guard cleans up and signals only its own" {
+  export PR_WATCH_GUARD=1
+  arm_hanging
+  read -r guard _ <"$SD/pr-watch.pids.$WPID/guard"
+  stranger
+  echo "$LIVE Thu Jan 1 00:00:00 1970" >"$BATS_TEST_TMPDIR/watch"
+  # The guard reads whom it guards once, at its start: give it the stranger from the first look.
+  kill -KILL "$WPID" "$guard"
+  wait "$WPID" 2>/dev/null || true
+  sed -n '/^look()/,/^}/p; /^is_gone()/,/^}/p; /^stop_recorded()/,/^}/p; /^guard()/,/^}/p' "$SCRIPTS/pr-watch.sh" >"$BATS_TEST_TMPDIR/guard.sh"
+  mv "$BATS_TEST_TMPDIR/watch" "$SD/pr-watch.pids.$WPID/.watch"
+  run bash -c 'set -euo pipefail; . "$1"; pids=$2; pause() { :; }; cleanup() { stop_recorded "$pids"; }; guard' \
+    _ "$BATS_TEST_TMPDIR/guard.sh" "$SD/pr-watch.pids.$WPID"
+  [ "$status" -eq 0 ]
+  until_ok gone "$GHPID"
+  [ ! -e "$SD/pr-watch.pids.$WPID" ]
+  kill -0 "$LIVE"
+}
+
+@test "an armed file whose PID went to a stranger is taken over, its gh stopped, the stranger spared" {
+  arm_hanging
+  read -r guard _ <"$SD/pr-watch.pids.$WPID/guard"
+  read -r shell _ <"$SD/pr-watch.pids.$WPID/stream-5"
+  kill -KILL "$guard" "$shell" "$WPID"
+  wait "$WPID" 2>/dev/null || true
+  stranger
+  mv "$SD/pr-watch.pids.$WPID" "$SD/pr-watch.pids.$LIVE"
+  echo "$LIVE Thu Jan 1 00:00:00 1970" >"$SD/pr-watch.pids.$LIVE/.watch"
+  echo "pid=$LIVE host=${HOSTNAME:-$(uname -n)} since=1 mode=events prs=5" >"$SD/pr-watch.armed"
+  run "$SCRIPTS/pr-watch.sh" mode --repo o/r
+  [ "$output" = "mode o/r polling pr-watch=dead" ]
+  pr 5 closed aaaaaaaa clean true
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5
+  [ "$status" -eq 0 ]
+  until_ok gone "$GHPID"
+  kill -0 "$LIVE"
+  [ -z "$(ls -A "$SD")" ]
+}
+
+@test "without a working ps: no subscription, the poll instead, and SIGTERM still ends it all" {
+  printf '#!/bin/sh\nexit 1\n' >"$BATS_TEST_TMPDIR/bin/ps"
+  chmod +x "$BATS_TEST_TMPDIR/bin/ps"
+  PR_WATCH_FAKE_SLEEP=0 "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5 --poll 300 --polls 2 >"$BATS_TEST_TMPDIR/out" 2>&1 3>&- &
+  WPID=$!
+  until_ok grep -q 'poll READY' "$BATS_TEST_TMPDIR/out"
+  poller=$(command -p ps -A -o pid=,ppid= | awk -v p="$WPID" '$2 == p { print $1 }')
+  [ -n "$poller" ]
+  [[ "$(cat "$BATS_TEST_TMPDIR/out")" == *"pr-watch: fallback=poll reason=no-ps"* ]]
+  [ ! -e "$FX/calls" ]
+  kill -TERM "$WPID"
+  rc=0; wait "$WPID" || rc=$?
+  [ "$rc" -eq 143 ]
+  until_ok gone "$poller"
+  [ -z "$(ls -A "$SD")" ]
+}
+
+@test "a read refused with HTTP 403 six times in a row falls back to the poll; a rate limit never does" {
+  failing_reads
+  fail_reads 6 "gh: Resource not accessible by personal access token (HTTP 403)"
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5 --polls 1
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"pr-watch: fallback=poll reason=forbidden pr=5 exit=- stderr=gh: Resource not accessible"* ]]
+  [ "$(sed -n 's/^pr-watch: wait //p' <<<"$stderr" | tr '\n' ' ')" = "5 10 20 40 80 " ]
+  fail_reads 8 "gh: You have exceeded a secondary rate limit (HTTP 403)"
+  pr 5 closed aaaaaaaa clean true
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5
+  [ "$output" = "o/r#5 merged" ]
+  [[ "$stderr" != *"fallback=poll"* ]]
 }
 
 @test "with the budget pacer on, the attach is still seen as it happens and gh is what is recorded" {

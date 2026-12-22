@@ -34,7 +34,8 @@
 #          `pr-watch: fallback=poll reason=<reason> ...` where reason is no-gh-event (no `gh event
 #          listen`, or a gh that refuses its flags: said once), cap (more PRs open than --cap,
 #          default 8; accounts have a limited number of subscriptions), auth (gh exit 4 or HTTP
-#          401), not-found (HTTP 404), or timeout or stream-dropped for a sixth stream in a row that
+#          401), not-found (HTTP 404), forbidden (a sixth HTTP 403 in a row on a read, rate limits
+#          aside), no-ps (`ps -o lstart` does not work, so a gh could not be stopped safely), or timeout or stream-dropped for a sixth stream in a row that
 #          lasted under a minute (a rate limit never counts). A stream's line carries `pr=<n>
 #          exit=<gh's status>` and gh's own last stderr line (`stderr=...`). Other streams keep
 #          running.
@@ -43,8 +44,8 @@
 #          prs= [reason=]`, and <state dir>/pr-watch.pids.<pid>/ one file per process it started
 #          (each gh included), `<pid> <start time>`; both are removed on exit. The watch ends when
 #          the process that started it ends. Killed with SIGKILL, its guard process stops the
-#          recorded processes within 10 s; the next watch of the repo stops any that are left. Only
-#          a recorded PID that still has its recorded start time is ever signalled.
+#          recorded processes within 10 s; the next watch of the repo stops any that are left. A
+#          PID is signalled only while it has its recorded start time, checked right before.
 #   mode   for each --repo, else each repository with a state dir: one line
 #            mode <repo> traveling since=<iso>        the host's TRAVELING marker (travel.sh enter:
 #                                                     ci-tick, broker and webhook routine drive it)
@@ -87,6 +88,31 @@ done
 host=${HOSTNAME:-$(uname -n)}
 
 # --- mode -------------------------------------------------------------------------------------
+# look PID: set look_start (when it started, always in this one form, whatever the caller's time zone
+# and locale), look_stat and look_ppid from one ps call; all empty when ps cannot say.
+look() {
+  local a="" b="" c="" d="" e=""
+  look_stat="" look_ppid=""
+  read -r a b c d e look_stat look_ppid < <(LC_ALL=C TZ=UTC ps -o lstart= -o stat= -o ppid= -p "$1" 2>/dev/null) || true
+  look_start="${e:+$a $b $c $d $e}"
+}
+# is_gone PID START: PID is no longer the process that started at START: it ended (a zombie is one its
+# parent has not reaped yet), or the number is somebody else's now. When ps cannot say, it is not gone.
+is_gone() {
+  look "$1"
+  kill -0 "$1" 2>/dev/null || return 0
+  [[ -n "$look_start" ]] || return 1
+  [[ "$look_start" == "$2" ]] || return 0
+  case "$look_stat" in Z*) return 0 ;; esac
+  return 1
+}
+# watch_gone DIR: the watch that made DIR (its .watch holds "PID START") is gone.
+watch_gone() {
+  local p="" s=""
+  read -r p s 2>/dev/null <"$1/.watch" || true
+  [[ "$p" =~ ^[1-9][0-9]*$ && -n "$s" ]] || return 1
+  is_gone "$p" "$s"
+}
 # armed_state FILE: "events <prs>" / "poll <reason>" for a live watch, "dead" for one whose PID is
 # gone on this host, empty when FILE is absent.
 armed_state() {
@@ -96,7 +122,9 @@ armed_state() {
   for kv in ${kvs[@]+"${kvs[@]}"}; do
     case "$kv" in pid=*) pid=${kv#*=} ;; host=*) h=${kv#*=} ;; mode=*) mode=${kv#*=} ;; prs=*) p=${kv#*=} ;; reason=*) reason=${kv#*=} ;; esac
   done
-  if [[ "$h" == "$host" && -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then echo dead; return; fi
+  if [[ "$h" == "$host" && -n "$pid" ]]; then
+    if ! kill -0 "$pid" 2>/dev/null || watch_gone "${f%/*}/pr-watch.pids.$pid"; then echo dead; return; fi
+  fi
   if [[ "$mode" == events ]]; then echo "events $p"; else echo "poll ${reason:-unknown}"; fi
 }
 if [[ "$cmd" == mode ]]; then
@@ -157,29 +185,27 @@ pause() { local _; read -r -t "$1" _ <>"$work/never" || true; }
 pids="$sd/pr-watch.pids.$$"
 # shellcheck disable=SC2016 # expanded by the sh it runs in
 recorded='f=$1; shift
-s=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p $$ 2>/dev/null)
+s=$(LC_ALL=C TZ=UTC ps -o lstart= -p $$ 2>/dev/null)
 { printf "%s %s\n" $$ "$s" >"$f.$$" && mv "$f.$$" "$f"; } 2>/dev/null || exit 1
 exec "$@"'
-proc_start() { LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null || true; }
-record() { # NAME PID: a background shell of this script
-  local s
-  read -r s < <(proc_start "$2") || true
-  { printf '%s %s\n' "$2" "$s" >"$pids/$1"; } 2>/dev/null || true
+record() { # NAME PID: a shell of this script
+  look "$2"
+  { printf '%s %s\n' "$2" "$look_start" >"$pids/$1"; } 2>/dev/null || true
 }
 # stop_recorded DIR: SIGTERM every process recorded in DIR, SIGKILL one still there after 1 s. The
 # streams' shells go first, so none of them acts on its gh ending.
 stop_recorded() {
-  local dir="$1.stop.$$" f p s cur i live sig=TERM
+  local dir="$1.stop.$$" f p a b c d e i live sig=TERM
   mv "$1" "$dir" 2>/dev/null || return 0
   for ((i = 1; i <= 20; i++)); do
     live=no
     for f in "$dir"/stream-* "$dir"/*; do
       [[ -f "$f" ]] || continue
-      p="" s="" cur=""
-      read -r p s <"$f" || true
-      [[ "$p" =~ ^[1-9][0-9]*$ && -n "$s" ]] || continue
-      read -r cur < <(proc_start "$p") || true
-      [[ "$cur" == "$s" ]] || continue
+      p="" a="" b="" c="" d="" e=""
+      read -r p a b c d e <"$f" || true
+      [[ "$p" =~ ^[1-9][0-9]*$ && -n "$e" ]] || continue
+      look "$p"
+      [[ "$look_start" == "$a $b $c $d $e" ]] || continue
       live=yes
       kill "-$sig" "$p" 2>/dev/null || true
     done
@@ -191,27 +217,33 @@ stop_recorded() {
 }
 cleanup() {
   trap '' TERM INT HUP
+  # Without start times nothing is recorded: stop this shell's own running children.
+  if [[ -z "$self" ]]; then for p in $(jobs -pr); do kill "$p" 2>/dev/null || true; done; fi
   stop_recorded "$pids"
   [[ ! -f "$armed" ]] || ! grep -q "^pid=$$ " "$armed" || rm -f "$armed"
   rm -rf "$work"
 }
+look "$$"
+self=$look_start
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP
 
 # guard: ends the watch when the process that started it is gone, and cleans up after a watch that
-# was killed before it could (a zombie is one its parent has not reaped yet).
+# was killed before it could. It checks who has the PID right before each signal: once the watch is
+# gone, the number may be a stranger's.
 guard() {
-  local pp st
+  local p s sig
+  read -r p s <"$pids/.watch" || return 0
   while :; do
     pause "${PR_WATCH_GUARD:-10}"
-    pp="" st=""
-    read -r pp st < <(ps -o ppid= -o stat= -p "$$" 2>/dev/null) || true
-    kill -0 "$$" 2>/dev/null || break
-    case "$st" in Z*) break ;; esac
-    [[ -n "$pp" && "$pp" != "$PPID" ]] || continue
-    kill -TERM "$$" 2>/dev/null || true
-    pause 5   # its cleanup stops this guard
-    kill -KILL "$$" 2>/dev/null || true
+    ! is_gone "$p" "$s" || break
+    [[ -n "$look_ppid" && "$look_ppid" != "$PPID" ]] || continue
+    for sig in TERM KILL; do
+      ! is_gone "$p" "$s" || break
+      [[ -n "$look_start" ]] || continue 2   # ps failed just now: look again
+      kill "-$sig" "$p" 2>/dev/null || true
+      pause 5   # on TERM, its cleanup stops this guard
+    done
     break
   done
   rm -f "$pids/guard"
@@ -220,8 +252,7 @@ guard() {
 
 # What a watch killed together with its guard left behind.
 for d in "$sd"/pr-watch.pids.*; do
-  p=${d##*/pr-watch.pids.}
-  [[ -d "$d" ]] && ! kill -0 "${p%%.*}" 2>/dev/null || continue
+  [[ -d "$d" ]] && watch_gone "$d" || continue
   stop_recorded "$d"
 done
 
@@ -268,11 +299,6 @@ if ((${#nums[@]} == 0)); then
   echo "pr-watch: no open PR to watch in $repo" >&2
   exit 0
 fi
-mkdir -p "$pids"
-guard </dev/null >/dev/null 2>&1 &
-p=$!   # record's own process substitution changes $!
-record guard "$p"
-disown "$p"
 # wait_all: `wait` is the one command a signal's trap interrupts, so the main shell only ever waits.
 streams=()
 start() { # NAME CMD ARGS...: a function of this script in the background, recorded
@@ -285,6 +311,18 @@ start() { # NAME CMD ARGS...: a function of this script in the background, recor
 }
 wait_all() { local p; for p in "${streams[@]}"; do wait "$p" || true; done; }
 
+mkdir -p "$pids"
+if [[ -z "$self" ]]; then
+  echo "pr-watch: fallback=poll reason=no-ps (ps -o lstart does not work here, so a gh could be left behind)" >&2
+  start poll poll_loop no-ps
+  wait_all
+  exit 0
+fi
+record .watch "$$"
+guard </dev/null >/dev/null 2>&1 &
+p=$!   # record's own process substitution changes $!
+record guard "$p"
+disown "$p"
 if ! gh event listen --help >/dev/null 2>&1; then
   echo "pr-watch: fallback=poll reason=no-gh-event (gh event listen needs gh 2.106+)" >&2
   start poll poll_loop no-gh-event
@@ -350,18 +388,25 @@ events=com.github.pull_request.check_suite.status.changed.v1,com.github.pull_req
 evtag="pr-watch-event"
 # reread N: read the PR until it succeeds, report what changed since the last reading, and keep the
 # new one (follow's `last`). An event is spent once it was read, so a failed read is never skipped.
-# Fails only when trying again cannot help, with pr_state's status.
+# Fails only when trying again cannot help: with pr_state's status, or 6 for the sixth HTTP 403 in a
+# row that is no rate limit (a token that may not read this).
 reread() {
-  local now rc fails=0 wait err
+  local now rc fails=0 refused=0 wait err
   while :; do
     rc=0
     now=$(pr_state "$1") || rc=$?
     if ((rc == 0)); then break; fi
     ((rc == 1)) || return "$rc"
     fails=$((fails + 1))
+    err=$(cat "$work/err-$1" 2>/dev/null || true)
+    case "$err" in
+      *"rate limit"* | *"abuse detection"*) refused=0 ;;
+      *"HTTP 403"*) refused=$((refused + 1)) ;;
+      *) refused=0 ;;
+    esac
+    ((refused < 6)) || return 6
     backoff_into wait "$fails"
-    err=""
-    read -r err <"$work/err-$1" || true
+    err=${err%%$'\n'*}
     echo "pr-watch: reread pr=$1 failed=$fails wait=$wait${err:+ stderr=${err:0:120}}" >&2
     nap "$wait"
   done
@@ -434,8 +479,8 @@ follow() {
   if left_open; then return 0; fi
   if ((bad)); then
     # Reading the PR failed for good: that error, not the stream's last message.
-    msg="" why=auth
-    ((bad == 4)) || why=not-found
+    msg=""
+    case "$bad" in 4) why=auth ;; 5) why=not-found ;; *) why=forbidden ;; esac
     read -r msg <"$work/err-$n" || true
   fi
   # A gh without these flags fails every stream the same way: say it once.

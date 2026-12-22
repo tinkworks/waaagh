@@ -37,6 +37,10 @@ pub struct Config {
     pub start_gap: Duration,
     /// The head of the queue reserves freed cores once it has waited this long.
     pub head_reserve: Duration,
+    /// A waiter this old goes before every younger one of its priority, whatever their times, and
+    /// reserves freed cores: without it a stream of short builds passes a long one for ever. With no
+    /// grant left it starts with the cores there are, at least one, whatever runs outside.
+    pub overdue: Duration,
     /// A lender repaid lends nothing for this long.
     pub repay_quiet: Duration,
     /// A grant younger than this claims its whole allot.
@@ -68,6 +72,7 @@ impl Config {
             unstarted: Duration::from_secs(30),
             start_gap: Duration::from_secs(2),
             head_reserve: Duration::from_secs(60),
+            overdue: Duration::from_mins(5),
             repay_quiet: Duration::from_secs(10),
             young: Duration::from_secs(10),
             e_window: Duration::from_secs(10),
@@ -249,6 +254,9 @@ pub struct Grant {
     pub waiter: GrantId,
     pub from_pool: u32,
     pub loans: Vec<(GrantId, u32)>,
+    /// The fewest tokens it starts with: the waiter's `cores_min`, less for an overdue one that
+    /// starts with what there is.
+    pub cores_min: u32,
 }
 
 /// What one sample found, for [`State::observe`].
@@ -693,7 +701,7 @@ impl State {
 
     /// Makes `g` a grant with the pool's tokens and the bytes actually read from each lender (`read`).
     /// Bytes read beyond what `g.loans` asked of a lender are not lent: [`Made::put_back`] writes them
-    /// back. Fewer than the waiter's `cores_min` in all: nothing is granted, and the moves that write
+    /// back. Fewer than `g.cores_min` in all: nothing is granted, and the moves that write
     /// the read bytes back are returned.
     pub fn apply_grant(&mut self, g: &Grant, read: &[(GrantId, u32)], now: Instant) -> Result<Made, Shortfall> {
         let Some(pos) = self.waiters.iter().position(|w| w.id == g.waiter) else {
@@ -719,8 +727,7 @@ impl State {
         }
         let from_pool = g.from_pool.min(self.pool);
         let total = from_pool.saturating_add(loans.iter().map(|(_, n)| n).sum());
-        let Some(w) = self.waiters.get(pos) else { return Err(Shortfall { put_back: put_back(read) }) };
-        if total < w.spec.cores_min.max(1) {
+        if total < g.cores_min.max(1) {
             return Err(Shortfall { put_back: put_back(read) });
         }
         let w = self.waiters.remove(pos);
@@ -778,7 +785,7 @@ impl State {
                 reason: None,
             })
             .collect();
-        for (i, w) in self.order().iter().enumerate() {
+        for (i, w) in self.order(now).iter().enumerate() {
             out.push(Entry {
                 id: w.id.clone(),
                 lane: w.spec.lane.clone(),
@@ -791,15 +798,24 @@ impl State {
         out
     }
 
-    /// The waiters in admission order: `(priority, est_time ascending, arrival)`.
-    fn order(&self) -> Vec<&Waiter> {
+    /// Whether `w` has waited [`Config::overdue`]. A waiter that comes back within its grace keeps its
+    /// arrival, so a wait cut into several counts whole.
+    fn overdue(&self, w: &Waiter, now: Instant) -> bool {
+        now.saturating_duration_since(w.arrival) >= self.cfg.overdue
+    }
+
+    /// The waiters in admission order: by priority; within one, the overdue by arrival, then the rest
+    /// by `(est_time ascending, arrival)`.
+    fn order(&self, now: Instant) -> Vec<&Waiter> {
         let b = self.cfg.budget();
+        let time = |w: &Waiter| if self.overdue(w, now) { 0.0 } else { w.spec.est_time(w.spec.cores_max.min(b)) };
         let mut v: Vec<&Waiter> = self.waiters.iter().collect();
         v.sort_by(|x, y| {
             x.spec
                 .priority
                 .cmp(&y.spec.priority)
-                .then(x.spec.est_time(x.spec.cores_max.min(b)).total_cmp(&y.spec.est_time(y.spec.cores_max.min(b))))
+                .then(self.overdue(y, now).cmp(&self.overdue(x, now)))
+                .then(time(x).total_cmp(&time(y)))
                 .then(x.arrival.cmp(&y.arrival))
                 .then(x.id.cmp(&y.id))
         });
@@ -854,7 +870,7 @@ fn put_back(read: &[(GrantId, u32)]) -> Vec<TokenMove> {
 /// Which waiter starts now, with how many tokens from where (section 4, Admission):
 ///
 /// ```text
-/// order waiters by (priority, est_time(w) ascending, arrival)
+/// order waiters by (priority, waited ≥ 5 min first by arrival, est_time(w) ascending, arrival)
 /// past = waiters passed mem_pass_max (3) times while memory held them
 /// d = first by arrival in past with mem_free < d.peak ≤ mem_room   # draining makes room for it
 /// if no d: move the first by arrival in past with mem_free ≥ peak to the front
@@ -866,9 +882,10 @@ fn put_back(read: &[(GrantId, u32)]) -> Vec<TokenMove> {
 ///   if not disk_ok(w): skip
 ///   if mem_free < w.peak: skip         (memory unknown: no memory check)
 ///   if grants and now − last_start < 2 s: stop
-///   n = min(w.cores_max, free)
+///   n = min(w.cores_max, free)         (no grants: free is at least 1 while E < B)
+///   if no grants and w has waited ≥ 5 min: grant(w, max(n, 1)), halted or not
 ///   if n < w.cores_min (or fewer tokens can be had):
-///     if w is the head and has waited ≥ 60 s: stop
+///     if w has waited ≥ 5 min, or is the head and has waited ≥ 60 s: stop
 ///     skip
 ///   grant(w, n)
 /// ```
@@ -884,7 +901,7 @@ pub fn admit(state: &State, now: Instant) -> Vec<Grant> {
 #[expect(clippy::too_many_lines, reason = "the doc's admission loop in one piece, to read against it")]
 pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<GrantId, String>) {
     let mut why = BTreeMap::new();
-    let order: Vec<&Waiter> = state.order().into_iter().filter(|w| w.left_at.is_none()).collect();
+    let order: Vec<&Waiter> = state.order(now).into_iter().filter(|w| w.left_at.is_none()).collect();
     let mut say = |w: &Waiter, r: String| {
         why.insert(w.id.clone(), r);
     };
@@ -894,14 +911,16 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
         }
         return (Vec::new(), why);
     }
-    if state.halted {
-        for &w in &order {
-            say(w, format!("live CPU over {} for 5 s: starts halted", 1.25 * f64::from(state.cfg.cpus)));
-        }
-        return (Vec::new(), why);
-    }
+    // With no grant, waiting for cores is waiting for programs the daemon knows nothing about, which
+    // may never stop: an overdue build then starts anyway, one at a time, with what they leave.
+    let regardless = |w: &Waiter| state.grants.is_empty() && state.overdue(w, now);
     let b = state.cfg.budget();
-    let free = state.free_cores(now);
+    let free = match state.free_cores(now) {
+        // `free` rounds `B − E` down, so on one core any outside load at all would hold every build.
+        // A lone build's one core counts `E` in whole cores, as an alone run does (invariant 1).
+        0 if state.grants.is_empty() && state.external() < f64::from(b) => 1,
+        n => n,
+    };
     let mem_free = state.mem_free_mb();
     let alone_held = state.grants.values().any(|g| g.spec.alone);
     let held_keys: BTreeMap<&str, &GrantId> =
@@ -938,6 +957,10 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
             say(w, r.clone());
             continue;
         }
+        if state.halted && !regardless(w) {
+            say(w, format!("live CPU over {} for 5 s: starts halted", 1.25 * f64::from(state.cfg.cpus)));
+            continue;
+        }
         if let Some(d) = drain
             && d.id != w.id
         {
@@ -959,7 +982,7 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
                 stop = Some("behind an alone run waiting for outside load".into());
                 say(w, format!("alone run waiting for outside load under {} core ({e:.1} now)", state.cfg.alone_max_external));
             } else {
-                out.push(Grant { waiter: w.id.clone(), from_pool: b, loans: Vec::new() });
+                out.push(Grant { waiter: w.id.clone(), from_pool: b, loans: Vec::new(), cores_min: b });
                 stop = Some("behind an alone run".into());
             }
             continue;
@@ -1004,6 +1027,12 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
             say(w, stop.clone().unwrap_or_default());
             continue;
         }
+        let (free, cores_min) = if regardless(w) {
+            let free = free.max(1);
+            (free, w.spec.cores_min.min(free))
+        } else {
+            (free, w.spec.cores_min)
+        };
         let n = w.spec.cores_max.min(b).min(free);
         let from_pool = n.min(state.pool);
         let mut loans = Vec::new();
@@ -1021,17 +1050,20 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
             }
         }
         let got = from_pool.saturating_add(loans.iter().map(|(_, k)| k).sum());
-        if n < w.spec.cores_min || got < w.spec.cores_min {
+        if n < cores_min || got < cores_min {
             let busy = b.saturating_sub(free);
-            if head.as_ref() == Some(&w.id) && now.saturating_duration_since(w.arrival) >= state.cfg.head_reserve {
-                stop = Some(format!("behind the head, which reserves freed cores ({busy} of {b} busy)"));
+            // Not only the head: an overdue one held by its serial key or memory comes first in the
+            // order and reserves nothing, and the next one must not be passed meanwhile.
+            let heads = head.as_ref() == Some(&w.id) && now.saturating_duration_since(w.arrival) >= state.cfg.head_reserve;
+            if heads || state.overdue(w, now) {
+                stop = Some(format!("behind {}, which reserves freed cores ({busy} of {b} busy)", w.id));
                 say(w, format!("{busy} of {b} cores busy, needs {}; reserving freed cores", w.spec.cores_min));
                 continue;
             }
             say(w, format!("{busy} of {b} cores busy, needs {}", w.spec.cores_min));
             continue;
         }
-        out.push(Grant { waiter: w.id.clone(), from_pool, loans });
+        out.push(Grant { waiter: w.id.clone(), from_pool, loans, cores_min });
         stop = Some("one start per 2 s".into());
     }
     (out, why)
@@ -1977,5 +2009,81 @@ mod tests {
         assert_eq!(s.grant(&made.id).map(Held::allot), Some(12));
         assert_eq!(s.grant(&l).map(|g| g.fifo_bytes), Some(1));
         assert_eq!(pool_and_allots(&s), 16);
+    }
+
+    /// An overdue waiter that lacks only cores reserves them, though another overdue one that its
+    /// serial key holds comes before it: a younger build that needs less doesn't take them.
+    #[test]
+    fn an_overdue_waiter_behind_a_held_one_still_reserves_cores() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let build = |lane: &str, min: u32, max: u32| {
+            let mut b = spec(lane, lane);
+            (b.cores_min, b.cores_max, b.jobserver, b.est) = (min, max, false, None);
+            b
+        };
+        s.request(build("a", 14, 14), clock.now());
+        let running = grant_all(&mut s, clock.now()).pop().expect("granted");
+        s.start(&running, 50);
+        let mut held = build("held", 1, 1);
+        held.serial_key = Some("/w/a/target".into());
+        s.request(held, clock.now());
+        let next = s.request(build("next", 4, 4), clock.now());
+        clock.advance(Duration::from_secs(1));
+        let small = s.request(build("small", 1, 1), clock.now());
+        clock.advance(Duration::from_secs(200));
+        assert_eq!(admit(&s, clock.now()).first().map(|g| &g.waiter), Some(&small), "not overdue yet: the small one fits");
+        clock.advance(Duration::from_secs(99));
+        let (got, why) = admit_explained(&s, clock.now());
+        assert_eq!(got, [], "{why:?}");
+        assert!(why[&small].starts_with(&format!("behind {next}, which reserves")), "{}", why[&small]);
+    }
+
+    /// Outside load that never ends holds a build for [`Config::overdue`] at most: then it starts
+    /// alone with what is left, one core at least, though starts are halted; the next one waits.
+    #[test]
+    fn an_overdue_build_starts_whatever_runs_outside() {
+        for (cpus, busy, cores) in [(16, 13.0, 3), (16, 40.0, 1), (4, 3.5, 1), (2, 2.0, 1), (1, 1.0, 1)] {
+            let clock = Fake::default();
+            let mut s = State::new(Config::new(cpus), "b0");
+            let mut a = spec("a", "a");
+            (a.cores_min, a.cores_max) = (4.min(cpus), cpus);
+            let id = s.request(a, clock.now());
+            let mut later = spec("b", "b");
+            (later.cores_min, later.cores_max) = (1, cpus);
+            let mut waited = 0;
+            let got = loop {
+                s.observe(clock.now(), &obs(busy));
+                let got = admit(&s, clock.now());
+                if !got.is_empty() || waited > 300 {
+                    break got;
+                }
+                clock.advance(Duration::from_secs(1));
+                waited += 1;
+            };
+            let at = format!("{cpus} CPUs, {busy} busy: after {waited} s");
+            assert_eq!(got.iter().map(|g| (&g.waiter, g.from_pool)).collect::<Vec<_>>(), [(&id, cores)], "{at}");
+            assert!(waited == 300 || f64::from(cpus) > busy, "{at}: the bound, unless a core was free");
+            s.apply_grant(&got[0], &[], clock.now()).expect("granted with less than its cores_min");
+            s.request(later, clock.now());
+            clock.advance(Duration::from_secs(400));
+            s.observe(clock.now(), &obs(busy.max(f64::from(cpus))));
+            assert_eq!(admit(&s, clock.now()), [], "{at}: one at a time");
+        }
+    }
+
+    /// One core with any outside load at all: `1 − E` rounds down to 0, and no build ever started.
+    #[test]
+    fn on_one_core_a_little_outside_load_holds_nothing_up() {
+        let clock = Fake::default();
+        let mut s = State::new(Config::new(1), "b0");
+        let mut a = spec("a", "a");
+        (a.cores_min, a.cores_max) = (1, 1);
+        s.request(a, clock.now());
+        for _ in 0..11 {
+            s.observe(clock.now(), &obs(0.3));
+            clock.advance(Duration::from_secs(1));
+        }
+        assert_eq!(grant_all(&mut s, clock.now()).len(), 1);
     }
 }

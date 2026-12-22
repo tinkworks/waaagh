@@ -573,7 +573,7 @@ impl Daemon {
             (1, adapter::OTHER_MEM_MB)
         };
         let cores_max = req.cores_max.unwrap_or(cpus).clamp(1, cpus);
-        let cores_min = req.cores_min.unwrap_or(default_min).clamp(1, cores_max);
+        let cores_min = req.cores_min.unwrap_or(default_min.min(adapter::default_cores_min(cpus))).clamp(1, cores_max);
         let serial_key = req.serial_key.clone().or(if same { plan.serial_key } else { None });
         // Cold when the build folder is missing (section 4, History); a changed lock file is not seen yet.
         let cold = serial_key.as_deref().is_some_and(|k| !Path::new(k).exists());

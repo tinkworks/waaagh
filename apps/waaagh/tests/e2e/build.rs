@@ -39,6 +39,8 @@ const DISK: &str = "1000000000000 2000000000000";
 fn waaagh() -> Command {
     let mut c = Command::new(&*BIN);
     c.env_remove("ORCHESTRATE_BUILD_DAEMON").env_remove("ORCHESTRATE_BUILD_AGENT").env_remove("WAAAGH_LAUNCHD_LABEL");
+    // The tests may themselves run in a build daemon's grant, where a `run` would nest and never ask.
+    c.env_remove("WAAAGH_BUILD_GRANT").env_remove("WAAAGH_BUILD_WRAPPER").env_remove("WAAAGH_BUILD_NESTED");
     c.env("WAAAGH_LAUNCH_AGENTS_DIR", "/nonexistent/LaunchAgents").env("WAAAGH_LAUNCHCTL", "/nonexistent/launchctl");
     c
 }
@@ -237,6 +239,19 @@ fn two_builds_share_the_cores_and_a_third_waits_for_them() {
     assert_eq!((exit_code(b), exit_code(c)), (Some(0), Some(0)));
     let q = h.queue_until("every grant to end", |q| entries(q).is_empty());
     assert_eq!((q["budget"].as_u64(), q["free"].as_u64()), (Some(8), Some(8)));
+}
+
+/// A default minimum is a quarter of the cores, 2 of this daemon's 8: with 4, a build waited for as
+/// long as anything outside used more than 4.
+#[test]
+fn a_build_starts_beside_outside_load_that_leaves_a_quarter_of_the_cores() {
+    let h = Host::new("build-quarter");
+    std::fs::write(h.path("busy"), "5.5").expect("busy file");
+    h.queue_until("the window to hold the load", |q| q["host_busy"].as_f64().is_some_and(|b| b > 5.4));
+    let a = h.run("a", &["--tool", "make", "--kind", "build"], &child("a"));
+    assert_eq!(h.env_of("a").get("CARGO_BUILD_JOBS").map(String::as_str), Some("2"));
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
 }
 
 #[test]

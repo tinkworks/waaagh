@@ -187,7 +187,8 @@ the table, whatever the tool, plus `WAAAGH_BUILD_CORES=N`, so a cargo call three
 Deferred, in no milestone: Bazel, ninja and npm/pnpm.
 
 Defaults per adapter (`cores_min`; `mem_peak_mb` before there is history): cargo 4 cores (today's
-`ORCHESTRATE_CARGO_MIN_JOBS`); Gradle and xcodebuild 4; generic 1. The memory defaults are settings,
+`ORCHESTRATE_CARGO_MIN_JOBS`); Gradle and xcodebuild 4; each at most a quarter of the host's cores and
+at least 1 (4 on a host of 4 kept every cargo build out while anything else ran); generic 1. The memory defaults are settings,
 not measurements: 4,096 MB for cargo, 6,144 for Gradle and xcodebuild, 2,048 for the rest, replaced by
 each key's measured peak after its first run. Lane-private output (`_build_dirs.sh`, #213) stays the
 scripts' job.
@@ -259,7 +260,7 @@ mem_free = available − Σ max(0, g.peak − g.rss) − floor_mem       (floor_
 mem_room = available + Σ g.rss + freed − floor_mem                 # mem_free once every grant ended
 disk_ok(w) = free_disk(volume of w.serial_key) ≥ disk_floor        (section 6)
 
-order waiters by (priority, est_time(w) ascending, arrival)
+order waiters by (priority, waited ≥ 5 min first by arrival, est_time(w) ascending, arrival)
 past = waiters memory held while 3 grants started                # the bound on passing (waaagh#852)
 d = first by arrival in past with mem_free < d.peak ≤ mem_room   # ending what runs makes room for it
 if no d: move the first by arrival in past with mem_free ≥ peak to the front
@@ -272,9 +273,10 @@ for w in order:
   if not disk_ok(w): skip, reason "disk"
   if mem_free < w.peak: skip, reason "memory"
   if grants and now − last_start < 2 s: stop                 # one start per 2 s: see the effect
-  n = min(w.cores_max, free)
+  n = min(w.cores_max, free)                                 # with no grants, free ≥ 1 while E < B
+  if no grants and w has waited ≥ 5 min: grant(w, max(n, 1)); stop    # halted or not
   if n < w.cores_min:
-    if w is the head and has waited ≥ 60 s: stop             # reserve: freed cores go to the head
+    if w has waited ≥ 5 min, or is the head and has waited ≥ 60 s: stop    # reserve: freed cores go to w
     skip
   grant(w, n); free −= n; mem_free −= w.peak; last_start = now
 ```
@@ -313,8 +315,29 @@ gives the host 40,000 MB and checks the bound, admitting on each `end` before th
 daemon does, and that once the arrivals stop every waiter that could fit runs and nothing waits
 behind one that never can.
 
-Without aging, a stream of higher-priority work can starve a `speculative` waiter; aging is deferred
-until the measurement shows it happens.
+**Overdue.** Shortest-first alone has no bound: a stream of short builds passes a long one for ever,
+since each new one sorts ahead of it. Seen on 2026-12-21 on the owner's Mac (`waaagh build queue`,
+25 lanes): waiters 1675, 1681 and 1713 still waited, four cores each, when ids near 1898 ran, and a
+`cargo nextest run` waited 24 minutes until it was stopped. So a waiter that has waited 5 minutes
+(`Config::overdue`, a setting) goes before every younger one of its priority, the overdue among
+themselves by arrival, and reserves freed cores: nothing after it starts while cores are all it
+lacks. From then it waits only for what runs already, for the overdue before it, and,
+while anything else runs, for outside load. When every waiter is overdue the queue is first come, first served. The time counts from the first request,
+through the reconnects that keep its place. Memory passes and alone runs keep their own rules.
+
+A bound in time, not in passes, and five minutes: a separate simulation that drives `sched.rs`
+(2026-12-21; not in this repository yet, so not repeated here) reported a median wait of 29 s with it
+and a longest one of 417 s, 1,583 s without; every number of passes it tried brought the median to
+about 130 s.
+
+**Outside load doesn't hold a build for ever either.** When an overdue waiter finds no grant running,
+only programs the daemon doesn't schedule hold the cores, and they may never stop. It then starts
+with what they leave, fewer than its `cores_min` if need be and one core at least, even while starts
+are halted. One at a time: the next waits for it to end or for cores. So the most the scheduler adds
+to a host already full is one core (section 8, to confirm).
+
+Across priorities there is no aging: a stream of higher-priority work can still starve a
+`speculative` waiter.
 
 ### Lending
 
@@ -376,10 +399,14 @@ after every step:
 
 1. At every grant, alone grants included, `⌊E⌋ + Σ claim ≤ B`: tokens in use plus outside load,
    in whole cores, stay within `C`. Every other grant also keeps `E + Σ claim ≤ B`, since `free`
-   rounds `B − E` down.
+   rounds `B − E` down, except a build with no other grant, whose one core counts `E` in whole cores.
+   One grant may pass both: an overdue build's one core, with no other grant (to confirm).
 2. Live CPU stays under `1.25 × C` except while `E` alone exceeds it.
 3. No two grants share a serial key or a resource; nothing runs beside an alone grant.
-4. Within one priority, every waiter is granted within a bound given by the work ahead of it.
+4. Within one priority, no younger waiter passes one that has waited 5 minutes, except for what holds
+   that one alone back (its serial key, a resource, memory, an alone run before it); and beside a
+   stream of short builds that never ends, and outside load of up to twice the cores, a long one starts
+   within 5 minutes and the time of the builds that were ahead of it, on 1, 2, 4 and 16 cores.
 5. A grant is freed in the tick after its connection is closed and its group is empty, and not before.
 6. A waiter that reconnects within 120 s keeps its place.
 7. The sampler runs whenever the daemon is up, so after an idle spell `E` reads from a full window
@@ -604,7 +631,7 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
   nothing (no daemon answered). The scripts fall back to their slots only then: a command that ran and
   itself exited 69 is not run a second time.
 
-Deferred, in no milestone: the Linux sampler, the battery factor, aging, Bazel, ninja, npm/pnpm.
+Deferred, in no milestone: the Linux sampler, the battery factor, aging across priorities, Bazel, ninja, npm/pnpm.
 
 ### Measuring throughput
 
@@ -660,6 +687,14 @@ otherwise idle and spectra's daemon running:
   load` stays for people and hosts without the daemon.
 - **`p50_wall_at_C` without a run at `C`:** the median wall time of all the key's runs stands
   (section 4, History).
+
+### To confirm
+
+- **An overdue build starts beside any outside load** (section 4), with one core at least and no other
+  grant. The decision of 2026-12-21 on alone grants says tokens in use plus outside load stay within
+  `C` for every grant; this passes it by at most one core, so that no build waits for ever on programs
+  the daemon doesn't schedule. An alone grant has no such exception. The other choice: such a build
+  waits until its `--wait` ends (75).
 
 ## Appendix: the sample probe
 

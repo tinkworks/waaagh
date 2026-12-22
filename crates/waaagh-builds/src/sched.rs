@@ -27,9 +27,6 @@ pub struct Config {
     /// Memory kept free beside the grants (host-load's 8 GB; [`Config::host_memory`] lowers it on a
     /// small host).
     pub floor_mem_mb: u64,
-    /// The host's memory in MB, when known: a build that needs more than this less the floor runs
-    /// with no other grant beside it instead of never.
-    pub mem_total_mb: Option<u64>,
     /// Disk kept free on a build's volume: the larger of this and [`Config::disk_floor_share`].
     pub disk_floor_bytes: u64,
     /// The share of the volume kept free, in percent.
@@ -86,7 +83,6 @@ impl Config {
             cpus,
             tokens: cpus.saturating_add(cpus / 5),
             floor_mem_mb: 8192,
-            mem_total_mb: None,
             disk_floor_bytes: 100_000_000_000,
             disk_floor_share: 5,
             borrow_max_s: 120.0,
@@ -107,10 +103,9 @@ impl Config {
         }
     }
 
-    /// Records the host's memory: the floor is at most a quarter of it, so a host of 8 or 16 GB still
-    /// has room for a build.
+    /// Lowers the memory floor to at most a quarter of the host's memory: 8 GB of 16 leaves too little
+    /// for a build beside the system.
     pub fn host_memory(&mut self, total_mb: u64) {
-        self.mem_total_mb = Some(total_mb);
         self.floor_mem_mb = self.floor_mem_mb.min(total_mb / 4);
     }
 
@@ -432,6 +427,8 @@ pub struct State {
     /// A full window was seen since this daemon started.
     e_ready: bool,
     first_sample: Option<Instant>,
+    /// The first sample taken since the last grant ended; `None` while one is held.
+    quiet_since: Option<Instant>,
     /// The 1-minute load at the last sample, and whether it is over [`Config::crowded_load`].
     load1: Option<f64>,
     overloaded: bool,
@@ -464,6 +461,7 @@ impl State {
             e_samples: VecDeque::new(),
             e_ready: false,
             first_sample: None,
+            quiet_since: None,
             load1: None,
             overloaded: false,
             squeezed_since: None,
@@ -608,6 +606,7 @@ impl State {
             idle: None,
         };
         self.grants.insert(adopt.id.clone(), held);
+        self.quiet_since = None;
         Ok(Adopted { id: adopt.id.clone(), cores, again: false })
     }
 
@@ -673,6 +672,9 @@ impl State {
     /// RSS and FIFO bytes.
     pub fn observe(&mut self, now: Instant, obs: &Observation) {
         let first = *self.first_sample.get_or_insert(now);
+        if self.grants.is_empty() {
+            self.quiet_since.get_or_insert(now);
+        }
         self.observe_grants(obs);
         self.observe_idle(now);
         let live: f64 = self.grants.values().map(|g| g.live).sum();
@@ -929,6 +931,7 @@ impl State {
         let bytes = held.jobs(&self.cfg).saturating_sub(1);
         self.grants.insert(w.id.clone(), Held { fifo_bytes: bytes, ..held });
         self.last_start = Some(now);
+        self.quiet_since = None;
         Ok(Made { id: w.id, put_back: put_back(&excess) })
     }
 
@@ -1008,9 +1011,10 @@ impl State {
         Some(i128::from(available) - i128::from(held) - i128::from(self.cfg.floor_mem_mb))
     }
 
-    /// Whether `peak_mb` is more than this host could ever give a build: waiting can't help it.
-    fn oversize(&self, peak_mb: u64) -> bool {
-        self.cfg.mem_total_mb.is_some_and(|t| peak_mb > t.saturating_sub(self.cfg.floor_mem_mb))
+    /// Whether every sample of `E`'s window was taken with no grant held, so `E` is outside load
+    /// alone. While one runs, the CPU of its processes that the sampler misses reads as outside load.
+    fn quiet(&self) -> bool {
+        self.quiet_since.is_some_and(|q| self.e_samples.front().is_some_and(|(t, _, _)| *t > q))
     }
 
     /// `mem_room = available + Σ g.rss + freed − floor_mem`: what `mem_free` would be once every
@@ -1045,14 +1049,14 @@ fn put_back(read: &[(GrantId, u32)]) -> Vec<TokenMove> {
 /// for w in order, `first` until one before w lacks only cores:
 ///   if d and w ≠ d: skip, reason "behind d"
 ///   if a grant is alone: stop
-///   if w.alone: if no grants and E < 1: grant(w, B)
-///               else if E ≥ 1: skip, and so every later one but those waiting ≥ 5 min
-///               else draining = true; stop
+///   if w.alone: if any grants: draining = true; stop
+///               else if E < 1: grant(w, B)
+///               else if a grant ran in E's window: stop
+///               else skip, and so every later one but those waiting ≥ 5 min
 ///   if w.serial_key or any of w.resources is held or reserved: skip
 ///                                      (and reserve them all if w has waited ≥ 5 min)
 ///   if not disk_ok(w): skip
-///   if mem_free < w.peak: skip         (memory unknown: no memory check; a peak over the host's
-///                                       memory less the floor: only while a grant is held)
+///   if mem_free < w.peak: skip         (memory unknown: no memory check)
 ///   if grants and now − last_start < 0.5 s: stop
 ///   n = min(w.cores_max, free)         (no grants: free is at least 1 while E < B)
 ///   if first and w has waited ≥ 5 min:
@@ -1102,14 +1106,12 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
     // running grants would make room for; nothing else starts until it fits. One past it that fits
     // already is tried first. One that no end could make room for holds nothing up.
     let past = |w: &Waiter| w.mem_passed >= state.cfg.mem_pass_max;
-    // A build the host could never fit runs with no other grant, rather than never.
-    let oversize = |w: &Waiter| state.oversize(w.spec.peak_mb);
-    let fits = |w: &Waiter| mem_free.is_none_or(|m| m >= i128::from(w.spec.peak_mb)) || (oversize(w) && state.grants.is_empty());
+    let fits = |w: &Waiter| mem_free.is_none_or(|m| m >= i128::from(w.spec.peak_mb));
     let room = state.mem_room_mb();
     let drain = order
         .iter()
         .copied()
-        .filter(|w| past(w) && !fits(w) && (oversize(w) || room.is_some_and(|r| r >= i128::from(w.spec.peak_mb))))
+        .filter(|w| past(w) && !fits(w) && room.is_some_and(|r| r >= i128::from(w.spec.peak_mb)))
         .min_by_key(|w| (w.arrival, &w.id));
     let mut order = order;
     let first = order.iter().copied().filter(|w| past(w) && fits(w)).min_by_key(|w| (w.arrival, &w.id)).map(|w| w.id.clone());
@@ -1129,8 +1131,8 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
     // A waiter before this one lacks only cores, or waits for the halt: this one, overdue or not, may
     // not start on terms that one was refused, or a higher priority would wait for its whole run.
     let mut outranked = false;
-    // The alone run that only outside load holds. It can't start whatever else does, so it doesn't
-    // hold an overdue build of its priority or a higher one.
+    // The alone run that only outside load holds, judged with the host drained and quiet for a whole
+    // window: then it doesn't hold an overdue build of its priority or a higher one.
     let mut alone_outside: Option<&Waiter> = None;
     // Serial keys and resources an overdue waiter needs while another of them is held: a build that
     // takes one of two would else keep it waiting for ever, a stream of them taking turns.
@@ -1163,12 +1165,15 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
         }
         if w.spec.alone {
             // Every token, so outside load must be under one core: `⌊E⌋ + B ≤ B` (invariant 1).
-            if e >= state.cfg.alone_max_external {
-                alone_outside = alone_outside.or(Some(w));
-                say(w, format!("alone run waiting for outside load under {} core ({e:.1} now)", state.cfg.alone_max_external));
-            } else if !state.grants.is_empty() || state.pool < b {
+            if !state.grants.is_empty() || state.pool < b {
                 stop = Some("alone run draining".into());
                 say(w, format!("alone run draining: {} grants left", state.grants.len()));
+            } else if e >= state.cfg.alone_max_external && !state.quiet() {
+                stop = Some("behind an alone run waiting for a quiet host".into());
+                say(w, format!("alone run waiting for outside load to be read with no build running ({e:.1} cores now)"));
+            } else if e >= state.cfg.alone_max_external {
+                alone_outside = alone_outside.or(Some(w));
+                say(w, format!("alone run waiting for outside load under {} core ({e:.1} now)", state.cfg.alone_max_external));
             } else {
                 out.push(Grant { waiter: w.id.clone(), from_pool: b, loans: Vec::new(), cores_min: b, short: false });
                 stop = Some("behind an alone run".into());
@@ -2516,6 +2521,9 @@ mod tests {
         clock: Fake,
         s: State,
         busy: f64,
+        /// The part of each grant's cores the sampler misses.
+        missed: f64,
+        mem: u64,
         ends: Vec<(u32, GrantId)>,
         t: u32,
     }
@@ -2527,7 +2535,7 @@ mod tests {
             s.observe(clock.now(), &obs(busy));
             clock.advance(Duration::from_secs(10));
             s.observe(clock.now(), &obs(busy));
-            Stream { clock, s, busy, ends: Vec::new(), t: 0 }
+            Stream { clock, s, busy, missed: 0.0, mem: 64_000, ends: Vec::new(), t: 0 }
         }
 
         /// A second passes; what starts runs `secs`. Returns what started.
@@ -2538,7 +2546,9 @@ mod tests {
             for (_, id) in self.ends.extract_if(.., |(t, _)| *t <= self.t) {
                 self.s.end(&id);
             }
-            self.s.observe(now, &obs(self.busy));
+            let ours: u32 = self.s.grants().map(Held::allot).sum();
+            let busy = self.busy + self.missed * f64::from(ours);
+            self.s.observe(now, &Observation { mem_available_mb: Some(self.mem), ..obs(busy) });
             let got = grant_all(&mut self.s, now);
             for id in &got {
                 self.s.start(id, self.t);
@@ -2615,28 +2625,73 @@ mod tests {
     }
 
     /// waaagh#865's review: on 16 GB with 12,000 MB available a cargo build's 4,096 MB never fit
-    /// beside a floor of 8,192. And one larger than the host runs alone rather than never.
+    /// beside a floor of 8,192.
     #[test]
-    fn a_small_hosts_memory_holds_no_build_for_ever() {
+    fn a_small_host_has_room_for_a_build_beside_the_floor() {
         let mut w = Stream::new(4, 0.0);
         w.s.cfg.host_memory(16_384);
         assert_eq!(w.s.cfg.floor_mem_mb, 4_096);
         let mut a = spec("a", "a");
         (a.cores_min, a.cores_max, a.peak_mb) = (1, 4, 4_096);
-        w.s.request(a.clone(), w.clock.now());
-        let now = w.clock.now();
-        w.s.observe(now, &Observation { mem_available_mb: Some(12_000), ..obs(0.0) });
-        let small = grant_all(&mut w.s, now).pop().expect("12,000 less the floor fits 4,096");
-        w.s.start(&small, 50);
-        (a.lane, a.key, a.serial_key, a.peak_mb) = ("huge".into(), "huge".into(), None, 60_000);
-        let huge = w.s.request(a, now);
-        w.clock.advance(Duration::from_secs(3));
-        assert_eq!(admit(&w.s, w.clock.now()), [], "not beside another");
-        w.s.end(&small);
-        assert_eq!(grant_all(&mut w.s, w.clock.now()), [huge]);
+        w.s.request(a, w.clock.now());
+        w.mem = 12_000;
+        assert_eq!(w.second(20).len(), 1, "12,000 less the floor fits 4,096");
         let mut big = even(16);
         big.host_memory(128 << 10);
         assert_eq!(big.floor_mem_mb, 8_192, "unchanged from 32 GB up");
+    }
+
+    /// waaagh#865's second review: a build larger than the host started alone, whatever memory was
+    /// free, and drained the host for it before a red-main fix. It only waits, holding nothing up.
+    #[test]
+    fn a_build_larger_than_the_host_waits_and_holds_nothing_up() {
+        let mut w = Stream::new(16, 0.0);
+        w.s.cfg.host_memory(16_384);
+        let build = |lane: &str, priority: Priority, peak_mb: u64| {
+            let mut b = spec(lane, lane);
+            (b.cores_min, b.cores_max, b.priority, b.peak_mb) = (2, 2, priority, peak_mb);
+            b
+        };
+        w.mem = 500;
+        let huge = w.s.request(build("huge", Priority::Speculative, 13_000), w.clock.now());
+        assert!((0..20).all(|_| w.second(60).is_empty()), "with 500 MB free");
+        w.mem = 14_000;
+        for t in 0..80 {
+            if u32::is_multiple_of(t, 10) {
+                w.s.request(build(&format!("s{t}"), Priority::Normal, 500), w.clock.now());
+            }
+            assert!(!w.second(60).contains(&huge));
+        }
+        let red = w.s.request(build("red", Priority::RedMain, 100), w.clock.now());
+        assert!(w.until(&red, 60, 10, |_, _, _| {}) <= 10);
+    }
+
+    /// waaagh#865's second review: the sampler misses half the CPU of the daemon's own builds, which
+    /// reads as outside load. Overdue builds passed the alone run for as long as any of them ran.
+    #[test]
+    fn an_alone_run_is_not_passed_because_of_cpu_missed_in_our_own_builds() {
+        let mut w = Stream::new(16, 0.2);
+        w.missed = 0.5;
+        let two = |lane: &str| {
+            let mut b = spec(lane, lane);
+            (b.cores_min, b.cores_max, b.jobserver) = (2, 2, false);
+            b
+        };
+        let stream = |s: &mut State, t: u32, now: Instant| {
+            if t.is_multiple_of(20) {
+                s.request(two(&format!("s{t}")), now);
+            }
+        };
+        for t in 0..600 {
+            let now = w.clock.now();
+            stream(&mut w.s, t, now);
+            w.second(if t == 580 { 400 } else { 60 });
+        }
+        let mut t = spec("t", "timing");
+        t.alone = true;
+        let alone = w.s.request(t, w.clock.now());
+        let waited = w.until(&alone, 60, 8000, stream);
+        assert!(waited <= 400, "what ran, then a window without builds: {waited} s");
     }
 
     /// waaagh#865's review: an ordinary build behind an alone run that outside load of 1.5 cores
@@ -2705,6 +2760,11 @@ mod tests {
         assert_eq!(grow(&mut w, 1, 0.0), Some(3), "it has a token to spare");
         let mut other = spec("other", "other");
         (other.cores_min, other.cores_max) = (16, 16);
+        let mut red = other.clone();
+        (red.lane, red.priority) = ("red".into(), Priority::RedMain);
+        let red = w.s.request(red, w.clock.now());
+        assert_eq!(grow(&mut w, 0, 0.0), Some(3), "a higher priority waits: not at all");
+        w.s.cancel(Some(&red), None);
         let other = w.s.request(other, w.clock.now());
         assert_eq!(grow(&mut w, 0, 0.0), Some(4), "someone waits: to its minimum");
         w.s.cancel(Some(&other), None);

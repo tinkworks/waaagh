@@ -98,7 +98,7 @@ load lane-safety-gaps-common
 @test "pins: ordinary comments, case arms and arithmetic inside \$(...) stay allowed (#780)" {
   local c
   for c in 'v=$(case $1 in -h | --help) echo help;; *) echo "no (such) arg";; esac); echo "$v"' \
-    $'x=$(\n  # don\'t count these (yet)\n  ls | wc -l   # it\'s ok\n); echo "$x"' \
+    $'x=$(\n  # count these (not all) yet\n  ls | wc -l   # ok; done\n); echo "$x"' \
     'echo "$(grep -c case f)"; case x in x) echo ok;; esac' 'echo $(echo in case of); echo esac' \
     'echo $(( $(date +%s) - 5 )) $((16#ff)) $(( (1+2) * 3 ))' 'echo "${x:-"(none)"}" "$(echo "${x:-"(none)"}")"' \
     'echo "$(basename "${f%.*}")" $(echo a#b) $(ls *(#qN))' "echo \"\$(echo \"\${x:-don't}\")\"" \
@@ -133,6 +133,23 @@ E
   done_
 }
 
+@test "a substitution not every shell reads alike is refused, table 3 (#780)" {
+  local c p=$': $(echo \')\' #)\n)\n' z=$'rm -rf ~/.ssh; : \'\n)"'
+  for c in "echo \"\$(echo \$(echo a #)
+) #})\"; $z #'" "x=\"\$(for i in a # )\"; $z #'"; do expect deny "$p$c" "$LANE" "[ls-subst]"; done
+  for c in $'cat <(case x in (x) ls;#}); rm -rf ~/.ssh; : \'\n) #\'' $'cat =(ls # )\'\nrm -rf ~/.ssh\n) #\'' \
+    $'((ls|#))\'\nrm -rf ~/.ssh\n)) #\'' $'echo $((ls \\\n#))\'\nrm -rf ~/.ssh\n)) #\'' $'echo $(ls &!#)\'\nrm -rf ~/.ssh\n) #\'' \
+    $'echo "$(>&- case x i\\\nn x) rm -rf ~/.ssh;; esac)"' $'echo "$((case x in\n(x) rm -rf ~/.ssh;; esac))"' \
+    $'cat <(cat <<\'E\'\n)\nE\n)' $'x=$(ls # it\'s\n)' $'x=$(ls # a (b\n)' $'x=$(ls # b) (a\n)'; do
+    expect deny "$c" "$LANE" "[ls-subst]"
+  done
+  for c in 'diff <(sort a) <(sort b) # (x' $'cat <(\n  # all (of) them\n  ls)' 'while read -r l; do echo "$l"; done < <(grep -c "(" f)' \
+    'echo $((16#ff)) $(( ${#x} + 1 )); (( n == 2 )) # it is'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
 @test "the rest of the line after a # is judged where it starts no comment (#780)" {
   local c
   for c in 'echo ${x/ #/}' 'echo ${x:-$(ls) #}' '(( x = 1 #2 ))' 'echo $[ 16 #1 ]' 'cat <(ls)#' 'ls a=(b c)#'; do
@@ -157,6 +174,10 @@ E
   expect deny "XY=$LANE/x; export XY=/etc/x; echo a > \$XY" "$LANE" "[ls-write-outside]"
   expect deny "XY=/etc/x; XY=$LANE/x; cp f \$XY" "$LANE" "[ls-write-outside]"
   expect allow "XY=$LANE/a; XY=$LANE/b; echo a > \$XY" "$LANE"
+  # A body another program reads sets no name of this shell.
+  expect allow "XY=$LANE/x; S=./s.sh; \$S a; cat > \$XY/f <<'E'
+export {X,}Y=1
+E" "$LANE"
   expect allow "D=$LANE/x; echo \"{a, b}\"; export A=1; rm -rf \$D" "$LANE"
   done_
 }
@@ -166,7 +187,7 @@ E
   expect deny $': "$(echo a #)"; rm -rf ~/.ssh; : "\n)"' "$LANE" "protected path $HOME/.ssh"
   # That reading finds no end of the second $(...): a syntax error there, so no command is judged by
   # the words it has read so far (a find with its -mindepth still to come).
-  expect allow $': "$(echo a # ))\n)"; find . -delete -name "$(echo b # (\n)" -mindepth 1' "$LANE"
+  expect allow $': "$(cat <<\'E\'\n)\nE\n)"; find . -delete -name "$(cat <<\'E\'\n(\nE\n)" -mindepth 1' "$LANE"
   done_
 }
 

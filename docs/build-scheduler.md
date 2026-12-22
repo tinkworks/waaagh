@@ -740,15 +740,14 @@ otherwise idle and spectra's daemon running:
 2026-12-21 and 22 (UTC), on the owner's 16-core Mac. **As shipped, the daemon is slower than what it
 replaced.** With many agents it finishes later than the scripts' old fixed slots in every simulated
 case but one (about even if overload halves throughput), and on 4 cores with any outside load it starts
-no cargo build at all. Other settings change that; the owner chose 1.2 promised cores a core, and "As
-built" below has its numbers. "As
-shipped" is the daemon of 2026-12-21, before waaagh#865, which lets every build start in the end but
+no cargo build at all. Other settings change that; the owner chose 1.2 promised cores a core, and
+"What the owner decided on" below has its numbers beside the others'. "As shipped" is the daemon of 2026-12-21, before waaagh#865, which lets every build start in the end but
 makes none of it faster: 4,761 s against 4,812 with 29 agents, the longest wait 415 s against 1,583.
 Its rows below come from the same tool in a checkout with it merged (head c6ff4a5); the new settings gave
 the same numbers there.
 Nearly all of this is simulation; the run described under "Measuring throughput" has not been made.
 
-The tables up to "As built" were made with the tool as of waaagh#864 (commit 62e2667), where "new settings"
+The tables up to "What the owner decided on" were made with the tool as of waaagh#864 (commit 62e2667), where "new settings"
 means 2 tokens a core and nothing is given back. The tool now calls the daemon of 2026-12-21 "daemon before" and
 its "daemon as it ships" is the one built.
 
@@ -881,7 +880,7 @@ the model cores are shared by thread, so more build threads get a larger share, 
 programs lose is not counted. For the choice of tokens it means: on a busy host each step down costs
 much more than on a quiet one, and tokens for `C` alone leave almost nothing to build with.
 
-Tokens over `C`, the cap and the short gap are needed together. Plain slots are nearly as fast and much
+Tokens over `C`, the cap and the short gap are needed together. Plain slots are about as fast and much
 simpler; the daemon adds memory admission and one queue.
 
 **Tests under half a core.** In the cases of `rank`, with overload free and the storm aside, no test run
@@ -991,6 +990,10 @@ fixed slots are faster in every case**, at every number of tokens. What the daem
 aren't squeezed, and memory: neither kind of slots checks it, and on the small machine the plain slots fill all 12 GB, for which
 the model doesn't slow them down. In a storm fewer tokens cost the most: outside load above the cores nearly stops the
 daemon at 1.2 (1,161 s against 233).
+
+By the measure of the sweep above, the worst case over the best policy's, as built is 2.18 on a quiet host and 7.79
+on a busy one (seeds 6 to 10; the busy one is 29 agents beside 16 busy threads, 204 s), against 2.48 and 2.11 for the
+fixed slots.
 
 When the owner chose, 1.5 tokens a core stood at 19 / 45 / 51 s, before idle cores were given back; 1.2 costs up to twice as
 much waiting on a busy host.

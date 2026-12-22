@@ -405,11 +405,14 @@ those 30 s.
 
 - **With a FIFO**, the daemon takes the idle bytes out of it, all but one spare: an empty FIFO is how a build says it
   wants more.
-- **Without one, and for tests**, only the count moves: the threads were set at the start and can't be taken
-  away. Such a grant asks for its cores back by using more than it holds, and until it gets them it may run on
-  more cores than are counted for it. The surplus reads as outside load, so the daemon admits less meanwhile.
-- **Back again:** a grant that needs what it gave back gets it from the pool at the next tick, before any build
-  starts with it, unless one of a higher priority waits. If the cores went to another build, it waits for them.
+- **Without one**, and for the threads of test programs, only the count moves: the threads were set at the start and can't be taken
+  away. Such a grant asks for its cores back by using more than it holds (a test also by an empty FIFO, while it
+  compiles), and until it gets them it may run on more cores than are counted for it. Nothing counts the surplus:
+  outside load is the busy cores less all the live CPU of the grants. So builds together can run more threads than were
+  promised; the number of lanes and the memory check bound it.
+- **Back again:** a grant that needs what it gave back gets it from the pool at the next tick, unless a waiting build of
+  a higher priority could start with those cores now. It has no first claim on them: when a build ends, the daemon
+  admits the next at once, not at the tick, so with builds always waiting the cores can go to several others first.
 - Alone runs, adopted grants and grants in a loan give nothing back.
 
 Why: in the live history as read on 2026-12-22 at 05:05 UTC (3,272 runs), runs over 5 s used 0.21 of each core they held,
@@ -491,7 +494,8 @@ after every step:
 7. The sampler runs whenever the daemon is up, so after an idle spell `E` reads from a full window
    and only a restart waits 10 s for one.
 8. On generated workloads, the makespan is no worse than today's token rule run on the same model.
-9. At every step the tokens held (FIFO bytes, implicit tokens and tokens in use) sum to at most `B`.
+9. At every step the tokens held (FIFO bytes, implicit tokens and tokens in use) sum to at most `B`, but for the
+   one token over it that a build adopted with the pool empty holds (section 5).
 10. Every loan is repaid to a live lender by the end of the borrower's grant.
 11. No oscillation: no grant lends within 10 s of being repaid.
 
@@ -504,12 +508,14 @@ A bug the model finds gets a named regression test (docs/development.md).
 **Daemon restart:** a wrapper whose connection drops reconnects for up to its `--wait`. A waiter asks
 again and takes its place back by `(lane, key)` if within 120 s, else joins at the back. A running
 build is re-registered with `adopt {id, pgid, cores}`; the daemon checks the group is alive, keeps
-the FIFO by path, and records the claim as the full `cores`, at most the pool's. The same adopt
+the FIFO by path, and records the claim as the full `cores`, at most the pool's and one at least. The same adopt
 again (same id and group, a retry on a dropped connection) answers the grant already held and takes
 nothing. An adopt is refused, and the build counts as external load, when its id is this daemon's
-own, its id is held with another group, its group is held under another id, or no token is free:
-so no token is taken twice or lost with an overwritten grant. The ledger of loans is gone with the
-old daemon: an adopted grant gets `allot = cores`, no refill, and neither lends nor borrows until it
+own, its id is held with another group, or its group is held under another id:
+so no token is taken twice or lost with an overwritten grant. After cores were given back, the
+builds ask for more than there is, since a wrapper knows only the cores it was told at its start. Those that find the pool
+empty hold one core each over the promise, and nothing new starts until the total is within it again. The ledger of loans
+is gone with the old daemon: an adopted grant gets `allot = cores`, no refill, and neither lends nor borrows until it
 ends. Bytes it held on loan stay in its FIFO, so a borrower may run with more than its `cores` and its
 lender with fewer; only their sum is conserved, since nothing was minted. A group whose wrapper died
 with the daemon is not adopted and counts as external load.
@@ -608,7 +614,8 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
      beside a daemon that still holds the lock exits 0 and serves nothing, and a `run` in between exits 69.
      Not `shutdown --when-idle`: with builds always waiting it never comes.
   3. Running builds go on. Their wrappers look for the daemon every 250 ms, for up to their `--wait`, and re-register
-     with the cores they hold; those don't grow, give nothing back and leave no history.
+     with the cores they were told at their start; those don't grow, give nothing back and leave no history. If the old
+     daemon had taken cores back, the last to come get fewer, one at least, and new builds wait until enough have ended.
   4. Waiting builds ask again by themselves and lose their place and their age. For 10 s nothing starts.
   5. Point the callers at the new binary: an older one can't read the new `queue`. Its `run` still works.
 

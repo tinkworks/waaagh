@@ -34,7 +34,7 @@ pub const OPS: &[Op] = &[
         cli: "waaagh build queue [--json]",
         mcp: Some("build_queue"),
         input: "",
-        output: "every grant and waiter, the budget, the daemon's cost",
+        output: "every grant and waiter; cores promised, granted and used; the daemon's cost",
     },
     Op {
         name: "history",

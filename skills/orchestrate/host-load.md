@@ -36,6 +36,10 @@ HOLD or BACKOFF turns the `dispatch=<n>` reason into `host-hold`.
   does not. Memory holds are never lifted this way.
 - **Disk** (#812): the volume of the worktree root must have the smaller of 100 GB and 5% free, or
   no new lane starts; see [Disk floor and build folders](#disk-floor-and-build-folders).
+- **A process storm or a critical alert** (kaeawc/spectra#1383): when spectra reports one job starting
+  processes without end, or a critical alert that holds, no new lane starts, `--lag-admit` or not, and the
+  reason has spectra's words. A spectra without these fields holds nothing for them. While the build daemon
+  answers instead (`ORCHESTRATE_BUILD_DAEMON=1`), spectra isn't asked and neither is seen.
 - **Hold** (exit 3): start nothing new, keep running lanes. **Back off** (exit 4, under 4 GB of
   memory free, or under half of the disk floor): start nothing and let running lanes finish before refilling.
 - **Device slots:** a third device slot per platform only at 12 GB free or more; the
@@ -49,6 +53,7 @@ HOLD or BACKOFF turns the `dispatch=<n>` reason into `host-hold`.
 |---|---|---|
 | `indexing` | `fseventsd` or Spotlight (`mds`, `mds_stores`, `mdworker`) leads, usually churning on many worktrees full of `node_modules` and build output | Shrink the worktree set first (`wt-cleanup.sh --apply`). Then move the rest under a `.noindex` root Spotlight skips (`wt-root.sh migrate`, dry run first; see [Worktrees out of Spotlight](#worktrees-out-of-spotlight)). Only then raise an owner blocker: exclude the worktree root from Spotlight (System Settings > Spotlight > Search Privacy). `fseventsd` keeps its memory until a restart, so if its RSS stays high, ask the owner to plan a reboot. Waiting does not fix it. |
 | `lanes` | Processes whose working directory is in a lane worktree lead | Hold; check gates go through `gate-slot.sh` and that finished lanes stopped the PIDs they started. The worktree column names the lane. |
+| `process-storm` | One job starts processes without end, each too short-lived for the CPU table | Start nothing. If it is yours, stop it by the PID or folder that the cause names; else tell the owner. |
 | `ci-runner` | A self-hosted CI runner on this host leads (spectra names it since v0.1.0, kaeawc/spectra#603) | Lower the lane cap while it runs; do not look for a runaway lane. |
 | `other` | Something outside the lanes leads (a backup, a browser, an IDE) | Tell the owner what it is. Do not stop it. |
 | `idle` | Nothing leads the CPU table | The load is falling or was brief: read it again before holding. |

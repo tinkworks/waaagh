@@ -8,7 +8,8 @@
 //!    so an alone grant, which takes `B`, waits for `E < 1` (the owner's decision of 2026-12-21).
 //!    Every other grant also keeps `E + Σ claim ≤ B`, since `free` rounds `B − E` down, except one
 //!    core for a build with no other grant. The one grant that may pass `⌊E⌋ + Σ claim ≤ B` is an
-//!    overdue build's, with no other grant and one core. On hosts of 1, 2, 4 and 16 cores.
+//!    overdue build's, with no other grant and one core. On hosts of 1, 2, 4 and 16 cores, with a
+//!    budget `B` of 1, 1.2 (the daemon's own) and 2 tokens a core.
 //! 3. No two grants share a serial key or a resource; nothing runs beside an alone grant.
 //! 4. Every waiter has one of three priorities. No waiter passes one of its own priority that came
 //!    before it and has waited `Config::overdue`, or one of a higher priority that could have had its
@@ -21,6 +22,7 @@
 //! 9. The tokens held (FIFO bytes, implicit tokens, tokens in use) and the pool sum to `B`, and each
 //!    grant physically holds what the ledger says it does, adopts included: the same adopt again
 //!    takes nothing, and a refused one changes nothing.
+//!    A grant that gives idle cores back keeps one at least; without a FIFO only the count moves.
 //! 10. Every loan is repaid to a live lender by the end of the borrower's grant.
 //! 11. No grant lends within 10 s of being repaid.
 //! 12. Memory (waaagh#852): the host has [`MEM`] MB, of which other programs take some and each
@@ -260,6 +262,7 @@ struct World {
     overdue_granted: usize,
     /// Builds over [`MEM`] less the floor that ran, once the state knew the host's memory.
     grew: usize,
+    gave_back: usize,
 }
 
 /// The hosts' cores, 16 most of the time.
@@ -289,10 +292,25 @@ fn to_spec(b: &BuildSpec, cores: u32) -> Spec {
     }
 }
 
+/// The daemon's own settings half the time; else one token a core with starts 2 s apart and a whole
+/// claim for 10 s, or two tokens a core and the halt on.
+fn config(cores: u32, promise: u32) -> Config {
+    let secs = Duration::from_secs;
+    let mut cfg = Config::new(cores);
+    match promise {
+        0 => Config { tokens: cores, start_gap: secs(2), young: secs(10), ..cfg },
+        1 => {
+            cfg.promise(u32::MAX);
+            Config { halt: true, ..cfg }
+        }
+        _ => cfg,
+    }
+}
+
 impl World {
-    fn new(cores: u32) -> Self {
+    fn new(cores: u32, promise: u32) -> Self {
         let clock = Fake::default();
-        let mut state = State::new(Config::new(cores), "a1");
+        let mut state = State::new(config(cores, promise), "a1");
         // The daemon's first full window.
         state.observe(clock.now(), &Observation { mem_available_mb: Some(MEM), ..Observation::default() });
         clock.advance(Duration::from_secs(10));
@@ -324,6 +342,7 @@ impl World {
             never_fit: 0,
             overdue_granted: 0,
             grew: 0,
+            gave_back: 0,
         }
     }
 
@@ -472,8 +491,10 @@ impl World {
         }
         for g in s.grants() {
             let Some(b) = self.builds.get(&g.id) else { return Err(format!("step {step}: grant {} has no build", g.id)) };
-            if b.spec.jobserver && b.held() != g.allot() {
-                return Err(format!("step {step}: grant {} holds {} tokens, the ledger says {}", g.id, b.held(), g.allot()));
+            // An alone run holds every token and is given the host's real cores.
+            let want = if g.spec.alone { g.allot().min(s.cfg.cpus) } else { g.allot() };
+            if b.spec.jobserver && b.held() != want {
+                return Err(format!("step {step}: grant {} holds {} tokens, the ledger says {want}", g.id, b.held()));
             }
         }
         let held: u32 = self.builds.iter().filter(|(id, _)| s.grant(id).is_some()).map(|(_, b)| b.held()).sum::<u32>() + s.pool();
@@ -648,7 +669,7 @@ impl World {
                     }
                     self.grants_made += 1;
                     let spec = self.waiting.remove(&id).ok_or_else(|| format!("step {step}: granted unknown {id}"))?;
-                    let allot = self.state.grant(&id).map_or(0, crate::sched::Held::allot);
+                    let allot = self.state.grant(&id).map_or(0, |g| g.jobs(&self.state.cfg));
                     self.next_pgid += 1;
                     self.state.start(&id, self.next_pgid);
                     let left = spec.phases.first().map_or(0, |p| p.secs);
@@ -746,6 +767,7 @@ impl World {
             );
         }
         obs.mem_available_mb = Some(MEM.saturating_sub(resident));
+        obs.load1 = Some(obs.host_busy);
         // The daemon admits on each `end` at once, before it samples again (daemon.rs, `End`).
         for id in ends {
             let moves = self.state.end(&id);
@@ -780,6 +802,16 @@ impl World {
                 if e + f64::from(claims) > f64::from(b) + 1e-9 {
                     return Err(format!("step {step}: after {to} grew by {}, E {e} + Σ claim {claims} > {b}", m.n));
                 }
+                continue;
+            }
+            if let (Holder::Grant(from), Holder::Pool, Why::GiveBack) = (m.from.clone(), &m.to, m.why) {
+                let fifo = self.builds.get(&from).is_some_and(|b| b.spec.jobserver);
+                let got = if fifo { self.read(&from, m.n) } else { m.n };
+                self.state.apply_move(&m, got, now);
+                if self.state.grant(&from).is_none_or(|g| g.allot() == 0) {
+                    return Err(format!("step {step}: {from} gave its last core back"));
+                }
+                self.gave_back += 1;
                 continue;
             }
             let (Holder::Grant(from), Holder::Grant(to)) = (m.from.clone(), m.to.clone()) else {
@@ -820,10 +852,12 @@ impl World {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm an action, one label an outcome")]
 #[test]
 fn the_rules_keep_their_invariants() {
-    property(gens::tuple((gens::u32_range(0..=7), acts())), |cx, (host, acts): (u32, Vec<Act>)| {
-        let mut w = World::new(CORES[host as usize]);
+    let host = gens::tuple((gens::u32_range(0..=7), gens::u32_range(0..=3)));
+    property(gens::tuple((host, acts())), |cx, ((host, promise), acts): ((u32, u32), Vec<Act>)| {
+        let mut w = World::new(CORES[host as usize], promise);
         for (step, act) in acts.iter().enumerate() {
             let r = match act {
                 Act::Arrive(b) => {
@@ -905,6 +939,9 @@ fn the_rules_keep_their_invariants() {
         if w.adopted_again > 0 {
             cx.collect("adopted again");
         }
+        if w.gave_back > 0 {
+            cx.collect("gave back");
+        }
         if w.overdue_granted > 0 {
             cx.collect("overdue granted");
         }
@@ -914,7 +951,8 @@ fn the_rules_keep_their_invariants() {
     })
     // The generator must reach lending, not just pass.
     .cover("lent", 1.0)
-    .cover("repaid", 0.25)
+    // Seen in 0.4 % of runs: 0.25 is too near for 10,000 runs to decide.
+    .cover("repaid", 0.1)
     .cover("granted three", 10.0)
     .cover("alone granted", 1.0)
     .cover("adopted again", 1.0)
@@ -922,6 +960,7 @@ fn the_rules_keep_their_invariants() {
     .cover("held past the bound", 0.5)
     .cover("never fits", 1.0)
     .cover("overdue granted", 0.25)
+    .cover("gave back", 1.0)
     .check();
 }
 
@@ -932,12 +971,12 @@ fn the_rules_keep_their_invariants() {
 #[test]
 fn a_long_build_starts_within_a_bound_whatever_stream_and_load_it_meets() {
     let short = gens::tuple((gens::u32_range(1..=8), gens::u32_range(1..=16), gens::u32_range(1..=4)));
-    let host = gens::tuple((gens::u32_range(0..=7), gens::u32_range(0..=200)));
+    let host = gens::tuple((gens::u32_range(0..=7), gens::u32_range(0..=200), gens::u32_range(0..=3)));
     property(
         gens::tuple((short, gens::u32_range(1..=8), host)),
-        |cx, ((secs, par, min), every, (host, load)): ((u32, u32, u32), u32, (u32, u32))| {
+        |cx, ((secs, par, min), every, (host, load, promise)): ((u32, u32, u32), u32, (u32, u32, u32))| {
             let cores = CORES[host as usize];
-            let mut w = World::new(cores);
+            let mut w = World::new(cores, promise);
             w.external = cores * load / 100;
             let build = |lane: u32, history: bool, cores_min: u32, secs: u32| BuildSpec {
                 test: false,

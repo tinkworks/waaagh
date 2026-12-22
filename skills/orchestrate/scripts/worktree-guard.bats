@@ -474,10 +474,17 @@ wrap() { printf '%s' "${1//@/$2}"; }
     check allow "$T/widget" "${c//D/$T/tmp}; git worktree add $L/ok"
   done
   # A cd that does move the shell is still believed.
-  check allow "$T/widget" "command -p cd $L; git worktree add a"
-  check allow "$T/widget" "command cd $L; git worktree add a"
-  check allow "$T/widget" "builtin cd $L; git worktree add a"
-  check deny "$T/home" "command -p cd $T/widget; git worktree add a"
+  check allow "$T/widget" "time cd $L; git worktree add a"
+  # zsh does not move the shell for these: the directory is unknown.
+  for c in 'command cd' 'command -p cd' 'builtin cd' 'builtin -- cd' 'time -p cd' 'time -- cd'; do
+    check deny "$T/widget" "$c $L; git worktree add a"
+    check allow "$T/widget" "$c $L; git worktree add $L/a"
+  done
+  # A function defined right after { is not a group.
+  for c in '{ f() { cd D; }; git worktree add y; }' '{ f() { cd D; }; }; git worktree add y' '{ f () { cd D; }; }; git worktree add y' '{ time f() { cd D; }; }; git worktree add y' \
+    '{ ! f() { cd D; }; }; git worktree add y' '{ { f() { cd D; }; }; }; git worktree add y' '{ f() { cd D; }; git worktree add y; } | cat' $'{ f()\n{ cd D; }; }; git worktree add y' '{ function f { cd D; }; }; git worktree add y'; do
+    check deny "$T/widget" "${c//D/$L}"
+  done
   run_checks
 }
 

@@ -14,12 +14,17 @@
 #   --skip-repo      leave a repository another orchestrator owns alone: a glob matched against
 #                    owner/repo and repo; also the words of $ORCHESTRATE_GC_SKIP_REPOS
 #   --apply          delete; without it nothing changes
-# Folders:
-#   - a cargo target/ at most 3 levels below the worktree: beside a Cargo.toml, holding cargo's
-#     CACHEDIR.TAG or .rustc_info.json
-#   - a target.quarantine-*/ there (cargo-seed.sh, or a sweep that was stopped)
-#   - the lane's build dir (_build_dirs.sh: where build-dirs.tsv sends Xcode, Gradle and temporary
-#     output), when its .worktree marker names this worktree
+# Folders, and what goes from them (_build_outputs.pl knows the layouts). Anything else in one stays,
+# the folder with it, and its row names it:
+#   - a cargo target/ at most 3 levels below the worktree, beside a Cargo.toml and holding cargo's
+#     CACHEDIR.TAG or .rustc_info.json: from each profile directory (debug, release, a custom one, also
+#     below a target triple or in a target directory nested in it) cargo's own directories, locks and
+#     compiled files; doc/ and tmp/ (CARGO_TARGET_TMPDIR); cargo's own files once nothing else is left
+#   - a target.quarantine-*/ there (cargo-seed.sh), likewise
+#   - the lane's build dir (_build_dirs.sh, build-dirs.tsv), when its .worktree marker names this
+#     worktree: xdg-cache/, Xcode's DerivedData, Gradle's project cache, a cargo target/. Its tmp/ stays
+#   - in all of them, what a sweep that was stopped had moved aside (.waaagh-gc-*)
+#   An entry with a .git, a *.git or a .jj anywhere below it stays.
 # A folder is listed only when ALL of this holds; the reason of a keep row names what did not:
 #   - the worktree is a linked git worktree, reached through no symlink, not locked
 #   - it is not the orchestrator's checkout: the one this runs in or from, --keep, $WAAAGH_LANE_FORBID
@@ -27,17 +32,20 @@
 #   - no lanes.tsv row for its path, or for its branch in its repository, is active: every such row
 #     says done, merged, closed or abandoned
 #   - its branch is not main, master, develop or release*, and its pull requests are all merged or
-#     closed, or it has none; an unreadable answer or a detached HEAD keeps it
+#     closed, or it has none, in origin's repository, the one that was forked from and every other
+#     GitHub remote's; an unreadable answer or a detached HEAD keeps it
 #   - no process works in it (spectra owner --under), names it in its command line (ps: a compiler
-#     started elsewhere, a program running from target/), or holds a cargo lock in the folder
+#     started elsewhere, a program running from target/), or holds a cargo lock in the folder. An
+#     answer that is not whole, as on a full disk, counts as a yes
 #   - nothing in the folder was modified, nor its metadata changed (a fresh copy keeps old
 #     modification times), in the last N hours
-#   - the folder is a real directory, holds no mount and no git checkout; one in the worktree is
-#     ignored by git and has no tracked file
+#   - the folder is a real directory and holds no mount; one in the worktree is ignored by git, has no
+#     tracked file, and is in no other checkout nested in the lane
 #   - no control character (a newline, a tab) is in its path: the listings above are read by line
-# --apply asks all of this but the pull request again right before each deletion, renames the folder
-# to <name>.quarantine-<epoch>-<pid>, asks for processes once more, and only then deletes. A build that
-# started in between gets its folder back; one that starts later makes a new target/.
+# --apply asks all of this but the pull request again right before each deletion, takes cargo's locks,
+# moves what goes to <folder>/.waaagh-gc-<epoch>-<pid>, asks for processes once more, and only then
+# deletes. A build that started in between gets it back; one that starts later makes its own. A sweep
+# that is stopped leaves that directory for the next one.
 # Output (TSV): remove|removed|keep  <size or ->  <path>  <reason>; last a row
 #   total  <size>  <n> folders  <mode>[; free disk before and after]
 #   Sizes are du's: an upper bound, since cloned blocks (cargo-seed.sh) are freed with their last copy.
@@ -98,10 +106,12 @@ own_checkouts() {
   checkout "$here"
   case "${ORCHESTRATE_WAAAGH:-}" in /*/*) checkout "${ORCHESTRATE_WAAAGH%/*}" ;; esac
   for d in ${keeps[@]+"${keeps[@]}"}; do real "$d"; done
-  { printf '%s\n' "${WAAAGH_LANE_FORBID:-}" | tr ':' '\n'; cat "$(orch_state_root)/lane-forbidden" 2>/dev/null || true; } |
+  { printf '%s\n' "${WAAAGH_LANE_FORBID:-}" | tr ':' '\n'; [[ ! -e "$forbidden" ]] || cat "$forbidden"; } |
     while IFS= read -r d; do [[ "$d" != /* ]] || real "$d"; done
 }
-mine=$(own_checkouts)
+forbidden=$(orch_state_root)/lane-forbidden
+[[ ! -e "$forbidden" || -r "$forbidden" ]] || die "cannot read $forbidden"
+mine=$(own_checkouts) || die "cannot tell the orchestrator's checkouts"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/worktree-gc.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -121,35 +131,53 @@ device() { stat -c %d "$1" 2>/dev/null || stat -f %d "$1" 2>/dev/null || true; }
 WHY=""
 because() { WHY=$1; }
 
-# in_use WT DIR...: a process works in WT or a DIR, names one in its command line, or holds a cargo lock.
+# Processes, as lines: `C<TAB>pid<TAB>cwd` for those working under DIR..., `A<TAB>pid<TAB>command line`
+# for all, then END; or `F<TAB>reason`. Read through pipes only: a here-string needs a temporary file,
+# and on a full disk that failed in a way that looked like "nobody". No END, no answer.
+proc_lines() {
+  local cwds
+  cwds=$(proc_cwds "$@") || { printf 'F\tspectra owner --under failed\n'; return 0; }
+  [[ -z "$cwds" ]] || printf '%s\n' "$cwds" | LC_ALL=C awk '{ print "C\t" $0 }' || return 1
+  # This shell must be in ps's answer, else the answer is not whole.
+  ps -axww -o pid=,args= 2>/dev/null | LC_ALL=C awk -v me="$$" '
+    { pid = $1; if (pid == me) ok = 1; sub(/^ *[0-9]+ /, ""); if (!seen[$0]++) print "A\t" pid "\t" $0 }
+    END { exit !ok }' || { printf 'F\tps failed\n'; return 0; }
+  echo END
+}
+# judge PATH...: reads proc_lines; prints `free`, or why the paths are in use. A command line names a
+# path by its last two parts (of the worktree, for a folder in it), so that a link to the worktree root (wt-root.sh migrate) counts too.
+judge() {
+  local p
+  p=$(printf '%s\n' "$@")
+  P=$p LC_ALL=C awk -F'\t' '
+    BEGIN {
+      n = split(ENVIRON["P"], path, "\n")
+      for (i = 1; i <= n; i++) {
+        if (i > 1 && index(path[i], path[1] "/") == 1) continue   # the first, the worktree, names it already
+        w++; m = split(path[i], part, "/"); up = part[m - 1]; need[w] = "/" up "/" part[m]
+        sub(/\.noindex$/, "", up); link[w] = "/" up "/" part[m]
+      }
+    }
+    function named(s, t,   k) {
+      while ((k = index(s, t)) > 0) { s = substr(s, k + length(t)); if (s !~ /^[A-Za-z0-9._-]/) return 1 }
+      return 0
+    }
+    { last = $0 }
+    hit != "" { next }
+    $1 == "F" { hit = "cannot check processes: " $2 }
+    $1 == "C" { for (i = 1; i <= n; i++) if ($3 == path[i] || index($3, path[i] "/") == 1) hit = "a process is working inside it (pid " $2 ")" }
+    $1 == "A" { for (i = 1; i <= w; i++) if (named($0, need[i]) || named($0, link[i])) hit = "a process names it in its command line (pid " $2 ")" }
+    END { print (hit != "" ? hit : last == "END" ? "free" : "cannot check processes: the list is not whole") }'
+}
+# in_use HOW PATH...: a process works in a PATH or names one. HOW: `listed` asks the listing taken at
+# the start, `now` the system. Anything but a clear "free" keeps the folder.
 in_use() {
-  local cwds args d rc
-  cwds=$(proc_cwds "$@") || { because "cannot check processes: spectra owner --under failed"; return 0; }
-  [[ -z "$cwds" ]] || { because "a process is working inside it (pid ${cwds%%$'\t'*})"; return 0; }
-  args=$(ps -axww -o pid=,args= 2>/dev/null) && [[ -n "$args" ]] || { because "cannot check processes: ps failed"; return 0; }
-  for d in "$@"; do
-    rc=$(P=$d awk 'BEGIN { p = ENVIRON["P"] }
-      !hit { s = $0
-        while ((i = index(s, p)) > 0) {
-          s = substr(s, i + length(p))
-          if (s !~ /^[A-Za-z0-9._-]/) { hit = $1; break }
-        } }
-      END { print hit }' <<<"$args")
-    [[ -z "$rc" ]] || { because "a process names it in its command line (pid $rc)"; return 0; }
-  done
+  local how=$1 v
   shift
-  for d in "$@"; do
-    [[ -d "$d" ]] || continue
-    rc=0
-    # cargo holds a flock on <target>[/<triple>]/<profile>/.cargo-lock for a whole build.
-    perl -MFcntl=:flock -e 'for my $d (@ARGV) { opendir(my $h, $d) or exit 2;
-        my @a = map { "$d/$_" } grep { !/^\.\.?$/ } readdir $h; my @b;
-        for my $s (@a) { next if -l $s || !-d $s; opendir(my $g, $s) or exit 2; push @b, map { "$s/$_" } grep { !/^\.\.?$/ } readdir $g }
-        for my $f (grep { -f $_ } map { "$_/.cargo-lock" } (@a, @b)) {
-          open(my $l, "<", $f) or exit 2; flock($l, LOCK_EX | LOCK_NB) or exit 1 } }' "$d" 2>/dev/null || rc=$?
-    case "$rc" in 0) ;; 1) because "a cargo build holds its lock"; return 0 ;; *) because "cannot read its cargo locks"; return 0 ;; esac
-  done
-  return 1
+  if [[ "$how" == now ]]; then v=$(proc_lines "$@" | judge "$@") || v=""
+  else v=$(judge "$@" <"$work/procs") || v=""; fi
+  [[ "$v" != free ]] || return 1
+  because "${v:-cannot check processes}"
 }
 
 # lane_active WT BRANCH REPO: a lanes.tsv row for the path, or for the branch in a state directory of
@@ -168,6 +196,9 @@ lane_active() {
   return 1
 }
 
+# slug_of URL: owner/repo of a GitHub URL, else nothing.
+slug_of() { printf '%s\n' "$1" | sed -nE -e 's#/$##' -e 's#\.git$##' -e 's#^.*github\.com[:/]+([^/]+/[^/]+)$#\1#p'; }
+
 # wt_kept WT: what keeps the whole worktree, all but its processes and its pull request; sets
 # BRANCH (empty when detached) and SLUG.
 wt_kept() {
@@ -179,10 +210,9 @@ wt_kept() {
   [[ "$(real "$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null || true)")" == "$wt" ]] || { because "git cannot read this worktree"; return 0; }
   g=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null) || { because "git cannot read this worktree"; return 0; }
   [[ ! -e "$g/locked" ]] || { because "locked (git worktree lock)"; return 0; }
-  ! grep -qxF -- "$wt" <<<"$mine" || { because "the orchestrator's checkout, or --keep"; return 0; }
+  [[ $'\n'"$mine"$'\n' != *$'\n'"$wt"$'\n'* ]] || { because "the orchestrator's checkout, or --keep"; return 0; }
   url=$(git -C "$wt" remote get-url origin 2>/dev/null) || url=""
-  SLUG=$(sed -nE 's#^.*github\.com[:/]+([^/]+/[^/]+)$#\1#p' <<<"$url")
-  SLUG=${SLUG%.git}
+  SLUG=$(slug_of "$url")
   [[ -n "$SLUG" ]] || { because "its origin is not on GitHub: no pull request to ask about"; return 0; }
   name=${SLUG#*/}
   for g in ${skips[@]+"${skips[@]}"}; do
@@ -196,26 +226,50 @@ wt_kept() {
   return 1
 }
 
-# pr_open: an open pull request of BRANCH, by its local name and by the name it is pushed to. Else
-# sets PR to what was found.
+# pr_repos WT: the repositories a pull request of this worktree may be in, into REPOS: origin's, every
+# other GitHub remote's, and the one origin was forked from (one read a repository and sweep).
+PARENTS=$'\n'
+pr_repos() {
+  local r s parent
+  REPOS=("$SLUG")
+  while IFS= read -r r; do
+    s=$(slug_of "$(git -C "$1" remote get-url "$r" 2>/dev/null || true)")
+    [[ -z "$s" || "$s" == "$SLUG" ]] || REPOS+=("$s")
+  done < <(git -C "$1" remote 2>/dev/null)
+  if [[ "$PARENTS" != *$'\n'"$SLUG "* ]]; then
+    parent=$(orch_run gh-read.sh --json -- api "repos/$SLUG" 2>/dev/null </dev/null |
+      jq -er 'if (.fork | type) != "boolean" then error("no repository") elif .fork then .parent.full_name // error("no parent") else "-" end' 2>/dev/null) || return 1
+    PARENTS+="$SLUG $parent"$'\n'
+  fi
+  parent=${PARENTS#*$'\n'"$SLUG "}; parent=${parent%%$'\n'*}
+  [[ "$parent" == - ]] || REPOS+=("$parent")
+}
+
+# pr_open WT: an open pull request of BRANCH, by its local name and by the name it is pushed to, in
+# any of REPOS. Else sets PR to what was found.
 pr_open() {
-  local up states b seen=""
+  local up states b r seen=""
   up=$(git -C "$1" config "branch.$BRANCH.merge" 2>/dev/null) || up=""
   up=${up#refs/heads/}
   case "$up" in main | master | develop | "$BRANCH") up="" ;; esac   # what it was cut from, not its own
-  for b in "$BRANCH" ${up:+"$up"}; do
-    states=$(orch_run gh-read.sh --json -- pr list --repo "$SLUG" --head "$b" --state all --limit 20 --json state 2>/dev/null </dev/null |
-      jq -er 'if type == "array" then [.[].state] | join(",") else error("no list") end' 2>/dev/null) || { because "its pull request cannot be read"; return 0; }
-    [[ ",$states," != *,OPEN,* ]] || { because "its pull request is open"; return 0; }
-    seen=$seen${states:+,$states}
+  pr_repos "$1" || { because "its pull request cannot be read"; return 0; }
+  for r in "${REPOS[@]}"; do
+    for b in "$BRANCH" ${up:+"$up"}; do
+      states=$(orch_run gh-read.sh --json -- pr list --repo "$r" --head "$b" --state all --limit 20 --json state 2>/dev/null </dev/null |
+        jq -er 'if type == "array" then [.[].state] | join(",") else error("no list") end' 2>/dev/null) || { because "its pull request cannot be read"; return 0; }
+      [[ ",$states," != *,OPEN,* ]] || { because "its pull request is open"; return 0; }
+      seen=$seen${states:+,$states}
+    done
   done
   PR=no; case "$seen," in *,MERGED,*) PR=merged ;; *,CLOSED,*) PR=closed ;; esac
   return 1
 }
 
-# dir_kept WT DIR: what keeps the folder DIR of WT.
+# dir_kept WT DIR: what keeps the whole folder DIR of WT, all but processes. Else DEL has the entries a
+# build tool made, LEFT the names of anything else, and MODE whose layout it is.
 dir_kept() {
-  local wt=$1 d=$2 rel mounts hit rc=0
+  local wt=$1 d=$2 rel mounts hit up key val whole=no
+  DEL=() LEFT=() MODE=""
   [[ "$d" != *[[:cntrl:]]* ]] || { because "a control character in its name: it cannot be checked safely"; return 0; }
   [[ ! -L "$d" ]] || { because "a symlink"; return 0; }
   [[ -d "$d" ]] || { because "not a directory"; return 0; }
@@ -225,43 +279,69 @@ dir_kept() {
     { because "a mount"; return 0; }
   case "$d" in
     "$wt"/*)
-      rel=${d#"$wt"/}
+      MODE=cargo rel=${d#"$wt"/} up=${d%/*}
+      # A checkout nested in the lane is another lane's, or somebody's: not judged by this one.
+      while [[ "$up" != "$wt" ]]; do
+        if [[ -e "$up/.git" || -L "$up/.git" || -e "$up/.jj" || ( -d "$up/objects" && -d "$up/refs" ) ]]; then
+          because "in another checkout: ${up#"$wt"/}"; return 0
+        fi
+        up=${up%/*}
+      done
       hit=$(git -C "$wt" ls-files -- ":(top,literal)$rel" 2>/dev/null) || { because "git cannot list its files"; return 0; }
       [[ -z "$hit" ]] || { because "checked in: git tracks files in it"; return 0; }
       git -C "$wt" check-ignore -q -- "$rel" 2>/dev/null || { because "not ignored by git"; return 0; }
-      if [[ "${d##*/}" == target ]]; then
-        [[ -f "${d%/*}/Cargo.toml" && ( -f "$d/CACHEDIR.TAG" || -f "$d/.rustc_info.json" ) ]] || { because "not a cargo build folder"; return 0; }
-      fi ;;
-    *) [[ "$(sed -n 1p "$d/.worktree" 2>/dev/null || true)" == "$wt" ]] || { because "its .worktree marker does not name this worktree"; return 0; } ;;
+      hit=$(printf '%s' "$d"/.waaagh-gc-*)
+      [[ -f "${d%/*}/Cargo.toml" && ( -f "$d/CACHEDIR.TAG" || -f "$d/.rustc_info.json" || -n "$hit" ) ]] ||
+        { because "not a cargo build folder"; return 0; } ;;
+    *)
+      MODE=lane
+      [[ "$(sed -n 1p "$d/.worktree" 2>/dev/null || true)" == "$wt" ]] || { because "its .worktree marker does not name this worktree"; return 0; } ;;
   esac
-  hit=$(find "$d" \( -name .git -o -newer "$work/cutoff" -o -newercm "$work/cutoff" \) -print -quit 2>/dev/null) || rc=$?
-  case "$hit" in
-    "") ((rc == 0)) || { because "part of it cannot be read"; return 0; } ;;
-    */.git) because "a git checkout inside it (${hit#"$d"/})"; return 0 ;;
-    *) because "changed in the last ${hours}h"; return 0 ;;
-  esac
+  while IFS= read -r -d '' key; do
+    [[ "$key" != E ]] || { whole=yes; break; }
+    IFS= read -r -d '' val || break
+    case "$key" in
+      D) DEL+=("$val") ;;
+      K) [[ "$val" != *[[:cntrl:]]* ]] || val=$(printf '%q' "$val"); LEFT+=("$val") ;;
+      W) [[ "$val" != changed ]] || val="changed in the last ${hours}h"; because "$val"; return 0 ;;
+    esac
+  done < <(perl "$here/_build_outputs.pl" scan "$MODE" "$d" "$work/cutoff" "$$" 2>/dev/null)
+  [[ "$whole" == yes ]] || { because "its contents cannot be listed"; return 0; }
+  ((${#DEL[@]})) || { because "nothing in it that a build tool made$(left_names)"; return 0; }
   return 1
 }
+# left_names: `: a, b, c and 4 more` for LEFT.
+left_names() {
+  local i s=""
+  for ((i = 0; i < ${#LEFT[@]} && i < 5; i++)); do s+="${s:+, }${LEFT[i]}"; done
+  ((${#LEFT[@]} <= 5)) || s+=" and $((${#LEFT[@]} - 5)) more"
+  printf '%s' "${s:+: $s}"
+}
 
-# drop WT DIR: the checks again, then rename, check for processes, delete. Returns 1 with WHY when
-# the folder was kept, 2 when part of it is left.
+# outputs CMD ARGS...: the helper, with DEL on its stdin.
+outputs() { printf '%s\0' "${DEL[@]}" | perl "$here/_build_outputs.pl" "$@" 2>/dev/null; }
+
+# drop WT DIR: the checks again, the longest first; then what the tool made is moved aside under cargo's
+# locks, processes are asked for once more, and only then is it deleted. Returns 1 with WHY when the
+# folder was kept, 2 when part of it is left. A run stopped anywhere in here leaves
+# DIR/.waaagh-gc-<epoch>-<pid>, which the next sweep takes under the same rules.
 drop() {
-  local wt=$1 d=$2 q=$2.quarantine-$now-$$ excl
-  if wt_kept "$wt" || in_use "$wt" "$d" || dir_kept "$wt" "$d"; then return 1; fi
-  [[ ! -e "$q" && ! -L "$q" ]] || { because "$q is in the way"; return 1; }
-  # As cargo-seed.sh quarantine: a run stopped from here on leaves an ignored folder, for the next sweep.
-  if [[ "$d" == "$wt"/* ]] && ! git -C "$wt" check-ignore -q -- "${q#"$wt"/}/" 2>/dev/null; then
-    excl=$(git -C "$wt" rev-parse --path-format=absolute --git-path info/exclude 2>/dev/null) || { because "git cannot name its exclude file"; return 1; }
-    { mkdir -p "${excl%/*}" && printf '%s\n' 'target.quarantine-*/' >>"$excl"; } 2>/dev/null || { because "cannot write $excl"; return 1; }
-  fi
-  mv "$d" "$q" 2>/dev/null || { because "could not rename it"; return 1; }
-  if in_use "$wt" "$d" "$q"; then
-    if [[ ! -e "$d" && ! -L "$d" ]] && mv "$q" "$d" 2>/dev/null; then WHY="$WHY; put back"
-    else WHY="$WHY; a new one was made, the old one is ${q##*/}"; fi
+  local wt=$1 d=$2 q=.waaagh-gc-$now-$$ rc=0
+  if wt_kept "$wt" || dir_kept "$wt" "$d" || in_use now "$wt" "$d"; then return 1; fi
+  outputs move "$d" "$q" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) because "a cargo build holds its lock"; return 1 ;;
+    *) because "could not move its contents aside"; return 1 ;;
+  esac
+  if in_use now "$wt" "$d"; then
+    if outputs back "$d" "$q"; then WHY="$WHY; put back"
+    else WHY="$WHY; new files were made, the old ones are in $q"; fi
     return 1
   fi
-  rm -rf -- "$q" 2>/dev/null || true
-  [[ ! -e "$q" ]] || { because "part of it could not be deleted: ${q##*/}"; return 2; }
+  rm -rf -- "${d:?}/${q:?}" 2>/dev/null || true
+  [[ ! -e "$d/$q" ]] || { because "part of it could not be deleted: $q"; return 2; }
+  outputs tidy "$MODE" "$d" || true
 }
 
 n=0 total=0 failed=0
@@ -275,16 +355,23 @@ folders() {
   [[ ! -d "$p" ]] || DIRS+=("$(real "${p%/*}")/${p##*/}")
 }
 one() { # WT: every row of one worktree
-  local wt=$1 d kb rc size
+  local wt=$1 d e kb rc size left paths
   folders "$wt"
   ((${#DIRS[@]})) || return 0
-  if wt_kept "$wt" || in_use "$wt" "${DIRS[@]}"; then row keep - "$wt" "$WHY"; return 0; fi
+  if wt_kept "$wt" || in_use listed "$wt" "${DIRS[@]}"; then row keep - "$wt" "$WHY"; return 0; fi
   local PR=""
   for d in "${DIRS[@]}"; do
-    if dir_kept "$wt" "$d"; then row keep - "$d" "$WHY"; continue; fi
+    if dir_kept "$wt" "$d"; then
+      # Most lane build dirs are empty: nothing to say about those.
+      [[ "$MODE" == lane && "$WHY" == "nothing in it that a build tool made" ]] || row keep - "$d" "$WHY"
+      continue
+    fi
     # One read a worktree, and only when nothing else keeps the folder.
     if [[ -z "$PR" ]] && pr_open "$wt"; then row keep - "$wt" "$WHY"; return 0; fi
-    kb=$(du -sk "$d" 2>/dev/null | awk 'NR == 1 { print $1 }') || true
+    paths=()
+    for e in "${DEL[@]}"; do paths+=("$d/$e"); done
+    kb=$(du -skc "${paths[@]}" 2>/dev/null | awk '{ k = $1 } END { print k }') || true
+    left=$(left_names); left=${left:+; stays$left}
     [[ "$kb" =~ ^[0-9]+$ ]] || kb=0
     size=$(human "$kb")
     if [[ "$apply" == yes ]]; then
@@ -294,16 +381,19 @@ one() { # WT: every row of one worktree
         ((rc == 1)) || failed=1
         continue
       fi
-      row removed "$size" "$d" "idle ${hours}h, $PR pull request"
+      row removed "$size" "$d" "idle ${hours}h, $PR pull request$left"
     else
-      row remove "$size" "$d" "idle ${hours}h, $PR pull request (dry run: --apply deletes it)"
+      row remove "$size" "$d" "idle ${hours}h, $PR pull request$left (dry run: --apply deletes it)"
     fi
     n=$((n + 1)) total=$((total + kb))
   done
 }
 
-if ! proc_cwds "$root" >/dev/null; then
-  [[ "$apply" == no ]] || { echo "worktree-gc.sh: who works in the worktrees cannot be told: spectra did not answer; nothing was deleted" >&2; exit 5; }
+# One listing of the processes for the whole sweep; --apply asks again before each deletion.
+{ proc_lines "$root" "$(build_root)" >"$work/procs"; } 2>/dev/null || true
+if [[ "$apply" == yes ]]; then
+  v=$(judge "$work/nobody" <"$work/procs") || v=""
+  [[ "$v" == free ]] || { echo "worktree-gc.sh: who works in the worktrees cannot be told (${v:-no answer}); nothing was deleted" >&2; exit 5; }
 fi
 disk_read "$root" || true
 before=$DISK_FREE_GB

@@ -88,7 +88,7 @@ num HOST_LOAD_LAG_MAX_BUSY "$lag_max"
 if [[ -z "$root" ]]; then root=$(orch_worktree_root) || root=""
 elif [[ -d "$root" ]]; then root=$(cd "$root" && pwd -P); fi
 disk_read "${root:-$PWD}" || true
-disk_floors || exit 2
+disk_floors
 
 # --- readings (the build daemon, behind ORCHESTRATE_BUILD_DAEMON=1) -------------------------------
 from="" daemon_busy=""

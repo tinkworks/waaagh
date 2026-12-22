@@ -68,8 +68,8 @@ gate() { run "$SCRIPTS/gate-slot.sh" --wait 5 "$@"; }
 @test "df answers: spaces in names, a negative or missing number, no df; unknown holds nothing" {
   printf '%s\nmap auto 7 1048576000 1 629145600 40%%    /Volumes/My Disk 2\n' "$HEAD_ROW" >"$T/df-out"
   hl; [ "$(row disk)" = $'600.0\tmin 50, backoff 25, 1000.0 GB on /Volumes/My Disk 2' ]
-  printf '%s\n/dev/x 1048576000 1 -5 101%% /\n' "$HEAD_ROW" >"$T/df-out"
-  hl; [ "$status" -eq 4 ]; [[ "$(row disk)" == $'0.0\t'* ]]
+  printf '%s\n/dev/x 1048576000 1048576005 -5 101%% /\n' "$HEAD_ROW" >"$T/df-out"
+  hl; [ "$status" -eq 4 ]; [[ "$(row disk)" == $'0.000\t'* ]]
   printf '%s\nproc 0 0 0 - /proc\n' "$HEAD_ROW" >"$T/df-out"
   hl; [ "$status" -eq 0 ]; [ "$(row disk)" = $'unknown\tmin 100, backoff 50, unknown GB on -' ]
   gate -- sh -c 'exit 6'; [ "$status" -eq 6 ]
@@ -84,14 +84,33 @@ gate() { run "$SCRIPTS/gate-slot.sh" --wait 5 "$@"; }
   [[ "$(row disk)" =~ ^[0-9]+\.[0-9].min\ 0,\ backoff\ 0,\ [0-9]+\.[0-9]\ GB\ on\ / ]]
 }
 
-@test "a setting that is not a number is exit 2, for both scripts" {
+@test "a setting that is not a number is ignored with a warning: it stops no command and moves no floor" {
   disk 1000 600
-  hl --min-disk-gb x; [ "$status" -eq 2 ]
-  export ORCHESTRATE_DISK_FLOOR_GB=lots
-  hl; [ "$status" -eq 2 ]
-  export ORCHESTRATE_DISK_FLOOR_GB=1 ORCHESTRATE_DISK_BACKOFF_GB=-1
-  gate -- true; [ "$status" -eq 2 ]
-  [[ "$output" == *"need a number of GB, not: -1"* ]]
+  hl --min-disk-gb x; [ "$status" -eq 2 ]   # a flag is the caller's own mistake
+  for v in 100GB lots ' 100' 1e2 .5 -1; do
+    export ORCHESTRATE_DISK_FLOOR_GB="$v" ORCHESTRATE_DISK_BACKOFF_GB="$v"
+    disk 1000 600
+    gate -- sh -c 'exit 6'; [ "$status" -eq 6 ]
+    [[ "$output" == *"ORCHESTRATE_DISK_BACKOFF_GB is not a number of GB, ignored: $v"* ]]
+    disk 1000 24
+    gate -- cargo build; [ "$status" -eq 75 ]
+    gate -- rm -f "$T/none"; [ "$status" -eq 0 ]
+  done
+  hl; [ "$status" -eq 4 ]; [[ "$(row disk)" == $'24.0\tmin 50, backoff 25,'* ]]
+}
+
+@test "tiny volumes get floors of their own size; 0 available with most of the size unused is no reading" {
+  # 90 MB, 80 MB free, then 2 MB free.
+  printf '%s\n/dev/d 92160 10240 81920 12%% /tiny\n' "$HEAD_ROW" >"$T/df-out"
+  hl; [ "$status" -eq 0 ]; [ "$(row disk)" = $'0.078\tmin 0.004, backoff 0.002, 0.087 GB on /tiny' ]
+  gate -- sh -c 'exit 6'; [ "$status" -eq 6 ]
+  printf '%s\n/dev/d 92160 91000 1160 99%% /tiny\n' "$HEAD_ROW" >"$T/df-out"
+  hl; [ "$status" -eq 4 ]
+  printf '%s\nsrv:/x 1048576000 0 0 0%% /net\n' "$HEAD_ROW" >"$T/df-out"
+  hl; [ "$status" -eq 0 ]; [[ "$(row disk)" == $'unknown\t'* ]]
+  gate -- sh -c 'exit 6'; [ "$status" -eq 6 ]
+  printf '%s\n/dev/d 1048576000 1048576000 0 100%% /full\n' "$HEAD_ROW" >"$T/df-out"
+  gate -- sh -c 'exit 6'; [ "$status" -eq 75 ]
 }
 
 @test "gate-slot refuses a build below the lower floor: how much is free, which setting, what frees space" {
@@ -143,6 +162,7 @@ rm -rf target
 git push
 /p/worktree-gc.sh targets --apply
 wt-cleanup.sh --apply
+cargo-seed.sh sweep --apply
 ./gradlew clean
 gradle :app:clean --quiet
 shellcheck a.sh
@@ -161,6 +181,7 @@ scripts/prepush.sh
 ./gradlew clean assemble
 ./gradlew
 npm test
+cargo-seed.sh baseline
 BUILD
   run disk_light
   [ "$status" -eq 1 ]

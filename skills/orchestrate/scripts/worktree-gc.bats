@@ -21,8 +21,9 @@ setup() {
 #!/usr/bin/env bash
 echo "$*" >>"$FX/gh-calls"
 [ ! -e "$FX/gh-fails" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }
-h=""; while (($#)); do [ "$1" = --head ] && h=$2; shift; done
-cat "$FX/pr-${h//\//_}" 2>/dev/null || echo '[]'
+if [ "$1" = api ]; then cat "$FX/repo-${2##*/}" 2>/dev/null || echo '{"fork":false}'; exit; fi
+h="" r=""; while (($#)); do [ "$1" = --head ] && h=$2; [ "$1" = --repo ] && r=$2; shift; done
+cat "$FX/pr-${r//\//_}-${h//\//_}" 2>/dev/null || cat "$FX/pr-${h//\//_}" 2>/dev/null || echo '[]'
 STUB
   # One mount, plus the lines of $FX/mounts.
   cat >"$T/bin/mount" <<'STUB'
@@ -31,7 +32,8 @@ STUB
 echo "root on / (stub)"; cat "$FX/mounts" 2>/dev/null || true
 STUB
   chmod +x "$T/bin/gh" "$T/bin/mount"
-  M="$T/main" R="$T/wt/widget"
+  # A name of its own: a command line names a folder by its last two parts, and ps is the host's.
+  M="$T/main" R="$T/wt/widget-$$-$BATS_TEST_NUMBER"
   mkdir -p "$R"
   git init -q -b main "$M"
   git -C "$M" remote add origin https://github.com/acme/widget.git
@@ -43,7 +45,7 @@ STUB
 teardown() { [ -z "$pid" ] || { kill "$pid"; wait "$pid"; } 2>/dev/null || true; }
 
 # built DIR: a cargo build folder at DIR.
-built() { mkdir -p "$1/debug/deps"; : >"$1/CACHEDIR.TAG"; : >"$1/debug/.cargo-lock"; head -c 40960 /dev/zero >"$1/debug/deps/out"; }
+built() { mkdir -p "$1/debug/deps"; echo '# This file is a cache directory tag created by cargo.' >"$1/CACHEDIR.TAG"; : >"$1/debug/.cargo-lock"; head -c 40960 /dev/zero >"$1/debug/deps/out"; }
 # tree DIR BRANCH: a worktree with a build folder.
 tree() { git -C "$M" worktree add -q -b "$2" "$1" main; built "$1/target"; }
 # lane NAME: a tree on branch work/NAME with a merged pull request.
@@ -87,7 +89,6 @@ stamp() { jq -rn --argjson t "$1" '$t | strftime("%Y%m%d%H%M.%S")'; }
   [ "$status" -eq 0 ]
   [ "$(why "$R/a/target")" = "removed: idle 6h, merged pull request" ]
   [ ! -e "$R/a/target" ]
-  [ -z "$(find "$R/a" -name '*quarantine*')" ]
   [ "$(cat "$R/a/uncommitted")" = work ]
   [ "$(git -C "$R/a" status --porcelain)" = $' M Cargo.toml\n?? uncommitted' ]
   gc --apply
@@ -171,6 +172,7 @@ stamp() { jq -rn --argjson t "$1" '$t | strftime("%Y%m%d%H%M.%S")'; }
 
 @test "kept: a cargo build that holds the folder's lock, also below a target triple" {
   lane a; mkdir -p "$R/a/target/wasm32/debug"; : >"$R/a/target/wasm32/debug/.cargo-lock"
+  mkdir -p "$R/a/target/wasm32/debug/deps"
   for l in debug wasm32/debug; do
     rm -f "$T/held" "$T/go"; mkfifo "$T/held" "$T/go"
     perl -MFcntl=:flock -e 'open(my $f, "<", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
@@ -178,10 +180,19 @@ stamp() { jq -rn --argjson t "$1" '$t | strftime("%Y%m%d%H%M.%S")'; }
       /dev/fd/9 "$T/held" "$T/go" 9<"$R/a/target/$l/.cargo-lock" 3>&- &
     pid=$!
     cat "$T/held"
-    kept a "a cargo build holds its lock"
+    kept a "a cargo build holds its lock" "$R/a/target"
     echo >"$T/go"; wait "$pid" || true; pid=""
   done
   listed a
+}
+
+@test "an entry with a git checkout or repository below it stays; the rest goes" {
+  lane a; mkdir -p "$R/a/target/tmp/case/clone/.git" "$R/a/target/debug/build/x/origin.git"
+  gc --apply
+  [[ "$(why "$R/a/target")" == "removed: "*"; stays: debug/build, tmp" ]]
+  [ -d "$R/a/target/tmp/case/clone/.git" ]
+  [ -d "$R/a/target/debug/build/x/origin.git" ]
+  [ ! -e "$R/a/target/debug/deps" ]
 }
 
 @test "a longer name that starts alike is another worktree" {
@@ -190,6 +201,11 @@ stamp() { jq -rn --argjson t "$1" '$t | strftime("%Y%m%d%H%M.%S")'; }
   gc
   [[ "$(why "$R/a-2")" == "keep: a process names it"* ]]
   [[ "$(why "$R/a/target")" == remove:* ]]
+  # Nor is a lane of the same name in another repository, whose target/ is also .../a/target.
+  kill "$pid"; wait "$pid" || true
+  mkdir -p "$T/other/a/target"; compiler "$T/other/a/target"
+  gc --apply
+  [[ "$(why "$R/a/target")" == removed:* ]]
 }
 
 @test "spectra or ps unreadable: a dry run keeps everything, --apply without spectra refuses with exit 5" {
@@ -203,7 +219,7 @@ stamp() { jq -rn --argjson t "$1" '$t | strftime("%Y%m%d%H%M.%S")'; }
   [ -d "$R/a/target" ]
   unset SPECTRA_STUB_FAIL_OWNER
   printf '#!/bin/sh\nexit 1\n' >"$T/bin/ps"
-  kept a "cannot check processes: ps failed"
+  gc; [ "$(why "$R/a")" = "keep: cannot check processes: ps failed" ]
 }
 
 @test "kept: changed in the last N hours, by modification time or, for a copy that keeps old times, by metadata" {
@@ -243,7 +259,7 @@ stamp() { jq -rn --argjson t "$1" '$t | strftime("%Y%m%d%H%M.%S")'; }
   : >"$FX/mount-fails"; kept a "cannot read the mounts" "$R/a/target"
 }
 
-@test "kept: checked in, not ignored, not cargo's, holding a git checkout, partly unreadable" {
+@test "kept: checked in, not ignored, not cargo's, partly unreadable" {
   lane a
   git -C "$R/a" add -f target/CACHEDIR.TAG; kept a "checked in" "$R/a/target"
   git -C "$R/a" rm -q --cached target/CACHEDIR.TAG
@@ -252,8 +268,6 @@ stamp() { jq -rn --argjson t "$1" '$t | strftime("%Y%m%d%H%M.%S")'; }
   rm "$R/a/target/CACHEDIR.TAG"; kept a "not a cargo build folder" "$R/a/target"
   : >"$R/a/target/.rustc_info.json"
   mv "$R/a/Cargo.toml" "$T/"; kept a "not a cargo build folder" "$R/a/target"; mv "$T/Cargo.toml" "$R/a/"
-  mkdir -p "$R/a/target/clone/.git"; kept a "a git checkout inside it (clone/.git)" "$R/a/target"
-  rmdir "$R/a/target/clone/.git"
   if [ "$(id -u)" -ne 0 ]; then   # root reads everything
     mkdir "$R/a/target/debug/deps/shut"; chmod 000 "$R/a/target/debug/deps/shut"
     run kept a "part of it cannot be read" "$R/a/target"
@@ -265,21 +279,21 @@ stamp() { jq -rn --argjson t "$1" '$t | strftime("%Y%m%d%H%M.%S")'; }
 
 @test "a build that starts between the listing and the deletion keeps its folder" {
   lane a
-  # The process shows up at the 3rd reading: 1 at the start, 2 the listing, 3 right before deleting.
-  printf '88\t%s\n' "$R/a" >"$T/spectra-late-cwds"; echo 3 >"$T/spectra-late-at"
+  # The process shows up at the 2nd reading: 1 is the listing, 2 right before anything moves.
+  printf '88\t%s\n' "$R/a" >"$T/spectra-late-cwds"; echo 2 >"$T/spectra-late-at"
   kept a "a process is working inside it (pid 88)" "$R/a/target"
-  [ "$(cat "$T/spectra-owner-n")" -eq 3 ]
+  [ "$(cat "$T/spectra-owner-n")" -eq 2 ]
   rm "$T/spectra-late-cwds" "$T/spectra-late-at"
   # A build that came and went while the folder was sized leaves a changed file.
-  export SOON; SOON=$(stamp "$ORCHESTRATE_NOW")
-  printf '#!/bin/sh\nTZ=UTC touch -t "$SOON" "$2/debug/deps/out"\necho "40 $2"\n' >"$T/bin/du"; chmod +x "$T/bin/du"
+  export R SOON; SOON=$(stamp "$ORCHESTRATE_NOW")
+  printf '#!/bin/sh\nTZ=UTC touch -t "$SOON" "$R/a/target/debug/deps/out"\necho "40 total"\n' >"$T/bin/du"; chmod +x "$T/bin/du"
   kept a "changed in the last 6h" "$R/a/target"
 }
 
 @test "the folder is swapped for a symlink, or its lane claimed, while it is sized: kept" {
   lane a
   export R T
-  printf '#!/bin/sh\nmv "$2" "$T/moved"; ln -s "$T/moved" "$2"; echo "40 $2"\n' >"$T/bin/du"; chmod +x "$T/bin/du"
+  printf '#!/bin/sh\nmv "$R/a/target" "$T/moved"; ln -s "$T/moved" "$R/a/target"; echo "40 total"\n' >"$T/bin/du"; chmod +x "$T/bin/du"
   kept a "a symlink" "$R/a/target"
   rm "$R/a/target"; mv "$T/moved" "$R/a/target"
   printf '#!/bin/sh\nprintf "%%s\\tb\\t1\\tf\\t-\\tactive\\n" "$R/a" >"$T/state/acme__widget/lanes.tsv"; echo "40 $2"\n' >"$T/bin/du"
@@ -288,26 +302,125 @@ stamp() { jq -rn --argjson t "$1" '$t | strftime("%Y%m%d%H%M.%S")'; }
 
 @test "a build that starts as the folder is renamed gets it back" {
   lane a
-  printf '88\t%s\n' "$R/a" >"$T/spectra-late-cwds"; echo 4 >"$T/spectra-late-at"   # after the rename
+  printf '88\t%s\n' "$R/a" >"$T/spectra-late-cwds"; echo 3 >"$T/spectra-late-at"   # after the rename
   kept a "a process is working inside it (pid 88); put back" "$R/a/target"
-  [ -z "$(find "$R/a" -name '*quarantine*')" ]
+  [ -z "$(find "$R/a" -name '.waaagh-gc-*')" ]
 }
 
-@test "a build that made a new target/ right after the rename keeps both; the next sweep takes the old one" {
-  lane a
-  printf '88\t%s\n' "$R/a" >"$T/spectra-late-cwds"; echo 4 >"$T/spectra-late-at"
+@test "a build that made new output right after the move keeps both; the next sweep takes the old one" {
+  lane a; mkdir "$R/a/target/doc"; : >"$R/a/target/doc/help.html"
+  printf '88\t%s\n' "$R/a" >"$T/spectra-late-cwds"; echo 3 >"$T/spectra-late-at"
   export R
-  printf '#!/bin/sh\n/bin/mv "$@" && mkdir "$R/a/target"\n' >"$T/bin/mv"; chmod +x "$T/bin/mv"
+  # ps runs after each spectra call: at the third, the build has its own debug/deps.
+  printf '#!/bin/sh\n[ "$(cat "%s/spectra-owner-n")" != 3 ] || { mkdir -p "$R/a/target/debug/deps"; echo new >"$R/a/target/debug/deps/new"; }\nexec /bin/ps "$@"\n' "$T" >"$T/bin/ps"
   gc --apply
-  rm "$T/bin/mv" "$T/spectra-late-cwds" "$T/spectra-late-at"
-  [[ "$(why "$R/a/target")" == "keep: a process is working inside it (pid 88); a new one was made, the old one is target.quarantine-$ORCHESTRATE_NOW-"* ]]
-  [ -d "$R/a/target" ]
-  old=$(echo "$R/a"/target.quarantine-*)
-  [ -e "$old/debug/deps/out" ]
-  [ -z "$(git -C "$R/a" status --porcelain)" ]   # the leftover is ignored
+  rm "$T/spectra-late-cwds" "$T/spectra-late-at"
+  printf '#!/bin/sh\nexec /bin/ps "$@"\n' >"$T/bin/ps"
+  [[ "$(why "$R/a/target")" == "keep: a process is working inside it (pid 88); new files were made, the old ones are in .waaagh-gc-$ORCHESTRATE_NOW-"* ]]
+  [ "$(cat "$R/a/target/debug/deps/new")" = new ]
+  [ -e "$R/a/target/doc/help.html" ]   # put back: nothing new stood there
+  [ -e "$(echo "$R/a/target"/.waaagh-gc-*/debug/deps/out)" ]
+  [ -z "$(git -C "$R/a" status --porcelain)" ]
   gc --apply
-  [ "$(why "$old")" = "removed: idle 6h, merged pull request" ]
-  [ ! -e "$old" ]
+  [ "$(why "$R/a/target")" = "removed: idle 6h, merged pull request" ]
+  [ ! -e "$R/a/target" ]
+}
+
+@test "a sweep killed halfway leaves its directory in the folder, and the next one takes it; not while it runs" {
+  lane a; id=a-$(printf '%s' "$R/a" | cksum | awk '{ print $1 }')
+  mkdir -p "$T/build/$id/xdg-cache/x"; echo "$R/a" >"$T/build/$id/.worktree"
+  export T   # rm kills the sweep in the middle of its first and second deletion
+  printf '#!/bin/sh\ncase "$*" in *.waaagh-gc-*) for p; do :; done; /bin/rm -rf "$p/debug"; kill -9 "$PPID"; exit 1 ;; esac\nexec /bin/rm "$@"\n' >"$T/bin/rm"; chmod +x "$T/bin/rm"
+  gc --apply
+  [ "$status" -eq 137 ]
+  left=$(echo "$R/a/target"/.waaagh-gc-*); [ -d "$left" ]
+  [ ! -e "$R/a/target/CACHEDIR.TAG" ]   # all of it was aside
+  # A live sweep's directory is that sweep's.
+  sleep 300 3>&- & pid=$!
+  mv "$left" "$R/a/target/.waaagh-gc-1-$pid"
+  /bin/rm "$T/bin/rm"
+  gc --apply
+  [ "$(why "$R/a/target")" = "keep: another sweep is working on it (pid $pid)" ]
+  [ -d "$R/a/target/.waaagh-gc-1-$pid" ]
+  kill "$pid"; wait "$pid" || true; pid=""
+  mkdir -p "$T/build/$id/.waaagh-gc-1-999999/xdg-cache"; : >"$T/build/$id/.waaagh-gc-1-999999/xdg-cache/y"
+  gc --apply
+  [ "$status" -eq 0 ]
+  [ ! -e "$R/a/target" ]
+  [ "$(ls -A "$T/build/$id" 2>/dev/null)" = .worktree ]
+}
+
+@test "files people wrote stay, wherever they are in target/, and are named; cargo's own go" {
+  lane a; t=$R/a/target
+  echo sh >"$t/gates.sh"; echo py >"$t/lints.py"; mkdir -p "$t/trees/src" "$t/none"; echo rs >"$t/trees/src/main.rs"
+  echo note >"$t/debug/notes.md"; echo sh >"$t/debug/b.sh"; echo 'b: x' >"$t/debug/b.d"
+  mkdir -p "$t/release/build/w/0123456789abcdef/out" "$t/release/.fingerprint" "$t/aarch64-apple-darwin/ci/deps" "$t/aarch64-apple-darwin/doc" "$t/doc" "$t/tmp"
+  : >"$t/aarch64-apple-darwin/ci/.cargo-lock"; : >"$t/aarch64-apple-darwin/doc/notes.md"; : >"$t/doc/help.html"; : >"$t/tmp/x"
+  elf() { printf '\177ELF' >"$1"; }
+  elf "$t/release/w"; elf "$t/release/build/w/0123456789abcdef/out/w-0123456789abcdef"   # cargo's newer layout
+  elf "$t/debug/old-tool"                                                                # a copy somebody kept
+  elf "$t/debug/two"; echo "$R/a/debug/two: src/main.rs" >"$t/debug/two.d"
+  built "$t/clippy"; echo mine >"$t/clippy/list.txt"
+  gc
+  [[ "$(why "$t")" == "remove: idle 6h, merged pull request; stays: "*"debug/b.d, "*" more (dry run"* ]]
+  gc --apply
+  [ "$status" -eq 0 ]
+  [[ "$(why "$t")" == "removed: "*"; stays: "* ]]
+  [ "$(cd "$t" && find . ! -type d | sort | tr '\n' ' ')" = "./CACHEDIR.TAG ./aarch64-apple-darwin/doc/notes.md ./clippy/CACHEDIR.TAG ./clippy/list.txt ./debug/b.d ./debug/b.sh ./debug/notes.md ./debug/old-tool ./gates.sh ./lints.py ./trees/src/main.rs " ]
+  export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 36000))
+  gc
+  [[ "$(why "$t")" == "keep: nothing in it that a build tool made: "* ]]
+  [[ "$output" == *"gates.sh"* ]]
+}
+
+@test "an active lane's worktree, or a repository, nested in a finished lane is not judged by it" {
+  lane a; printf '.claude/\nvendor/\n' >>"$M/.git/info/exclude"
+  in=$R/a/.claude/worktrees; mkdir -p "$in"
+  tree "$in/x" work/x; echo '[{"state":"OPEN"}]' >"$FX/pr-work_x"
+  git init -q "$R/a/vendor"; echo '[package]' >"$R/a/vendor/Cargo.toml"; built "$R/a/vendor/target"
+  git -C "$R/a/vendor" add -A; git -C "$R/a/vendor" commit -qm x
+  mkdir -p "$R/a/bare/objects" "$R/a/bare/refs"; echo '[package]' >"$R/a/bare/Cargo.toml"; built "$R/a/bare/target"
+  gc --apply
+  [ "$status" -eq 0 ]
+  [ "$(why "$in/x/target")" = "keep: in another checkout: .claude/worktrees/x" ]
+  [ "$(why "$R/a/vendor/target")" = "keep: in another checkout: vendor" ]
+  [ "$(why "$R/a/bare/target")" = "keep: in another checkout: bare" ]
+  [ -z "$(git -C "$R/a/vendor" status --porcelain)" ]
+  [ -e "$in/x/target/debug/deps/out" ]; [ -e "$R/a/bare/target/debug/deps/out" ]
+  [ ! -e "$R/a/target" ]
+}
+
+@test "kept: a process list that is cut short or cannot be written, as on a full disk" {
+  lane a
+  # ps that stops before this sweep's own row; then awk that dies, as a here-string did.
+  printf '#!/bin/sh\necho "1 init"\n' >"$T/bin/ps"; chmod +x "$T/bin/ps"
+  gc; [ "$(why "$R/a")" = "keep: cannot check processes: ps failed" ]
+  run "$SCRIPTS/worktree-gc.sh" targets --worktree-root "$T/wt" --apply
+  [ "$status" -eq 5 ]
+  [ -e "$R/a/target/debug/deps/out" ]
+  rm "$T/bin/ps"
+  # The listing holds, and the reading right before the move fails.
+  printf '#!/bin/sh\n[ "$(cat "%s/spectra-owner-n")" -lt 2 ] || exit 1\nexec /bin/ps "$@"\n' "$T" >"$T/bin/ps"; chmod +x "$T/bin/ps"
+  rm -f "$T/spectra-owner-n"
+  kept a "cannot check processes: ps failed" "$R/a/target"
+}
+
+@test "no check reads through a here-string: bash needs a temporary file for one (#812)" {
+  run grep -nE '<<<|<<-?[A-Z]' "$SCRIPTS/worktree-gc.sh" "$SCRIPTS/_disk.sh"
+  [ "$status" -eq 1 ]
+}
+
+@test "kept: an open pull request upstream of a fork, or in another remote's repository" {
+  lane a
+  echo '{"fork":true,"parent":{"full_name":"up/widget"}}' >"$FX/repo-widget"
+  echo '[{"state":"OPEN"}]' >"$FX/pr-up_widget-work_a"
+  kept a "its pull request is open"
+  echo '{"message":"odd"}' >"$FX/repo-widget"
+  kept a "its pull request cannot be read"
+  rm "$FX/repo-widget" "$FX/pr-up_widget-work_a"
+  git -C "$M" remote add mirror https://github.com/other/widget.git
+  echo '[{"state":"OPEN"}]' >"$FX/pr-other_widget-work_a"
+  kept a "its pull request is open"
 }
 
 @test "names with spaces and other odd characters are deleted; one with a newline or tab is kept, and nothing beside it" {
@@ -346,23 +459,26 @@ stamp() { jq -rn --argjson t "$1" '$t | strftime("%Y%m%d%H%M.%S")'; }
 
 @test "the lane's build dir goes under the same rules, only when its marker names the worktree" {
   lane a; id=a-$(printf '%s' "$R/a" | cksum | awk '{ print $1 }')
-  mkdir -p "$T/build/$id/xcode/DerivedData"; echo "$R/other" >"$T/build/$id/.worktree"
+  mkdir -p "$T/build/$id/xcode/DerivedData/Build/Products" "$T/build/$id/gradle/project-cache/9.1.0" "$T/build/$id/xdg-cache/x" "$T/build/$id/tmp"
+  echo keep >"$T/build/$id/tmp/plan.md"; echo keep >"$T/build/$id/xcode/DerivedData/notes.md"; : >"$T/build/$id/gradle/project-cache/9.1.0/gc.properties"
+  : >"$T/build/$id/xdg-cache/x/y"; : >"$T/build/$id/xcode/DerivedData/Build/Products/App"
+  echo "$R/other" >"$T/build/$id/.worktree"
   gc --apply
   [ "$(why "$T/build/$id")" = "keep: its .worktree marker does not name this worktree" ]
   [ ! -e "$R/a/target" ]
   echo "$R/a" >"$T/build/$id/.worktree"
   gc --apply
-  [ "$(why "$T/build/$id")" = "removed: idle 6h, merged pull request" ]
-  [ ! -e "$T/build/$id" ]
+  [ "$(why "$T/build/$id")" = "removed: idle 6h, merged pull request; stays: tmp, xcode/DerivedData/notes.md" ]
+  [ "$(cd "$T/build/$id" && find . -type f | sort | tr '\n' ' ')" = "./.worktree ./tmp/plan.md ./xcode/DerivedData/notes.md " ]
 }
 
 @test "a folder that cannot be deleted whole is exit 1 and says what is left" {
   [ "$(id -u)" -ne 0 ] || skip "root deletes everything"
-  lane a; chmod 555 "$R/a/target/debug/deps"
+  lane a; mkdir "$R/a/target/debug/deps/sub"; : >"$R/a/target/debug/deps/sub/x"; chmod 555 "$R/a/target/debug/deps/sub"
   gc --apply
   chmod -R u+w "$R/a"
   [ "$status" -eq 1 ]
-  [[ "$(why "$R/a/target")" == "keep: part of it could not be deleted: target.quarantine-"* ]]
+  [[ "$(why "$R/a/target")" == "keep: part of it could not be deleted: .waaagh-gc-"* ]]
 }
 
 @test "the roots: the repository's own, --all; and usage errors" {

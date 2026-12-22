@@ -134,16 +134,24 @@ space left on device" in the middle of a gate (#812). Two floors stop that earli
   its own time. (On one Mac, 2026-12-21: 155.1 GB available, 173.0 GB with purgeable space, from
   `volumeAvailableCapacity` and `volumeAvailableCapacityForImportantUsage`, in units of 10^9 bytes.)
   On Linux it leaves out the blocks reserved for root, which a lane cannot use. A reading that fails
-  holds nothing.
+  holds nothing, and neither does a network mount that says 0 available with most of its size unused.
+  A setting that is not a number of GB is ignored, with a warning.
+- `update-pace.sh --host-gate` waits on HOLD and BACKOFF, so it also stops branch updates below the
+  floor. `boot-slot.sh` reads only the load and the devices, not the disk.
 - **`gate-slot.sh`** checks the volume of its working directory once, before it waits for a slot. It
   still runs commands it can tell are harmless from their words: `rm`, `git`, `cargo clean`,
   `cargo fmt`, `gradlew clean`, `shellcheck`, the cleanup scripts (`disk_light` in `_disk.sh` has the
-  list). A script or an `sh -c` string may build, so it is refused. A gate inside one that has
+  list). A script or an `sh -c` string may build, so it is refused; a command that frees space some
+  other way runs without `gate-slot.sh`. A gate inside one that has
   started runs, so work under way can finish.
 - **`worktree-gc.sh targets`** lists the build folders of finished lanes, for this repository or with
-  `--all` for every one; `--apply` deletes them. It takes cargo's `target/` and the lane's build dir
-  ([Lane-private build output](#lane-private-build-output)), never a worktree or a source file, so a
-  lane with uncommitted work only has to build again. Its header has the rules, and each `keep` row
+  `--all` for every one; `--apply` deletes them. It looks at cargo's `target/` and the lane's build
+  dir ([Lane-private build output](#lane-private-build-output)) and deletes only what the build tool
+  made there (`_build_outputs.pl` knows the layouts). A script or a note somebody left in `target/`,
+  and a checkout below it, stay where they are, and the row names them. `target/tmp` and
+  `target/doc` count as cargo's. A checkout nested in a lane is not judged by that lane.
+  When a check gives no clear answer, the folder stays. A lane with uncommitted work only has to
+  build again. Its header has the rules, and each `keep` row
   names the one that kept it. An orchestrator that has no process in its checkout protects it with
   `--keep DIR` or a line in `<state root>/lane-forbidden`; `ORCHESTRATE_GC_SKIP_REPOS` names the
   repositories another orchestrator owns.

@@ -287,7 +287,7 @@ let_through() { touch "$T/$1/lockmv.go" "$T/$1/lockbreak.go"; }
     await '[ -e "$T/c/claim.reached" ]'
     p=$(cat "$ORCHESTRATE_SLOT_DIR/gate/.lock/pid")
     # The $(...) subshell: its parent is the wrapper's shell, and its start time is recorded.
-    [ "$(cat "$ORCHESTRATE_SLOT_DIR/gate/.lock/start")" = "$(lstart "$p")"$'\n'"$(LC_ALL=C TZ=UTC0 lstart "$p")" ]
+    [ "$(sed -n 1,2p "$ORCHESTRATE_SLOT_DIR/gate/.lock/start")" = "$(lstart "$p")"$'\n'"$(LC_ALL=C TZ=UTC0 lstart "$p")" ]
     w=$(ps -o ppid= -p "$p" | tr -d ' ')
     touch "$T/c/claim.go"
     wait

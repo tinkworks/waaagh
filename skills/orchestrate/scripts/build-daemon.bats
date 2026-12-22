@@ -227,14 +227,30 @@ falls_back() {
   done
 }
 
-@test "fallback: a client that outlives its --wait is stopped, and the time it took counts against the wait" {
-  # The limit is --wait and 15 s; build_daemon_client is given a short one here.
-  sed 's/limit + 15/limit + 1/' "$SCRIPTS/_build_daemon.sh" >"$T/_build_daemon.sh"
-  run env ORCHESTRATE_BUILD_DAEMON=1 STUB=outlives bash -c 'set -euo pipefail; here=$1; source "$1/_slots.sh"; source "$1/_build_dirs.sh"
-    source "$2/_build_daemon.sh"; wait_s=2; build_daemon_run "$wait_s" -- true; echo "down=$build_daemon_down left=$wait_s"' _ "$SCRIPTS" "$T"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"outlived its --wait; using the slots"* ]]
-  [[ "$output" == *"down=1 left=0"* ]]
+@test "fallback: a client that outlives its --wait by 15 s is stopped, and the time it took counts against the wait" {
+  # Perl's clock stands still until the client runs, then is LATE seconds on: nothing waits, and the
+  # scripts are the real ones (coverage doesn't see a changed copy).
+  cat >"$T/LateClock.pm" <<'CLOCK'
+package LateClock;
+BEGIN { *CORE::GLOBAL::time = sub () { 1000 + (-s "$ENV{T}/hung" ? $ENV{LATE} : 0) } }
+1;
+CLOCK
+  export ORCHESTRATE_BUILD_DAEMON=1 ORCHESTRATE_BUILD_DAEMON_CHECK=1 PERL5LIB="$T" PERL5OPT=-MLateClock
+  LATE=75 falls_back outlives "outlived its --wait"
+  run kill -0 "$(cat "$T/hung")"
+  [ "$status" -ne 0 ]
+  # An attempt that took 9 s (rm, its last step, moves bash's clock) leaves 21 of 30 s, and 0 of 5.
+  for wait in 30 5; do
+    rm -f "$T/hung"
+    run env STUB=outlives LATE=$((wait + 15)) bash -c 'set -euo pipefail; here=$1 wait_s=$2; source "$1/_slots.sh"; source "$1/_build_dirs.sh"
+      source "$1/_build_daemon.sh"; rm() { SECONDS=$((SECONDS + 9)); command rm "$@"; }
+      build_daemon_run "$wait_s" -- true; echo "down=$build_daemon_down left=$wait_s"' _ "$SCRIPTS" "$wait"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"outlived its --wait; using the slots"*"down=1 left="* ]]
+    left=${output##*left=}
+    # Room for a loaded host's own seconds.
+    if ((wait == 30)); then ((left > 0 && left <= 21)); else ((left == 0)); fi
+  done
 }
 
 @test "a long wait in a healthy daemon's queue is not given up: it is asked, and the command runs in the grant once" {

@@ -59,5 +59,15 @@ proc_look() {
   look_start="$1 $2 $3 $4 $5" look_stat=$6 look_ppid=$7
 }
 
+# proc_record PID: print what a file records of it: "PID START" with ps's UTC form (all that an older
+# pr-watch.sh reads), then on Linux a line with the boot form, the one compared.
+proc_record() {
+  proc_look "$1"
+  case "$look_start" in
+    "boot "*) printf '%s %s\n%s\n' "$1" "$(proc_start_utc "$1")" "$look_start" ;;
+    *) printf '%s %s\n' "$1" "$look_start" ;;
+  esac
+}
+
 # proc_id PID: print its start time in the best form here; nothing when it is gone or cannot be read.
 proc_id() { (proc_look "$1"; [ -z "$look_start" ] || printf '%s\n' "$look_start"); }

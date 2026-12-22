@@ -219,7 +219,7 @@ S
   declare -f pr checks status >"$FX/helpers"
   # Only the recording shell's call fails.
   export ORCHESTRATE_PROC_ROOT="$BATS_TEST_TMPDIR/no-proc"
-  printf '#!/bin/sh\ncase "$(/bin/ps -o args= -p "$PPID")" in *"proc_look \$\$"*) exit 1 ;; esac\nexec /bin/ps "$@"\n' >"$BATS_TEST_TMPDIR/bin/ps"
+  printf '#!/bin/sh\ncase "$(/bin/ps -o args= -p "$PPID")" in *"proc_record \$\$"*) exit 1 ;; esac\nexec /bin/ps "$@"\n' >"$BATS_TEST_TMPDIR/bin/ps"
   chmod +x "$BATS_TEST_TMPDIR/bin/ps"
   stream 5 <<'S'
 attached; reads 2
@@ -489,9 +489,9 @@ arm_hanging() {
 
 @test "gh's PID is recorded with its start time; SIGTERM stops gh and removes the record (#789)" {
   arm_hanging
-  read -r pid start <"$SD/pr-watch.pids.$WPID/listen-5"
+  read -r pid _ <"$SD/pr-watch.pids.$WPID/listen-5"
   [ "$pid" = "$GHPID" ]
-  [ "$start" = "$(. "$SCRIPTS/_proc_start.sh"; proc_id "$GHPID")" ]
+  [ "$(cat "$SD/pr-watch.pids.$WPID/listen-5")" = "$(. "$SCRIPTS/_proc_start.sh"; proc_record "$GHPID")" ]
   kill -TERM "$WPID"
   rc=0; wait "$WPID" || rc=$?
   [ "$rc" -eq 143 ]
@@ -697,6 +697,8 @@ S
   export PR_WATCH_GUARD=1
   arm_hanging
   before=$(ps -o lstart= -p "$WPID")
+  # Line 1 is all that an older copy reads: ps's time, so it sees a live watch until the clock is set.
+  [ "$(cat "$SD/pr-watch.pids.$WPID/.watch")" = "$(. "$SCRIPTS/_proc_start.sh"; hash -r; echo "$WPID $(proc_start_utc "$WPID")"; proc_id "$WPID")" ]
   touch "$BATS_TEST_TMPDIR/stepped"
   [ "$(ps -o lstart= -p "$WPID")" != "$before" ]
   run "$SCRIPTS/pr-watch.sh" mode --repo o/r

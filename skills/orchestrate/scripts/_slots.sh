@@ -34,7 +34,7 @@ source "${BASH_SOURCE[0]%/*}/_proc_start.sh"
 # are quarter hours apart, so the minutes agree modulo 15 and the seconds exactly; the years differ by
 # at most one. A reused PID passes by chance once in 900 times: its slot then waits for that process.
 start_alike() {
-  local hms='[0-9]{1,2}[:.]([0-9]{2})[:.]([0-9]{2})' year='(^|[^0-9])([0-9]{4})([^0-9]|$)' m s y
+  local hms='[0-9]{1,2}[:.]([0-9]{2})[:.]([0-9]{2})' year='(^|[^0-9+-])([0-9]{4})([^0-9]|$)' m s y
   [[ "$1" != "$2" ]] || return 0
   [[ "$2" =~ $hms ]] || return 1
   m=${BASH_REMATCH[1]} s=${BASH_REMATCH[2]}
@@ -49,16 +49,19 @@ start_alike() {
 
 # start_same PID OLD ID: the live process PID can be the one recorded with these start times: OLD as ps
 # printed it in the holder's time zone, ID in either form of _proc_start.sh. Either may be empty; ID is
-# empty in an older copy's record. A time that cannot be read, then or now, says yes.
+# empty in an older copy's record. A time that cannot be read, then or now, says yes; so does an OLD
+# with no h:m:s in it (ps in Korean) and one that ps prints the same here (a zone off the quarter hours).
 start_same() {
-  local now
+  local now hms='[0-9][:.][0-9]{2}[:.][0-9]{2}'
   [[ -n "$2$3" ]] || return 0
   case "$3" in
     "boot "*) proc_look "$1" "$3"; now=${look_start:-} ;;
     *) now=$(proc_start_utc "$1") ;;
   esac
   [[ -n "$now" ]] || return 0
-  if [[ -n "$3" ]]; then [[ "$now" == "$3" ]]; else start_alike "$2" "$now"; fi
+  if [[ -n "$3" ]]; then [[ "$now" == "$3" ]]; return; fi
+  [[ "$2" =~ $hms ]] || return 0
+  start_alike "$2" "$now" || [[ "$(proc_start "$1")" == "$2" ]]
 }
 
 # slot_live DIR: the slot's holder is a running process (the same one that claimed it, as far as

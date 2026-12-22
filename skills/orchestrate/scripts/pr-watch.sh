@@ -48,8 +48,8 @@
 #          recorded processes within 10 s; the next watch of the repo stops any that are left. A
 #          PID is signalled only while it has its recorded start time, checked right before. On Linux
 #          a start time is the boot id and the ticks since boot, which setting the clock does not
-#          move (_proc_start.sh); a copy from before that takes such a watch for gone, so update every
-#          copy together. A watch in fallback no-ps has none, so its number alone would keep
+#          move (_proc_start.sh), on a second line; an older copy reads the first, `ps`'s time, which
+#          does move there. A watch in fallback no-ps has none, so its number alone would keep
 #          its file valid for ever once it is reused: it writes the file again at each pass, with
 #          expires= an hour after the next one is due, and past that the file counts as dead.
 #   mode   for each --repo, else each repository with a state dir: one line
@@ -96,13 +96,14 @@ done
 host=${HOSTNAME:-$(uname -n)}
 
 # --- mode -------------------------------------------------------------------------------------
-# read_record FILE: rec_pid and rec_start from its one line, "PID START" (either form of
-# _proc_start.sh); both empty when there is no such line, or it has no start time.
+# read_record FILE: rec_pid and rec_start from a file that proc_record wrote (its second line's start
+# time when there is one); both empty when it has no PID or no start time.
 read_record() {
-  local a="" b="" c="" d="" e=""
+  local a="" b="" c="" d="" e="" id=""
   rec_pid="" rec_start=""
-  read -r rec_pid a b c d e 2>/dev/null <"$1" || true
-  if [[ "$rec_pid" =~ ^[1-9][0-9]*$ && -n "$c" ]]; then rec_start="$a $b $c${d:+ $d}${e:+ $e}"; else rec_pid=""; fi
+  { read -r rec_pid a b c d e; read -r id; } 2>/dev/null <"$1" || true
+  if [[ "$id" == "boot "* ]]; then rec_start=$id; elif [[ -n "$e" ]]; then rec_start="$a $b $c $d $e"; fi
+  if ! [[ "$rec_pid" =~ ^[1-9][0-9]*$ && -n "$rec_start" ]]; then rec_pid="" rec_start=""; fi
 }
 # is_gone PID START: PID is no longer the process that started at START: it ended (a zombie is one its
 # parent has not reaped yet), or the number is somebody else's now. When this host cannot say, it is
@@ -203,12 +204,10 @@ pause() { local _; read -r -t "$1" _ <>"$work/never" || true; }
 pids="$sd/pr-watch.pids.$$"
 # shellcheck disable=SC2016 # expanded by the sh it runs in
 recorded='. "$1"; f=$2; shift 2
-proc_look $$
-{ printf "%s %s\n" $$ "$look_start" >"$f.$$" && mv "$f.$$" "$f"; } 2>/dev/null || exit 1
+{ proc_record $$ >"$f.$$" && mv "$f.$$" "$f"; } 2>/dev/null || exit 1
 exec "$@"'
 record() { # NAME PID: a shell of this script
-  proc_look "$2"
-  { printf '%s %s\n' "$2" "$look_start" >"$pids/$1"; } 2>/dev/null || true
+  { proc_record "$2" >"$pids/$1"; } 2>/dev/null || true
 }
 # stop_recorded DIR: SIGTERM every process recorded in DIR, SIGKILL one still there after 1 s. The
 # streams' shells go first, so none of them acts on its gh ending.
@@ -250,7 +249,8 @@ trap 'exit 143' TERM INT HUP
 # gone, the number may be a stranger's.
 guard() {
   local p s sig
-  read -r p s <"$pids/.watch" || return 0
+  read_record "$pids/.watch"; p=$rec_pid s=$rec_start
+  [[ -n "$p" ]] || return 0
   while :; do
     pause "${PR_WATCH_GUARD:-10}"
     ! is_gone "$p" "$s" || break

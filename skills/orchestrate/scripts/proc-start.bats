@@ -163,6 +163,11 @@ SCRIPTS_WITH_LOCKS="hold lane guard shared device"
     LC_ALL=fr_FR.UTF-8 TZ=UTC busy "$s"
     put "$s" $$ "$(TZ=America/Chicago lstart $$)" "$(proc_id $$)"
     TZ=Asia/Kathmandu busy "$s"
+    # What ps prints in Korean, and in a zone off the quarter hours, by an older copy.
+    put "$s" $$ "2026년 12월 22일 화요일 12시 57분 02초"
+    busy "$s"
+    put "$s" $$ "$(TZ=XYZ0:07 lstart $$)"
+    TZ=XYZ0:07 busy "$s"
   done
 }
 
@@ -230,7 +235,13 @@ SCRIPTS_WITH_LOCKS="hold lane guard shared device"
     'cat "$ORCHESTRATE_BUILD_ROOT"/shared/*.lock/owner >"$T/shared"; . "$0"; p=$(sed -n 1p "$T/shared"); { proc_start $p; proc_id $p; } >"$T/shared-now"' "$SCRIPTS/_proc_start.sh"
   cmp <(sed -n '2p;4p' "$T/shared") "$T/shared-now"
   [ "$(wc -l <"$T/shared")" -eq 4 ]
-  for f in hold lane shared; do [ "$(sed -n 1p "$T/$f-now")" != "$(sed -n 2p "$T/$f-now")" ]; done
+  # device-lock.sh's guard, seen by the perl that links the lock into place.
+  printf '#!/bin/sh\n[ ! -s "%s/device.lock.guard/pid" ] || { cp "%s/device.lock.guard/start" "%s/guard"; . "%s/_proc_start.sh"; read p <"%s/device.lock.guard/pid"; { proc_start $p; proc_id $p; } >"%s/guard-now"; }\nexec /usr/bin/perl "$@"\n' \
+    "$ST" "$ST" "$T" "$SCRIPTS" "$ST" "$T" >"$T/bin/perl"
+  chmod +x "$T/bin/perl"
+  "$SCRIPTS/device-lock.sh" claim --name me --no-pid --device d2 --repo o/r
+  cmp "$T/guard" "$T/guard-now"
+  for f in hold lane shared guard; do [ "$(sed -n 1p "$T/$f-now")" != "$(sed -n 2p "$T/$f-now")" ]; done
 }
 
 @test "device-lock.sh keeps proc= through record, a copy of the host claim, and a claim's new devices (#870)" {

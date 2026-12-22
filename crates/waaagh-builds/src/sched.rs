@@ -21,8 +21,8 @@ use crate::protocol::{Adopt, Entry, GrantId, Kind, Priority};
 pub struct Config {
     /// `C`, the logical CPU count: what an alone run gets, and what outside load is measured against.
     pub cpus: u32,
-    /// `B`, the cores the daemon may promise in all, each a token: 1.2 × `C`, rounded down (the owner's
-    /// decision of 2026-12-22), since most builds use fewer cores than they hold.
+    /// `B`, the cores the daemon may promise in all, each a token: 1.2 × `C` (the owner's decision of
+    /// 2026-12-22) to the nearest whole one, since most builds use fewer cores than they hold.
     pub tokens: u32,
     /// Memory kept free beside the grants (host-load's 8 GB; [`Config::host_memory`] lowers it on a
     /// small host).
@@ -81,7 +81,7 @@ impl Config {
         let cpus = cpus.max(1);
         Config {
             cpus,
-            tokens: cpus.saturating_add(cpus / 5),
+            tokens: cpus.saturating_mul(6).saturating_add(2) / 5,
             floor_mem_mb: 8192,
             disk_floor_bytes: 100_000_000_000,
             disk_floor_share: 5,
@@ -1835,7 +1835,7 @@ mod tests {
 
     #[test]
     fn the_daemons_own_settings_promise_1_2_times_the_cores() {
-        assert_eq!([1, 2, 4, 5, 8, 10, 16].map(|c| Config::new(c).budget()), [1, 2, 4, 6, 9, 12, 19]);
+        assert_eq!([1, 2, 4, 5, 8, 10, 16].map(|c| Config::new(c).budget()), [1, 2, 5, 6, 10, 12, 19]);
         let mut c = Config::new(4);
         assert_eq!(
             [0, 5, 99].map(|n| {

@@ -556,8 +556,8 @@ fn giveback(rows: &[Row], later: &[Row]) {
         let back = |s: Option<f64>| Tuning { idle_after_s: s, ..d };
         let mut arms: Vec<(String, String, Tuning)> = Vec::new();
         for budget in [1.0, 1.2, 1.5] {
-            // Whole tokens, rounded down, as the daemon does.
-            let tokens_a_core = (budget * f64::from(c)).floor() / f64::from(c);
+            // Whole tokens, to the nearest, as the daemon does.
+            let tokens_a_core = (budget * f64::from(c)).round() / f64::from(c);
             for (name, s) in [("kept", None), ("back after 30 s", Some(30.0))] {
                 arms.push((format!("{budget}"), name.into(), Tuning { budget: tokens_a_core, ..back(s) }));
             }
@@ -567,9 +567,6 @@ fn giveback(rows: &[Row], later: &[Row]) {
         }
         arms.push(("1.2, starts 1 s apart, claim 5 s".into(), "back after 30 s".into(), Tuning { start_gap_s: 1.0, young_s: 5.0, ..d }));
         arms.push(("1.2, builds without a cap".into(), "back after 30 s".into(), Tuning { cores_max: None, ..d }));
-        if c == 4 {
-            arms.push(("1.2 rounded up: 5".into(), "back after 30 s".into(), Tuning { budget: 1.25, ..d }));
-        }
         for (tokens, idle, t) in arms {
             let m = median(&each_seed(&scene, scene.machine, Policy::Daemon(t)));
             println!(

@@ -47,8 +47,8 @@ pub(crate) struct Args {
     /// share is a part of.
     #[arg(long)]
     cores: Option<u32>,
-    /// The cores to promise to builds in all (default: 1.2 times the host's; at least the host's, at
-    /// most twice them).
+    /// The cores to promise to builds in all (default: 1.2 times the host's, to the nearest; at
+    /// least the host's, at most twice them).
     #[arg(long)]
     tokens: Option<u32>,
     /// How long a grant uses less than it holds before it gives cores back to waiting builds, in ms

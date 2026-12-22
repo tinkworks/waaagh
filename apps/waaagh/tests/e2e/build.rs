@@ -328,7 +328,7 @@ fn an_alone_run_gets_the_real_cores_not_the_promised_ones() {
 }
 
 /// Other programs crowd the host: `queue` and the log say so and name them, builds still start, and
-/// it is over when the load is. Every core is busy outside, and 9 are promised on 8.
+/// it is over when the load is. Every core is busy outside, and 10 are promised on 8.
 #[test]
 fn a_crowded_host_is_said_with_who_crowds_it_and_builds_still_start() {
     let h = Host::with("build-crowd", &["--cores", "8"]);

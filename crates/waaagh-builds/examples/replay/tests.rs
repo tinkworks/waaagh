@@ -114,7 +114,7 @@ fn the_same_seed_gives_the_same_lanes_and_another_seed_others() {
 /// What the owner chose on 2026-12-22 is what [`Tuning::ships`] reads from the daemon's defaults.
 #[test]
 fn the_daemon_ships_with_the_settings_the_owner_chose() {
-    for (cpus, tokens, least, most) in [(16, 19, 2, 4), (4, 4, 1, 2)] {
+    for (cpus, tokens, least, most) in [(16, 19, 2, 4), (4, 5, 1, 2)] {
         let t = Tuning::ships(cpus);
         assert!((t.budget * f64::from(cpus) - f64::from(tokens)).abs() < 1e-9 && t.idle_after_s == Some(30.0), "{t:?}");
         assert_eq!((t.cores_min, t.cores_max), (least, Some(most)));

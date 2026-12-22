@@ -248,7 +248,7 @@ to a lane's tree and count only in the host-wide busy cores. A variant five minu
 
 ### Admission
 
-The budget is promised cores: `B = floor(1.2 × C × thermal)` (section 8, 2026-12-22), `C` the logical CPU count,
+The budget is promised cores: `B = round(1.2 × C × thermal)` (section 8, 2026-12-22), `C` the logical CPU count,
 `thermal` 1, 0.75 (serious) or 0.5 (critical), from milestone 3 (1 before). More are promised than there
 are because most builds use one or two of the cores they hold; `serve --tokens N` sets `B`, from `C` to `2 × C`. A battery factor is deferred. External load
 `E` is what runs beside the grants: the owner's apps, simulators, databases tests start, detached
@@ -313,7 +313,7 @@ being counted idle. Nothing is killed or reniced after the start; grants start a
 Then the daemon logs `build.crowded` once, and `queue` shows the same line until it is over: the two
 programs outside the grants that use the most cores, and the two with the most processes, each with its
 count, cores and largest process group. The count is what finds a storm: each of its processes is too short
-to be seen using a core. Nothing is killed. Outside load counts for at most `C`, so on 5 cores or more some
+to be seen using a core. Nothing is killed. Outside load counts for at most `C`, so on 3 cores or more some
 promised cores are always left and builds still start; on fewer, one starts after 5 minutes (Overdue). `serve --halt-when-crowded` also holds starts and loans back while the load is over
 the limit and a grant runs; it is off by default because it saves few threads and costs much waiting
 ("Milestone 0 as measured").
@@ -985,7 +985,8 @@ or 3 of 4 cores used outside. The second machine has 12 of its 16 GB available:
 |---|---|---|---|---|
 | the scripts' old fixed slots | 16 / 28 / 121 | 121 | 31 / 72 / 100% | 9,000 |
 | waaagh#865 alone | 43 / 78 / 140 | 527 | 0 / 0 / 0% | 5,700 |
-| tokens for `C`, and as built, `1.2 × C` rounded down | 43 / 78 / 164 | 527 | 0 / 0 / 0% | 5,700 |
+| tokens for `C` | 43 / 78 / 164 | 527 | 0 / 0 / 0% | 5,700 |
+| **tokens for `1.2 × C`, as built** (5) | 34 / 78 / 154 | 502 | 0 / 0 / 0% | 5,700 |
 | tokens for `1.5 × C` | 30 / 61 / 145 | 341 | 0 / 0 / 0% | 5,700 |
 | tokens for `2 × C` | 29 / 44 / 145 | 257 | 0 / 34 / 0% | 5,700 |
 | plain slots, 4 of 2 cores | 14 / 26 / 119 | 103 | 28 / 68 / 81% | 12,000 |
@@ -1014,10 +1015,10 @@ kept / given back after 30 s. The second recording is the 1,652 builds after the
 | the same, 8 cores busy outside | 299 / 272 | 204 / 185 | 137 / 124 |
 | 16 cores, 10 agents, second recording | 58 / 49 | 48 / 42 | 43 / 40 |
 | 16 cores, ten heavy lanes | 73 / 73 | 57 / 57 | 51 / 51 |
-| 4 cores, 7 agents, second recording | 137 / 139 | 137 / 139 | 102 / 98 |
-| 4 cores, four heavy lanes | 164 / 164 | 164 / 164 | 145 / 145 |
+| 4 cores, 7 agents, second recording | 137 / 139 | 121 / 117 | 102 / 98 |
+| 4 cores, four heavy lanes | 164 / 164 | 154 / 154 | 145 / 145 |
 
-It is worth 7 to 13% at 1.2 where scripts hold idle cores, and nothing elsewhere. Promising more is worth more. No
+It is worth 3 to 13% at 1.2 where scripts hold idle cores, and nothing elsewhere. Promising more is worth more. No
 test run fell under half a core in any of these. At 1.2, giving back after 10 s or 60 s differs by at most 4 s on 16 cores, and starts 1 s apart
 with a whole claim for 5 s, as the live daemon ran on 2026-12-22, cost up to 5 s.
 
@@ -1090,10 +1091,11 @@ cargo build --release && cargo build --release -p waaagh-builds --example replay
 
 ### To confirm
 
-- **1.2 × 4 rounds down to 4**, the cautious reading: a 4-core machine promises no more than it has. The other choice,
-  rounding up to 5, took 117 s against 139 with 7 agents and 154 against 164 with four heavy lanes, in simulation.
+- **1.2 × `C` goes to the nearest whole core: 5 on 4 cores** (4.8). The rounding is ours, not the owner's number. The
+  other choice, rounding down to 4, took 139 s against 117 with 7 agents and 164 against 154 with four heavy lanes, in
+  simulation (`replay giveback`), and no test run fell under half a core with either. On 16 cores both give 19.
 - **An overdue build starts beside any outside load** (section 4), with one core at least and no other
-  grant. With `1.2 × C` tokens, outside load, `C` at most, always leaves some on 5 cores or more, so this matters on
+  grant. With `1.2 × C` tokens, outside load, `C` at most, always leaves some on 3 cores or more, so this matters on
   smaller hosts and with `--tokens` at `C`; there it passes the promise by at most one core, so that no build
   waits for ever on programs the daemon doesn't schedule. An alone grant has no such exception. The other
   choice: such a build waits until its `--wait` ends (75).

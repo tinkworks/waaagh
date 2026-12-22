@@ -82,7 +82,10 @@ if trial_held; then
 fi
 in=${ORCHESTRATE_TRIAL_IN:-} pid=${ORCHESTRATE_TRIAL_IN:-}
 pid=${pid%% *}
-if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && [[ $in == "$pid $(proc_start_utc "$pid") $lock" ]]; then
+# On Linux setting the clock moves the start time ps gives, so there ORCHESTRATE_TRIAL_IN_BOOT has /proc's
+# form of it (#874); ORCHESTRATE_TRIAL_IN stays for older copies.
+if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null &&
+  { [[ $in == "$pid $(proc_start_utc "$pid") $lock" ]] || [[ ${ORCHESTRATE_TRIAL_IN_BOOT:-} == "$pid boot "* && $ORCHESTRATE_TRIAL_IN_BOOT == "$pid $(proc_boot "$pid") $lock" ]]; }; then
   [[ $alone == no ]] || { echo "trial-slot: --alone inside a trial that shares the host can never start; put --alone on the outer trial" >&2; exit 2; }
   echo "trial-slot: already inside a trial; running in it" >&2
   exec "$@"
@@ -165,7 +168,8 @@ if [[ $alone == yes ]]; then
   start "$@"
 fi
 ORCHESTRATE_TRIAL_IN="$$ $(proc_start_utc $$) $lock"
-export ORCHESTRATE_TRIAL_IN
+ORCHESTRATE_TRIAL_IN_BOOT="$$ $(proc_boot $$) $lock"
+export ORCHESTRATE_TRIAL_IN ORCHESTRATE_TRIAL_IN_BOOT
 while :; do
   for ((n = slots; n >= 1; n--)); do
     if trial_flock "$((10 + n))" 0; then run "$@"; fi

@@ -660,6 +660,52 @@ mod tests {
             })
             .check();
         }
+
+        /// The rules of docs/build-scheduler.md, section 4, on the whole list of a key's runs: nothing is dropped,
+        /// each peak is asked how many read ones came after it.
+        fn by_the_rules(runs: &[Run], default_mb: u64) -> u64 {
+            let peaks: Vec<(usize, RunPeak, bool)> = runs
+                .iter()
+                .map(|r| (r.peak(), r.exit_code == 0))
+                .filter(|(p, _)| *p != RunPeak::Unseen)
+                .enumerate()
+                .map(|(i, (p, ok))| (i, p, ok))
+                .collect();
+            let is_read = |p: &RunPeak| matches!(p, RunPeak::Read(_));
+            let reads_after = |i: usize| peaks.iter().filter(|(j, p, _)| *j > i && is_read(p)).count();
+            let live: Vec<_> = peaks.iter().filter(|(i, ..)| reads_after(*i) < RUNS_KEPT).collect();
+            let Some((at, top, _)) = live.iter().max_by_key(|(i, p, _)| (p.mb(), *i)) else { return default_mb };
+            let next = live.iter().filter(|(i, ..)| i != at).map(|(_, p, _)| p.mb()).fold(OUTLIER_LEAST_MB, u64::max);
+            let after = live.iter().filter(|(i, p, ok)| i > at && is_read(p) && *ok).count();
+            let outlier = after >= OUTLIER_AFTER && top.mb() > next * OUTLIER_TIMES;
+            let need = with_margin(if outlier { next * OUTLIER_CAP } else { top.mb() });
+            if outlier || !live.iter().any(|(_, p, _)| is_read(p)) { need.max(default_mb) } else { need }
+        }
+
+        /// What is dropped changes nothing, and a daemon that starts anew on the file knows what the one
+        /// before it knew, whatever lies between the lines.
+        #[test]
+        fn reservations_follow_the_rules_also_after_a_restart() {
+            let mb = || gens::one_of([gens::u32_range(1..=6_000), gens::u32_range(1..=100_000)]);
+            let run = gens::tuple((gens::bool(), gens::u32_range(0..=5), mb(), gens::bool()));
+            property(gens::vec(run, 0..=90), |_cx, runs: Vec<Made>| {
+                // One key: the guess from other scripts has its own tests.
+                let mut runs: Vec<Run> = runs.iter().map(made).collect();
+                for r in &mut runs {
+                    r.key = key();
+                }
+                let live = after(&runs);
+                let text: Vec<String> = runs.iter().map(|r| serde_json::to_string(r).expect("json")).collect();
+                let anew = History::from_lines(text.iter().flat_map(|l| [l.as_str(), "a newer daemon's"]));
+                for default_mb in [2_048, 4_096] {
+                    prop_assert_eq!(live.peak(&key(), default_mb).mb, by_the_rules(&runs, default_mb));
+                    prop_assert_eq!(live.peak(&key(), default_mb), anew.peak(&key(), default_mb));
+                }
+                prop_assert_eq!(live.entries(None), anew.entries(None));
+                prop_assert_eq!(live.estimate(&key(), 2), anew.estimate(&key(), 2));
+            })
+            .check();
+        }
     }
 
     #[test]

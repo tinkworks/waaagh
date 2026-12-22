@@ -33,10 +33,9 @@ pub(crate) fn lanes(text: &str, w: Window, seen: f64) -> (Vec<Lane>, History) {
     let ended = |r: &Run| r.ended_unix.map(|t| t as f64);
     let before: Vec<Run> = runs().filter(|r| ended(r).is_none_or(|t| t < w.from)).collect();
     let mut history = History::default();
-    for r in before {
-        history.record(r);
-    }
-    if let Some(r) = runs().filter(|_| w.wrong_record).max_by_key(|r| r.peak().mb()) {
+    let wrong = runs().filter(|_| w.wrong_record).max_by_key(|r| r.peak().mb());
+    // Learned once: twice, it would be how the key is, not an outlier.
+    for r in before.into_iter().filter(|r| Some(r) != wrong.as_ref()).chain(wrong.clone()) {
         history.record(r);
     }
     // The wrong record is a question about the queue, not a build of the window.

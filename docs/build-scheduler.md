@@ -484,7 +484,8 @@ doesn't count as a run after an outlier, so 20 short runs no longer make a large
 that always ends that soon keeps the default, and `history` shows its peak as "not seen". In the live history 100 of the 1,893
 runs that ended on 2026-12-22 from 06:00 to 20:35 UTC had 0 MB, none of them longer than a second. `replay memory` over those hours (16
 cores, 6 busy outside) gives the same waits as before with 110,000 MB available, and 35 s on average against 36 with 40,000 MB; with the
-largest record of the file learned last and 40,000 MB it is 104 s against 87, since only runs that were seen end an outlier.
+largest record of the file learned last and 40,000 MB it is 70 s against 77. Small changes of the machine move that last number far more than the
+rule does: over 15 machines of 38,000 to 42,000 MB and 5.9 to 6.1 cores busy outside, it is 29 to 132 s, and 74 on average with either rule.
 
 **An outlier** (waaagh#871) is the largest peak of a key where it is over 4 times the next largest (taken for 1 GB at least)
 and 3 runs came after it. It then counts for twice the next largest, and for the default at least. Only runs that ended with exit
@@ -514,7 +515,7 @@ lower bound can raise what its key reserves, with the same margin, and never low
   of its shell. A key with lower bounds alone reserves the largest or what it would without history, whichever is more.
 - It goes when 20 runs whose memory was all read came after it, or after 3 where it is an outlier. Later lower bounds
   don't age it, since they don't say that the key needs less. So a command that always runs such a program keeps
-  its largest until `history forget`.
+  its largest until `history forget`, and doesn't start before that where the host can't free as much.
 - Its time isn't learned: the CPU time is too low as well. A run of which nothing could be read leaves no line.
 - `history` shows it apart, as "at least N MB". A daemon from before skips the line, since it has no `peak_rss_mb`, and keeps it
   in the file; its `forget` leaves such a line there.

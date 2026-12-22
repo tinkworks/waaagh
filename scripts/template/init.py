@@ -14,13 +14,22 @@ apps/rb -> apps/acme), then lists anything that still names the template. Refuse
 `git diff` shows exactly what it did; --dry-run only reports; --strict fails (exit 1) if anything
 still names the template or a re-lock fails; --no-cargo skips the re-lock and rustfmt (no toolchain
 or network: a rename check only). --license picks the project's license: `fsl`
-(FSL-1.1-ALv2, the template's, and the only one); it sets every manifest's `license`, removes the
-other license file and its links, and rewrites the README's License section and CONTRIBUTING's
-line (omitted: left as it is). Running it again is a no-op. It writes .template.toml (the
+(FSL-1.1-ALv2, the template's, and the only one); it sets the `license` of the manifests that had the
+root's, removes the other license file at the root and the links to it, and rewrites the README's
+License section and CONTRIBUTING's line (omitted: left as it is). It writes .template.toml (the
 template, the names, the tree it copied) for update.sh; --filter only renames stdin to stdout,
 which is how update.sh --patch maps a template diff onto the project. Then follow docs/template.md.
+
+Someone else's code stays as it is, and is listed: a folder below the root with a license file of
+its own (a file, not a link), and vendor/, third_party/, third-party/ and node_modules/.
+
+Running it again changes nothing: once .template.toml is there, nothing is renamed. A run that
+stopped halfway is repeated with the same command: it first undoes what that run wrote, and refuses
+if a file has changed since. If only the re-lock was left, it does only that.
 """
 import argparse
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -61,23 +70,96 @@ LICENSES = {
     ),
 }
 LICENSE_FILES = ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "LICENSE-FSL.md")
-MANIFEST_LICENSE = re.compile(r'(?m)^license = "[^"]*"$')
-README_LICENSE = re.compile(r"(?ms)^## License\n\n.*?(?=^## |\Z)")
+MANIFEST_LICENSE = re.compile(r'(?m)^license = "([^"]*)"(?=\r?$)')
+# Up to the next heading: a subsection (fonts, vendored code) is the project's own text.
+README_LICENSE = re.compile(r"(?ms)^## License\n\n.*?(?=^#+ |\Z)")
 CONTRIBUTING_LICENSE = re.compile(
     r"By contributing you agree that your contribution is (?:dual )?licensed under [^,]+,\s+as in\s+"
     r"the \[README\]\(README\.md#license\)\."
 )
 
 
+# Whose code a folder holds: see "Someone else's code" above. A name in capitals marks the folder; one
+# in small letters can be a page about licenses, so only the file itself is left alone.
+VENDOR_DIRS = ("vendor", "third_party", "third-party", "node_modules")
+LICENSE_NAME = re.compile(r"(?:LICEN[CS]E|COPYING|UNLICENSE)(?:[-._].*)?")
+LICENSE_NAME_ANY_CASE = re.compile(rf"{LICENSE_NAME.pattern}|(?i:licen[cs]e|copying|unlicense)(?:\.(?:md|txt))?")
+LINK = "120000"  # git's mode for a symbolic link
+TMP_FILE = ".template-init.tmp"
+
+
 def git(*args, capture=True, stdin=None):
     return subprocess.run(["git", *args], check=True, text=True, capture_output=capture, input=stdin).stdout
 
 
+def tracked():
+    """{path: git's mode} of every tracked file."""
+    out = {}
+    for entry in git("ls-files", "-sz").split("\0"):
+        info, _, path = entry.partition("\t")
+        if path:
+            out[path] = info.split()[0]
+    return out
+
+
+def others_folders(files):
+    """The outermost folders that hold someone else's code, each with a "/" at the end."""
+    found = set()
+    for f, mode in files.items():
+        *dirs, name = f.split("/")
+        for i, d in enumerate(dirs):
+            if d in VENDOR_DIRS:
+                found.add("/".join(dirs[: i + 1]) + "/")
+        if dirs and mode != LINK and LICENSE_NAME.fullmatch(name):
+            found.add("/".join(dirs) + "/")
+    return tuple(sorted(d for d in found if not any(d != o and d.startswith(o) for o in found)))
+
+
+def link_target(path, files):
+    """The path a tracked link ends at, also when nothing is there (any more)."""
+    for _ in range(40):
+        if files.get(path) != LINK or not os.path.lexists(path):
+            break
+        if os.path.islink(path):
+            to = os.readlink(path)
+        else:  # a checkout with core.symlinks=false
+            with open(path, encoding="utf-8") as fh:
+                to = fh.read()
+        path = os.path.normpath(os.path.join(os.path.dirname(path), to))
+    return path
+
+
+def digest(path):
+    """What is at `path`, for comparing; None if nothing is."""
+    if not os.path.lexists(path):
+        return None
+    if os.path.islink(path):
+        raw = b"link " + os.fsencode(os.readlink(path))
+    elif os.path.isfile(path):
+        with open(path, "rb") as fh:
+            raw = b"file " + fh.read()
+    else:
+        raw = b"other"
+    return hashlib.sha256(raw).hexdigest()
+
+
+def write_file(path, raw, tmp=TMP_FILE):
+    """Replace `path` in one step, so a stopped run leaves the old content or the new."""
+    with open(tmp, "wb") as fh:
+        fh.write(raw)
+    if os.path.exists(path):
+        shutil.copymode(path, tmp)
+    os.replace(tmp, path)
+
+
+def remove_empty(d):
+    while d and os.path.isdir(d) and not os.listdir(d):
+        os.rmdir(d)
+        d = os.path.dirname(d)
+
+
 def move(moves):
     """`git mv` for every {old: new}, with one git call for the index instead of one per file."""
-    taken = [new for new in moves.values() if os.path.lexists(new)]
-    if taken:
-        sys.exit(f"init: can't move onto a path that exists: {', '.join(sorted(taken))}")
     index = []
     for entry in git("ls-files", "-sz").split("\0"):
         info, _, path = entry.partition("\t")
@@ -88,6 +170,63 @@ def move(moves):
         os.makedirs(os.path.dirname(new) or ".", exist_ok=True)
         os.rename(old, new)
     git("update-index", "-z", "--index-info", stdin="".join(f"{e}\0" for e in index))
+    # Directories the moves emptied (symlinked license files leave none behind).
+    for old in moves:
+        remove_empty(os.path.dirname(old))
+
+
+class Journal:
+    """A file in git's own folder that lasts as long as a run does. It says what each path the run
+    touches may hold, before and after, so the next run can tell a stopped run's work from yours."""
+
+    def __init__(self):
+        self.path = git("rev-parse", "--git-path", "template-init.json").strip()
+        self.head = git("rev-parse", "HEAD").strip()
+
+    def write(self, states):
+        """`states`: {path: digests it may have}, or None once only cargo's part is left."""
+        data = {"head": self.head, "states": states}
+        write_file(self.path, json.dumps(data).encode(), tmp=f"{self.path}.tmp")
+
+    def remove(self):
+        if os.path.exists(self.path):
+            os.remove(self.path)
+
+    def undo(self):
+        """Take back what a stopped run wrote. Exits, with nothing undone, at a change that isn't its.
+        True: that run had only cargo's part left, so there is nothing to undo."""
+        if not os.path.exists(self.path):
+            return False
+        with open(self.path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        states = data["states"]
+        if data["head"] == self.head and states is None:
+            if set(dirty()) - {TEMPLATE_FILE}:
+                return True
+        elif data["head"] == self.head:
+            changed = [p for p in dirty() if p != TMP_FILE]
+            yours = [p for p in changed if digest(p) not in states.get(p, ())]
+            if yours:
+                sys.exit(
+                    f"init: an earlier run stopped halfway, and these changed since: {', '.join(yours)}\n"
+                    "Save what you need of them, then `git reset --hard && git clean -fd` and run this again."
+                )
+            if os.path.lexists(TMP_FILE):
+                os.remove(TMP_FILE)
+            if changed:
+                git("reset", "-q", "--hard")
+            for p in dirty():  # what the run made and git doesn't track: moved files, .template.toml
+                os.remove(p)
+                remove_empty(os.path.dirname(p))
+            print("init: undid an earlier run that stopped halfway")
+        self.remove()
+        return False
+
+
+def dirty():
+    """Every path git calls changed, untracked files one by one."""
+    out = git("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")
+    return [e[3:] for e in out.split("\0") if e]
 
 
 def rules(name, bin_, owner, repo):
@@ -168,51 +307,81 @@ def check_license(choice):
         sys.exit(f"init: --license {choice} needs {', '.join(missing)}; take it from the template")
 
 
-def apply_license(choice, dry_run):
-    """Switch the project to one of LICENSES. Returns (files edited, paths removed, problems)."""
+def same_text(text, part):
+    """Whether `text` says `part`, wrapped in whatever way."""
+    return " ".join(part.split()) in " ".join(text.split())
+
+
+def plan_license(choice, files, others, read, edit):
+    """Switch the project to one of LICENSES: edits through `read` and `edit`, and returns
+    (paths to remove, problems)."""
     spdx, keep, section = LICENSES[choice]
-    word = "licensed"
-    edits = {}
-    for f in git("ls-files", "-z").split("\0"):
-        if f == "Cargo.toml" or f.endswith("/Cargo.toml"):
-            with open(f, encoding="utf-8") as fh:
-                text = fh.read()
-            edits[f] = (text, MANIFEST_LICENSE.sub(f'license = "{spdx}"', text))
     problems = []
+    # A manifest that says something else than the root's isn't this choice's to change.
+    root = MANIFEST_LICENSE.search(read("Cargo.toml") or "")
+    ours = {root.group(1) if root else spdx, spdx}
+    for f in files:
+        if os.path.basename(f) != "Cargo.toml" or f.startswith(others) or files[f] == LINK:
+            continue
+        text = read(f)
+        found = MANIFEST_LICENSE.search(text or "")
+        if found and found.group(1) not in ours:
+            problems.append(f"{f}: license {found.group(1)} isn't the root's; edit it by hand if it is yours")
+        elif found:
+            edit(f, MANIFEST_LICENSE.sub(f'license = "{spdx}"', text))
     for f, pat, new in (
         ("README.md", README_LICENSE, f"## License\n\n{wrap(section)}"),
         ("CONTRIBUTING.md", CONTRIBUTING_LICENSE,
-         f"By contributing you agree that your contribution is {word} under {spdx}, as in\nthe [README](README.md#license)."),
+         f"By contributing you agree that your contribution is licensed under {spdx}, as in\nthe [README](README.md#license)."),
     ):
-        if not os.path.isfile(f):
+        text = read(f)
+        if text is None:
             continue
-        with open(f, encoding="utf-8") as fh:
-            text = fh.read()
-        if not pat.search(text):
+        old = pat.search(text)
+        if not old:
             problems.append(f"{f}: no license text to rewrite; edit it by hand")
-            continue
-        edits[f] = (text, pat.sub(lambda _m, new=new: new, text, count=1))
-    edited = 0
-    for f, (old, new) in edits.items():
-        if new != old:
-            edited += 1
-            if dry_run:
-                print(f"edit {f} (license)")
-            else:
-                with open(f, "w", encoding="utf-8", newline="") as fh:
-                    fh.write(new)
-    # The other license file and every crate's link to it.
-    drop = [
-        f for f in git("ls-files", "-z").split("\0")
-        if os.path.basename(f) in LICENSE_FILES and os.path.basename(f) not in keep
-    ]
-    for f in drop:
-        if dry_run:
-            print(f"remove {f}")
-        else:
-            # -f: a link the rename above just moved is staged, and plain `git rm` refuses it.
-            git("rm", "-q", "-f", "--", f)
-    return edited, len(drop), problems
+        elif not same_text(old.group(), new):
+            gap = "\n" if f == "README.md" and old.end() < len(text) else ""
+            edit(f, text[: old.start()] + new + gap + text[old.end():])
+    # The other license file, at the root only, and every link that ends at it.
+    drop = [f for f in LICENSE_FILES if f in files and f not in keep]
+    gone = set(LICENSE_FILES) - set(keep)
+    links = [f for f in files if files[f] == LINK and f not in drop and link_target(f, files) in gone]
+    theirs = [f for f in links if f.startswith(others)]
+    if theirs:
+        sys.exit(f"init: {', '.join(theirs)}: links to a license file that --license {choice} removes; put a copy there first")
+    return drop + links, problems
+
+
+def recorded_names():
+    """(name, bin, repo) in .template.toml, or None: the project isn't renamed yet."""
+    if not os.path.isfile(TEMPLATE_FILE):
+        return None
+    with open(TEMPLATE_FILE, encoding="utf-8") as fh:
+        found = dict(re.findall(r'(?m)^(name|bin|repo) = "(.*)"$', fh.read()))
+    return tuple(found.get(k) for k in ("name", "bin", "repo"))
+
+
+def cargo():
+    """Re-lock and format after a rename; False if a re-lock failed. Safe to repeat."""
+    ok = True
+    # Renamed packages move in Cargo.lock's order, and the binary's package keeps its old name
+    # there (lockfiles get no bare-name rule): re-lock the workspace members, nothing else.
+    # From the root, so fuzz/ doesn't switch to its nightly toolchain for this.
+    for d in (".", "desktop", "fuzz"):
+        manifest = os.path.join(d, "Cargo.toml")
+        if os.path.isfile(os.path.join(d, "Cargo.lock")):
+            cmd = ["cargo", "update", "--workspace", "--quiet", "--manifest-path", manifest]
+            if subprocess.run(cmd, check=False).returncode:
+                print(f"init: re-lock failed: run `{' '.join(cmd)}`", file=sys.stderr)
+                ok = False
+    # Renames change line lengths: restore rustfmt's layout. rustfmt directly for desktop/ and
+    # fuzz/ (their own workspaces), as CI's fmt job does, so nothing is fetched.
+    subprocess.run(["cargo", "fmt", "--all"], check=False)
+    extra = [f for f in git("ls-files", "desktop/src", "fuzz/fuzz_targets").split() if f.endswith(".rs")]
+    if extra:
+        subprocess.run(["rustfmt", "--edition", "2024", *extra], check=False)
+    return ok
 
 
 def main():
@@ -239,98 +408,147 @@ def main():
         sys.stdout.write(filter_diff(sys.stdin.read(), table, bin_))
         return
     os.chdir(git("rev-parse", "--show-toplevel").strip())
-    if not a.dry_run and git("status", "--porcelain").strip():
-        sys.exit("init: the working tree has changes; commit or stash them first")
+    journal = Journal()
+    if a.dry_run and os.path.exists(journal.path):
+        sys.exit("init: an earlier run stopped halfway; run it again without --dry-run first")
+    relock = False
+    if not a.dry_run:
+        relock = journal.undo()
+        if not relock and dirty():
+            sys.exit("init: the working tree has changes; commit or stash them first")
     if a.license:
         check_license(a.license)
+    recorded = recorded_names()
+    if recorded and recorded != (a.name, bin_, a.repo):
+        sys.exit(f"init: {TEMPLATE_FILE} says this project is already renamed: --name, --bin and --repo {' '.join(map(str, recorded))}")
 
+    if relock:
+        done = a.no_cargo or cargo()
+        if done:
+            journal.remove()
+        print("init: finished an earlier run" if done else "init: run this again to retry the re-lock")
+        if a.strict and (not done or leftovers(others_folders(tracked()))):
+            sys.exit(1)
+        return
+
+    # The whole plan first: what refuses, refuses before the first write.
     # The template's tree as it was copied: update.sh finds the template commit with this tree.
     tree = git("rev-parse", "HEAD^{tree}").strip()
-    changed = 0
-    files = [
-        f
-        for f in git("ls-files", "-z").split("\0")
-        if f and os.path.isfile(f) and not os.path.islink(f) and not f.startswith(OWN)
-    ]
-    for f in files:
+    files = tracked()
+    others = others_folders(files)
+    edits = {}  # path: new text
+
+    def read(f):
+        """The text of a file as planned so far; None if it isn't a text file here."""
+        if f in edits:
+            return edits[f]
+        if not os.path.isfile(f) or os.path.islink(f):
+            return None
         with open(f, "rb") as fh:
             raw = fh.read()
-        if b"\0" in raw[:8192]:
-            continue
         try:
-            text = raw.decode()
+            return None if b"\0" in raw[:8192] else raw.decode()
         except UnicodeDecodeError:
-            continue
-        out = rewrite(text, f, table, bin_)
-        if out != text:
-            changed += 1
-            if a.dry_run:
-                print(f"edit {f}")
-            else:
-                with open(f, "w", encoding="utf-8", newline="") as fh:
-                    fh.write(out)
+            return None
+
+    def edit(f, text):
+        if text != read(f):
+            edits[f] = text
 
     moves = {}
-    for f in git("ls-files", "-z").split("\0"):
-        if f and new_path(f, a.name, bin_, repo) != f:
-            moves[f] = new_path(f, a.name, bin_, repo)
-    for old, new in sorted(moves.items()):
-        if a.dry_run:
+    if not recorded:
+        for f, mode in files.items():
+            if f.startswith(others):
+                # It moves with a folder of ours around it, and is renamed nowhere inside.
+                folder = next(o for o in others if f.startswith(o))
+                ours = os.path.dirname(folder[:-1])
+                inside = os.path.dirname(f)[len(ours):]
+                if new_path(inside, a.name, bin_, repo) != inside:
+                    sys.exit(f"init: {os.path.dirname(f)}/ is someone else's code under a name this rename changes; add it after the rename")
+                if new_path(ours, a.name, bin_, repo) != ours:
+                    moves[f] = new_path(ours, a.name, bin_, repo) + f[len(ours):]
+                continue
+            nested_license = "/" in f and LICENSE_NAME_ANY_CASE.fullmatch(os.path.basename(f))
+            if mode != LINK and not nested_license and not f.startswith(OWN):
+                text = read(f)
+                if text is not None:
+                    edit(f, rewrite(text, f, table, bin_))
+            if new_path(f, a.name, bin_, repo) != f:
+                moves[f] = new_path(f, a.name, bin_, repo)
+    drop, problems = plan_license(a.license, files, others, read, edit) if a.license else ([], [])
+    for f in drop:
+        moves.pop(f, None)
+        edits.pop(f, None)
+    taken = {new for new in moves.values() if os.path.lexists(new) or list(moves.values()).count(new) > 1}
+    if taken:
+        sys.exit(f"init: can't move onto a path that exists: {', '.join(sorted(taken))}")
+    changed, removed = len(edits), len(drop)
+
+    if a.dry_run:
+        for f in edits:
+            print(f"edit {f}")
+        for old, new in sorted(moves.items()):
             print(f"move {old} -> {new}")
-    if not a.dry_run:
+        for f in drop:
+            print(f"remove {f}")
+    elif edits or moves or drop:
+        # `git status` doesn't show a change to a file with one of these two marks.
+        marked = {e[2:] for e in git("ls-files", "-vz").split("\0") if e and (e[0].islower() or e[0] == "S")}
+        hidden = sorted(marked & {*edits, *moves, *drop})
+        if hidden:
+            sys.exit(f"init: git ignores changes to {', '.join(hidden)} (assume-unchanged or skip-worktree); undo that first")
+        origin = (
+            "# Where this project came from, for scripts/template/update.sh (docs/template.md,\n"
+            '# "Updating from the template"). update.sh turns `tree` into the template commit it\n'
+            "# matches; `update.sh --mark` moves `commit` forward as you take the template's changes.\n"
+            f'template = "{OLD_OWNER}/{OLD_REPO}"\n'
+            f'name = "{a.name}"\n'
+            f'bin = "{bin_}"\n'
+            f'repo = "{owner}/{repo}"\n'
+            f'tree = "{tree}"\n'
+        ).encode()
+        states = {f: [digest(f)] for f in {*edits, *moves, *drop}}
+        for f, text in edits.items():
+            states[f].append(hashlib.sha256(b"file " + text.encode()).hexdigest())
+        for f in drop:
+            states[f].append(None)
+        for old, new in moves.items():
+            states[new] = [states[old][-1], None]
+            states[old].append(None)
+        if not recorded:
+            states[TEMPLATE_FILE] = [hashlib.sha256(b"file " + origin).hexdigest()]
+        journal.write(states)
+        for f, text in edits.items():
+            write_file(f, text.encode())
+        if drop:
+            git("rm", "-q", "-f", "--", *drop)
         move(moves)
-        # Directories the moves emptied (symlinked license files leave none behind).
-        for old in moves:
-            d = os.path.dirname(old)
-            while d and os.path.isdir(d) and not os.listdir(d):
-                os.rmdir(d)
-                d = os.path.dirname(d)
-
-    removed, problems = 0, []
-    if a.license:
-        edited, removed, problems = apply_license(a.license, a.dry_run)
-        changed += edited
-
-    if not a.dry_run and changed and not os.path.exists(TEMPLATE_FILE):
-        with open(TEMPLATE_FILE, "w", encoding="utf-8") as fh:
-            fh.write(
-                "# Where this project came from, for scripts/template/update.sh (docs/template.md,\n"
-                '# "Updating from the template"). update.sh turns `tree` into the template commit it\n'
-                "# matches; `update.sh --mark` moves `commit` forward as you take the template's changes.\n"
-                f'template = "{OLD_OWNER}/{OLD_REPO}"\n'
-                f'name = "{a.name}"\n'
-                f'bin = "{bin_}"\n'
-                f'repo = "{owner}/{repo}"\n'
-                f'tree = "{tree}"\n'
-            )
+        if not recorded:
+            write_file(TEMPLATE_FILE, origin)
+        relock = not recorded and bool(edits or moves) and not a.no_cargo and bool(shutil.which("cargo"))
+        if relock:
+            journal.write(None)
+        else:
+            journal.remove()
     failed = bool(problems)
     for p in problems:
         print(f"init: license: {p}", file=sys.stderr)
-    if not a.dry_run and changed and not a.no_cargo and shutil.which("cargo"):
-        # Renamed packages move in Cargo.lock's order, and the binary's package keeps its old name
-        # there (lockfiles get no bare-name rule): re-lock the workspace members, nothing else.
-        # From the root, so fuzz/ doesn't switch to its nightly toolchain for this.
-        for d in (".", "desktop", "fuzz"):
-            manifest = os.path.join(d, "Cargo.toml")
-            if os.path.isfile(os.path.join(d, "Cargo.lock")):
-                cmd = ["cargo", "update", "--workspace", "--quiet", "--manifest-path", manifest]
-                if subprocess.run(cmd, check=False).returncode:
-                    print(f"init: re-lock failed: run `{' '.join(cmd)}`", file=sys.stderr)
-                    failed = True
-        # Renames change line lengths: restore rustfmt's layout. rustfmt directly for desktop/ and
-        # fuzz/ (their own workspaces), as CI's fmt job does, so nothing is fetched.
-        subprocess.run(["cargo", "fmt", "--all"], check=False)
-        extra = [f for f in git("ls-files", "desktop/src", "fuzz/fuzz_targets").split() if f.endswith(".rs")]
-        if extra:
-            subprocess.run(["rustfmt", "--edition", "2024", *extra], check=False)
+    if relock:
+        if cargo():
+            journal.remove()
+        else:
+            print("init: or run this again to retry", file=sys.stderr)
+            failed = True
     print(
         f"init: {changed} files edited, {len(moves)} paths moved"
         + (f", {removed} license files removed" if removed else "")
         + (" (dry run)" if a.dry_run else "")
     )
+    if others and (a.license or not recorded):
+        print(f"Left alone, someone else's code: {' '.join(others)}")
     if a.dry_run:
         return
-    left = leftovers()
+    left = leftovers(others)
     if left:
         print("Still naming the template (check each, then edit or keep):")
         print(left)
@@ -344,9 +562,9 @@ LEFT_PATTERN = rf"{OLD_REPO}|{OLD_OWNER}|\b{OLD_PREFIX}[-_][a-z]|\bRB_[A-Z]"
 LEFT = re.compile(LEFT_PATTERN, re.IGNORECASE)
 
 
-def leftovers():
+def leftovers(others):
     out = subprocess.run(
-        ["git", "grep", "-nIi", "-E", LEFT_PATTERN, "--", ".", *(f":!{o}" for o in OWN)],
+        ["git", "grep", "-nIi", "-E", LEFT_PATTERN, "--", ".", *(f":(exclude,literal){o}" for o in (*OWN, *others))],
         text=True, capture_output=True, check=False,
     ).stdout
     # A line keeps its outside links, but anything else on it that names the template is reported.

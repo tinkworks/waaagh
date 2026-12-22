@@ -113,6 +113,8 @@ pub(crate) struct Tuning {
     pub(crate) floor_mb: Option<u64>,
     /// The daemon's halt ([`Config::halt`]) on, at this load a core.
     pub(crate) halt_load: Option<f64>,
+    /// Seconds a grant uses less than it holds before it gives cores back; `None`: never.
+    pub(crate) idle_after_s: Option<f64>,
     /// The share of a build's CPU time the daemon's sample attributes to it; the rest reads as
     /// external load.
     pub(crate) seen: f64,
@@ -129,6 +131,7 @@ impl Tuning {
             young_s: cfg.young.as_secs_f64(),
             bound: Some(Limit::Seconds(cfg.overdue.as_secs_f64())),
             budget: f64::from(cfg.budget()) / f64::from(cpus),
+            idle_after_s: cfg.idle_after.map(|d| d.as_secs_f64()),
             ..Tuning::BEFORE
         }
     }
@@ -149,6 +152,7 @@ impl Tuning {
         budget: 1.0,
         floor_mb: None,
         halt_load: None,
+        idle_after_s: None,
         seen: 1.0,
     };
 
@@ -592,6 +596,7 @@ impl Daemon {
     fn new(tuning: Tuning, m: Machine) -> Self {
         let mut cfg = Config::new(m.cpus);
         cfg.tokens = threads(f64::from(m.cpus) * tuning.budget);
+        cfg.idle_after = tuning.idle_after_s.map(Duration::from_secs_f64);
         cfg.overdue = match tuning.bound {
             Some(Limit::Seconds(s)) => Duration::from_secs_f64(s),
             _ => Duration::from_hours(1000),
@@ -709,6 +714,10 @@ impl Daemon {
             peak_parallelism: r.peak_live,
             cores: r.jobs,
             exit_code: 0,
+            waited_s: None,
+            ended_unix: None,
+            held_core_s: None,
+            lane: None,
         });
         let moves = self.state.end(&name);
         self.ids.remove(&name);
@@ -760,7 +769,17 @@ impl Daemon {
         let freed = self.state.tick(now);
         self.give(&freed, running);
         for mv in rebalance(&self.state, now) {
-            if let Holder::Grant(from) = &mv.from {
+            // A grant without a FIFO keeps its threads: only the count moves.
+            let fifo = |h: &Holder| match h {
+                Holder::Grant(g) => self.ids.get(g).and_then(|id| running.get(id)).is_some_and(|r| r.tokens),
+                Holder::Pool => false,
+            };
+            if mv.from == Holder::Pool || (mv.to == Holder::Pool && !fifo(&mv.from)) {
+                if fifo(&mv.to) {
+                    self.give(std::slice::from_ref(&mv), running);
+                }
+                self.state.apply_move(&mv, mv.n, now);
+            } else if let Holder::Grant(from) = &mv.from {
                 let n = self.read(from, mv.n, running);
                 self.give(&[TokenMove { n, ..mv.clone() }], running);
                 self.state.apply_move(&mv, n, now);
@@ -841,6 +860,10 @@ impl Measured {
             peak_parallelism: 0.0,
             cores: r.jobs,
             exit_code: 0,
+            waited_s: None,
+            ended_unix: None,
+            held_core_s: None,
+            lane: None,
         });
     }
 

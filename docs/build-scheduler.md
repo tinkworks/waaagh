@@ -31,8 +31,9 @@ per build, test threads set to the tokens, starts 20 s apart under a load of 1.2
 `trial-slot.sh --alone` takes every token; `cargo-cores.bats`). It is not upstream, and it already
 removes the incident's two causes: unbounded test threads and timing runs that didn't wait. What the
 daemon adds is a queue, priority, memory admission, tools other than cargo and a record of how long
-each build took. As shipped it is slower than the scripts it replaced; with other settings it does
-better than they did, in simulation (section 7, "Milestone 0 as measured").
+each build took. In simulation it was slower as shipped than the scripts' old fixed slots. With 1.2 promised
+cores a core, as built, it is about even with them on 16 cores, slower on a busy host and on 4 cores, and
+doesn't squeeze test runs as they do (section 7, "Milestone 0 as measured").
 
 ## 1. Where it lives
 
@@ -247,7 +248,7 @@ to a lane's tree and count only in the host-wide busy cores. A variant five minu
 
 ### Admission
 
-The budget is promised cores: `B = floor(1.5 × C × thermal)` (section 8, 2026-12-22), `C` the logical CPU count,
+The budget is promised cores: `B = floor(1.2 × C × thermal)` (section 8, 2026-12-22), `C` the logical CPU count,
 `thermal` 1, 0.75 (serious) or 0.5 (critical), from milestone 3 (1 before). More are promised than there
 are because most builds use one or two of the cores they hold; `serve --tokens N` sets `B`, from `C` to `2 × C`. A battery factor is deferred. External load
 `E` is what runs beside the grants: the owner's apps, simulators, databases tests start, detached
@@ -310,15 +311,18 @@ being counted idle. Nothing is killed or reniced after the start; grants start a
 Then the daemon logs `build.crowded` once, and `queue` shows the same line until it is over: the two
 programs outside the grants that use the most cores, and the two with the most processes, each with its
 count, cores and largest process group. The count is what finds a storm: each of its processes is too short
-to be seen using a core. Nothing is killed, and builds still start, since outside load counts for at most
-`C` of the `1.5 × C` tokens. `serve --halt-when-crowded` also holds starts and loans back while the load is over
+to be seen using a core. Nothing is killed. Outside load counts for at most `C`, so on 5 cores or more some
+promised cores are always left and builds still start; on fewer, one starts after 5 minutes (Overdue). `serve --halt-when-crowded` also holds starts and loans back while the load is over
 the limit and a grant runs; it is off by default because it saves few threads and costs much waiting
 ("Milestone 0 as measured").
 
-**To compare with the simulation**, the log has a line a grant (`build.granted`: cores, seconds waited), a line
-an end (`build.ended`: cores, wall, wait, CPU, peak) and, every 30 s while builds run or wait, `build.load`: cores
-promised, granted, used, busy and used outside, the load, and how many run and wait. `history.jsonl` has each
-run's wait too. "Used" reads low for short builds, by about half for builds of 3 s.
+**To compare with the simulation**, the daemon appends what happens to `build-daemon/events.jsonl`, in the state
+directory so that it outlives a restart of the host, a JSON line each with `at` in Unix seconds: `started`, `granted`
+(lane, cores, seconds waited), `ended` (cores, wall, wait, CPU, core-seconds held, peaks), `expired`, `gave_back`, `grew`,
+`crowded`, and every 30 s while builds run or wait `load`: cores promised, granted, used, busy and used outside, the
+load, and how many run and wait. Past 10 MB it becomes `events.1.jsonl`. `replay live EVENTS` prints them in the
+simulation's numbers. `history.jsonl` has each run's end time, wait, lane and core-seconds held too. "Used" reads low
+for short builds, by about half for builds of 3 s.
 
 A waiter memory holds is passed by at most 3 grants (`mem_pass_max`, waaagh#830 and #852). Every
 grant that starts while memory holds a waiting build counts, whatever its place in the order: a
@@ -388,6 +392,25 @@ before): on 16 GB with 12,000 MB available, 8 GB left no room for a cargo build'
 whose peak is over the host's memory less the floor could never be admitted; it runs while no other
 grant is held, and nothing starts beside it.
 
+### Giving idle cores back
+
+A grant that has needed fewer cores than it holds for 30 s (`Config::idle_after`), while a build waits, gives the
+rest back to the pool, and keeps one at least. What it needed is its tokens in use or its live CPU, the most seen in
+those 30 s.
+
+- **With a FIFO**, the daemon takes the idle bytes out of it, all but one spare: an empty FIFO is how a build says it
+  wants more.
+- **Without one, and for tests**, only the count moves: the threads were set at the start and can't be taken
+  away. Such a grant asks for its cores back by using more than it holds, and until it gets them it may run on
+  more cores than are counted for it. The surplus reads as outside load, so the daemon admits less meanwhile.
+- **Back again:** a grant that needs what it gave back gets it from the pool at the next tick, before any build
+  starts with it, unless one of a higher priority waits. If the cores went to another build, it waits for them.
+- Alone runs, adopted grants and grants in a loan give nothing back.
+
+Why: in the live history as read on 2026-12-22 at 05:05 UTC (3,272 runs), runs over 5 s used 0.21 of each core they held,
+the last 250 of them 0.31, and 95% of what those 250 held was held by runs over 30 s, mostly scripts that wait.
+CPU is what the daemon's sample saw, which reads low.
+
 ### Lending
 
 In milestone 1 (Q3); its gain is capped by the core-seconds that sat idle while a waiter waited,
@@ -447,7 +470,7 @@ a cargo build: fan-out at C, a serial tail at 1, a link at 1, tests at C without
 after every step:
 
 1. At every grant, alone grants included, `⌊E⌋ + Σ claim ≤ B`: tokens in use plus outside load,
-   in whole cores, stay within the promised `1.5 × C` (also checked with `C` and `2 × C`). Every other grant also keeps `E + Σ claim ≤ B`, since `free`
+   in whole cores, stay within the promised `1.2 × C` (also checked with `C` and `2 × C`). Every other grant also keeps `E + Σ claim ≤ B`, since `free`
    rounds `B − E` down, except a build with no other grant, whose one core counts `E` in whole cores.
    One grant may pass both: an overdue build's one core, with no other grant (to confirm).
 2. (Removed on 2026-12-22 with the halt at `1.25 × C` busy cores, which could never fire.)
@@ -572,8 +595,20 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
   waaagh build shutdown --when-idle  # or `shutdown`, or Ctrl-C (SIGINT) / SIGTERM in that terminal
   ```
 
+  **Replacing a running daemon** while builds run and wait (tried on 2026-12-22 on a state directory of its own, from
+  the binary of e95b48e to this one):
+
+  1. Build the new binary in another folder than the old one, which the running wrappers use.
+  2. `kill -TERM` the old daemon, wait for it to exit, and start the new one at once, in one command: a `serve`
+     beside a daemon that still holds the lock exits 0 and serves nothing, and a `run` in between exits 69.
+     Not `shutdown --when-idle`: with builds always waiting it never comes.
+  3. Running builds go on. Their wrappers look for the daemon every 250 ms, for up to their `--wait`, and re-register
+     with the cores they hold; those don't grow, give nothing back and leave no history.
+  4. Waiting builds ask again by themselves and lose their place and their age. For 10 s nothing starts.
+  5. Point the callers at the new binary: an older one can't read the new `queue`. Its `run` still works.
+
   Stopped, a hand-started daemon removes its socket; what stays is in `<state dir>/build-daemon/`
-  only (`lock`, `history.jsonl`, an empty `js/`). An agent installed earlier is untouched by the
+  only (`lock`, `history.jsonl`, `events.jsonl`, an empty `js/`). An agent installed earlier is untouched by the
   variable: `waaagh build uninstall` removes it.
 - **The launchd agent** (the owner's decision, 2026-12-21): one per user, label
   `io.github.tinkworks.waaagh.build`, plist `~/Library/LaunchAgents/io.github.tinkworks.waaagh.build.plist`.
@@ -705,12 +740,17 @@ otherwise idle and spectra's daemon running:
 2026-12-21 and 22 (UTC), on the owner's 16-core Mac. **As shipped, the daemon is slower than what it
 replaced.** With many agents it finishes later than the scripts' old fixed slots in every simulated
 case but one (about even if overload halves throughput), and on 4 cores with any outside load it starts
-no cargo build at all. Other settings change that, at a price the owner has to choose (below). "As
+no cargo build at all. Other settings change that; the owner chose 1.2 promised cores a core, and "As
+built" below has its numbers. "As
 shipped" is the daemon of 2026-12-21, before waaagh#865, which lets every build start in the end but
 makes none of it faster: 4,761 s against 4,812 with 29 agents, the longest wait 415 s against 1,583.
 Its rows below come from the same tool in a checkout with it merged (head c6ff4a5); the new settings gave
 the same numbers there.
 Nearly all of this is simulation; the run described under "Measuring throughput" has not been made.
+
+The tables up to "As built" were made with the tool as of waaagh#864 (commit 62e2667), where "new settings"
+means 2 tokens a core and nothing is given back. The tool now calls the daemon of 2026-12-21 "daemon before" and
+its "daemon as it ships" is the one built.
 
 **How.** `crates/waaagh-builds/examples/replay` runs the same builds under each policy on a modeled
 machine. The daemon rows run this crate's own `sched` and `history`. The builds come from the live
@@ -886,67 +926,91 @@ about 23:58 to 00:20. From 00:06 the lanes asked for 2 to 6 cores, not 4 to 16:
 The three spells had different builds and different outside load, so this doesn't show what the smaller
 requests gained.
 
-**Defects found on the way**, for the daemon (waaagh#865 fixes the first, and builds of unknown length no longer wait
-for ever):
+**Defects found on the way.** waaagh#865 fixes the first two and ends the endless wait of the third; the rest are
+fixed as built:
 
 - On 4 cores a cargo build needs 4, and `free` is `⌊4 − E⌋`, so any outside load at all stops every cargo
   build. On any machine, outside load near `C` stops everything.
-- On a machine with 16 GB no cargo build may start, waaagh#865 or not: with 12 GB available, the 8 GB
-  floor leaves 3.8 GB, and a build without history asks for 4 GB. It never gets the history that would
-  let it ask for less.
+- On a machine with 16 GB no cargo build could start: with 12 GB available, the 8 GB floor left 3.8 GB, and a
+  build without history asks for 4 GB. waaagh#865 lowers the floor to a quarter of the memory.
 - A key without history counts as 300 s (600 for tests) and sorts behind every known one. One build of
   this work waited 1,800 s and was never started.
-- The halt at `1.25 × C` can't fire: it compares busy cores, which never exceed `C`. It would need
-  runnable threads.
-- When outside load fills the machine, the daemon says only "16 of 16 cores busy". Proposed: always leave
-  room for one build. When builds have waited 60 s while grants use under a quarter of the busy cores,
-  name the largest process groups outside the grants, by CPU and by number of processes, in `queue` and
-  once in the log. Kill nothing.
-- History should record when a build was asked for and granted, and its lane. This comparison had to infer
-  the times.
+- The halt at `1.25 × C` couldn't fire: it compared busy cores, which never exceed `C`. It reads the 1-minute
+  load now, and is off by default.
+- When outside load filled the machine, the daemon said only "16 of 16 cores busy". It names who does now (section 4).
+- History had no times and no lane, so this comparison had to infer when a build was asked for.
 
-**What the daemon needs first.** None of this is built. With only `--cores 32 --start-gap-ms 500 --young-ms
-3000`, a request without a cap got 31 jobs and 31 test threads, and an `--alone` run 32 threads on 16
-cores (waaagh#864's review); the scripts pass no cap. So, on top of waaagh#865:
+**What the daemon needed first**, built on 2026-12-22 on top of waaagh#865. With only `--cores 32
+--start-gap-ms 500 --young-ms 3000`, a request without a cap got 31 jobs and 31 test threads, and an `--alone` run
+32 threads on 16 cores (waaagh#864's review); the scripts pass no cap.
 
 1. **Tokens apart from cores.** `Config` gets `tokens` beside `cpus`, and `budget()` returns it. `serve
-   --tokens N` sets it (default `C`, at least `C`, at most `2 × C`). `cpus` stays the real count, for estimates
+   --tokens N` sets it (default `1.2 × C`, at least `C`, at most `2 × C`). `cpus` stays the real count, for estimates
    and the halt. Invariants 1 and 9 are checked against the tokens.
 2. **The cap.** A request without `cores_max` gets `max(2, ⌊C / 4⌋)`, never over `C`. A caller's own
    `cores_max` still counts, up to `C`. The default `cores_min` is `max(1, ⌊C / 8⌋)`, where
    waaagh#865 has a quarter, at most 4.
 3. **Alone runs get real cores.** A `--alone` grant takes every token, so nothing starts beside it, but its
    FIFO holds `C − 1` bytes and its environment says `C`. It still waits for outside load under one core.
-4. **A halt that can fire.** While a grant runs, nothing starts from when the 1-minute load, which `queue`
-   already reads, passes `2.5 × C` until it is under `2 × C`. With no grant running, a build may start. Busy
-   cores can't tell 16 threads from 60; the load can, about a minute late. It buys little: with a storm of
-   48 threads on 16 cores that never ends, tokens for `2 × C` and this halt, builds take 1,449 s from asking to
-   done, not 177, and the most threads a core fall from 4.0 to 3.25, 3 of them the storm's. So the
-   proposal is to give the warning proposed above at that point, and to make holding builds back a
-   setting, off by default.
-5. **A memory floor for small machines:** `min(8 GB, a quarter of the memory)`.
+4. **A warning, and a halt that can fire** (section 4, "A crowded host"). The halt is off by default because it buys
+   little: with a storm of 48 threads on 16 cores that never ends, tokens for `2 × C` and the halt at `2.5 × C`, builds take
+   1,449 s from asking to done, not 177, and the most threads a core fall from 4.0 to 3.25, 3 of them the storm's.
+5. **A memory floor for small machines:** `min(8 GB, a quarter of the memory)`, in waaagh#865.
 
-Tests: the model on 1, 2, 4 and 16 cores with tokens of 1, 1.5 and 2 times `C`; e2e, the environment of a
-request without a cap and of an alone run. About 100 lines of rules and 150 of tests, by estimate.
-
-**For the owner to decide:** how many cores to promise. More than `C` breaks invariant 1, "tokens in use plus
-outside load stay within `C`" (section 8, 2026-12-21). Each option is with the changes above, on seeds 6 to
+**What the owner decided on** (section 8, 2026-12-22): how many cores to promise. More than `C` breaks invariant 1, "tokens in use plus
+outside load stay within `C`" (section 8, 2026-12-21). Each option is with the changes above and idle cores given back (`replay options`), on seeds 6 to
 10, overload costing 30% (assumed) and builds using 1.5 times the CPU the sample saw. "Busy" is 12 of 16
 or 3 of 4 cores used outside. The second machine has 12 of its 16 GB available:
 
-| Option | 16 cores: agents / busy / heavy lanes, s | Test runs under half a core | Peak MB | 4 cores, 16 GB: agents / busy / heavy lanes, s | Test runs under half a core | Peak MB |
-|---|---|---|---|---|---|---|
-| A. tokens for `1.5 × C` | 19 / 45 / 51 | 0 / 0 / 0% | 15,400 | 35 / 59 / 145 | 0 / 0 / 0% | 5,700 |
-| B. tokens for `2 × C` | 14 / 27 / 49 | 0 / 13 / 60% | 19,600 | 30 / 44 / 145 | 0 / 27 / 0% | 5,700 |
-| C. tokens for `C`, as decided | 33 / 218 / 73 | 0 / 0 / 0% | 12,800 | 38 / 78 / 164 | 0 / 0 / 0% | 5,700 |
-| D. plain slots instead, 8 of 4 cores or 4 of 2 | 13 / 30 / 51 | 0 / 56 / 68% | 18,800 | 14 / 26 / 119 | 28 / 68 / 81% | 12,000 |
-| for comparison: waaagh#865 alone | 192 / 326 / 78 | 0 / 0 / 0% | 7,900 | never starts | | |
+16 cores, 128 GB, seconds from asking to done. "Storm" is 48 threads outside:
 
-D checks no memory: on the small machine it fills all 12 GB, and the model doesn't slow it down for that.
+| Option | Agents / busy / heavy lanes | Storm | Test runs under half a core, agents / busy / heavy | Peak MB |
+|---|---|---|---|---|
+| the scripts' old fixed slots | 28 / 44 / 53 | 233 | 1 / 15 / 92% | 9,000 |
+| waaagh#865 alone | 192 / 323 / 78 | 2,096 | 0 / 0 / 0% | 7,900 |
+| tokens for `C` | 30 / 203 / 73 | 2,096 | 0 / 0 / 0% | 12,800 |
+| **tokens for `1.2 × C`, as built** | 25 / 83 / 57 | 1,161 | 0 / 0 / 0% | 14,700 |
+| tokens for `1.5 × C` | 17 / 41 / 51 | 373 | 0 / 0 / 0% | 15,400 |
+| tokens for `2 × C` | 13 / 26 / 50 | 171 | 0 / 14 / 62% | 19,750 |
+| plain slots, 8 of 4 cores | 13 / 30 / 51 | 154 | 0 / 56 / 68% | 18,800 |
 
-**Recommended: A now, and B if the quiet-machine run below shows that overload costs little.** A gives most of
-the gain, keeps every test run above half a core even if overload costs 30%, and uses less memory. Its
-price is waiting on a busy host, 45 s against 27.
+4 cores, 16 GB; the storm is 12 threads:
+
+| Option | Agents / busy / heavy lanes | Storm | Test runs under half a core, agents / busy / heavy | Peak MB |
+|---|---|---|---|---|
+| the scripts' old fixed slots | 16 / 28 / 121 | 121 | 31 / 72 / 100% | 9,000 |
+| waaagh#865 alone | 43 / 78 / 140 | 527 | 0 / 0 / 0% | 5,700 |
+| tokens for `C`, and as built, `1.2 × C` rounded down | 43 / 78 / 164 | 527 | 0 / 0 / 0% | 5,700 |
+| tokens for `1.5 × C` | 30 / 61 / 145 | 341 | 0 / 0 / 0% | 5,700 |
+| tokens for `2 × C` | 29 / 44 / 145 | 257 | 0 / 34 / 0% | 5,700 |
+| plain slots, 4 of 2 cores | 14 / 26 / 119 | 103 | 28 / 68 / 81% | 12,000 |
+
+**Against the old fixed slots**, 1.2 tokens a core is a little faster with the agents on 16 cores (25 s against 28),
+slower with heavy lanes (57 against 53) and takes almost twice as long on a busy host (83 against 44). **On 4 cores the
+fixed slots are faster in every case**, at every number of tokens. What the daemon buys is test runs that
+aren't squeezed, and memory: neither kind of slots checks it, and on the small machine the plain slots fill all 12 GB, for which
+the model doesn't slow them down. In a storm fewer tokens cost the most: outside load above the cores nearly stops the
+daemon at 1.2 (1,161 s against 233).
+
+When the owner chose, 1.5 tokens a core stood at 19 / 45 / 51 s, before idle cores were given back; 1.2 costs up to twice as
+much waiting on a busy host.
+
+Giving idle cores back (`replay giveback`, seeds 6 to 10, the same assumptions), mean seconds from asking to done, cores
+kept / given back after 30 s. The second recording is the 1,652 builds after the first, with many idle scripts:
+
+| Case | 1.0 tokens a core | 1.2 | 1.5 |
+|---|---|---|---|
+| 16 cores, 29 agents, first recording | 33 / 30 | 25 / 25 | 19 / 17 |
+| 16 cores, 29 agents, second recording | 142 / 124 | 107 / 100 | 85 / 77 |
+| the same, 8 cores busy outside | 299 / 272 | 204 / 185 | 137 / 124 |
+| 16 cores, 10 agents, second recording | 58 / 49 | 48 / 42 | 43 / 40 |
+| 16 cores, ten heavy lanes | 73 / 73 | 57 / 57 | 51 / 51 |
+| 4 cores, 7 agents, second recording | 137 / 139 | 137 / 139 | 102 / 98 |
+| 4 cores, four heavy lanes | 164 / 164 | 164 / 164 | 145 / 145 |
+
+It is worth 7 to 13% at 1.2 where scripts hold idle cores, and nothing elsewhere. Promising more is worth more. No
+test run fell under half a core in any of these. At 1.2, giving back after 10 s or 60 s differs by at most 4 s on 16 cores, and starts 1 s apart
+with a whole claim for 5 s, as the live daemon ran on 2026-12-22, cost up to 5 s.
 
 **What remains unproven:**
 
@@ -1008,18 +1072,20 @@ cargo build --release && cargo build --release -p waaagh-builds --example replay
 
 ### 2026-12-22
 
-- **How many cores to promise: 1.5 times the machine's**, over 2 times, 1 time and plain slots ("Milestone 0 as
-  measured" has what each costs). Tokens in use plus outside load stay within `1.5 × C`, not `C`, for every
-  grant. With it: a build that names no maximum gets at most a quarter of the cores (at least 2), an alone
-  run gets the real cores, builds start 0.5 s apart, and a crowded host is warned about, with the halt off
-  by default. The owner wants the measured numbers beside the simulated ones: the log and `queue` show promised,
-  granted and used cores.
+- **How many cores to promise: 1.2 times the machine's.** The owner first took 1.5 ("Milestone 0 as measured" has what
+  each costs), then 1.2 on the same day. Tokens in use plus outside load stay within `1.2 × C`, not `C`, for every
+  grant. With it: a build that names no maximum gets at most a quarter of the cores (at least 2), an alone run gets
+  the real cores, builds start 0.5 s apart, and a crowded host is warned about, with the halt off by default. The
+  owner wants the measured numbers beside the simulated ones: `queue` and `events.jsonl` show promised, granted and
+  used cores.
 
 ### To confirm
 
+- **1.2 × 4 rounds down to 4**, the cautious reading: a 4-core machine promises no more than it has. The other choice,
+  rounding up to 5, took 117 s against 139 with 7 agents and 154 against 164 with four heavy lanes, in simulation.
 - **An overdue build starts beside any outside load** (section 4), with one core at least and no other
-  grant. With `1.5 × C` tokens, outside load, `C` at most, always leaves some, so this now matters only on a host of
-  one core and with `--tokens` at `C`; there it passes the promise by at most one core, so that no build
+  grant. With `1.2 × C` tokens, outside load, `C` at most, always leaves some on 5 cores or more, so this matters on
+  smaller hosts and with `--tokens` at `C`; there it passes the promise by at most one core, so that no build
   waits for ever on programs the daemon doesn't schedule. An alone grant has no such exception. The other
   choice: such a build waits until its `--wait` ends (75).
 

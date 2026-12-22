@@ -9,7 +9,7 @@
 //!    Every other grant also keeps `E + Σ claim ≤ B`, since `free` rounds `B − E` down, except one
 //!    core for a build with no other grant. The one grant that may pass `⌊E⌋ + Σ claim ≤ B` is an
 //!    overdue build's, with no other grant and one core. On hosts of 1, 2, 4 and 16 cores, with a
-//!    budget `B` of 1, 1.5 (the daemon's own) and 2 tokens a core.
+//!    budget `B` of 1, 1.2 (the daemon's own) and 2 tokens a core.
 //! 3. No two grants share a serial key or a resource; nothing runs beside an alone grant.
 //! 4. Every waiter has one of three priorities. No waiter passes one of its own priority that came
 //!    before it and has waited `Config::overdue`, or one of a higher priority that could have had its
@@ -22,6 +22,7 @@
 //! 9. The tokens held (FIFO bytes, implicit tokens, tokens in use) and the pool sum to `B`, and each
 //!    grant physically holds what the ledger says it does, adopts included: the same adopt again
 //!    takes nothing, and a refused one changes nothing.
+//!    A grant that gives idle cores back keeps one at least; without a FIFO only the count moves.
 //! 10. Every loan is repaid to a live lender by the end of the borrower's grant.
 //! 11. No grant lends within 10 s of being repaid.
 //! 12. Memory (waaagh#852): the host has [`MEM`] MB, of which other programs take some and each
@@ -263,6 +264,7 @@ struct World {
     /// Builds over [`MEM`] less the floor that ran, once the state knew the host's memory.
     oversize_ran: usize,
     grew: usize,
+    gave_back: usize,
 }
 
 /// The hosts' cores, 16 most of the time.
@@ -347,6 +349,7 @@ impl World {
             overdue_granted: 0,
             oversize_ran: 0,
             grew: 0,
+            gave_back: 0,
         }
     }
 
@@ -816,6 +819,16 @@ impl World {
                 }
                 continue;
             }
+            if let (Holder::Grant(from), Holder::Pool, Why::GiveBack) = (m.from.clone(), &m.to, m.why) {
+                let fifo = self.builds.get(&from).is_some_and(|b| b.spec.jobserver);
+                let got = if fifo { self.read(&from, m.n) } else { m.n };
+                self.state.apply_move(&m, got, now);
+                if self.state.grant(&from).is_none_or(|g| g.allot() == 0) {
+                    return Err(format!("step {step}: {from} gave its last core back"));
+                }
+                self.gave_back += 1;
+                continue;
+            }
             let (Holder::Grant(from), Holder::Grant(to)) = (m.from.clone(), m.to.clone()) else {
                 return Err(format!("step {step}: rebalance proposed {m:?}"));
             };
@@ -941,6 +954,9 @@ fn the_rules_keep_their_invariants() {
         if w.adopted_again > 0 {
             cx.collect("adopted again");
         }
+        if w.gave_back > 0 {
+            cx.collect("gave back");
+        }
         if w.overdue_granted > 0 {
             cx.collect("overdue granted");
         }
@@ -961,6 +977,7 @@ fn the_rules_keep_their_invariants() {
     .cover("held past the bound", 0.5)
     .cover("never fits", 1.0)
     .cover("overdue granted", 0.25)
+    .cover("gave back", 1.0)
     .cover("oversize ran", 1.0)
     .check();
 }

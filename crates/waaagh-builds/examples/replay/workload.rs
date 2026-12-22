@@ -11,6 +11,10 @@ use crate::sim::{Bound, Build, Lane, Phase};
 /// history key as a number, and its line of `history.jsonl`.
 pub(crate) const RECORDED: &str = include_str!("builds-2026-12-21.csv");
 
+/// The 1,652 builds after those, to the evening of 2026-12-21, in the same columns but without the
+/// two times. Many are scripts that hold two cores for minutes and use almost none.
+pub(crate) const LATER: &str = include_str!("builds-2026-12-22.csv");
+
 /// One row of [`RECORDED`].
 #[derive(Clone, Debug)]
 pub(crate) struct Row {

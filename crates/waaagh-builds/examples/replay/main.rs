@@ -8,7 +8,8 @@
 //! cargo run --release -p waaagh-builds --example replay -- rank         # if overload costs, if CPU reads low
 //! cargo run --release -p waaagh-builds --example replay -- sweep        # the best of many, on new seeds too
 //! cargo run --release -p waaagh-builds --example replay -- options      # what each choice costs, on two machines
-//! cargo run --release -p waaagh-builds --example replay -- live LOG     # a daemon's log, in the same numbers
+//! cargo run --release -p waaagh-builds --example replay -- giveback     # 1 to 1.5 tokens a core, idle ones given back
+//! cargo run --release -p waaagh-builds --example replay -- live EVENTS  # a daemon's events, in the same numbers
 //! cargo run --release -p waaagh-builds --example replay -- real ...     # real builds: real.rs
 //! cargo run --release -p waaagh-builds --example replay -- compare 0.5  # its sample sees half the CPU
 //! ```
@@ -483,7 +484,8 @@ fn options(rows: &[Row]) {
             ("daemon, with #865", Policy::Daemon(with_865(c, seen))),
             ("with #865, floor a quarter of memory", Policy::Daemon(Tuning { floor_mb, ..with_865(c, seen) })),
             ("tokens for 1 x cores, the other settings", Policy::Daemon(Tuning { budget: 1.0, floor_mb, ..full })),
-            ("tokens for 1.5 x cores, as it ships", Policy::Daemon(Tuning { floor_mb, ..full })),
+            ("tokens for 1.2 x cores, as it ships", Policy::Daemon(Tuning { floor_mb, ..full })),
+            ("tokens for 1.5 x cores", Policy::Daemon(Tuning { budget: 1.5, floor_mb, ..full })),
             ("tokens for 2 x cores, floor 8 GB", Policy::Daemon(Tuning { budget: 2.0, ..full })),
             ("tokens for 2 x cores", Policy::Daemon(Tuning { budget: 2.0, floor_mb, ..full })),
             (
@@ -526,40 +528,94 @@ fn options(rows: &[Row]) {
     }
 }
 
-/// What a daemon's JSON log says, in the numbers the simulation gives: the builds that ended and the
-/// `build.load` lines, from `from` to `to` (timestamps as the log writes them, or their first part).
-fn live(log: &str, from: Option<&str>, to: Option<&str>) -> String {
-    let lines: Vec<serde_json::Value> = log
+/// How many cores to promise, with and without idle ones given back: seeds 6 to 10, overload costing
+/// 30%, the builds using 1.5 times the CPU the sample saw.
+fn giveback(rows: &[Row], later: &[Row]) {
+    let seen = 1.0 / 1.5;
+    let laptop = Machine { mem_mb: 12_000, ..SMALL };
+    let crowd = |of: &[Row], n| (1 + SEEDS..=2 * SEEDS).map(|s| workload::crowd(of, n, 30, 20.0, s, seen)).collect();
+    let heavy = |n| (1 + SEEDS..=2 * SEEDS).map(|s| workload::heavy(n, s)).collect();
+    let on = |m: Machine, external| Machine { external, penalty: 0.3, ..m };
+    for scene in [
+        Scene { name: "16 cores, 29 agents, the first recording", machine: on(BIG, 1.0), seeds: crowd(rows, 29) },
+        Scene { name: "16 cores, 29 agents, the second recording (idle scripts)", machine: on(BIG, 1.0), seeds: crowd(later, 29) },
+        Scene { name: "16 cores, 29 agents, the second recording, 8 cores busy outside", machine: on(BIG, 8.0), seeds: crowd(later, 29) },
+        Scene { name: "16 cores, 10 agents, the second recording", machine: on(BIG, 1.0), seeds: crowd(later, 10) },
+        Scene { name: "16 cores, ten heavy lanes", machine: on(BIG, 1.0), seeds: heavy(10) },
+        Scene { name: "4 cores, 7 agents, the second recording", machine: on(laptop, 0.3), seeds: crowd(later, 7) },
+        Scene { name: "4 cores, four heavy lanes", machine: on(laptop, 0.3), seeds: heavy(4) },
+    ] {
+        let c = scene.machine.cpus;
+        println!("\n{}\n", scene.name);
+        println!(
+            "| Tokens a core | Idle cores | Ask to done, mean, s | Wait, median / p95 / longest, s | All done, s | Waiting / running | Threads over cores, max | Tests under half a core |"
+        );
+        println!("|---|---|---|---|---|---|---|---|");
+        let floor_mb = Some(if c > 4 { 8192 } else { 4096 });
+        let d = Tuning { floor_mb, ..ships(c, seen) };
+        let back = |s: Option<f64>| Tuning { idle_after_s: s, ..d };
+        let mut arms: Vec<(String, String, Tuning)> = Vec::new();
+        for budget in [1.0, 1.2, 1.5] {
+            // Whole tokens, rounded down, as the daemon does.
+            let tokens_a_core = (budget * f64::from(c)).floor() / f64::from(c);
+            for (name, s) in [("kept", None), ("back after 30 s", Some(30.0))] {
+                arms.push((format!("{budget}"), name.into(), Tuning { budget: tokens_a_core, ..back(s) }));
+            }
+        }
+        for s in [10.0, 60.0] {
+            arms.push(("1.2".into(), format!("back after {s} s"), back(Some(s))));
+        }
+        arms.push(("1.2, starts 1 s apart, claim 5 s".into(), "back after 30 s".into(), Tuning { start_gap_s: 1.0, young_s: 5.0, ..d }));
+        arms.push(("1.2, builds without a cap".into(), "back after 30 s".into(), Tuning { cores_max: None, ..d }));
+        if c == 4 {
+            arms.push(("1.2 rounded up: 5".into(), "back after 30 s".into(), Tuning { budget: 1.25, ..d }));
+        }
+        for (tokens, idle, t) in arms {
+            let m = median(&each_seed(&scene, scene.machine, Policy::Daemon(t)));
+            println!(
+                "| {tokens} | {idle} | {:.0} | {:.0} / {:.0} / {:.0} | {:.0} | {:.1} / {:.1} | {:.2} | {:.0}% |{}",
+                m.mean_s,
+                m.wait_p50_s,
+                m.wait_p95_s,
+                m.wait_max_s,
+                m.all_s,
+                m.waiting,
+                m.running,
+                m.load_max,
+                m.slow_tests_pct,
+                never_ran(&m)
+            );
+        }
+    }
+}
+
+/// What a daemon's `events.jsonl` says, in the numbers the simulation gives: the builds that ended
+/// and the `load` lines, from `from` to `to` in Unix seconds.
+fn live(events: &str, from: Option<f64>, to: Option<f64>) -> String {
+    let lines: Vec<serde_json::Value> = events
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| {
-            let at = v["timestamp"].as_str().unwrap_or("");
-            from.is_none_or(|f| at >= f) && to.is_none_or(|t| at < t)
-        })
+        .filter(|v| v["at"].as_f64().is_some_and(|at| from.is_none_or(|f| at >= f) && to.is_none_or(|t| at < t)))
         .collect();
-    let of = |message: &str, field: &str| -> Vec<f64> {
-        lines.iter().filter(|v| v["message"] == message).filter_map(|v| v[field].as_f64()).collect()
-    };
-    let ended: Vec<(f64, f64)> = lines
-        .iter()
-        .filter(|v| v["message"] == "build.ended")
-        .filter_map(|v| Some((v["waited_s"].as_f64()?, v["wall_s"].as_f64()?)))
-        .collect();
+    let named = |event: &'static str| lines.iter().filter(move |v| v["event"] == event);
+    let ended: Vec<(f64, f64)> = named("ended").filter_map(|v| Some((v["waited_s"].as_f64()?, v["wall_s"].as_f64()?))).collect();
     let took: Vec<f64> = ended.iter().map(|(w, r)| w + r).collect();
     let q = |xs: &[f64], at: f64| quantile(&mut xs.to_vec(), at);
     let waits: Vec<f64> = ended.iter().map(|(w, _)| *w).collect();
+    let sum = |field: &str| named("ended").filter_map(|v| v[field].as_f64()).sum::<f64>();
     let mut out = format!(
-        "{} builds; ask to done, mean / median / p95, s: {:.0} / {:.0} / {:.0}; wait, median / p95 / longest, s: {:.0} / {:.0} / {:.0}\n",
+        "{} builds; ask to done, mean / median / p95, s: {:.0} / {:.0} / {:.0}; wait, median / p95 / longest, s: {:.0} / {:.0} / {:.0}\nof each core held, {:.2} was seen in use\n",
         ended.len(),
         mean(&took),
         q(&took, 0.5),
         q(&took, 0.95),
         q(&waits, 0.5),
         q(&waits, 0.95),
-        q(&waits, 1.0)
+        q(&waits, 1.0),
+        sum("cpu_s") / sum("held_core_s").max(1e-9)
     );
     for field in ["promised", "granted", "used", "busy", "outside", "load1", "running", "waiting"] {
-        let xs = of("build.load", field);
+        let xs: Vec<f64> = named("load").filter_map(|v| v[field].as_f64()).collect();
         out += &format!("{field}: mean {:.1}, p95 {:.1}, most {:.1}\n", mean(&xs), q(&xs, 0.95), q(&xs, 1.0));
     }
     out
@@ -662,17 +718,22 @@ fn main() -> std::process::ExitCode {
         Some("rank") => rank(&rows),
         Some("sweep") => sweep(&rows),
         Some("options") => options(&rows),
+        Some("giveback") => {
+            let Some(later) = workload::rows(workload::LATER) else { return std::process::ExitCode::FAILURE };
+            giveback(&rows, &later);
+        }
         Some("live") => {
             let Some(text) = args.get(1).and_then(|f| std::fs::read_to_string(f).ok()) else {
-                eprintln!("replay live LOG [FROM [TO]]: the daemon's log, `waaagh build serve --log-format json`");
+                eprintln!("replay live EVENTS [FROM [TO]]: a daemon's build-daemon/events.jsonl, times in Unix seconds");
                 return std::process::ExitCode::from(2);
             };
-            print!("{}", live(&text, args.get(2).map(String::as_str), args.get(3).map(String::as_str)));
+            let at = |i: usize| args.get(i).and_then(|t| t.parse().ok());
+            print!("{}", live(&text, at(2), at(3)));
         }
         Some("real") => return real::main(args.get(1..).unwrap_or_default()),
         Some(other) => {
             eprintln!(
-                "replay [compare|tune|crowd] [SEEN], replay rank, replay sweep, replay options, replay live LOG or replay real, not {other}"
+                "replay [compare|tune|crowd] [SEEN], replay rank, replay sweep, replay options, replay giveback, replay live LOG or replay real, not {other}"
             );
             return std::process::ExitCode::from(2);
         }

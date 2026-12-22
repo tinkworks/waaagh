@@ -21,8 +21,8 @@ use crate::protocol::{Adopt, Entry, GrantId, Kind, Priority};
 pub struct Config {
     /// `C`, the logical CPU count: what an alone run gets, and what outside load is measured against.
     pub cpus: u32,
-    /// `B`, the cores the daemon may promise in all, each a token: 1.5 × `C` (the owner's decision of
-    /// 2026-12-22), since most builds use fewer cores than they hold.
+    /// `B`, the cores the daemon may promise in all, each a token: 1.2 × `C`, rounded down (the owner's
+    /// decision of 2026-12-22), since most builds use fewer cores than they hold.
     pub tokens: u32,
     /// Memory kept free beside the grants (host-load's 8 GB; [`Config::host_memory`] lowers it on a
     /// small host).
@@ -65,6 +65,9 @@ pub struct Config {
     /// Whether nothing starts and no loan is made while the load is over [`Config::crowded_load`]. Off:
     /// it saves few threads and costs much waiting (docs/build-scheduler.md, "Milestone 0 as measured").
     pub halt: bool,
+    /// While builds wait, a grant that has used fewer cores than it holds for this long gives the rest
+    /// back; `None`: never. It gets them again when it needs them ([`rebalance`]).
+    pub idle_after: Option<Duration>,
     /// An alone grant waits until external load is under this many cores.
     pub alone_max_external: f64,
     /// A waiter memory holds is passed by at most this many grants, whatever their order, an admit
@@ -81,7 +84,7 @@ impl Config {
         let cpus = cpus.max(1);
         Config {
             cpus,
-            tokens: cpus.saturating_add(cpus / 2),
+            tokens: cpus.saturating_add(cpus / 5),
             floor_mem_mb: 8192,
             mem_total_mb: None,
             disk_floor_bytes: 100_000_000_000,
@@ -98,6 +101,7 @@ impl Config {
             crowded_load: 2.5,
             crowded_after: Duration::from_secs(60),
             halt: false,
+            idle_after: Some(Duration::from_secs(30)),
             alone_max_external: 1.0,
             mem_pass_max: 3,
         }
@@ -196,6 +200,10 @@ pub struct Held {
     pub short: bool,
     /// When it last grew: its new tokens count as in use at once, as a new grant's do.
     pub grew: Option<Instant>,
+    /// Tokens it gave back to the pool because it didn't use them, and has not got again.
+    pub given_back: u32,
+    /// Since when it has needed fewer cores than it holds, and the most it needed since.
+    idle: Option<(Instant, u32)>,
 }
 
 impl Held {
@@ -218,6 +226,31 @@ impl Held {
 
     fn lending(&self) -> bool {
         self.lent.values().any(|&n| n > 0)
+    }
+
+    /// The cores it was seen to need at the last sample: its tokens in use or its live CPU, and one at
+    /// least. A build with a FIFO keeps one spare byte, so that an empty FIFO still says it wants more.
+    fn need(&self) -> u32 {
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a small non-negative core count")]
+        let live = self.live.max(0.0).ceil() as u32;
+        if self.spec.jobserver {
+            let in_use = self.allot().saturating_sub(self.fifo_bytes);
+            in_use.max(live).max(1).saturating_add(1)
+        } else {
+            live.max(1)
+        }
+    }
+
+    /// Whether it needs cores it gave back: an empty FIFO, or, where no token says so, more live CPU
+    /// than it holds.
+    fn needs_back(&self) -> bool {
+        self.given_back > 0
+            && if self.spec.lends() { self.wants() } else { self.pgid.is_some() && self.live.ceil() > f64::from(self.allot()) }
+    }
+
+    /// Whether it may give cores back: started, not alone, not adopted, and in no loan.
+    fn gives(&self) -> bool {
+        self.pgid.is_some() && !self.spec.alone && !self.adopted && !self.lending() && !self.borrowing()
     }
 
     /// An empty FIFO: the build wants tokens, so it claims its allot, lends nothing and is repaid first.
@@ -280,8 +313,12 @@ pub enum Why {
     Lend,
     Repay,
     End,
-    /// From the pool to a grant that started short: the daemon writes the bytes.
+    /// From the pool to a grant that started short, or that needs what it gave back: the daemon
+    /// writes the bytes.
     Grow,
+    /// From a grant that doesn't use them to the pool: the daemon takes the bytes out of its FIFO. A
+    /// grant without one keeps its threads, which it was told of at its start; only the count moves.
+    GiveBack,
 }
 
 /// A proposed move of `n` tokens. The daemon reads up to `n` bytes from `from`'s FIFO without
@@ -567,6 +604,8 @@ impl State {
             last_repaid: None,
             short: false,
             grew: None,
+            given_back: 0,
+            idle: None,
         };
         self.grants.insert(adopt.id.clone(), held);
         Ok(Adopted { id: adopt.id.clone(), cores, again: false })
@@ -635,6 +674,7 @@ impl State {
     pub fn observe(&mut self, now: Instant, obs: &Observation) {
         let first = *self.first_sample.get_or_insert(now);
         self.observe_grants(obs);
+        self.observe_idle(now);
         let live: f64 = self.grants.values().map(|g| g.live).sum();
         self.e_samples.push_back((now, sub_f(obs.host_busy, live), obs.host_busy.max(0.0)));
         while self.e_samples.front().is_some_and(|(t, _, _)| now.saturating_duration_since(*t) >= self.cfg.e_window) {
@@ -668,6 +708,19 @@ impl State {
     pub fn observe_without_busy(&mut self, obs: &Observation) {
         self.observe_grants(obs);
         self.observe_memory(obs);
+    }
+
+    /// Tracks since when each grant needs fewer cores than it holds. A young one is still starting.
+    fn observe_idle(&mut self, now: Instant) {
+        let young = self.cfg.young;
+        for g in self.grants.values_mut() {
+            let need = g.need();
+            g.idle = if need >= g.allot() || now.saturating_duration_since(g.granted_at) < young {
+                None
+            } else {
+                g.idle.map_or(Some((now, need)), |(since, most)| Some((since, most.max(need))))
+            };
+        }
     }
 
     fn observe_grants(&mut self, obs: &Observation) {
@@ -742,6 +795,17 @@ impl State {
     /// Records a lend or repay move that moved `actual` bytes (at most the move's `n`).
     pub fn apply_move(&mut self, m: &TokenMove, actual: u32, now: Instant) {
         let n = actual.min(m.n);
+        if let (Holder::Grant(from), Holder::Pool, Why::GiveBack) = (&m.from, &m.to, m.why) {
+            if let Some(g) = self.grants.get_mut(from) {
+                let n = n.min(g.cores.saturating_sub(1));
+                g.cores = g.cores.saturating_sub(n);
+                g.fifo_bytes = g.fifo_bytes.saturating_sub(n);
+                g.given_back = g.given_back.saturating_add(n);
+                g.idle = None;
+                self.pool = self.pool.saturating_add(n);
+            }
+            return;
+        }
         if let (Holder::Pool, Holder::Grant(to), Why::Grow) = (&m.from, &m.to, m.why) {
             let n = n.min(self.pool);
             if let Some(g) = self.grants.get_mut(to).filter(|_| n > 0) {
@@ -749,6 +813,8 @@ impl State {
                 g.cores = g.cores.saturating_add(n);
                 g.fifo_bytes = g.fifo_bytes.saturating_add(n);
                 g.grew = Some(now);
+                g.given_back = g.given_back.saturating_sub(n);
+                g.idle = None;
             }
             return;
         }
@@ -786,7 +852,7 @@ impl State {
                     l.last_repaid = Some(now);
                 }
             }
-            Why::End | Why::Grow => {}
+            Why::End | Why::Grow | Why::GiveBack => {}
         }
     }
 
@@ -857,6 +923,8 @@ impl State {
             last_repaid: None,
             short: g.short,
             grew: None,
+            given_back: 0,
+            idle: None,
         };
         let bytes = held.jobs(&self.cfg).saturating_sub(1);
         self.grants.insert(w.id.clone(), Held { fifo_bytes: bytes, ..held });
@@ -1228,7 +1296,9 @@ fn lenders(state: &State, now: Instant) -> Vec<&Held> {
 /// tokens and may borrow takes lenders' idle bytes, all but one spare byte each, up to its `cores_max`.
 /// Last, unless halted, a grant that started short ([`Held::short`]) and wants tokens grows from the
 /// pool, as far as cores are free: to its `cores_max` while no one waits, else to its `cores_min`
-/// unless one of a higher priority waits.
+/// unless one of a higher priority waits. One that gave cores back and needs them gets them the same
+/// way, before any build starts with them. And while someone waits, a grant that has not needed all its
+/// cores for [`Config::idle_after`] gives back all but the most it needed since.
 pub fn rebalance(state: &State, now: Instant) -> Vec<TokenMove> {
     let cfg = &state.cfg;
     let mut moves = Vec::new();
@@ -1279,20 +1349,31 @@ pub fn rebalance(state: &State, now: Instant) -> Vec<TokenMove> {
     }
     let waiting = state.waiters.iter().filter(|w| w.left_at.is_none()).map(|w| w.spec.priority).min();
     let mut free = state.free_cores(now).min(state.pool);
-    for g in state.grants.values().filter(|g| g.short && g.spec.lends() && !g.lending() && g.wants()) {
+    let grows = |g: &&Held| (g.short && g.spec.lends() && !g.lending() && g.wants()) || (g.needs_back() && !g.lending());
+    for g in state.grants.values().filter(grows) {
         if given.contains(&g.id) || moves.iter().any(|m| m.to == Holder::Grant(g.id.clone())) {
             continue;
         }
         let to = match waiting {
-            None => g.spec.cores_max,
+            None if g.short && g.spec.lends() => g.spec.cores_max,
             // A waiter of a higher priority has the free cores first.
             Some(p) if p < g.spec.priority => continue,
-            Some(_) => g.spec.cores_min,
+            _ if g.short => g.spec.cores_min.max(g.allot().saturating_add(g.given_back)),
+            _ => g.allot().saturating_add(g.given_back),
         };
         let n = to.saturating_sub(g.allot()).min(free);
         if n > 0 {
             free = free.saturating_sub(n);
             moves.push(TokenMove { from: Holder::Pool, to: Holder::Grant(g.id.clone()), n, why: Why::Grow });
+        }
+    }
+    let Some(after) = cfg.idle_after.filter(|_| waiting.is_some()) else { return moves };
+    for g in state.grants.values().filter(|g| g.gives()) {
+        let Some((since, most)) = g.idle else { continue };
+        let moved = |m: &TokenMove| [&m.from, &m.to].contains(&&Holder::Grant(g.id.clone()));
+        let n = g.allot().saturating_sub(most);
+        if n > 0 && now.saturating_duration_since(since) >= after && !moves.iter().any(moved) {
+            moves.push(TokenMove { from: Holder::Grant(g.id.clone()), to: Holder::Pool, n, why: Why::GiveBack });
         }
     }
     moves
@@ -1748,8 +1829,8 @@ mod tests {
     }
 
     #[test]
-    fn the_daemons_own_settings_promise_one_and_a_half_times_the_cores() {
-        assert_eq!([1, 2, 3, 4, 16].map(|c| Config::new(c).budget()), [1, 3, 4, 6, 24]);
+    fn the_daemons_own_settings_promise_1_2_times_the_cores() {
+        assert_eq!([1, 2, 4, 5, 8, 10, 16].map(|c| Config::new(c).budget()), [1, 2, 4, 6, 9, 12, 19]);
         let mut c = Config::new(4);
         assert_eq!(
             [0, 5, 99].map(|n| {
@@ -1759,8 +1840,9 @@ mod tests {
             [4, 5, 8],
             "at least C, at most 2 × C"
         );
-        // Builds of 4 cores each: six run at once, and used cores outside leave room for some.
-        for (outside, builds) in [(0.0, 6), (16.0, 2)] {
+        // Tests of 2 to 4 cores each, whole claims: 19 tokens are four of 4 and one of 3, and programs
+        // that use all 16 cores leave 3.
+        for (outside, builds, cores) in [(0.0, 5, 19), (16.0, 1, 3)] {
             let clock = Fake::default();
             let mut s = State::new(Config::new(16), "b0");
             let quiet = Observation { host_busy: outside, ..obs(0.0) };
@@ -1778,7 +1860,7 @@ mod tests {
                 }
                 clock.advance(Duration::from_millis(500));
             }
-            assert_eq!((s.grants().count(), s.granted()), (builds, 4 * u32::try_from(builds).expect("few")), "{outside} outside");
+            assert_eq!((s.grants().count(), s.granted()), (builds, cores), "{outside} outside");
         }
     }
 
@@ -1794,12 +1876,99 @@ mod tests {
         s.request(t, clock.now());
         let id = grant_all(&mut s, clock.now())[0].clone();
         let g = s.grant(&id).expect("granted").clone();
-        assert_eq!((g.allot(), g.jobs(&s.cfg), g.fifo_bytes, s.pool(), s.granted()), (24, 16, 15, 0, 16));
+        assert_eq!((g.allot(), g.jobs(&s.cfg), g.fifo_bytes, s.pool(), s.granted()), (19, 16, 15, 0, 16));
         clock.advance(Duration::from_secs(60));
         s.start(&id, 1);
         assert_eq!(s.free_cores(clock.now()), 0, "it claims every token however little it runs");
         s.end(&id);
-        assert_eq!(s.pool(), 24);
+        assert_eq!(s.pool(), 19);
+    }
+
+    /// One grant of `cores` (a jobserver build or a script), started, with a build waiting for more
+    /// than is free; and the sample of `secs` seconds in which it uses `live` cores.
+    fn holding(clock: &Fake, jobserver: bool) -> (State, GrantId, GrantId) {
+        let mut s = ready(clock);
+        let mut a = spec("a", "a");
+        (a.jobserver, a.cores_max) = (jobserver, 12);
+        s.request(a, clock.now());
+        let a = grant_all(&mut s, clock.now()).pop().expect("granted");
+        s.start(&a, 1);
+        let mut w = spec("w", "w");
+        (w.cores_min, w.est) = (8, None);
+        let w = s.request(w, clock.now());
+        (s, a, w)
+    }
+
+    /// `secs` samples; the bytes its FIFO shows, for a build with one. Applies what the daemon would.
+    fn live_for(s: &mut State, clock: &Fake, id: &GrantId, secs: u64, live: f64, fifo: Option<u32>) -> Vec<TokenMove> {
+        let mut all = Vec::new();
+        for _ in 0..secs {
+            clock.advance(Duration::from_secs(1));
+            let bytes = fifo.map(|f| f.min(s.grant(id).expect("held").allot().saturating_sub(1)));
+            let mut o = obs(live);
+            o.grants.insert(id.clone(), GrantObservation { group_alive: true, live, rss_mb: 0, fifo_bytes: bytes });
+            s.observe(clock.now(), &o);
+            for m in rebalance(s, clock.now()) {
+                s.apply_move(&m, m.n, clock.now());
+                all.push(m);
+            }
+        }
+        all
+    }
+
+    /// The scripts of 2026-12-21: they held their cores for ten minutes and used almost none.
+    #[test]
+    fn a_script_that_uses_little_gives_cores_back_and_gets_them_when_it_needs_them() {
+        let clock = Fake::default();
+        let (mut s, a, w) = holding(&clock, false);
+        assert_eq!(live_for(&mut s, &clock, &a, 39, 0.1, None), [], "10 s young, then 30 s of little use");
+        assert_eq!(admit(&s, clock.now()), []);
+        let m = live_for(&mut s, &clock, &a, 1, 0.1, None);
+        assert_eq!(m, [TokenMove { from: Holder::Grant(a.clone()), to: Holder::Pool, n: 11, why: Why::GiveBack }]);
+        let g = s.grant(&a).expect("held");
+        assert_eq!((g.allot(), g.given_back, s.pool()), (1, 11, 15), "never below 1");
+        assert_eq!(live_for(&mut s, &clock, &a, 100, 0.9, None), [], "one core is enough");
+        // It needs more: its cores come back before the waiter starts with them.
+        let m = live_for(&mut s, &clock, &a, 1, 1.5, None);
+        assert_eq!(m, [TokenMove { from: Holder::Pool, to: Holder::Grant(a.clone()), n: 11, why: Why::Grow }]);
+        assert_eq!(s.grant(&a).map(|g| (g.allot(), g.given_back)), Some((12, 0)));
+        // Idle again, the waiter starts with them, and what is left is all there is to get back.
+        live_for(&mut s, &clock, &a, 31, 0.1, None);
+        let got = grant_all(&mut s, clock.now());
+        assert_eq!(got, [w]);
+        assert_eq!(pool_and_allots(&s), 16);
+        assert_eq!(live_for(&mut s, &clock, &a, 5, 3.0, None), [], "none free: it waits for them");
+        s.end(&got[0]);
+        assert_eq!(live_for(&mut s, &clock, &a, 1, 3.0, None).len(), 1);
+        assert_eq!(s.grant(&a).map(Held::allot), Some(12));
+    }
+
+    #[test]
+    fn a_build_with_a_fifo_gives_idle_tokens_back_but_one_spare() {
+        let clock = Fake::default();
+        let (mut s, a, _) = holding(&clock, true);
+        // One link at a time: 11 idle bytes, of which one stays to tell when it wants more.
+        let m = live_for(&mut s, &clock, &a, 40, 1.0, Some(11));
+        assert_eq!(m.iter().map(|m| (m.why, m.n)).collect::<Vec<_>>(), [(Why::GiveBack, 10)]);
+        assert_eq!(s.grant(&a).map(|g| (g.allot(), g.fifo_bytes)), Some((2, 1)));
+        let m = live_for(&mut s, &clock, &a, 1, 2.0, Some(0));
+        assert_eq!(m.iter().map(|m| (m.why, m.n)).collect::<Vec<_>>(), [(Why::Grow, 10)], "an empty FIFO wants them back");
+    }
+
+    #[test]
+    fn nothing_is_given_back_while_no_one_waits_or_after_a_busy_moment_or_with_the_setting_off() {
+        let clock = Fake::default();
+        let (mut s, a, w) = holding(&clock, false);
+        s.cancel(Some(&w), None);
+        assert_eq!(live_for(&mut s, &clock, &a, 100, 0.1, None), [], "no one waits");
+        let (mut s, a, _) = holding(&clock, false);
+        live_for(&mut s, &clock, &a, 20, 0.1, None);
+        live_for(&mut s, &clock, &a, 1, 5.0, None);
+        let m = live_for(&mut s, &clock, &a, 30, 0.1, None);
+        assert_eq!(m.iter().map(|m| m.n).collect::<Vec<_>>(), [7], "all but the most it used in those 30 s");
+        let (mut s, a, _) = holding(&clock, false);
+        s.cfg.idle_after = None;
+        assert_eq!(live_for(&mut s, &clock, &a, 100, 0.1, None), []);
     }
 
     #[test]

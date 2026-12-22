@@ -3,7 +3,7 @@
 //! One instance per state directory: it holds `flock(LOCK_EX|LOCK_NB)` on `build-daemon/lock` for its whole
 //! life, and only the holder removes a stale socket and binds. Started by launchd (macOS, socket
 //! activation), it takes launchd's listening socket instead and leaves that socket in place. Its state is in memory; only history
-//! is written (`build-daemon/history.jsonl`). Once a tick (1 s), idle or not, it samples the process table
+//! and events are written (`build-daemon/history.jsonl`, `events.jsonl`). Once a tick (1 s), idle or not, it samples the process table
 //! and the host's busy cores, frees what ended, moves idle jobserver tokens and admits waiters.
 //! Connections are read by their own tasks; every decision is made on this task, one event at a time.
 
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -32,7 +33,9 @@ use super::sys;
 /// A request without `wait_s` waits this long, the CLI's default (section 2).
 pub(super) const DEFAULT_WAIT: Duration = Duration::from_mins(9);
 
-/// While builds run or wait, the log gets a `build.load` line this often.
+/// `events.jsonl` past this many bytes becomes `events.1.jsonl`, in place of the one before.
+const EVENTS_CAP: u64 = 10_000_000;
+/// While builds run or wait, the events get a `load` line this often.
 const LOAD_LINE: Duration = Duration::from_secs(30);
 
 /// The `Sockets` entry of the daemon's launchd job whose listening socket it takes (section 1).
@@ -44,10 +47,14 @@ pub(crate) struct Args {
     /// share is a part of.
     #[arg(long)]
     cores: Option<u32>,
-    /// The cores to promise to builds in all (default: 1.5 times the host's; at least the host's, at
+    /// The cores to promise to builds in all (default: 1.2 times the host's; at least the host's, at
     /// most twice them).
     #[arg(long)]
     tokens: Option<u32>,
+    /// How long a grant uses less than it holds before it gives cores back to waiting builds, in ms
+    /// (default 30 s; 0: never).
+    #[arg(long, hide = true)]
+    idle_after_ms: Option<u64>,
     /// While the 1-minute load is over 2.5 threads a core, start nothing beside a running build. Off,
     /// the daemon only warns.
     #[arg(long)]
@@ -103,6 +110,9 @@ impl Args {
             c.promise(n);
         }
         c.halt = self.halt_when_crowded;
+        if let Some(v) = self.idle_after_ms {
+            c.idle_after = (v > 0).then(|| ms(v));
+        }
         c
     }
 }
@@ -179,6 +189,9 @@ struct RunAcc {
     peak_rss_mb: u64,
     peak_live: f64,
     adopted: bool,
+    lane: String,
+    /// Core-seconds held.
+    held_core_s: f64,
 }
 
 enum Ev {
@@ -193,6 +206,8 @@ struct Daemon {
     history: History,
     history_file: PathBuf,
     history_lines: usize,
+    /// What happened, a JSON line each: in the state directory, so it outlives a restart of the host.
+    events: PathBuf,
     js: PathBuf,
     sampler: GroupSampler,
     busy: Busy,
@@ -244,12 +259,6 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
     let boot = boot_id(&*clock);
     let text = std::fs::read_to_string(&paths.history).unwrap_or_default();
     let history = History::from_lines(text.lines());
-    let stale_fifos = std::fs::read_dir(&paths.js)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| Some((e.file_name().to_str()?.parse::<GrantId>().ok()?, e.path())))
-        .collect();
     let memory = args.memory_from.clone().map_or(Memory::Host, Memory::File);
     let mut cfg = args.config(cpus);
     if let Some(mb) = memory.total_mb() {
@@ -263,6 +272,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         history,
         history_file: paths.history.clone(),
         history_lines: text.lines().count(),
+        events: paths.dir.join("events.jsonl"),
         js: paths.js.clone(),
         sampler: GroupSampler::default(),
         busy: args.busy_from.clone().map_or(Busy::Host(None), Busy::File),
@@ -274,7 +284,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         fifos: BTreeMap::new(),
         runs: BTreeMap::new(),
         deadlines: BTreeMap::new(),
-        stale_fifos,
+        stale_fifos: fifos_left(&paths.js),
         stale_until: now + grace,
         last_tick: None,
         last_load_line: None,
@@ -283,6 +293,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         exit: false,
     };
     tracing::info!(boot = %boot, cores = cpus, promised, sock = %paths.sock.display(), launchd, "build.serve.started");
+    d.note("started", &json!({ "boot": boot, "cores": cpus, "promised": promised }));
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
     let accept = tokio::spawn(accept_loop(listener, ev_tx));
@@ -325,6 +336,12 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
     drop(lock);
     tracing::info!(boot = %boot, "build.serve.stopped");
     Ok(0)
+}
+
+/// The FIFOs an earlier daemon left in `js`, by grant.
+fn fifos_left(js: &Path) -> Vec<(GrantId, PathBuf)> {
+    let files = std::fs::read_dir(js).into_iter().flatten().flatten();
+    files.filter_map(|e| Some((e.file_name().to_str()?.parse::<GrantId>().ok()?, e.path()))).collect()
 }
 
 /// The listening socket launchd made for this job, when launchd started the daemon; `None` when it
@@ -712,6 +729,8 @@ impl Daemon {
                     peak_rss_mb: 0,
                     peak_live: 0.0,
                     adopted: true,
+                    lane: req.lane.clone(),
+                    held_core_s: 0.0,
                 });
                 tracing::info!(id = %ad.id, pgid = a.pgid, cores = ad.cores, again = ad.again, "build.adopt");
                 let path = self.fifos.get(&ad.id).map(|f| f.path().display().to_string());
@@ -797,22 +816,37 @@ impl Daemon {
             cores: r.cores,
             exit_code,
             waited_s: r.waited.map(|w| w.as_secs_f64()),
+            ended_unix: Some(self.clock.unix().as_secs()),
+            held_core_s: Some(r.held_core_s),
+            lane: Some(r.lane.clone()),
         };
-        tracing::info!(
-            id = %id,
-            cores = run.cores,
-            wall_s = run.wall_s,
-            waited_s = run.waited_s,
-            cpu_s = run.cpu_s,
-            peak_cores = run.peak_parallelism,
-            peak_rss_mb = run.peak_rss_mb,
-            exit_code,
-            "build.ended"
+        self.note(
+            "ended",
+            &json!({
+                "id": id, "lane": run.lane, "cores": run.cores, "wall_s": run.wall_s, "waited_s": run.waited_s,
+                "cpu_s": run.cpu_s, "held_core_s": run.held_core_s, "peak_cores": run.peak_parallelism,
+                "peak_rss_mb": run.peak_rss_mb, "exit_code": exit_code,
+            }),
         );
         if let Ok(line) = serde_json::to_string(&run) {
             self.append_history(&line);
         }
         self.history.record(run);
+    }
+
+    /// Appends one event to `events.jsonl`: `at` in Unix seconds, `event`, and `fields`.
+    fn note(&self, event: &str, fields: &serde_json::Value) {
+        let mut line = json!({ "at": self.clock.unix().as_secs_f64(), "event": event });
+        if let (Some(l), Some(f)) = (line.as_object_mut(), fields.as_object()) {
+            l.extend(f.clone());
+        }
+        if std::fs::metadata(&self.events).is_ok_and(|m| m.len() > EVENTS_CAP) {
+            let _ = std::fs::rename(&self.events, self.events.with_extension("1.jsonl"));
+        }
+        let ok = OpenOptions::new().create(true).append(true).open(&self.events).and_then(|mut f| writeln!(f, "{line}"));
+        if let Err(e) = ok {
+            tracing::warn!(error = %e, "build.events.write");
+        }
     }
 
     fn append_history(&mut self, line: &str) {
@@ -871,6 +905,7 @@ impl Daemon {
             obs.grants.insert(g.id.clone(), GrantObservation { group_alive: alive, live: r.live, rss_mb, fifo_bytes });
             if let Some(acc) = self.runs.get_mut(&g.id) {
                 acc.cpu_s += r.live * dt;
+                acc.held_core_s += f64::from(g.jobs(&self.state.cfg)) * dt;
                 acc.peak_rss_mb = acc.peak_rss_mb.max(rss_mb);
                 acc.peak_live = acc.peak_live.max(r.live);
             }
@@ -923,17 +958,13 @@ impl Daemon {
 
     /// One line of promised, granted and used cores, to compare with the simulation's.
     fn log_load(&self) {
-        let running = self.state.grants().count();
-        tracing::info!(
-            promised = self.state.cfg.budget(),
-            granted = self.state.granted(),
-            used = self.state.used(),
-            busy = self.state.host_busy(),
-            outside = self.state.external(),
-            load1 = self.load1(),
-            running,
-            waiting = self.state.waiters().len(),
-            "build.load"
+        self.note(
+            "load",
+            &json!({
+                "promised": self.state.cfg.budget(), "granted": self.state.granted(), "used": self.state.used(),
+                "busy": self.state.host_busy(), "outside": self.state.external(), "load1": self.load1(),
+                "running": self.state.grants().count(), "waiting": self.state.waiters().len(),
+            }),
         );
     }
 
@@ -953,10 +984,12 @@ impl Daemon {
                 let w = format!("other programs crowd this host: {who}");
                 let (busy, load1, waiting) = (self.state.host_busy(), self.load1(), self.state.waiters().len());
                 tracing::warn!(busy, load1, waiting, used = self.state.used(), "build.crowded: {w}");
+                self.note("crowded", &json!({ "warning": w, "busy": busy, "load1": load1, "waiting": waiting }));
                 self.warning = Some(w);
             }
             (false, true) => {
                 tracing::info!("build.crowded.over");
+                self.note("crowded_over", &json!({}));
                 self.warning = None;
             }
             _ => {}
@@ -978,9 +1011,16 @@ impl Daemon {
         for m in sched::rebalance(&self.state, now) {
             if let (Holder::Pool, Holder::Grant(to), Why::Grow) = (&m.from, &m.to, m.why) {
                 // The pool is a count: its tokens become bytes only here.
-                let put = self.fifos.get(to).map_or(0, |f| f.give(m.n));
+                // A grant without a FIFO kept its threads: only the count comes back.
+                let put = self.fifos.get(to).map_or(m.n, |f| f.give(m.n));
                 self.state.apply_move(&m, put, now);
-                tracing::info!(id = %to, cores = put, "build.grew");
+                self.note("grew", &json!({ "id": to, "cores": put }));
+                continue;
+            }
+            if let (Holder::Grant(from), Holder::Pool, Why::GiveBack) = (&m.from, &m.to, m.why) {
+                let got = self.fifos.get_mut(from).map_or(m.n, |f| f.take(m.n));
+                self.state.apply_move(&m, got, now);
+                self.note("gave_back", &json!({ "id": from, "cores": got }));
                 continue;
             }
             let (Holder::Grant(from), Holder::Grant(to)) = (&m.from, &m.to) else { continue };
@@ -1003,6 +1043,7 @@ impl Daemon {
             let Some(w) = self.state.waiters().iter().find(|w| w.id == g.waiter) else { continue };
             let jobserver = w.spec.jobserver;
             let waited = now.saturating_duration_since(w.arrival);
+            let lane = w.spec.lane.clone();
             let mut fifo = None;
             if jobserver {
                 match Fifo::create(&self.js.join(g.waiter.to_string())) {
@@ -1036,11 +1077,14 @@ impl Daemon {
                                 peak_rss_mb: 0,
                                 peak_live: 0.0,
                                 adopted: false,
+                                lane: lane.clone(),
+                                held_core_s: 0.0,
                             },
                         );
                     }
                     self.deadlines.remove(&made.id);
-                    tracing::info!(id = %made.id, cores, waited_s = waited.as_secs_f64(), "build.granted");
+                    tracing::info!(id = %made.id, cores, "build.granted");
+                    self.note("granted", &json!({ "id": made.id, "lane": lane, "cores": cores, "waited_s": waited.as_secs_f64() }));
                     self.send_to_owner(
                         &made.id,
                         ServerMsg::Granted {
@@ -1084,6 +1128,7 @@ impl Daemon {
                     self.send_to_owner(&id, ServerMsg::Queued { id: id.clone(), position, reason, est_wait_s: None });
                 }
                 self.send_to_owner(&id, ServerMsg::Expired { id: id.clone() });
+                self.note("expired", &json!({ "id": id }));
                 let moves = self.state.disconnect(&id, now);
                 self.apply_end_moves(&moves);
             }

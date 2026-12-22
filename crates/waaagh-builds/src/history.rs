@@ -52,6 +52,14 @@ pub struct Run {
     /// Seconds from asking to the grant; `None` in a line of an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waited_s: Option<f64>,
+    /// When it ended, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_unix: Option<u64>,
+    /// The core-seconds it held; less than `wall_s × cores` when it gave cores back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_core_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
 }
 
 /// The defaults before a key has history: settings, replaced by the first run.
@@ -166,7 +174,19 @@ mod tests {
     }
 
     fn run(wall_s: f64, cpu_s: f64, cores: u32, peak_rss_mb: u64) -> Run {
-        Run { key: key(), wall_s, cpu_s, peak_rss_mb, peak_parallelism: 1.0, cores, exit_code: 0, waited_s: None }
+        Run {
+            key: key(),
+            wall_s,
+            cpu_s,
+            peak_rss_mb,
+            peak_parallelism: 1.0,
+            cores,
+            exit_code: 0,
+            waited_s: None,
+            ended_unix: None,
+            held_core_s: None,
+            lane: None,
+        }
     }
 
     #[test]
@@ -200,6 +220,14 @@ mod tests {
         assert_eq!(h.peak_mb(&key(), 1), 120);
         assert_eq!(h.entries(Some("o/r")).first().map(|e| e.runs), Some(20));
         assert_eq!(h.entries(Some("x/y")), []);
+    }
+
+    /// A daemon reads the lines of the one before it, which had none of the later fields.
+    #[test]
+    fn a_line_of_an_older_daemon_reads_back() {
+        let old = r#"{"key":{"repo":"","tool":"cargo","kind":"build","argv":["cargo","build"],"cold":false},"wall_s":5.0,"cpu_s":9.0,"peak_rss_mb":1,"peak_parallelism":2.0,"cores":4,"exit_code":0}"#;
+        let run: Run = serde_json::from_str(old).expect("reads");
+        assert_eq!((run.waited_s, run.ended_unix, run.held_core_s, run.lane), (None, None, None, None));
     }
 
     #[test]

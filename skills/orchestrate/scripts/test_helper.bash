@@ -85,6 +85,9 @@ seed_origin_copy() {
 # that reaches spectra without stubbing it gets spectra's "not found" error, on a Mac that has
 # spectra installed and on CI alike.
 export SPECTRA="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonexistent}}/bin/spectra"
+# Nor the real free disk space (#812): no df, so it is unknown and holds nothing until a test stubs it.
+export ORCHESTRATE_DF="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonexistent}}/bin/df"
+unset ORCHESTRATE_DISK_FLOOR_GB ORCHESTRATE_DISK_BACKOFF_GB
 # Nor the real lane worktrees: the checkout running the tests may have a .claude/worktrees of its
 # own, CI's does not. A suite that wants a worktree root sets ORCHESTRATE_WORKTREE_ROOT or unsets it.
 export ORCHESTRATE_WORKTREE_ROOT="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonexistent}}/no-worktree-root"

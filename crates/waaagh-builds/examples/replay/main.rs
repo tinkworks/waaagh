@@ -1,0 +1,559 @@
+//! Compares the build scheduler with what came before it (docs/build-scheduler.md, "Milestone 0 as
+//! measured"): the same builds on a modeled machine under each policy.
+//!
+//! ```text
+//! cargo run --release -p waaagh-builds --example replay                 # the policies
+//! cargo run --release -p waaagh-builds --example replay -- tune         # the scheduler's settings
+//! cargo run --release -p waaagh-builds --example replay -- crowd        # many agents at once
+//! cargo run --release -p waaagh-builds --example replay -- rank         # if overload costs, if CPU reads low
+//! cargo run --release -p waaagh-builds --example replay -- sweep        # the best of many, on new seeds too
+//! cargo run --release -p waaagh-builds --example replay -- real ...     # real builds: real.rs
+//! cargo run --release -p waaagh-builds --example replay -- compare 0.5  # its sample sees half the CPU
+//! ```
+
+mod real;
+mod sim;
+#[cfg(test)]
+mod tests;
+mod workload;
+
+use sim::{Lane, Limit, Machine, Outcome, Policy, Tuning, run};
+use workload::Row;
+
+const SEEDS: u64 = 5;
+/// Builds that take at most this long alone are short.
+const SHORT_S: f64 = 10.0;
+
+const BIG: Machine = Machine { cpus: 16, mem_mb: 100_000, external: 0.0, penalty: 0.0 };
+const SMALL: Machine = Machine { cpus: 4, mem_mb: 28_000, external: 0.0, penalty: 0.0 };
+
+/// What the document reports of one run.
+#[derive(Clone, Copy, Debug)]
+struct Summary {
+    all_s: f64,
+    p50_s: f64,
+    p95_s: f64,
+    mean_s: f64,
+    short_wait_mean_s: f64,
+    short_wait_p95_s: f64,
+    load_p95: f64,
+    load_max: f64,
+    /// Share of the time a build ran with more runnable threads than 1.25 × the cores.
+    over_pct: f64,
+    idle_core_s: f64,
+    peak_mb: f64,
+    stuck: f64,
+    wait_mean_s: f64,
+    wait_p50_s: f64,
+    wait_p95_s: f64,
+    wait_max_s: f64,
+    /// Builds waiting and running on average, while one runs.
+    waiting: f64,
+    running: f64,
+    /// Percent of the test runs whose threads got under half a core each at some moment.
+    slow_tests_pct: f64,
+}
+
+fn quantile(xs: &mut [f64], q: f64) -> f64 {
+    xs.sort_by(f64::total_cmp);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "an index of a list in memory")]
+    let i = (q * xs.len() as f64) as usize;
+    xs.get(i.min(xs.len().saturating_sub(1))).copied().unwrap_or(0.0)
+}
+
+fn mean(xs: &[f64]) -> f64 {
+    xs.iter().sum::<f64>() / xs.len().max(1) as f64
+}
+
+fn summary(o: &Outcome) -> Summary {
+    let first = o.done.iter().map(|d| d.asked).fold(f64::INFINITY, f64::min);
+    let last = o.done.iter().map(|d| d.ended).fold(0.0, f64::max);
+    let mut took: Vec<f64> = o.done.iter().map(|d| d.ended - d.asked).collect();
+    let mut short: Vec<f64> = o.done.iter().filter(|d| d.alone <= SHORT_S).map(|d| d.started - d.asked).collect();
+    let mut waits: Vec<f64> = o.done.iter().map(|d| d.started - d.asked).collect();
+    let mut load = o.load.clone();
+    Summary {
+        all_s: if o.done.is_empty() { 0.0 } else { last - first },
+        p50_s: quantile(&mut took, 0.5),
+        p95_s: quantile(&mut took, 0.95),
+        mean_s: mean(&took),
+        short_wait_mean_s: mean(&short),
+        short_wait_p95_s: quantile(&mut short, 0.95),
+        over_pct: 100.0 * load.iter().filter(|l| **l > 1.25).count() as f64 / load.len().max(1) as f64,
+        load_p95: quantile(&mut load, 0.95),
+        load_max: quantile(&mut load, 1.0),
+        idle_core_s: o.idle_core_s,
+        peak_mb: o.peak_mem_mb as f64,
+        stuck: o.stuck as f64,
+        wait_mean_s: mean(&waits),
+        wait_p50_s: quantile(&mut waits, 0.5),
+        wait_p95_s: quantile(&mut waits, 0.95),
+        wait_max_s: quantile(&mut waits, 1.0),
+        waiting: o.waiting / o.load.len().max(1) as f64,
+        running: o.running / o.load.len().max(1) as f64,
+        slow_tests_pct: 100.0 * o.done.iter().filter(|d| d.test && d.slowest < 0.5).count() as f64
+            / o.done.iter().filter(|d| d.test).count().max(1) as f64,
+    }
+}
+
+/// The median over the seeds of each number.
+fn median(all: &[Summary]) -> Summary {
+    let m = |f: fn(&Summary) -> f64| quantile(&mut all.iter().map(f).collect::<Vec<_>>(), 0.5);
+    Summary {
+        all_s: m(|s| s.all_s),
+        p50_s: m(|s| s.p50_s),
+        p95_s: m(|s| s.p95_s),
+        mean_s: m(|s| s.mean_s),
+        short_wait_mean_s: m(|s| s.short_wait_mean_s),
+        short_wait_p95_s: m(|s| s.short_wait_p95_s),
+        load_p95: m(|s| s.load_p95),
+        load_max: m(|s| s.load_max),
+        over_pct: m(|s| s.over_pct),
+        idle_core_s: m(|s| s.idle_core_s),
+        peak_mb: m(|s| s.peak_mb),
+        stuck: m(|s| s.stuck),
+        wait_mean_s: m(|s| s.wait_mean_s),
+        wait_p50_s: m(|s| s.wait_p50_s),
+        wait_p95_s: m(|s| s.wait_p95_s),
+        wait_max_s: m(|s| s.wait_max_s),
+        waiting: m(|s| s.waiting),
+        running: m(|s| s.running),
+        slow_tests_pct: m(|s| s.slow_tests_pct),
+    }
+}
+
+/// A machine and a workload for it, one list of lanes a seed.
+struct Scene {
+    name: &'static str,
+    machine: Machine,
+    seeds: Vec<Vec<Lane>>,
+}
+
+fn scenes(rows: &[Row], seen: f64) -> Vec<Scene> {
+    let rec = |folds| (0..SEEDS).map(|s| workload::recorded(rows, folds, s, seen)).collect();
+    let heavy = |lanes| (1..=SEEDS).map(|s| workload::heavy(lanes, s)).collect();
+    vec![
+        Scene { name: "16 cores, the recorded day", machine: BIG, seeds: rec(1) },
+        Scene { name: "16 cores, the recorded day 8 times as dense", machine: BIG, seeds: rec(8) },
+        Scene { name: "16 cores, ten heavy lanes", machine: BIG, seeds: heavy(10) },
+        Scene { name: "4 cores, the recorded day", machine: SMALL, seeds: rec(1) },
+        Scene { name: "4 cores, the recorded day twice as dense", machine: SMALL, seeds: rec(2) },
+        Scene { name: "4 cores, four heavy lanes", machine: SMALL, seeds: heavy(4) },
+    ]
+}
+
+/// Every seed of a scene under one policy, as many side by side as the grant this runs in has cores.
+fn each_seed(scene: &Scene, machine: Machine, policy: Policy) -> Vec<Summary> {
+    let side_by_side = std::env::var("WAAAGH_BUILD_CORES").ok().and_then(|n| n.parse().ok()).unwrap_or(scene.seeds.len()).max(1);
+    let mut out = Vec::new();
+    for some in scene.seeds.chunks(side_by_side) {
+        out.extend(std::thread::scope(|s| {
+            let hs: Vec<_> = some.iter().map(|lanes| s.spawn(move || summary(&run(lanes, machine, policy)))).collect();
+            hs.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>()
+        }));
+    }
+    out
+}
+
+/// What the measurement recommends: tokens for twice the cores, a build at most a quarter of the
+/// cores (2 at least), starts 0.5 s apart, the whole claim for 3 s, first in line after 5 minutes.
+fn recommended(cpus: u32, seen: f64) -> Tuning {
+    Tuning {
+        budget: 2.0,
+        cores_max: Some((cpus / 4).max(2)),
+        cores_min: (cpus / 8).max(1),
+        start_gap_s: 0.5,
+        young_s: 3.0,
+        bound: Some(Limit::Seconds(300.0)),
+        seen,
+        ..Tuning::SHIPPED
+    }
+}
+
+/// The same bound as plain slots: builds of a quarter of the cores, twice the cores in all.
+fn quarter_slots(cpus: u32) -> Policy {
+    let cores = (cpus / 4).max(2);
+    #[expect(clippy::integer_division, reason = "whole slots")]
+    let slots = (2 * cpus / cores) as usize;
+    Policy::BoundedSlots { slots, cores }
+}
+
+fn never_ran(s: &Summary) -> String {
+    if s.stuck > 0.0 { format!(" {} never ran", s.stuck) } else { String::new() }
+}
+
+fn compare(rows: &[Row], seen: f64) {
+    let policies = [
+        ("no limit", Policy::NoLimit),
+        ("fixed slots", Policy::FixedSlots),
+        ("core budget", Policy::CoreBudget),
+        ("daemon as shipped", Policy::Daemon(Tuning { seen, ..Tuning::SHIPPED })),
+    ];
+    for scene in scenes(rows, seen) {
+        let c = scene.machine.cpus;
+        let new = [("quarter slots", quarter_slots(c)), ("daemon as recommended", Policy::Daemon(recommended(c, seen)))];
+        println!("\n{}\n", scene.name);
+        println!(
+            "| Policy | All done, s | the same if overload costs 30% | Ask to done, median / p95, s | Short builds' wait, mean / p95, s | Threads over cores, p95 / max | Time over 1.25 | Idle core-s while one waits | Peak MB |"
+        );
+        println!("|---|---|---|---|---|---|---|---|---|");
+        for (name, policy) in policies.into_iter().chain(new) {
+            let m = median(&each_seed(&scene, scene.machine, policy));
+            let costly = median(&each_seed(&scene, Machine { penalty: 0.3, ..scene.machine }, policy));
+            println!(
+                "| {name} | {:.0} | {:.0} | {:.1} / {:.1} | {:.1} / {:.1} | {:.2} / {:.2} | {:.0}% | {:.0} | {:.0} |{}",
+                m.all_s,
+                costly.all_s,
+                m.p50_s,
+                m.p95_s,
+                m.short_wait_mean_s,
+                m.short_wait_p95_s,
+                m.load_p95,
+                m.load_max,
+                m.over_pct,
+                m.idle_core_s,
+                m.peak_mb,
+                never_ran(&m)
+            );
+        }
+    }
+}
+
+/// Many agents, narrow builds and steady outside load: what each change to the scheduler is worth.
+fn crowded(rows: &[Row], seen: f64) {
+    let d = Tuning { seen, ..Tuning::default() };
+    let bound = Some(Limit::Seconds(300.0));
+    let both = Tuning { fit: true, cores_min: 2, start_gap_s: 0.5, bound, room_for_one: true, ..d };
+    let arms = [
+        ("no limit", Policy::NoLimit),
+        ("fixed slots", Policy::FixedSlots),
+        ("core budget", Policy::CoreBudget),
+        ("daemon as shipped", Policy::Daemon(d)),
+        ("first come, first served", Policy::Daemon(Tuning { short_first: false, ..d })),
+        ("passed 3 times at most", Policy::Daemon(Tuning { bound: Some(Limit::Passes(3)), ..d })),
+        ("passed 5 times at most", Policy::Daemon(Tuning { bound: Some(Limit::Passes(5)), ..d })),
+        ("passed 10 times at most", Policy::Daemon(Tuning { bound: Some(Limit::Passes(10)), ..d })),
+        ("first after 2 minutes", Policy::Daemon(Tuning { bound: Some(Limit::Seconds(120.0)), ..d })),
+        ("first after 5 minutes", Policy::Daemon(Tuning { bound: Some(Limit::Seconds(300.0)), ..d })),
+        ("at least 2 cores", Policy::Daemon(Tuning { cores_min: 2, ..d })),
+        ("at least 1 core", Policy::Daemon(Tuning { cores_min: 1, ..d })),
+        ("small builds pass the head", Policy::Daemon(Tuning { reserve: false, ..d })),
+        ("no lending", Policy::Daemon(Tuning { lend: false, ..d })),
+        ("no lending, arrival order", Policy::Daemon(Tuning { lend: false, short_first: false, ..d })),
+        ("unknown builds taken for 5 s", Policy::Daemon(Tuning { unknown_s: Some(5.0), ..d })),
+        ("whole claim for 3 s, not 10", Policy::Daemon(Tuning { young_s: 3.0, ..d })),
+        ("starts 0.5 s apart", Policy::Daemon(Tuning { start_gap_s: 0.5, ..d })),
+        ("cores fitted to history", Policy::Daemon(Tuning { fit: true, ..d })),
+        ("fitted, at least 2", Policy::Daemon(Tuning { fit: true, cores_min: 2, ..d })),
+        ("fitted, at least 2, 0.5 s apart", Policy::Daemon(Tuning { fit: true, cores_min: 2, start_gap_s: 0.5, ..d })),
+        ("fitted, at least 1, 0.5 s apart", Policy::Daemon(Tuning { fit: true, cores_min: 1, start_gap_s: 0.5, ..d })),
+        ("fitted, at least 2, 0.5 s apart, first after 5 minutes", Policy::Daemon(both)),
+        ("the same, at least 1", Policy::Daemon(Tuning { cores_min: 1, ..both })),
+        ("the same, at least 2, claim 3 s", Policy::Daemon(Tuning { young_s: 3.0, ..both })),
+        ("the same, at least 1, claim 3 s", Policy::Daemon(Tuning { young_s: 3.0, cores_min: 1, ..both })),
+        ("measured use (sketch)", Policy::Measured(d)),
+        ("measured use, claim 3 s", Policy::Measured(Tuning { young_s: 3.0, ..d })),
+        ("measured use, claim 3 s, at least 2", Policy::Measured(Tuning { young_s: 3.0, cores_min: 2, ..d })),
+    ];
+    let lanes = |n| (1..=SEEDS).map(|s| workload::crowd(rows, n, 30, 20.0, s, seen)).collect();
+    for scene in [
+        Scene { name: "16 cores, 29 agents, 4 cores of outside load", machine: Machine { external: 4.0, ..BIG }, seeds: lanes(29) },
+        Scene { name: "16 cores, 29 agents, 1 core of outside load", machine: Machine { external: 1.0, ..BIG }, seeds: lanes(29) },
+        Scene { name: "4 cores, 7 agents, 1 core of outside load", machine: Machine { external: 1.0, ..SMALL }, seeds: lanes(7) },
+    ] {
+        println!("\n{}\n", scene.name);
+        println!(
+            "| Policy | All done, s | Seeds faster | Wait, mean / median / p95 / longest, s | Seeds with a shorter p95 | Waiting / running | Threads over cores, p95 | Time over 1.25 |"
+        );
+        println!("|---|---|---|---|---|---|---|---|");
+        let base = each_seed(&scene, scene.machine, Policy::Daemon(d));
+        for (name, policy) in arms {
+            let got = each_seed(&scene, scene.machine, policy);
+            let better = |f: fn(&Summary) -> f64| got.iter().zip(&base).filter(|(g, b)| f(g) < 0.995 * f(b)).count();
+            let m = median(&got);
+            println!(
+                "| {name} | {:.0} | {} | {:.0} / {:.0} / {:.0} / {:.0} | {} | {:.1} / {:.1} | {:.2} | {:.0}% |{}",
+                m.all_s,
+                better(|s| s.all_s),
+                m.wait_mean_s,
+                m.wait_p50_s,
+                m.wait_p95_s,
+                m.wait_max_s,
+                better(|s| s.wait_p95_s),
+                m.waiting,
+                m.running,
+                m.load_p95,
+                m.over_pct,
+                never_ran(&m)
+            );
+        }
+    }
+}
+
+/// The policies ranked again where overload costs throughput and where the builds use more CPU than
+/// the daemon's sample saw.
+fn rank(rows: &[Row]) {
+    for (name, machine, crowd) in [
+        ("16 cores, 29 agents, 1 core of outside load", Machine { external: 1.0, ..BIG }, Some(29)),
+        ("16 cores, 29 agents, 4 cores of outside load", Machine { external: 4.0, ..BIG }, Some(29)),
+        ("16 cores, 29 agents, a storm outside: 16 threads", Machine { external: 16.0, ..BIG }, Some(29)),
+        ("16 cores, ten heavy lanes, 2 cores of outside load", Machine { external: 2.0, ..BIG }, None),
+        ("4 cores, 7 agents, 1 core of outside load", Machine { external: 1.0, ..SMALL }, Some(7)),
+        ("4 cores, four heavy lanes, half a core of outside load", Machine { external: 0.5, ..SMALL }, None),
+    ] {
+        let c = machine.cpus;
+        println!("\n{name}\n");
+        println!(
+            "| Policy | CPU factor | All done, s, if overload costs 0 / 30 / 100% | Wait, median / p95 / longest, s | Ask to done, mean, s | Threads over cores, p95 / max | Tests under half a core |"
+        );
+        println!("|---|---|---|---|---|---|---|");
+        for factor in [1.0, 1.5, 2.0] {
+            let seen = 1.0 / factor;
+            let d = Tuning { seen, ..Tuning::SHIPPED };
+            let best = Tuning { budget: 1.0, cores_max: None, room_for_one: true, ..recommended(c, seen) };
+            let seeds = (1..=SEEDS)
+                .map(|s| {
+                    crowd.map_or_else(|| workload::heavy(if c > 4 { 10 } else { 4 }, s), |n| workload::crowd(rows, n, 30, 20.0, s, seen))
+                })
+                .collect();
+            let scene = Scene { name, machine, seeds };
+            for (policy_name, policy) in [
+                ("no limit", Policy::NoLimit),
+                ("fixed slots", Policy::FixedSlots),
+                ("quarter slots", quarter_slots(c)),
+                ("core budget", Policy::CoreBudget),
+                ("daemon as shipped", Policy::Daemon(d)),
+                ("daemon, the lanes' 2 to 6", Policy::Daemon(Tuning { cores_min: 2, wrapper: true, ..d })),
+                ("measured use, settings", Policy::Measured(best)),
+                ("daemon as recommended", Policy::Daemon(recommended(c, seen))),
+            ] {
+                let with = |penalty| median(&each_seed(&scene, Machine { penalty, ..machine }, policy));
+                let (m, some, much) = (with(0.0), with(0.3), with(1.0));
+                println!(
+                    "| {policy_name} | {factor} | {:.0} / {:.0} / {:.0} | {:.0} / {:.0} / {:.0} | {:.0} | {:.2} / {:.2} | {:.0}% |{}",
+                    m.all_s,
+                    some.all_s,
+                    much.all_s,
+                    m.wait_p50_s,
+                    m.wait_p95_s,
+                    m.wait_max_s,
+                    m.mean_s,
+                    m.load_p95,
+                    m.load_max,
+                    m.slow_tests_pct,
+                    never_ran(&m)
+                );
+            }
+        }
+    }
+}
+
+/// Many policies on every scene without a storm, overload costing 30% and the builds using 1.5 times
+/// the CPU the sample saw: each one's mean time from asking to done and time to finish everything,
+/// over the best policy's on that scene. The worst scene counts. Seeds 1 to 5 choose; 6 to 10 check.
+fn sweep(rows: &[Row]) {
+    let seen = 1.0 / 1.5;
+    let costly = |m: Machine, external| Machine { external, penalty: 0.3, ..m };
+    let machines = [(costly(BIG, 1.0), Some(29)), (costly(BIG, 2.0), None), (costly(SMALL, 0.3), Some(7)), (costly(SMALL, 0.3), None)];
+    let arms = |c: u32| {
+        let d = Tuning { seen, ..Tuning::SHIPPED };
+        let quarter = (c / 4).max(2);
+        let best = Tuning {
+            cores_min: (c / 8).max(1),
+            start_gap_s: 0.5,
+            young_s: 3.0,
+            bound: Some(Limit::Seconds(300.0)),
+            room_for_one: true,
+            ..d
+        };
+        let mut arms = vec![
+            ("no limit".to_owned(), Policy::NoLimit),
+            ("fixed slots".to_owned(), Policy::FixedSlots),
+            ("core budget".to_owned(), Policy::CoreBudget),
+            ("daemon as shipped".to_owned(), Policy::Daemon(d)),
+            ("daemon, the lanes' 2 to 6".to_owned(), Policy::Daemon(Tuning { cores_min: 2, wrapper: true, ..d })),
+            ("daemon: settings only".to_owned(), Policy::Daemon(best)),
+            ("measured use, settings".to_owned(), Policy::Measured(best)),
+        ];
+        let full = recommended(c, seen);
+        for (name, t) in [
+            ("daemon as recommended", full),
+            ("recommended, starts 2 s apart", Tuning { start_gap_s: 2.0, ..full }),
+            ("recommended, starts 1 s apart", Tuning { start_gap_s: 1.0, ..full }),
+            ("recommended, whole claim for 10 s", Tuning { young_s: 10.0, ..full }),
+            ("recommended, no bound on being passed", Tuning { bound: None, ..full }),
+            ("recommended, at least 4 cores or a quarter", Tuning { cores_min: 4, ..full }),
+            ("recommended, no lending", Tuning { lend: false, ..full }),
+            ("recommended, first come, first served", Tuning { short_first: false, bound: None, ..full }),
+            ("shipped, only the budget doubled", Tuning { budget: 2.0, ..d }),
+            ("shipped, only at most a quarter", Tuning { cores_max: Some(quarter), ..d }),
+            ("shipped, budget doubled and at most a quarter", Tuning { budget: 2.0, cores_max: Some(quarter), ..d }),
+        ] {
+            arms.push((name.to_owned(), Policy::Daemon(t)));
+        }
+        for budget in [1.25, 1.5, 2.0, 3.0] {
+            arms.push((format!("daemon: settings, budget {budget} x cores"), Policy::Daemon(Tuning { budget, ..best })));
+            let narrow = Tuning { budget, cores_max: Some(quarter), ..best };
+            arms.push((format!("daemon: settings, budget {budget} x cores, at most a quarter"), Policy::Daemon(narrow)));
+        }
+        for (name, cores) in [("an eighth", c / 8), ("a quarter", c / 4), ("half", c / 2)] {
+            let cores = cores.max(2);
+            for total in [1.0, 1.5, 2.0, 3.0] {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a few slots")]
+                let slots = (f64::from(c) * total / f64::from(cores)) as usize;
+                arms.push((format!("slots of {name} (2 at least), {total} x cores in all"), Policy::BoundedSlots { slots, cores }));
+            }
+        }
+        arms
+    };
+    // Mean ask to done and time to finish everything, by scene and policy.
+    let measure = |first: u64| -> Vec<Vec<(f64, f64)>> {
+        machines
+            .iter()
+            .map(|(machine, crowd)| {
+                let seeds = (first..first + SEEDS)
+                    .map(|s| {
+                        let heavy = || workload::heavy(if machine.cpus > 4 { 10 } else { 4 }, s);
+                        crowd.map_or_else(heavy, |n| workload::crowd(rows, n, 30, 20.0, s, seen))
+                    })
+                    .collect();
+                let scene = Scene { name: "", machine: *machine, seeds };
+                arms(machine.cpus)
+                    .iter()
+                    .map(|(_, p)| {
+                        let m = median(&each_seed(&scene, *machine, *p));
+                        if m.stuck > 0.0 { (f64::INFINITY, f64::INFINITY) } else { (m.mean_s, m.all_s) }
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let worst = |scenes: &[Vec<(f64, f64)>], arm: usize, f: fn(&(f64, f64)) -> f64| -> f64 {
+        let over = |s: &Vec<(f64, f64)>| {
+            let best = s.iter().map(f).fold(f64::INFINITY, f64::min);
+            s.get(arm).map_or(f64::INFINITY, f) / best
+        };
+        scenes.iter().map(over).fold(0.0, f64::max)
+    };
+    let (choose, check) = (measure(1), measure(1 + SEEDS));
+    println!(
+        "| Policy | Ask to done, worst over best: seeds 1-5 / 6-10 | All done, worst over best: 1-5 / 6-10 | Ask to done by scene, s (seeds 6-10) |"
+    );
+    println!("|---|---|---|---|");
+    for (i, (name, _)) in arms(BIG.cpus).iter().enumerate() {
+        let by_scene: Vec<String> = check.iter().filter_map(|s| s.get(i)).map(|(mean, _)| format!("{mean:.0}")).collect();
+        println!(
+            "| {name} | {:.2} / {:.2} | {:.2} / {:.2} | {} |",
+            worst(&choose, i, |x| x.0),
+            worst(&check, i, |x| x.0),
+            worst(&choose, i, |x| x.1),
+            worst(&check, i, |x| x.1),
+            by_scene.join(", ")
+        );
+    }
+}
+
+fn tunings(seen: f64) -> Vec<(&'static str, Tuning)> {
+    let d = Tuning { seen, ..Tuning::default() };
+    let both = Tuning { fit: true, cores_min: 2, start_gap_s: 0.5, bound: Some(Limit::Seconds(300.0)), ..d };
+    vec![
+        ("as shipped", d),
+        ("starts 0 s apart", Tuning { start_gap_s: 0.0, ..d }),
+        ("starts 0.5 s apart", Tuning { start_gap_s: 0.5, ..d }),
+        ("starts 1 s apart", Tuning { start_gap_s: 1.0, ..d }),
+        ("starts 5 s apart", Tuning { start_gap_s: 5.0, ..d }),
+        ("at least 1 core", Tuning { cores_min: 1, ..d }),
+        ("at least 2 cores", Tuning { cores_min: 2, ..d }),
+        ("at least 8 cores", Tuning { cores_min: 8, ..d }),
+        ("whole claim for 3 s, not 10", Tuning { young_s: 3.0, ..d }),
+        ("no lending", Tuning { lend: false, ..d }),
+        ("no lending, arrival order", Tuning { lend: false, short_first: false, ..d }),
+        ("unknown builds taken for 5 s", Tuning { unknown_s: Some(5.0), ..d }),
+        ("small builds pass the head", Tuning { reserve: false, ..d }),
+        ("cores fitted to history", Tuning { fit: true, ..d }),
+        ("fitted, at least 1 core", Tuning { fit: true, cores_min: 1, ..d }),
+        ("fitted, at least 2 cores", Tuning { fit: true, cores_min: 2, ..d }),
+        ("fitted, at least 1, 0.5 s apart", Tuning { fit: true, cores_min: 1, start_gap_s: 0.5, ..d }),
+        ("fitted, at least 2, 0.5 s apart", Tuning { fit: true, cores_min: 2, start_gap_s: 0.5, ..d }),
+        ("first after 5 minutes", Tuning { bound: Some(Limit::Seconds(300.0)), ..d }),
+        ("fitted, at least 1, 0.5 s apart, first after 5 minutes", Tuning { cores_min: 1, ..both }),
+        ("fitted, at least 2, 0.5 s apart, first after 5 minutes", both),
+    ]
+}
+
+/// Each setting against the shipped ones, seed by seed: the median ratio, and on how many seeds it
+/// was better by more than half a percent.
+fn tune(rows: &[Row], seen: f64) {
+    for scene in scenes(rows, seen) {
+        let recommended = ("as recommended", recommended(scene.machine.cpus, seen));
+        println!("\n{}\n", scene.name);
+        println!(
+            "| Setting | All done, ratio (seeds better) | Mean ask to done, ratio | p95 ask to done, ratio | Median / p95, s | Short builds' mean wait, s | Time over 1.25 |"
+        );
+        println!("|---|---|---|---|---|---|---|");
+        let mut base: Vec<Summary> = Vec::new();
+        for (name, t) in tunings(seen).into_iter().chain([recommended]) {
+            let got = each_seed(&scene, scene.machine, Policy::Daemon(t));
+            if base.is_empty() {
+                base.clone_from(&got);
+            }
+            let ratio = |f: fn(&Summary) -> f64| -> String {
+                let mut r: Vec<f64> = got.iter().zip(&base).map(|(g, b)| f(g) / f(b).max(1e-9)).collect();
+                let better = r.iter().filter(|x| **x < 0.995).count();
+                format!("{:.2} ({better})", quantile(&mut r, 0.5))
+            };
+            let m = median(&got);
+            println!(
+                "| {name} | {} | {} | {} | {:.1} / {:.1} | {:.1} | {:.0}% |{}",
+                ratio(|s| s.all_s),
+                ratio(|s| s.mean_s),
+                ratio(|s| s.p95_s),
+                m.p50_s,
+                m.p95_s,
+                m.short_wait_mean_s,
+                m.over_pct,
+                never_ran(&m)
+            );
+        }
+    }
+}
+
+/// What the recording itself says, no model: how long builds waited, and how many cores they held
+/// against how many they used.
+fn day(rows: &[Row]) {
+    let mut waits: Vec<f64> = rows.iter().map(|r| r.granted_s - r.asked_s).collect();
+    let over = |s: f64| waits.iter().filter(|w| **w > s).count();
+    let (one, ten) = (over(1.0), over(10.0));
+    let held: f64 = rows.iter().map(|r| f64::from(r.cores) * r.wall_s).sum();
+    let used: f64 = rows.iter().map(|r| r.cpu_s).sum();
+    let total: f64 = waits.iter().sum();
+    let mut walls: Vec<f64> = rows.iter().map(|r| r.wall_s).collect();
+    println!("{} builds, wall time median {:.1} s, p95 {:.1} s", rows.len(), quantile(&mut walls, 0.5), quantile(&mut walls, 0.95));
+    println!("waited over 1 s: {one}, over 10 s: {ten}, in all {total:.0} s, longest {:.0} s", quantile(&mut waits, 1.0));
+    println!("core-seconds held {held:.0}, seen in use {used:.0} ({:.0}%)", 100.0 * used / held);
+}
+
+fn main() -> std::process::ExitCode {
+    let Some(rows) = workload::rows(workload::RECORDED) else {
+        eprintln!("the recording doesn't parse");
+        return std::process::ExitCode::FAILURE;
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let seen = args.get(1).and_then(|s| s.parse().ok()).filter(|s| (0.01..=1.0).contains(s)).unwrap_or(1.0);
+    match args.first().map(String::as_str) {
+        None | Some("compare") => {
+            day(&rows);
+            compare(&rows, seen);
+        }
+        Some("tune") => tune(&rows, seen),
+        Some("crowd") => crowded(&rows, seen),
+        Some("rank") => rank(&rows),
+        Some("sweep") => sweep(&rows),
+        Some("real") => return real::main(args.get(1..).unwrap_or_default()),
+        Some(other) => {
+            eprintln!("replay [compare|tune|crowd] [SEEN], replay rank, replay sweep or replay real, not {other}");
+            return std::process::ExitCode::from(2);
+        }
+    }
+    std::process::ExitCode::SUCCESS
+}

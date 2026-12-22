@@ -21,6 +21,7 @@ crate.from_cargo(
     manifests = [
         "//:Cargo.toml",
         "//apps/waaagh:Cargo.toml",
+        "//crates/waaagh-builds:Cargo.toml",
         "//crates/waaagh-classify:Cargo.toml",
         "//crates/waaagh-client:Cargo.toml",
         "//crates/waaagh-core:Cargo.toml",

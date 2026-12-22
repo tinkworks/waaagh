@@ -17,6 +17,12 @@ The readings and the attribution come from spectra (`spectra load --json`, requi
 load, CPUs and available memory, what leads the CPU table, the top processes and the process
 families (Xcode, simulator, emulator, build tools). The admission rules below are waaagh's.
 
+With `ORCHESTRATE_BUILD_DAEMON=1` and the build daemon up, the readings come from it instead
+(`waaagh build queue --json`: the 1-minute load, CPUs and available memory, and for `--lag-admit`
+the busy cores over its 10 s window, with no wait) and spectra is not asked; the output then has a
+`source build-daemon <busy>` row and no devices or attribution rows. A daemon that is down falls
+back to spectra (docs/build-scheduler.md, section 7).
+
 `triage-tick.sh snapshot` runs it too: its last line is `host <verdict> cause=<c> ...`, and a
 HOLD or BACKOFF turns the `dispatch=<n>` reason into `host-hold`.
 
@@ -28,8 +34,14 @@ HOLD or BACKOFF turns the `dispatch=<n>` reason into `host-hold`.
   busy (`HOST_LOAD_LAG_MAX_BUSY`) becomes ADMIT with reason `lag-admit`: the 1-minute load lags
   lanes that just finished (#445). `triage-tick.sh` and `update-pace.sh` pass it; `boot-slot.sh`
   does not. Memory holds are never lifted this way.
-- **Hold** (exit 3): start nothing new, keep running lanes. **Back off** (exit 4, under 4 GB
-  free): start nothing and let running lanes finish before refilling.
+- **Disk** (#812): the volume of the worktree root must have the smaller of 100 GB and 5% free, or
+  no new lane starts; see [Disk floor and build folders](#disk-floor-and-build-folders).
+- **A process storm or a critical alert** (kaeawc/spectra#1383): when spectra reports one job starting
+  processes without end, or a critical alert that holds, no new lane starts, `--lag-admit` or not, and the
+  reason has spectra's words. A spectra without these fields holds nothing for them. While the build daemon
+  answers instead (`ORCHESTRATE_BUILD_DAEMON=1`), spectra isn't asked and neither is seen.
+- **Hold** (exit 3): start nothing new, keep running lanes. **Back off** (exit 4, under 4 GB of
+  memory free, or under half of the disk floor): start nothing and let running lanes finish before refilling.
 - **Device slots:** a third device slot per platform only at 12 GB free or more; the
   `device-slots` row says 2 or 3. Pass it on to `triage-tick.sh --device-slots`.
 - A hold is never just a number. Report the `cause` and `hint` rows in the status: the top
@@ -41,9 +53,11 @@ HOLD or BACKOFF turns the `dispatch=<n>` reason into `host-hold`.
 |---|---|---|
 | `indexing` | `fseventsd` or Spotlight (`mds`, `mds_stores`, `mdworker`) leads, usually churning on many worktrees full of `node_modules` and build output | Shrink the worktree set first (`wt-cleanup.sh --apply`). Then move the rest under a `.noindex` root Spotlight skips (`wt-root.sh migrate`, dry run first; see [Worktrees out of Spotlight](#worktrees-out-of-spotlight)). Only then raise an owner blocker: exclude the worktree root from Spotlight (System Settings > Spotlight > Search Privacy). `fseventsd` keeps its memory until a restart, so if its RSS stays high, ask the owner to plan a reboot. Waiting does not fix it. |
 | `lanes` | Processes whose working directory is in a lane worktree lead | Hold; check gates go through `gate-slot.sh` and that finished lanes stopped the PIDs they started. The worktree column names the lane. |
+| `process-storm` | One job starts processes without end, each too short-lived for the CPU table | Start nothing. If it is yours, stop it by the PID or folder that the cause names; else tell the owner. |
 | `ci-runner` | A self-hosted CI runner on this host leads (spectra names it since v0.1.0, kaeawc/spectra#603) | Lower the lane cap while it runs; do not look for a runaway lane. |
 | `other` | Something outside the lanes leads (a backup, a browser, an IDE) | Tell the owner what it is. Do not stop it. |
 | `idle` | Nothing leads the CPU table | The load is falling or was brief: read it again before holding. |
+| `unattributed` | spectra's daemon answered an ADMIT without a young process table (tinkworks/spectra#1364): no rows, nothing sampled | Nothing to do: the ADMIT stands and no lane or process is blamed. A HOLD or BACKOFF always names a real cause. |
 
 These are owner actions or waits. Nothing in this file kills, renices or quits a process.
 
@@ -110,6 +124,45 @@ worktrees (12 GB) took the load from about 120 to 32 within minutes.
   agrees. Measured cost of the hook (median of 50 starts, Linux): about 19 ms on bash 5 and 26 ms
   on bash 3.2 with a fresh report, and 24-28 ms when it starts a refresh.
 
+## Disk floor and build folders
+
+Cargo's `target/` folders outlive their lanes and fill the disk; a lane then learns of it from "No
+space left on device" in the middle of a gate (#812). Two floors stop that earlier:
+
+| Free disk below | Setting (GB, 0 = off) | Default | Effect |
+|---|---|---|---|
+| the floor | `ORCHESTRATE_DISK_FLOOR_GB`, `host-load.sh --min-disk-gb` | the smaller of 100 GB and 5% of the volume | `host-load.sh` says HOLD |
+| the lower floor | `ORCHESTRATE_DISK_BACKOFF_GB`, `--disk-backoff-gb` | half of the floor | `host-load.sh` says BACKOFF; `gate-slot.sh` starts no build (exit 75) |
+
+- **What counts as free** is the Available column of `df -Pk`: what a build can write right now.
+  On macOS that leaves out purgeable space, which Finder counts as free but the system releases in
+  its own time. (On one Mac, 2026-12-21: 155.1 GB available, 173.0 GB with purgeable space, from
+  `volumeAvailableCapacity` and `volumeAvailableCapacityForImportantUsage`, in units of 10^9 bytes.)
+  On Linux it leaves out the blocks reserved for root, which a lane cannot use. A reading that fails
+  holds nothing, and neither does a network mount that says 0 available with most of its size unused.
+  A setting that is not a number of GB is ignored, with a warning.
+- `update-pace.sh --host-gate` waits on HOLD and BACKOFF, so it also stops branch updates below the
+  floor. `boot-slot.sh` reads only the load and the devices, not the disk.
+- **`gate-slot.sh`** checks the volume of its working directory once, before it waits for a slot. It
+  still runs commands it can tell are harmless from their words: `rm`, `git`, `cargo clean`,
+  `cargo fmt`, `gradlew clean`, `shellcheck`, the cleanup scripts (`disk_light` in `_disk.sh` has the
+  list). A script or an `sh -c` string may build, so it is refused; a command that frees space some
+  other way runs without `gate-slot.sh`. A gate inside one that has
+  started runs, so work under way can finish.
+- **`worktree-gc.sh targets`** lists the build folders of finished lanes, for this repository or with
+  `--all` for every one; `--apply` deletes them. It looks at cargo's `target/` and the lane's build
+  dir ([Lane-private build output](#lane-private-build-output)) and deletes only what the build tool
+  made there (`_build_outputs.pl` knows the layouts). A script or a note somebody left in `target/`,
+  and a checkout below it, stay where they are, and the row names them. `target/tmp` and
+  `target/doc` count as cargo's. A checkout nested in a lane is not judged by that lane.
+  When a check gives no clear answer, the folder stays. A lane with uncommitted work only has to
+  build again. Its header has the rules, and each `keep` row
+  names the one that kept it. An orchestrator that has no process in its checkout protects it with
+  `--keep DIR` or a line in `<state root>/lane-forbidden`; `ORCHESTRATE_GC_SKIP_REPOS` names the
+  repositories another orchestrator owns.
+- Sizes are `du`'s and an upper bound: blocks that `cargo-seed.sh` cloned are freed with their last
+  copy. `--apply` prints the free space before and after.
+
 ## Exclusive classes
 
 Some checks must never run at once on one host, even when gate slots are free. Database-backed
@@ -151,6 +204,18 @@ tests. Such a check names an exclusive class (#396):
   outermost gate, which is also the command `gate_class` sees.
 - **Gradle, Xcode and cargo commands** take their classes first, then run through `heavy-build-slot.sh`
   as usual, inside them.
+- **Cargo core budget** (#813). `heavy-build-slot.sh` keeps `ORCHESTRATE_CARGO_CORES` tokens (default the
+  CPU count). A cargo build takes `ORCHESTRATE_CARGO_MIN_JOBS` (4) up to its `CARGO_BUILD_JOBS` tokens and
+  sets `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` to the number taken (a lower
+  value the caller set is kept). Another cargo build running means a gap of `ORCHESTRATE_CARGO_STAGGER`
+  (20 s) between starts and a hold while the 1-minute load is at or over `ORCHESTRATE_CARGO_MAX_LOAD`
+  (1.25 x CPUs); alone it starts at once. It runs under `nice` `ORCHESTRATE_CARGO_NICE` (5); at the wait
+  limit it exits 75 and names the reason; the trap releases the tokens. `trial-slot.sh --alone` also
+  takes every token and waits for cargo builds to end; no new one starts meanwhile (the `cargo-drain`
+  slot). The stagger check, the take and the start stamp run under one lock. An older copy's cargo build
+  in the heavy slot counts as that copy's default jobs. A cargo command inside `--alone` runs in its
+  tokens (A cargo command is a word whose basename is cargo, found anywhere in the command, so `env X=1 cargo build` and `cargo +nightly test` count, with a compiling subcommand (build, test, nextest, clippy, doc, check, bench, run and their short forms) for `gate-slot.sh`, and a script word whose first token is cargo (`sh -c 'cargo test'`) counts the same; `sh -c 'cd . && cargo test'` and `cargo fmt` do not (a plain gate for `gate-slot.sh`, cargo for `heavy-build-slot.sh`). A cargo build run by a script or Makefile through a wrapper (`gate-slot.sh -- cargo build`) nests in the trial even under another gate; a cargo run directly by a script, with no wrapper, is not seen and runs at cargo's defaults (the trial holds every token, so nothing else builds meanwhile).); any other command there (Gradle, Xcode, a gate) takes its slot as usual, and start nothing
+  long-lived inside it. Tests: `cargo-cores.bats`.
 - The tick's `slot-stalled` line covers class slots too (`slot-stalled class-db pid=...`).
 
 ## Worktrees out of Spotlight

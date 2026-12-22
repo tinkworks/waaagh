@@ -775,15 +775,24 @@ their wall caps, and lanes re-run them, which makes it worse.
   `spectra load --root <worktree root>` (the cause, by worktree and process family). For anything
   deeper, the playbook in `skills/orchestrate/host-load.md` maps each question to a spectra tool.
 - **Every gate goes through `"$SCRIPTS/gate-slot.sh" -- <command>`**: a host-wide semaphore
-  (default 3, `ORCHESTRATE_GATE_SLOTS`), bounded wait (exit 75 = no slot; report it, do not
+  (default 4, `ORCHESTRATE_GATE_SLOTS`), bounded wait (exit 75 = no slot; report it, do not
   retry in a loop). It sources `<state dir>/gate-env.sh` first, so worker, timeout and retry caps
   apply even when a lane forgets them. Put them there once per repo.
 - **Pushes are serial.** The orchestrator runs pre-push hooks and pushes through `"$SCRIPTS/gate-slot.sh" --class push -- <command>`, one at a time host-wide; `--retry-on-timeout 1` retries a lone load-induced test timeout once.
-- **Gradle, Xcode and cargo run alone.** `gate-slot.sh` routes them to `heavy-build-slot.sh`: one heavy
-  build at a time, started only after running gates drain, with no new gate meanwhile, and
-  `org.gradle.workers.max` capped (`HEAVY_BUILD_WORKERS`, default 2) and `CARGO_BUILD_JOBS` capped. Never run a Node gate and a
-  native build at once. Both wrappers are re-entrant: one called inside a wrapped command (a gate
-  script that wraps its own Gradle step) runs in the slot already held instead of waiting on it.
+- **Gradle and Xcode run alone; cargo shares a core budget.** `gate-slot.sh` routes them to
+  `heavy-build-slot.sh`. A Gradle or Xcode build runs one at a time, started only after running gates
+  drain, with no new gate meanwhile, and `org.gradle.workers.max` capped (`HEAVY_BUILD_WORKERS`,
+  default 2). Cargo builds run beside them and each other on a host-wide budget of
+  `ORCHESTRATE_CARGO_CORES` tokens (default the CPU count): a build takes between
+  `ORCHESTRATE_CARGO_MIN_JOBS` (4) and its `CARGO_BUILD_JOBS` tokens and runs with that many jobs;
+  `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` are set to the same number unless the caller's is
+  lower. While another cargo build runs, a new one starts only `ORCHESTRATE_CARGO_STAGGER` (20) seconds
+  after the last start and not while the 1-minute load is at or over `ORCHESTRATE_CARGO_MAX_LOAD`
+  (1.25 x CPUs), and it runs under `nice` `ORCHESTRATE_CARGO_NICE` (5). Exit 75 with the reason at the
+  deadline. `trial-slot.sh --alone` takes every token, so a timing run waits for cargo builds to end, and no new one starts meanwhile.
+  Never run a Node gate beside a Gradle or Xcode build (cargo builds run beside gates by design). Both wrappers are re-entrant: one called inside a
+  wrapped command (a gate script that wraps its own Gradle step) runs in the slot already held instead
+  of waiting on it.
 - **No shared build output.** Both wrappers give each lane a private build dir
   (`ORCHESTRATE_LANE_BUILD_DIR`) and point TMPDIR, XDG cache, Xcode derived data and Gradle's
   project cache into it, from a per-repo table. `wt-cleanup.sh` removes the dir once its worktree
@@ -797,7 +806,9 @@ their wall caps, and lanes re-run them, which makes it worse.
   reconnects to it. Never `./gradlew --stop`; it stops other lanes' builds (`skills/orchestrate/host-load.md`).
 - Run the changed-files prepush check once per slice, not once per commit.
 - **Disk.** Cargo targets of finished lanes are the bulk (a clean took one host from 38 to 71 GB
-  free). Clean ended lanes' targets each tick when free space is low, through scripts in `bin/`.
+  free). `host-load.sh` holds lanes and `gate-slot.sh` refuses builds when the disk is nearly
+  full. `"$SCRIPTS/worktree-gc.sh" targets --all` (dry run) then lists what ended lanes left; run
+  `--apply` only after the owner agrees (host-load.md → Disk floor and build folders).
   In zsh, pass a lane list held in a variable as `${=L}`: a plain `$L` arrives as one argument, and
   that bug stopped every clean for a day.
 - **Old campaign state** goes through `"$SCRIPTS/campaign-gc.sh" --repo OWNER/REPO` (dry run):
@@ -811,9 +822,9 @@ their wall caps, and lanes re-run them, which makes it worse.
   lane's cargo gates through `cargo-seed.sh recover` (host-load.md → Cargo targets seeded from a
   main-branch baseline).
 - **Admission names the cause.** `"$SCRIPTS/host-load.sh"` admits a lane only below 1.5x the CPU
-  count with 8 GB free, and lists the top processes by CPU and RSS with their worktrees. When
-  Spotlight or `fseventsd` leads, shrink the worktree set and raise the owner action. Thresholds,
-  budget and causes: `skills/orchestrate/host-load.md`.
+  count with 8 GB of memory and enough disk free, and lists the top processes by CPU and RSS with
+  their worktrees. When Spotlight or `fseventsd` leads, shrink the worktree set and raise the owner
+  action. Thresholds, budget and causes: `skills/orchestrate/host-load.md`.
 - None of these kill anything. Slots held by dead or reused PIDs are reclaimed; a live holder is
   waited for.
 

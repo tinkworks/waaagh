@@ -50,6 +50,9 @@ export ORCHESTRATE_STATE_DIR="${BATS_TEST_TMPDIR:-$BATS_FILE_TMPDIR}/orch-state-
 # No suite reaches GitHub through orch_state_dir's repository-id read (#667): a new state dir beside
 # another one would otherwise run the host's real gh. state-repo-id.bats turns it on, with a stub.
 export ORCHESTRATE_REPO_ID_LOOKUP=off
+# No suite asks the user's real SSH agent whether it answers (orch_git_net, #809): ssh reads the real
+# ~/.ssh/config whatever HOME says. git-net-agent.bats turns the check on, with agents of its own.
+export ORCHESTRATE_SSH_AGENT_TIMEOUT=0
 # No suite paces its stubbed gh through gh-budget.sh unless it puts the shim on PATH itself.
 unset ORCHESTRATE_GH_BUDGET GH_BUDGET_ACTIVE
 # No suite posts review comments unless it sets ORCHESTRATE_REVIEW_POST itself: waaagh's own
@@ -85,9 +88,16 @@ seed_origin_copy() {
 # that reaches spectra without stubbing it gets spectra's "not found" error, on a Mac that has
 # spectra installed and on CI alike.
 export SPECTRA="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonexistent}}/bin/spectra"
+# Nor the real free disk space (#812): no df, so it is unknown and holds nothing until a test stubs it.
+export ORCHESTRATE_DF="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonexistent}}/bin/df"
+unset ORCHESTRATE_DISK_FLOOR_GB ORCHESTRATE_DISK_BACKOFF_GB
 # Nor the real lane worktrees: the checkout running the tests may have a .claude/worktrees of its
 # own, CI's does not. A suite that wants a worktree root sets ORCHESTRATE_WORKTREE_ROOT or unsets it.
 export ORCHESTRATE_WORKTREE_ROOT="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonexistent}}/no-worktree-root"
+# Nor the real build daemon: host-load.sh asks it instead of spectra with ORCHESTRATE_BUILD_DAEMON=1.
+# The flag is off, and a suite that turns it on stubs the binary ORCHESTRATE_WAAAGH names.
+unset ORCHESTRATE_BUILD_DAEMON
+export ORCHESTRATE_WAAAGH="${BATS_TEST_TMPDIR:-${BATS_FILE_TMPDIR:-/nonexistent}}/bin/waaagh"
 # stub_spectra: that spectra. `capabilities --json` declares load, orphans, jvm, idle, owner and
 # devices (`owner --under` is described at its case below); `devices --json` prints
 # $BATS_TEST_TMPDIR/spectra-devices.json, else no booted simulators and adb's server not running

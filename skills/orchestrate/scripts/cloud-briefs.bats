@@ -222,3 +222,42 @@ ver() { # ver K: the version on the first line of waaagh's K brief, so a bump ne
     [[ "$(sed -n 1p "$ROOT/skills/orchestrate/briefs/$k.md")" == "<!-- waaagh-brief $k v"* ]]
   done
 }
+
+@test "triage brief: read-only issue-triage pass, never installed, every command it names exists (#824)" {
+  B="$ROOT/skills/orchestrate/briefs/triage.md"
+  # Not a versioned, installable brief: no version line, and install writes only the three.
+  [[ "$(sed -n 1p "$B")" != "<!-- waaagh-brief"* ]]
+  run cd_ briefs install --dir "$CO" --base main
+  [ ! -e "$CO/.claude/briefs/triage.md" ]
+  run cd_ briefs install --kind triage --base main
+  [ "$status" -eq 2 ]
+  for w in 'snapshot "$OUT"' 'audit "$OUT"' 'merge "STATE/plans' 'apply "STATE/plans' "never with \`--yes\`" \
+    "Plan id:" "triage plan <id> for REPO" "You post" "tinkworks/waaagh#811" "travel-store.sh" \
+    '--snapshot "STATE/snapshots/<date>"' 'cp "$OUT/snapshot.json" STATE/snapshots/<date>/' "push --scan" \
+    "mkdir -p STATE/plans" "the session's" "is not"; do
+    has "$B" "$w"
+  done
+  # No command line in the brief writes: no apply with --yes, no push without --scan.
+  [ "$(grep -cE 'apply[^`]*--yes [^`]' "$B" || true)" -eq 0 ]
+  [ "$(grep -cE 'travel-store.sh" push --store' "$B" || true)" -eq 0 ]
+  [ "$(grep -cF "the session's read-only token" "$B" || true)" -eq 0 ]
+  # The routine names the local command whole: PLAN, the pushed snapshot and the id.
+  has "$ROOT/skills/orchestrate/routines.md" "triage/snapshots/<date> --yes <id>"
+  # Each subcommand and flag the brief names is in triage.py's usage, and the store command exists.
+  # The interpreter itself: a pyenv shim is a bash script that fails under an exported nounset.
+  U=$(env -u SHELLOPTS python3 -I "$ROOT/skills/issue-triage/scripts/triage.py" --help)
+  for w in "triage.py snapshot" "triage.py audit OUT [--since" "triage.py merge" "triage.py apply PLAN --snapshot"; do
+    [[ "$U" == *"$w"* ]] || { echo "triage.py --help lacks: $w"; return 1; }
+  done
+  run "$SCRIPTS/travel-store.sh" --help
+  [[ "$output" == *"scan [DIR]"* && "$output" == *"push [--scan]"* ]]
+  # Pointers: the routine, the Hive skill, the Brain, the create skill and both roles name it.
+  has "$ROOT/skills/orchestrate/routines.md" "travel: issue-triage (owner/repo)"
+  has "$ROOT/skills/orchestrate/routines.md" "briefs/triage.md"
+  has "$ROOT/skills/hive-cloud-agent/SKILL.md" "briefs/triage.md"
+  has "$ROOT/skills/hive-cloud-agent/SKILL.md" "skills/issue-triage"
+  has "$SCRIPTS/hive-brain.sh" "skills/orchestrate/briefs/triage.md"
+  has "$ROOT/skills/travel-routines-create/SKILL.md" "travel: issue-triage"
+  has "$ROOT/skills/orchestrate/roles/hygiene-bot.md" "skills/issue-triage"
+  has "$ROOT/skills/issue-triage/SKILL.md" "roles/hygiene-bot.md"
+}

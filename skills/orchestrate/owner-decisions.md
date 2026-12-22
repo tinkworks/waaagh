@@ -62,6 +62,9 @@ issue's line in `decisions.md` and logs it in `decisions.log`. A rerun never pos
 When the issue has more than one open line, say which one the owner decided: `--id rN`, `--question`
 for a line without an id, or `--all` when the decision settles every one. Without that `record`
 refuses and lists them. It ticks only that line, and `needs-decision` stays while another is open.
+Then `record`, and `answer` below, list the issues in the line's "blocks" field (and `--blocks`),
+each with the unblock to propose: remove `blocked`, or add the `blocked_by` link the answer implies.
+They change none of them: that waits for the owner's yes.
 The record is what `issue-close.sh --as completed` accepts as the owner's yes under `owner-only`, so
 record only an actual yes-to-close as a closing decision; a "not yet" is recorded too, with the
 condition, and the issue stays open.

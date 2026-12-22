@@ -274,7 +274,7 @@ EOF
   request() { # op changed_files files-json
     jq -n --arg s "$SHA" --argjson n "$2" '{state: "open", changed_files: $n, head: {sha: $s, repo: {full_name: "o/r"}}}' >"$FX/pr.json"
     echo "$3" >"$FX/files.json"; : >"$FX/out"
-    run env PATH="$FX/rbin:$PATH" GH_REPO=o/r ACTOR=o OWNER=o ALLOWED="" OP="$1" PR=5 SHA="$SHA" STATE=success \
+    run env PATH="$FX/rbin:$PATH" GH_REPO=o/r ACTOR=o OWNER=o OWNER_TYPE=User ALLOWED="" OP="$1" PR=5 SHA="$SHA" STATE=success \
       DESCRIPTION="" METHOD="" RUN="" FULL="" WORKFLOW="" REF="" GITHUB_OUTPUT="$FX/out" RUNNER_TEMP="$FX" bash "$FX/request.sh"
   }
   request merge 1 '[{"filename": "src/a.sh"}, {"filename": "docs/.github/workflows/x.yml"}, {"filename": ".github/dependabot.yml"}]'
@@ -293,4 +293,191 @@ EOF
   [ "$status" -eq 1 ]
   [[ "$output" == *"cannot list the files of PR 5"* ]]
   [ ! -s "$FX/out" ]
+}
+
+@test "on an organization's repository an unset APP_BROKER_ACTORS refuses every caller, naming the variable (#810)" {
+  a="$ROOT/actions/app-broker/action.yml"
+  grep -qF 'OWNER_TYPE: ${{ github.event.repository.owner.type }}' "$a"
+  awk '/^      run: \|/ { on = 1; next } on && /^    - name:/ { exit } on { sub(/^        /, ""); print }' "$a" >"$FX/request.sh"
+  mkdir -p "$FX/rbin"
+  # The owner's type from the API, when the event does not carry it; anything else is the PR.
+  cat >"$FX/rbin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FX/rcalls"
+case "$*" in
+  "api repos/tinkworks/r --jq .owner.type") [[ ! -e "$FX/owner-fail" ]] || exit 1; echo "${API_OWNER_TYPE:?}" ;;
+  *) cat "$FX/pr.json" ;;
+esac
+EOF
+  chmod +x "$FX/rbin/gh"
+  export FX
+  jq -n --arg s "$SHA" '{state: "open", changed_files: 1, head: {sha: $s, repo: {full_name: "tinkworks/r"}}}' >"$FX/pr.json"
+  request() { # actor allowed owner-type
+    : >"$FX/out"
+    run env PATH="$FX/rbin:$PATH" GH_REPO=tinkworks/r ACTOR="$1" OWNER=tinkworks OWNER_TYPE="$3" ALLOWED="$2" OP=status PR=5 \
+      SHA="$SHA" STATE=success DESCRIPTION="" METHOD="" RUN="" FULL="" WORKFLOW="" REF="" GITHUB_OUTPUT="$FX/out" \
+      RUNNER_TEMP="$FX" bash "$FX/request.sh"
+  }
+  for allowed in "" " " " , "; do
+    request kaeawc "$allowed" Organization
+    [ "$status" -eq 1 ]
+    [[ "$output" == "::error::APP_BROKER_ACTORS is unset, and tinkworks/r belongs to an organization (tinkworks), which is never a caller"* ]]
+    [[ "$output" == *"gh variable set APP_BROKER_ACTORS --repo tinkworks/r --body LOGIN[,LOGIN]"* ]]
+    [[ "$output" != *"allowed: tinkworks"* ]]
+    [ ! -s "$FX/out" ]
+  done
+  # Not even the organization's name passes.
+  request tinkworks "" Organization
+  [ "$status" -eq 1 ]
+  # With the variable set, the listed login passes and another does not.
+  request kaeawc "someone, kaeawc" Organization
+  [ "$status" -eq 0 ]; grep -qx op=status "$FX/out"
+  request stranger "kaeawc" Organization
+  [ "$status" -eq 1 ]
+  [ "$output" = "::error::stranger may not use the broker (allowed: kaeawc)" ]
+  # A personal repository keeps the owner as the default caller.
+  request tinkworks "" User
+  [ "$status" -eq 0 ]
+  request kaeawc "" User
+  [ "$status" -eq 1 ]
+  [ "$output" = "::error::kaeawc may not use the broker (allowed: tinkworks)" ]
+  # The event's type is used as given; without one the API says, and an unreadable owner refuses.
+  [ "$(grep -c owner.type "$FX/rcalls" || true)" -eq 0 ]
+  API_OWNER_TYPE=Organization request kaeawc "" ""
+  [ "$status" -eq 1 ]; [[ "$output" == *"APP_BROKER_ACTORS is unset"* ]]
+  API_OWNER_TYPE=User request tinkworks "" ""
+  [ "$status" -eq 0 ]
+  touch "$FX/owner-fail"
+  API_OWNER_TYPE=User request tinkworks "" ""
+  [ "$status" -eq 1 ]; [[ "$output" == *"owner of tinkworks/r is unreadable"* ]]
+}
+
+# A target repository for workflow --repo and doctor (#810), from files in $FX/t: repo (login, type,
+# default branch), me, actors (absent: 404), app-broker.yml (absent: 404), installations.json.
+target() {
+  mkdir -p "$FX/t"
+  cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FX/calls"
+t=$FX/t
+case "$*" in
+  "api repos/tinkworks/r --jq "*) [[ ! -e "$t/repo-fail" ]] || { echo "HTTP 502" >&2; exit 1; }; cat "$t/repo" ;;
+  "api user --jq .login"*) cat "$t/me" ;;
+  "api repos/tinkworks/r/actions/variables/APP_BROKER_ACTORS --jq .value"*)
+    [[ ! -e "$t/actors-forbidden" ]] || { echo "HTTP 403: Resource not accessible" >&2; exit 1; }
+    [[ -e "$t/actors" ]] || { echo "HTTP 404: Not Found" >&2; exit 1; }; cat "$t/actors" ;;
+  "api repos/tinkworks/r/contents/.github/workflows/app-broker.yml --jq "*)
+    [[ -e "$t/app-broker.yml" ]] || { echo "HTTP 404: Not Found" >&2; exit 1; }; cat "$t/app-broker.yml" ;;
+  "api repos/tinkworks/waaagh/commits/v0.1.5 --jq .sha"*) echo 1111111111111111111111111111111111111111 ;;
+  "api repos/tinkworks/waaagh/commits/v0.1.4 --jq .sha"*) echo 4444444444444444444444444444444444444444 ;;
+  "api repos/tinkworks/waaagh/git/matching-refs/tags/v --jq .[].ref"*) printf 'refs/tags/v0.1.4\nrefs/tags/v0.1.5\nrefs/tags/v0.1.10\n' ;;
+  "api --paginate orgs/tinkworks/installations?per_page=100 --jq "*)
+    [[ -e "$t/installations.json" ]] || { echo "HTTP 403: Must have admin rights" >&2; exit 1; }
+    jq -c "${@: -1}" "$t/installations.json" ;;
+  *) echo "unexpected gh call: $*" >&2; exit 9 ;;
+esac
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  printf 'tinkworks\tOrganization\tmain\n' >"$FX/t/repo"
+  echo kaeawc >"$FX/t/me"
+}
+# The broker workflow as GitHub stores it, pinned to v0.1.5's commit with the comment given.
+installed() {
+  "$SCRIPTS/app-broker.sh" workflow --sha 1111111111111111111111111111111111111111 |
+    sed "s|# pinned|# ${1:-v0.1.5}|" >"$FX/t/app-broker.yml"
+}
+perms() {
+  jq -n --argjson p "$1" '{installations: [{app_slug: "other", repository_selection: "all", permissions: {}},
+    {app_slug: "tinkworks-bot", repository_selection: "all", permissions: $p}]}' >"$FX/t/installations.json"
+}
+ALL='{"statuses": "write", "contents": "write", "pull_requests": "write", "workflows": "write", "actions": "write", "metadata": "read"}'
+
+@test "workflow --repo checks APP_BROKER_ACTORS and prints the command that sets it, never setting it (#810)" {
+  target
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --repo tinkworks/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"actions/app-broker@$SHA # pinned"* && "$output" != *"APP_BROKER_ACTORS on"* ]]
+  [[ "$stderr" == *"APP_BROKER_ACTORS on tinkworks/r is unset, and tinkworks is an organization, never a caller: the broker refuses everyone. It needs kaeawc"* ]]
+  [[ "$stderr" == *$'\n''  gh variable set APP_BROKER_ACTORS --repo tinkworks/r --body "kaeawc"' ]]
+  echo "someone" >"$FX/t/actors"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --repo tinkworks/r
+  [[ "$stderr" == *'is "someone", without kaeawc'* && "$stderr" == *'--body "someone,kaeawc"' ]]
+  echo "someone, kaeawc" >"$FX/t/actors"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --repo tinkworks/r
+  [ "$stderr" = "app-broker.sh: APP_BROKER_ACTORS on tinkworks/r: someone, kaeawc" ]
+  # A personal repository: unset is the owner, which is enough when the owner dispatches.
+  rm "$FX/t/actors"; printf 'kaeawc\tUser\tmain\n' >"$FX/t/repo"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --repo tinkworks/r
+  [ "$stderr" = "app-broker.sh: APP_BROKER_ACTORS on tinkworks/r: unset (the owner, kaeawc)" ]
+  # Only reads: no gh call writes.
+  [ "$(grep -c -e ' -X ' -e 'variable set' "$FX/calls" || true)" -eq 0 ]
+  # Without --repo, no check at all.
+  : >"$FX/calls"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA"
+  [ -z "$stderr" ]; [ ! -s "$FX/calls" ]
+  run "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --repo 'bad repo'
+  [ "$status" -eq 2 ]
+}
+
+@test "doctor reports the workflow, its pin, the callers and the App's permissions per op (#810)" {
+  target; installed; perms "$ALL"; echo kaeawc >"$FX/t/actors"
+  run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
+  [ "$status" -eq 0 ]
+  [ "$output" = "repo: tinkworks/r (Organization, default branch main)
+workflow: installed (.github/workflows/app-broker.yml on main)
+pin: tinkworks/waaagh/actions/app-broker@1111111111111111111111111111111111111111 (matches v0.1.5; newest release v0.1.10)
+callers: kaeawc
+app: tinkworks-bot installed on all repositories of tinkworks
+op status: statuses write: ok
+op merge: contents write: ok, pull_requests write: ok; a PR that changes a workflow file: workflows write: ok
+op rerun: actions write: ok
+op dispatch: actions write: ok; dispatch-workflows: empty (starts nothing)" ]
+  # Unset on an organization: refused, and the fix is the command, not done.
+  rm "$FX/t/actors"
+  run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
+  [ "$status" -eq 1 ]
+  [[ "$output" == *$'\n''callers: unset: refused on an organization'$'\n'* ]]
+  [[ "$output" == *$'\n''problem: APP_BROKER_ACTORS on tinkworks/r is unset'* ]]
+  [[ "$output" == *$'\n''fix: gh variable set APP_BROKER_ACTORS --repo tinkworks/r --body "kaeawc"' ]]
+  # A missing permission names the op it breaks; a comment that is not the pin's tag is said.
+  echo kaeawc >"$FX/t/actors"
+  perms '{"statuses": "write", "contents": "write", "pull_requests": "write", "workflows": "read"}'
+  installed v0.1.4
+  run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"(its comment says v0.1.4, but v0.1.4 is 444444444444; newest release v0.1.10)"* ]]
+  [[ "$output" == *"workflows write: missing (has read)"* && "$output" == *"op rerun: actions write: missing (has none)"* ]]
+  [[ "$output" == *$'\n''problem: tinkworks-bot lacks workflows write'$'\n''problem: tinkworks-bot lacks actions write' ]]
+  # Unreadable installations and variable: unknown, not a problem; what to check is printed.
+  rm "$FX/t/installations.json"; touch "$FX/t/actors-forbidden"; installed
+  run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"callers: unknown (APP_BROKER_ACTORS unreadable)"* ]]
+  [[ "$output" == *"app: tinkworks-bot: unknown (the installations of tinkworks are unreadable to kaeawc)"* ]]
+  [[ "$output" == *"op status: statuses write: unknown"* ]]
+  [[ "$output" == *$'\n''check: cannot read APP_BROKER_ACTORS on tinkworks/r'*$'\n''fix: gh variable set APP_BROKER_ACTORS --repo tinkworks/r --body "kaeawc"' ]]
+  # No broker workflow; then the dispatch list as installed.
+  rm "$FX/t/actors-forbidden"; perms "$ALL"; rm "$FX/t/app-broker.yml"
+  run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"workflow: absent"* && "$output" == *"problem: no broker workflow: every op is refused"* ]]
+  installed; sed -i.bak 's|dispatch-workflows: ""|dispatch-workflows: "lint.yml, coverage.yml"|' "$FX/t/app-broker.yml"
+  run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
+  [[ "$output" == *"dispatch-workflows: lint.yml, coverage.yml"* ]]
+  # waaagh's own copy runs the local action.
+  sed -i.bak 's|uses: tinkworks/waaagh/actions/app-broker@.*|uses: ./actions/app-broker|' "$FX/t/app-broker.yml"
+  run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
+  [[ "$output" == *"pin: local (./actions/app-broker"* ]]
+  # A personal repository: the App's installation is unknown; unset means the owner.
+  printf 'kaeawc\tUser\tmain\n' >"$FX/t/repo"; rm "$FX/t/actors"
+  run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"callers: unset: the owner (kaeawc) only"* && "$output" == *"app: tinkworks-bot: unknown"* ]]
+  # Read-only, and an unreadable repository is exit 3.
+  [ "$(grep -c -e ' -X ' -e 'variable set' "$FX/calls" || true)" -eq 0 ]
+  touch "$FX/t/repo-fail"
+  run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
+  [ "$status" -eq 3 ]
+  run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r --sha "$SHA"
+  [ "$status" -eq 2 ]
 }

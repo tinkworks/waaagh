@@ -1,7 +1,7 @@
 # Traveling-mode routines: create, refine, tear down
 
 Traveling mode (`traveling-mode.md`) runs a repository's delivery loop from Claude Code cloud
-routines while the owner's host is off. Each repository has five routines, and a `ci-tick.yml` workflow that starts the orchestrator when CI finishes:
+routines while the owner's host is off. Each repository has five routines (and an optional sixth, the issue-triage routine below), and a `ci-tick.yml` workflow that starts the orchestrator when CI finishes:
 
 | Role | Trigger | Model | Sources | What it does |
 |---|---|---|---|---|
@@ -25,6 +25,32 @@ Three skills in this plugin run the procedures below:
 - `travel-routines-create`
 - `travel-routines-refine`
 - `travel-routines-teardown`
+
+## The issue-triage routine
+
+A routine named `travel: issue-triage (owner/repo)` runs one read-only issue-triage pass
+(`briefs/triage.md`). It is not worker-triage, which diagnoses a red main, and it is not one of the
+five roles: `routines.sh` does not render it, and it has no label trigger. Create it with
+`RemoteTrigger create`, disabled, on a schedule or to fire by hand; sources the repository, the state
+store and waaagh; model Sonnet. Its prompt:
+
+```text
+Follow skills/orchestrate/briefs/triage.md from {{WAAAGH}}'s main for {{REPO}}; the state store is {{STORE}}, the waaagh checkout {{WAAAGH}}.
+```
+
+It ends with `triage plan <id>` and pushes the plan, the snapshot it was checked against and a
+report to the store, under `<owner>__<repo>/triage/` (PLAN is `plans/<date>.json`, its snapshot
+`snapshots/<date>/`). The owner reviews the plan, and a local session applies it with that
+snapshot, so the id matches (`skills/issue-triage/SKILL.md`):
+
+```bash
+git -C STORE pull -q
+python3 -I skills/issue-triage/scripts/triage.py apply STORE/<owner>__<repo>/triage/plans/<date>.json \
+  --snapshot STORE/<owner>__<repo>/triage/snapshots/<date> --yes <id>
+```
+
+A changed plan or snapshot is another id (exit 3), and a snapshot older than 24 hours writes nothing:
+then take a new one, check again and ask again. No step needs the App broker (tinkworks/waaagh#811).
 
 ## Ground rules
 
@@ -80,8 +106,11 @@ Prerequisites, per target repository. Check each one, and fix any that is missin
    `tinkworks/waaagh/actions/app-broker` to the commit of waaagh's newest release tag
    (`@<sha> # vX.Y.Z`). Give the repository a Dependabot `github-actions` entry, so each new
    waaagh release reaches it as a bump PR (#359). If the repository limits which Actions may
-   run, allow `tinkworks/waaagh/actions/app-broker@*`. Optionally, the repository variable
-   `APP_BROKER_ACTORS` lists who may start the broker; it defaults to the owner.
+   run, allow `tinkworks/waaagh/actions/app-broker@*`. The repository variable
+   `APP_BROKER_ACTORS` lists who may start the broker: the owner's login, which cloud routines and
+   Hive workers dispatch as. Unset, it is the owner on a personal repository, and nobody on an
+   organization's (#810): set it there. `app-broker.sh workflow --repo R` checks it and prints the
+   command; `app-broker.sh doctor --repo R` reports the broker of one repository.
 3. **The briefs.** Install them with `scripts/cloud-dispatch.sh briefs install --gates "<the repo's
    gate commands>"`, then commit `.claude/briefs/implement.md` and `repair.md` through a PR.
 4. **The labels.** Run `scripts/routines.sh labels --repo R --apply`.

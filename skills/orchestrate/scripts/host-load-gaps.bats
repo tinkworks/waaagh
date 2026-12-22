@@ -25,7 +25,7 @@ calls() { cat "$BATS_TEST_TMPDIR/spectra-calls"; }
   run "$SCRIPTS/host-load.sh" --top 0
   [ "$status" -eq 0 ]
   [ "$(grep '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" = "load --json --top 1 --max-load-per-cpu 1.5 --min-free-gb 8 --backoff-free-gb 4" ]
-  [ "$(printf '%s\n' "$output" | cut -f1 | tr '\n' ' ')" = "verdict load memory device-slots " ]
+  [ "$(printf '%s\n' "$output" | cut -f1 | tr '\n' ' ')" = "verdict load memory disk device-slots " ]
 }
 
 @test "memory thresholds follow the flags; memory spectra could not read holds nothing" {
@@ -70,6 +70,17 @@ calls() { cat "$BATS_TEST_TMPDIR/spectra-calls"; }
   [ "$status" -eq 0 ]
   [ "$(row cause)" = $'idle\thost is idle' ]
   [ "$(row hint)" = "nothing leads the CPU table: the load is falling or brief" ]
+  [ "$(printf '%s\n' "$output" | grep -c '^top-\|^family' || true)" -eq 0 ]
+}
+
+@test "cause unattributed (a daemon ADMIT without a process table): no lane or outside process is blamed, verdict unchanged" {
+  echo '{"cause": {"kind": "unattributed"}, "process_count": 0, "top_cpu": [], "top_rss": [], "families": []}' >"$BATS_TEST_TMPDIR/spectra-load.json"
+  run "$SCRIPTS/host-load.sh"
+  [ "$status" -eq 0 ]
+  [ "$(row verdict | cut -f1)" = ADMIT ]
+  [ "$(row cause | cut -f1)" = unattributed ]
+  [[ "$(row hint)" == "processes not sampled on this call"* ]]
+  [[ "$output" != *"outside the lanes"* && "$output" != *"lane processes"* && "$output" != *worktree* ]]
   [ "$(printf '%s\n' "$output" | grep -c '^top-\|^family' || true)" -eq 0 ]
 }
 
@@ -121,6 +132,43 @@ lag_busy() {
   [ ! -e "$BATS_TEST_TMPDIR/busy-args" ]
 }
 
+# with_load JQ: spectra's reading of an idle host, changed by a jq filter.
+with_load() {
+  rm -f "$BATS_TEST_TMPDIR/spectra-load.json"
+  "$SPECTRA" load --json | jq "$1" >"$BATS_TEST_TMPDIR/load.new"
+  mv "$BATS_TEST_TMPDIR/load.new" "$BATS_TEST_TMPDIR/spectra-load.json"
+}
+
+@test "a process storm or a critical alert that holds is a HOLD with spectra's words, --lag-admit or not" {
+  with_load '.process_storm = {detail: "7000 sh\tin /wt/a\nfrom make (pid 42)"} | .cause = {kind: "process-storm", detail: "7000 sh"}'
+  run "$SCRIPTS/host-load.sh"
+  [ "$status" -eq 3 ]
+  [ "$(row verdict)" = $'HOLD\tprocess storm: 7000 sh in /wt/a from make (pid 42)' ]
+  [[ "$(row hint)" == "one job starts processes without end"* ]]
+  # The load would be lifted by --lag-admit; the storm is not.
+  with_load '.process_storm = {} | .load1 = 20'
+  lag_busy 0.5
+  run "$SCRIPTS/host-load.sh" --top 0 --lag-admit
+  [ "$status" -eq 3 ]
+  [ "$(row verdict)" = $'HOLD\tprocess storm: spectra gave no detail' ]
+  # An alert counts when it holds; a stricter verdict stays and says both.
+  with_load '.critical_alerts = [{key: "load.high", holds: false, detail: "load"}, {key: "procs.uid", holds: true, detail: "81% of the process limit"}]'
+  run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 3 ]
+  [ "$(row verdict)" = $'HOLD\tcritical alert: 81% of the process limit' ]
+  with_load '.critical_alerts = [{key: "procs.uid", holds: true}] | .available_gb = 3'
+  run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 4 ]
+  [[ "$(row verdict)" == $'BACKOFF\tfree memory 3.0 GB < 4 GB'*"; critical alert: procs.uid" ]]
+  # Alerts that don't hold, a null storm and a spectra without the fields change nothing.
+  for f in '.critical_alerts = [{key: "disk.free", holds: false}]' '.process_storm = null | .critical_alerts = null' .; do
+    with_load "$f"
+    run "$SCRIPTS/host-load.sh" --top 0
+    [ "$status" -eq 0 ]
+    [[ "$(row verdict)" == ADMIT* ]]
+  done
+}
+
 @test "without --lag-admit there is no re-check and no wait, even with a long --recheck-wait" {
   export SPECTRA_STUB_LOAD1=20
   lag_busy 0
@@ -156,4 +204,84 @@ lag_busy() {
   [ "$output" = "1.00" ]
   run orch_busy_top 10 <<<"no cpu line here"
   [ "$status" -ne 0 ]
+}
+
+# stub_daemon JSON: a `waaagh` (ORCHESTRATE_WAAAGH) whose `build queue --json` prints JSON, or exits
+# 69 as an unavailable daemon does when JSON is "down"; it records its arguments.
+stub_daemon() {
+  printf '%s\n' "$1" >"$BATS_TEST_TMPDIR/daemon-queue"
+  cat >"$BATS_TEST_TMPDIR/bin/waaagh" <<'STUB'
+#!/bin/sh
+echo "$*" >>"$BATS_TEST_TMPDIR/waaagh-calls"
+[ "$(cat "$BATS_TEST_TMPDIR/daemon-queue")" != down ] || { echo "waaagh build: the daemon is unavailable" >&2; exit 69; }
+cat "$BATS_TEST_TMPDIR/daemon-queue"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/waaagh"
+}
+QUEUE='{"op":"queue","entries":[],"budget":4,"free":4,"cpus":4,"load1":1.25,"host_busy":1.04,"mem_available_mb":20480,"daemon_cpu_ms":1,"daemon_rss_mb":9}'
+
+@test "ORCHESTRATE_BUILD_DAEMON=1 and the daemon up: its readings, spectra not asked, no attribution" {
+  stub_daemon "$QUEUE"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 3
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/spectra-calls" ] || [ -z "$(grep '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" ]
+  [ "$(cat "$BATS_TEST_TMPDIR/waaagh-calls")" = "build queue --json" ]
+  [ "$(row verdict)" = $'ADMIT\tload 1.25 < 6.00, free 20.0 GB' ]
+  [ "$(row load)" = $'1.25\t4 CPUs, limit 6.00' ]
+  [ "$(row memory)" = $'20.0\tmin 8, backoff 4' ]
+  [ "$(row source)" = $'build-daemon\t1' ]
+  [ "$(printf '%s\n' "$output" | cut -f1 | tr '\n' ' ')" = "verdict load memory disk device-slots source " ]
+  # Memory the daemon could not read holds nothing; too little holds, as spectra's would.
+  stub_daemon "$(jq -c '.mem_available_mb = null' <<<"$QUEUE")"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 0 ]
+  [ "$(row memory)" = $'unknown\tmin 8, backoff 4' ]
+  stub_daemon "$(jq -c '.mem_available_mb = 3072' <<<"$QUEUE")"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 4 ]
+  [[ "$(row verdict)" == $'BACKOFF\tfree memory 3.0 GB < 4 GB'* ]]
+}
+
+@test "ORCHESTRATE_BUILD_DAEMON=1: --lag-admit reads the daemon's busy cores, with no wait and no measurement" {
+  rm -f "$BATS_TEST_TMPDIR/busy-args"
+  lag_busy 0
+  stub_daemon "$(jq -c '.load1 = 20 | .host_busy = 2.4' <<<"$QUEUE")"
+  SECONDS=0
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0 --lag-admit --recheck-wait 5
+  [ "$status" -eq 0 ]
+  [ "$(row verdict)" = $'ADMIT\tlag-admit: 1-min load 20 >= 6.00 but 2.4 of 4 cores busy now (max 2.40), free 20.0 GB' ]
+  [ ! -e "$BATS_TEST_TMPDIR/busy-args" ]
+  [ "$SECONDS" -lt 4 ]
+  stub_daemon "$(jq -c '.load1 = 20 | .host_busy = 2.5' <<<"$QUEUE")"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0 --lag-admit
+  [ "$status" -eq 3 ]
+  # A daemon not yet sampling has no busy cores: the HOLD stands.
+  stub_daemon "$(jq -c '.load1 = 20 | .host_busy = null' <<<"$QUEUE")"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0 --lag-admit
+  [ "$status" -eq 3 ]
+  [ "$(row source)" = $'build-daemon\tunknown' ]
+}
+
+@test "ORCHESTRATE_BUILD_DAEMON=1 with the daemon down or without a load reading, or the flag off: spectra load" {
+  stub_daemon down
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" -eq 1 ]
+  [ "$(row load)" = $'1\t4 CPUs, limit 6.00' ]
+  [ -z "$(row source)" ]
+  stub_daemon "$(jq -c '.load1 = null' <<<"$QUEUE")"
+  ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" -eq 2 ]
+  # No binary at all.
+  ORCHESTRATE_WAAAGH="$BATS_TEST_TMPDIR/none" ORCHESTRATE_BUILD_DAEMON=1 run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" -eq 3 ]
+  # The flag off: the daemon is never asked.
+  stub_daemon "$QUEUE"
+  rm -f "$BATS_TEST_TMPDIR/waaagh-calls"
+  run "$SCRIPTS/host-load.sh" --top 0
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/waaagh-calls" ]
+  [ "$(grep -c '^load ' "$BATS_TEST_TMPDIR/spectra-calls")" -eq 4 ]
 }

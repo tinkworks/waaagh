@@ -14,7 +14,8 @@
 #        app-broker.sh dispatch --workflow FILE --ref BRANCH [--repo OWNER/REPO]
 #        app-broker.sh result --workflow FILE --ref BRANCH [--repo OWNER/REPO]
 #        app-broker.sh check  --sha SHA [--repo OWNER/REPO]
-#        app-broker.sh workflow [--ref REF | --sha SHA]
+#        app-broker.sh workflow [--ref REF | --sha SHA] [--repo OWNER/REPO]
+#        app-broker.sh doctor [--repo OWNER/REPO]
 #   status  dispatch op=status: the App posts orchestrate/review=STATE (default success) on SHA,
 #           which must still be the PR's head when the run starts
 #   merge   dispatch op=merge: the run merges PR N at SHA only if the newest orchestrate/review on
@@ -38,16 +39,27 @@
 #           commit REF resolves to, or to --sha as given. REF defaults to the newest release tag
 #           (vX.Y.Z, cut by release-tag.yml when the action changes), so the pin reads
 #           `@<sha> # vX.Y.Z` and the repository's Dependabot (github-actions) bumps it; main until
-#           the first release. WAAAGH_REPO overrides tinkworks/waaagh (a fork).
+#           the first release. WAAAGH_REPO overrides tinkworks/waaagh (a fork). With --repo, the
+#           target, it then checks APP_BROKER_ACTORS there and says on stderr which logins it needs
+#           and the `gh variable set` command that sets it; it never sets it (#810)
+#   doctor  read-only report on the broker of one repository (#810), one `key: value` line each:
+#           repo (owner type), workflow (installed or absent), pin (the action's commit and the
+#           release tag it matches), callers (APP_BROKER_ACTORS, or what unset means there), app (its
+#           installation), op status|merge|rerun|dispatch (the App permission each needs: ok,
+#           missing or unknown where GitHub gives no read), then the fixes it found, as commands
 # The request is a `repository_dispatch` event (type app-broker, the request in client_payload),
 # which needs only Contents write: a Claude Code cloud session has that, but not the Actions write a
 # workflow_dispatch needs. It runs app-broker.yml from the default branch; only the actors in the
-# repository variable APP_BROKER_ACTORS (default: the owner) may start it. Sending returns before
+# repository variable APP_BROKER_ACTORS may start it (unset: the owner of a personal repository; on
+# an organization's, nobody, #810). Sending returns before
 # the run does: confirm with `check` (status), a read of the PR (merge) or of the run's
 # run_attempt (rerun), or `result` (dispatch: a run whose head is BRANCH's head, created after the
 # dispatch) on the next pass.
-# Exit: 0 dispatched, or check/result printed | 3 the dispatch was refused, or check/result could
-#   not read | 4 check: no orchestrate/review on SHA; result: no workflow_dispatch run | 2 usage
+# Logins: APP_BROKER_ACTORS needs the login that dispatches, the gh user running this (the owner),
+#   which is also the account cloud routines and Hive workers reach GitHub as.
+# Exit: 0 dispatched, or check/result printed, or doctor found nothing wrong | 1 doctor: something
+#   would refuse an op (the fixes are printed) | 3 the dispatch was refused, or check/result/doctor
+#   could not read | 4 check: no orchestrate/review on SHA; result: no workflow_dispatch run | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -56,7 +68,7 @@ source "$here/_lib.sh"
 orch_gh_priority high
 
 op=${1:-}
-case "$op" in status | merge | rerun | dispatch | result | check | workflow) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
+case "$op" in status | merge | rerun | dispatch | result | check | workflow | doctor) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
 repo="" pr="" sha="" state=success description="" method=squash ref="" run="" full=false workflow=""
 while (($#)); do
   case "$1" in
@@ -75,6 +87,41 @@ while (($#)); do
   esac
 done
 bad() { echo "app-broker.sh: $1" >&2; exit 2; }
+[[ -z "$repo" || "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || bad "--repo must be OWNER/REPO"
+rd() { "$here/gh-read.sh" -- "$@" 2>/dev/null; }
+
+# actors_read REPO: reads into owner, owner_type, actors (the value; empty when unset), actors_state
+# (set, unset or unreadable) and me (the login running this, the one that dispatches). The fix, if
+# one is needed, goes into actors_fix (a gh variable set command) and actors_note says why.
+actors_read() {
+  local r=$1 info rc=0 want
+  info=$(rd api "repos/$r" --jq '[.owner.login, .owner.type, .default_branch] | @tsv') ||
+    { echo "app-broker.sh: cannot read $r" >&2; exit 3; }
+  IFS=$'\t' read -r owner owner_type default_branch <<<"$info"
+  me=$(rd api user --jq .login) || me=""
+  actors=$(rd api "repos/$r/actions/variables/APP_BROKER_ACTORS" --jq .value) || rc=$?
+  if ((rc == 0)); then actors_state="set"; elif ((rc == 3)); then actors_state=unset actors=""; else actors_state=unreadable actors=""; fi
+  want=${me:-LOGIN} actors_fix="" actors_note=""
+  case "$actors_state" in
+    set)
+      if [[ -n "$me" && ",${actors// /}," != *",$me,"* ]]; then
+        actors_note="APP_BROKER_ACTORS on $r is \"$actors\", without $me, the login that dispatches (the owner's, as cloud routines and Hive workers do)"
+        actors_fix="gh variable set APP_BROKER_ACTORS --repo $r --body \"${actors// /},$me\""
+      fi ;;
+    unset)
+      if [[ "$owner_type" == User ]]; then
+        [[ -z "$me" || "$me" == "$owner" ]] ||
+          { actors_note="APP_BROKER_ACTORS on $r is unset: the broker accepts the owner ($owner) only, not $me"; actors_fix="gh variable set APP_BROKER_ACTORS --repo $r --body \"$owner,$me\""; }
+      else
+        actors_note="APP_BROKER_ACTORS on $r is unset, and $owner is an organization, never a caller: the broker refuses everyone. It needs $want, the login that dispatches (the owner's, as cloud routines and Hive workers do)"
+        actors_fix="gh variable set APP_BROKER_ACTORS --repo $r --body \"$want\""
+      fi ;;
+    unreadable)
+      actors_note="cannot read APP_BROKER_ACTORS on $r (reading a variable needs a login that can manage the repository): check that it lists $want"
+      [[ "$owner_type" == User ]] || actors_note+=", since unset refuses every caller on an organization's repository"
+      actors_fix="gh variable set APP_BROKER_ACTORS --repo $r --body \"$want\"" ;;
+  esac
+}
 if [[ "$op" == workflow ]]; then
   src=${WAAAGH_REPO:-tinkworks/waaagh}
   [[ "$src" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || bad "WAAAGH_REPO must be OWNER/REPO"
@@ -96,6 +143,113 @@ if [[ "$op" == workflow ]]; then
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || bad "--sha needs a full 40-character commit SHA"
   sed -e "s|tinkworks/waaagh/actions/app-broker@__WAAAGH_SHA__ # __WAAAGH_REF__|$src/actions/app-broker@$sha # ${ref:-pinned}|" \
     "$here/../templates/app-broker.yml"
+  # Check the callers where it goes (#810), on stderr: stdout is the file. Setting is the owner's step.
+  if [[ -n "$repo" ]]; then
+    actors_read "$repo"
+    if [[ -n "$actors_note" ]]; then
+      { echo "app-broker.sh: $actors_note. Set it (the owner's step):"; echo "  $actors_fix"; } >&2
+    else
+      echo "app-broker.sh: APP_BROKER_ACTORS on $repo: ${actors:-unset (the owner, $owner)}" >&2
+    fi
+  fi
+  exit 0
+fi
+if [[ "$op" == doctor ]]; then
+  # Read-only (#810): every call goes through gh-read.sh, which refuses a write.
+  [[ -z "$sha$ref$pr$run$workflow$description" ]] || bad "doctor takes only --repo"
+  repo=$(orch_repo "$repo")
+  actors_read "$repo"
+  problems=() fixes=()
+  echo "repo: $repo ($owner_type, default branch $default_branch)"
+  wf=$(rd api "repos/$repo/contents/.github/workflows/app-broker.yml" --jq '.content | gsub("\n"; "") | @base64d') && rc=0 || rc=$?
+  if ((rc == 3)); then
+    echo "workflow: absent (.github/workflows/app-broker.yml on $default_branch)"
+    problems+=("no broker workflow: every op is refused")
+    fixes+=("app-broker.sh workflow --repo $repo > .github/workflows/app-broker.yml, through a PR")
+  elif ((rc != 0)); then
+    echo "workflow: unknown (cannot read .github/workflows/app-broker.yml)"; wf=""
+  else
+    echo "workflow: installed (.github/workflows/app-broker.yml on $default_branch)"
+  fi
+  # The pin: `uses: OWNER/REPO/actions/app-broker@<sha> # <ref>`, or waaagh's own `./actions/app-broker`.
+  pin="" tag="" dw=""
+  while IFS= read -r line; do
+    if [[ -z "$pin" && "$line" =~ ^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*([^[:space:]]*actions/app-broker[^[:space:]]*)([[:space:]]+#[[:space:]]*([^[:space:]]+))? ]]; then
+      pin=${BASH_REMATCH[2]} tag=${BASH_REMATCH[4]}
+    elif [[ -z "$dw" && "$line" =~ ^[[:space:]]*dispatch-workflows:[[:space:]]*\"?([^\"]*)\"?[[:space:]]*$ ]]; then
+      dw=${BASH_REMATCH[1]}
+    fi
+  done <<<"$wf"
+  if [[ -z "$wf" ]]; then :
+  elif [[ "$pin" == ./actions/app-broker ]]; then echo "pin: local (./actions/app-broker, this repository's own copy)"
+  elif [[ "$pin" =~ ^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/actions/app-broker@([0-9a-f]{40})$ ]]; then
+    src=${BASH_REMATCH[1]} pinsha=${BASH_REMATCH[2]} match="matches no release tag checked"
+    if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      if tagsha=$(rd api "repos/$src/commits/$tag" --jq .sha); then
+        [[ "$tagsha" == "$pinsha" ]] && match="matches $tag" || match="its comment says $tag, but $tag is ${tagsha:0:12}"
+      else match="its comment says $tag, which is unreadable"; fi
+    fi
+    newest=$(rd api "repos/$src/git/matching-refs/tags/v" --jq '.[].ref' |
+      sed -n 's|^refs/tags/\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' | sort -V | tail -1) || newest=""
+    [[ -z "$newest" || "$newest" == "$tag" ]] || match+="; newest release $newest"
+    echo "pin: $src/actions/app-broker@$pinsha ($match)"
+  else
+    echo "pin: unknown (no pinned actions/app-broker step: ${pin:-none})"
+    problems+=("the broker workflow does not pin actions/app-broker to a commit")
+  fi
+  case "$actors_state" in
+    set) echo "callers: $actors" ;;
+    unset) [[ "$owner_type" == User ]] && echo "callers: unset: the owner ($owner) only" || echo "callers: unset: refused on an organization" ;;
+    unreadable) echo "callers: unknown (APP_BROKER_ACTORS unreadable)" ;;
+  esac
+  if [[ -n "$actors_fix" ]]; then
+    [[ "$actors_state" == unreadable ]] || problems+=("$actors_note")
+    fixes+=("$actors_fix")
+  fi
+  # The App's installation and its permissions: an organization lists them to its owner; a personal
+  # account's installation can only be read with an App token, so it is unknown there.
+  app="" slug=""; orch_app_login_into app "$repo"; slug=${app%\[bot\]}
+  perms=unknown
+  if [[ "$owner_type" == User ]]; then
+    echo "app: $slug: unknown (a personal account's installation is readable only with an App token)"
+  elif inst=$(rd api --paginate "orgs/$owner/installations?per_page=100" --jq ".installations[] | select(.app_slug == \"$slug\") | {repository_selection, permissions}"); then
+    if [[ -z "$inst" ]]; then
+      echo "app: $slug: not installed on $owner"
+      problems+=("$slug is not installed on $owner: every op is refused")
+      perms='{}'
+    else
+      sel=$(jq -r .repository_selection <<<"$inst" | head -1)
+      perms=$(jq -c .permissions <<<"$inst" | head -1)
+      [[ "$sel" == all ]] && echo "app: $slug installed on all repositories of $owner" ||
+        echo "app: $slug installed on selected repositories of $owner (whether $repo is one: unknown)"
+    fi
+  else
+    echo "app: $slug: unknown (the installations of $owner are unreadable to $me)"
+  fi
+  # perm NAME...: into pline, "NAME write: ok", "missing (has LEVEL)" or "unknown" for each.
+  perm() {
+    local n l
+    pline=""
+    for n in "$@"; do
+      if [[ "$perms" == unknown ]]; then l=unknown
+      else
+        l=$(jq -r --arg n "$n" '.[$n] // "none"' <<<"$perms")
+        case "$l" in write | admin) l=ok ;; *) l="missing (has $l)"; problems+=("$slug lacks $n write") ;; esac
+      fi
+      pline+="${pline:+, }$n write: $l"
+    done
+  }
+  perm statuses; echo "op status: $pline"
+  perm contents pull_requests; m=$pline; perm workflows; echo "op merge: $m; a PR that changes a workflow file: $pline"
+  perm actions; echo "op rerun: $pline"
+  echo "op dispatch: $pline; dispatch-workflows: ${dw:-empty (starts nothing)}"
+  if ((${#problems[@]})); then
+    printf 'problem: %s\n' "${problems[@]}"
+    ((${#fixes[@]} == 0)) || printf 'fix: %s\n' "${fixes[@]}"
+    exit 1
+  fi
+  # Nothing refused, but something unread: say what to check.
+  if ((${#fixes[@]})); then echo "check: $actors_note"; printf 'fix: %s\n' "${fixes[@]}"; fi
   exit 0
 fi
 if [[ "$op" == rerun ]]; then

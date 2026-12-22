@@ -27,6 +27,8 @@ struct Cli {
 enum Command {
     /// Run the server (HTTP/1.1 + HTTP/2, optional TLS).
     Serve(cmd::serve::Args),
+    /// The local build scheduler: its daemon, and running a command in one of its grants.
+    Build(cmd::build::Args),
     /// Make an HTTP request and print the response.
     Get(cmd::get::Args),
     /// Generate load against a URL and report throughput and latency percentiles.
@@ -77,6 +79,14 @@ fn main() -> anyhow::Result<()> {
             Command::Migrate(a) => cmd::migrate::run(a).await,
             Command::Jobs(c) => cmd::jobs::run(c).await,
             Command::Inspect(a) => cmd::inspect::run(a).await,
+            Command::Build(a) => {
+                let code = cmd::build::run(a).await?;
+                if code != 0 {
+                    // The command's own code (or 69, 75, 2), as the scripts read it.
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
             Command::Cert(_) | Command::Devup(_) | Command::Scaffold(_) => {
                 unreachable!("handled above")
             }

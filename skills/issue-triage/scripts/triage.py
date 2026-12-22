@@ -10,8 +10,12 @@ Usage: triage.py snapshot OUT REPO... [--checkout OWNER/REPO=DIR]... [--settings
             its repositories that aren't archived) into OUT/snapshot.json. --checkout names a local
             clone, whose origin default branch is read for commits that name an issue.
             --settings is a JSON file (SKILL.md, "Settings"), kept in the snapshot.
+            When GitHub refuses GraphQL (an HTTP 403 naming it: Claude Code cloud sessions), it reads
+            over REST into the same shape; ORCHESTRATE_GH_API=auto|rest|graphql as in _lib.sh. REST
+            has no pull request that closes an issue: the repository's "partial" names that field.
   audit     find gaps; offline. Writes OUT/audit.md, overview.tsv, mechanical.json and shards/.
-  merge     join plan fragments; offline. The first fragment wins; exit 3 when two disagree.
+  merge     join plan fragments into PLAN (its folder is made); offline. The first fragment wins;
+            exit 3 when two disagree.
   apply     check a plan against the snapshot and print each action and the plan's id; offline.
             With --yes PLAN_ID it writes those actions to GitHub, and no others. The id covers the
             plan, the snapshot and --only. PARTS: labels,milestones,new,issues,comments,closes.
@@ -41,6 +45,7 @@ import urllib.parse
 HERE = pathlib.Path(__file__).resolve().parent
 ORCHESTRATE = pathlib.Path(os.environ.get("TRIAGE_ORCHESTRATE", HERE.parent.parent / "orchestrate/scripts"))
 PAUSE = float(os.environ.get("TRIAGE_PAUSE", "1.2"))
+NO_GRAPHQL = pathlib.Path(os.environ.get("ORCHESTRATE_STATE_DIR") or pathlib.Path.home() / ".claude/orchestrate") / "gh-no-graphql"
 MAX_AGE_HOURS = 24
 MAX_SUB_ISSUES = 100
 PARTS = ["labels", "milestones", "new", "issues", "comments", "closes"]
@@ -69,7 +74,12 @@ class Limited(Exception):
 
 
 class Failed(Exception):
-    pass
+    """A failed call; str() is the message cut to its first and last 300 characters (the error is often
+    at the end, after other stderr output), .text the whole of it."""
+
+    def __init__(self, msg, text=None):
+        super().__init__(msg)
+        self.text = msg if text is None else text
 
 
 def stop(code, *lines):
@@ -86,7 +96,8 @@ def run(args, stdin=None):
         msg = (r.stderr + r.stdout).strip()
         if r.returncode == 75 or re.search(r"rate limit|HTTP 429|abuse detection", msg, re.I):
             raise Limited(msg[:300])
-        raise Failed(msg[:600] or f"{args[0]} exited {r.returncode}")
+        short = msg if len(msg) <= 600 else f"{msg[:300]} ... {msg[-300:]}"
+        raise Failed(short or f"{args[0]} exited {r.returncode}", msg)
     return r.stdout
 
 
@@ -136,7 +147,55 @@ def ref_of(node):
     return f"{node['repository']['nameWithOwner']}#{node['number']}"
 
 
+def refused(e):
+    """GitHub refusing GraphQL itself, as Claude Code cloud sessions do for every call (an HTTP 403 whose
+    message names GraphQL; _lib.sh, orch_gh_refused), not a failed query. Any line of the whole message:
+    the refusal may come after other stderr output (a shell trace), past the cut str(e) shows, and both
+    marks on one line keep an unrelated 403 beside a line that names GraphQL from counting."""
+    return any("GraphQL" in line and re.search(r"HTTP 403|forbidden", line, re.I)
+               for line in getattr(e, "text", str(e)).splitlines())
+
+
+def api_mode():
+    """graphql or rest: what to read issues with first. ORCHESTRATE_GH_API as _lib.sh reads it, and a
+    refusal it remembered (<state root>/gh-no-graphql) for 12 hours."""
+    mode = os.environ.get("ORCHESTRATE_GH_API", "auto")
+    if mode not in ("auto", "rest", "graphql"):
+        stop(2, "ORCHESTRATE_GH_API must be auto, rest or graphql")
+    if mode != "auto":
+        return mode
+    try:
+        at = int(NO_GRAPHQL.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return "graphql"
+    return "rest" if 0 <= time.time() - at < 43200 else "graphql"
+
+
+def fall_back(e):
+    """True, and the refusal remembered, when a failed GraphQL read may be done again over REST."""
+    if not refused(e) or os.environ.get("ORCHESTRATE_GH_API", "auto") != "auto":
+        return False
+    with contextlib.suppress(OSError):
+        NO_GRAPHQL.parent.mkdir(parents=True, exist_ok=True)
+        tmp = NO_GRAPHQL.with_name(f"gh-no-graphql.tmp.{os.getpid()}")
+        tmp.write_text(f"{int(time.time())}\n")
+        tmp.replace(NO_GRAPHQL)
+    print("GitHub refused GraphQL; reading over REST", file=sys.stderr)
+    return True
+
+
 def read_issues(repo):
+    """The repository and its open issues, as GraphQL nodes, and the fields that couldn't be read."""
+    if api_mode() == "graphql":
+        try:
+            return (*read_issues_graphql(repo), [])
+        except Failed as e:
+            if not fall_back(e):
+                raise
+    return read_issues_rest(repo)
+
+
+def read_issues_graphql(repo):
     owner, name = repo.split("/")
     docs = documents(gh("api", "graphql", "--paginate", "-f", f"owner={owner}", "-f", f"name={name}",
                         "-f", f"query={QUERY}"))
@@ -149,9 +208,76 @@ def read_issues(repo):
     return got[0], seen
 
 
+# What REST has no read for: the pull requests that close an issue (closedByPullRequestsReferences).
+REST_LACKS = ["merged_prs"]
+
+
+def repo_of(url):
+    """o/r from an API URL https://api.github.com/repos/o/r."""
+    return "/".join(url.rstrip("/").split("/")[-2:])
+
+
+def rest_links(path):
+    return {"totalCount": None, "nodes": [
+        {"number": x["number"], "state": x["state"].upper(), "repository": {"nameWithOwner": repo_of(x["repository_url"])}}
+        for x in pages(path)]}
+
+
+def read_issues_rest(repo):
+    """The same nodes as the GraphQL query, over REST: a few reads per issue (its parent, sub-issues,
+    blockers and last comments, each only when the issue's summary says it has any)."""
+    head = send(f"repos/{repo}")
+    if not head or "full_name" not in head:
+        raise Failed(f"{repo}: GitHub shows no such repository")
+    full = head["full_name"]
+    nodes = {}
+    for x in pages(f"repos/{full}/issues?state=open&per_page=100"):
+        if "pull_request" in x:
+            continue
+        n, base = x["number"], f"repos/{full}/issues/{x['number']}"
+        if "parent_issue_url" in x:  # .../repos/o/r/issues/N, or null
+            u = (x["parent_issue_url"] or "").rstrip("/").split("/")
+            up = {"number": int(u[-1]), "repository_url": "/".join(u[:-2])} if len(u) > 4 else None
+        else:
+            try:
+                up = send(f"{base}/parent")
+            except Failed as e:
+                if "HTTP 404" not in str(e):
+                    raise
+                up = None
+        subs = (x.get("sub_issues_summary") or {}).get("total")
+        # total_blocked_by counts closed blockers too (blocked_by only open ones), as GraphQL's blockedBy
+        # lists them; without the summary, read the list.
+        blocked = (x.get("issue_dependencies_summary") or {}).get("total_blocked_by")
+        last = []
+        if x["comments"]:
+            # One page, never --paginate: the page before the last only when the last has fewer than 3.
+            at = (x["comments"] - 1) // 100 + 1
+            last = (send(f"{base}/comments?per_page=100&page={at}") or [])[-3:]
+            if len(last) < 3 and at > 1:
+                last = ((send(f"{base}/comments?per_page=100&page={at - 1}") or []) + last)[-3:]
+        nodes[n] = {
+            "number": n, "title": x["title"], "body": x["body"], "createdAt": x["created_at"],
+            "updatedAt": x["updated_at"], "author": {"login": x["user"]["login"]} if x.get("user") else None,
+            "labels": {"totalCount": len(x["labels"]), "nodes": [{"name": y["name"]} for y in x["labels"]]},
+            "milestone": {"title": x["milestone"]["title"]} if x.get("milestone") else None,
+            "comments": {"totalCount": x["comments"], "nodes": [
+                {"author": {"login": c["user"]["login"]} if c.get("user") else None, "createdAt": c["created_at"],
+                 "body": c["body"]} for c in last]},
+            "parent": {"number": up["number"], "repository": {"nameWithOwner": repo_of(up["repository_url"])}} if up else None,
+            "subIssues": rest_links(f"{base}/sub_issues?per_page=100") if subs != 0 else {"totalCount": 0, "nodes": []},
+            "blockedBy": rest_links(f"{base}/dependencies/blocked_by?per_page=100") if blocked != 0
+            else {"totalCount": 0, "nodes": []},
+            "closedByPullRequestsReferences": {"nodes": []},
+        }
+    found = {"nameWithOwner": full, "visibility": (head.get("visibility") or ("private" if head.get("private") else "public")).upper(),
+             "defaultBranchRef": {"name": head["default_branch"]} if head.get("default_branch") else None}
+    return found, nodes, REST_LACKS
+
+
 def flatten(repo, n):
     for k in ("labels", "subIssues", "blockedBy"):
-        if n[k]["totalCount"] > len(n[k]["nodes"]):
+        if (n[k]["totalCount"] or 0) > len(n[k]["nodes"]):
             raise Failed(f"{repo}#{n['number']}: read {len(n[k]['nodes'])} of {n[k]['totalCount']} {k}")
     return {
         "ref": f"{repo}#{n['number']}", "repo": repo, "number": n["number"], "title": n["title"],
@@ -181,6 +307,24 @@ def read_mentions(folder, repo, branch):
     return out
 
 
+def list_repos(owner):
+    """OWNER's repositories that aren't archived: `gh repo list` (GraphQL), else REST."""
+    if api_mode() == "graphql":
+        try:
+            return [x["nameWithOwner"] for x in json.loads(
+                gh("repo", "list", owner, "-L", "1000", "--no-archived", "--json", "nameWithOwner"))]
+        except Failed as e:
+            if not fall_back(e):
+                raise
+    try:
+        got = pages(f"orgs/{owner}/repos?type=all&per_page=100")
+    except Failed as e:
+        if "HTTP 404" not in str(e):
+            raise
+        got = pages(f"users/{owner}/repos?type=owner&per_page=100")
+    return [x["full_name"] for x in got if not x.get("archived")]
+
+
 def snapshot(a):
     settings = json.loads(pathlib.Path(a.settings).read_text()) if a.settings else {}
     check_settings(settings)
@@ -193,8 +337,7 @@ def snapshot(a):
     names = []
     for r in a.repos:
         if r.endswith("/*") and REPO.match(r[:-1] + "x"):
-            found = [x["nameWithOwner"] for x in json.loads(
-                gh("repo", "list", r[:-2], "-L", "1000", "--no-archived", "--json", "nameWithOwner"))]
+            found = list_repos(r[:-2])
             if not found:
                 raise Failed(f"{r}: no repositories found")
             names += found
@@ -204,7 +347,7 @@ def snapshot(a):
             stop(2, f"{r!r} is not OWNER/NAME or OWNER/*")
     out = {"taken": now().isoformat(timespec="seconds"), "settings": settings, "repos": {}, "issues": {}}
     for name in dict.fromkeys(n.lower() for n in names):
-        head, nodes = read_issues(name)
+        head, nodes, lacks = read_issues(name)
         repo = head["nameWithOwner"]  # GitHub's own spelling
         mentions = None
         if name in folders and head["defaultBranchRef"]:
@@ -215,11 +358,14 @@ def snapshot(a):
             "milestones": {x["title"]: {"number": x["number"], "state": x["state"], "description": x["description"]}
                            for x in pages(f"repos/{repo}/milestones?state=all&per_page=100")},
             "mentions": mentions,
+            # Fields this read couldn't give: their checks are skipped, and audit.md says so.
+            "partial": lacks,
         }
         for n in nodes.values():
             i = flatten(repo, n)
             out["issues"][i["ref"]] = i
-        print(f"{repo}: {len(nodes)} open issues" + ("" if mentions is not None else ", no checkout"))
+        print(f"{repo}: {len(nodes)} open issues" + ("" if mentions is not None else ", no checkout")
+              + (f", over REST (no {', '.join(lacks)})" if lacks else ""))
     if folders:
         stop(2, f"--checkout for a repository that isn't in the snapshot: {', '.join(sorted(folders))}")
     d = pathlib.Path(a.out)
@@ -426,6 +572,12 @@ def audit(a):
     blind = [r for r, v in s.repos.items() if v["mentions"] is None]
     if blind:
         head.append(f"No checkout, so commits weren't read: {', '.join(blind)}.")
+    rest = [r for r, v in s.repos.items() if "merged_prs" in v.get("partial", [])]
+    if rest:
+        dark = [r for r in rest if r in blind]
+        head.append(f"Read over REST, which has no pull request that closes an issue: {', '.join(rest)}. "
+                    "Check skipped: 'done lead' from a merged pull request"
+                    + (f"; and with no checkout, the whole 'done lead' check: {', '.join(dark)}." if dark else "."))
     table = ["| Finding | Issues |", "| --- | --- |"]
     table += [f"| {k} | {len(v)} |" for k, v in sorted(found.items(), key=lambda x: -len(x[1]))]
     with open(s.dir / "audit.md", "w") as f:
@@ -476,6 +628,7 @@ def merge(a):
             conflicts.append(f"{x['ref']} adds and removes {', '.join(sorted(both))}")
     plan = {"labels": list(labels.values()), "milestones": list(milestones.values()),
             "issues": [issues[k] for k in sorted(issues)], "new_issues": list(new.values())}
+    pathlib.Path(a.plan).parent.mkdir(parents=True, exist_ok=True)
     pathlib.Path(a.plan).write_text(json.dumps(plan, indent=2) + "\n")
     print(" ".join(f"{k}={len(v)}" for k, v in plan.items()))
     for c in conflicts:

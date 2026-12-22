@@ -47,6 +47,11 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
   acceptance test, files in scope, what not to touch, the checks to run, "No attribution" if the
   repository's briefs say so, and the PR title and body expected. Keep repeated rules in the
   standing instructions (`hive-learnings`), not in every brief.
+- **A triage pass is a worker too.** To triage a repository's issues, name `skills/issue-triage` and
+  launch a worker on the brief `../orchestrate/briefs/triage.md` (read it from waaagh's main; it is
+  not installed in the repository). It reads, writes a plan, its snapshot and a report to the state
+  store and ends with the plan id; it posts nothing. The owner's yes and `apply --yes` with that
+  snapshot stay in a local session (`../orchestrate/routines.md`). The word "triage" alone means a red main in the routines (worker-triage).
 - **One issue per worker.** Cost grows with session length (cache reads are most of every turn), so
   a worker that chains several issues costs far more per PR than several single-issue workers.
   Chain issues from the orchestrator, end the worker once its PR is open and green, and give

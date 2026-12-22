@@ -1,0 +1,32 @@
+[package]
+name = "waaagh-builds"
+description = "The local build scheduler's rules: admission, the lending ledger, adapters, history and the socket protocol. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+kae-spectra-proc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tear-pbt.workspace = true
+waaagh-core.workspace = true
+
+# Compares the scheduler with what came before it; its tests run with the crate's.
+[[example]]
+name = "replay"
+test = true

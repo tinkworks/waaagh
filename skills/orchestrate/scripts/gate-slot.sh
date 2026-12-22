@@ -4,7 +4,7 @@
 # Xcode) are routed to heavy-build-slot.sh, which runs them alone.
 #
 # Usage: gate-slot.sh [--slots N] [--wait SECONDS] [--label TEXT] [--env-file FILE] [--class NAME]... -- CMD...
-#   --slots     concurrent gates on this host (default $ORCHESTRATE_GATE_SLOTS or 3)
+#   --slots     concurrent gates on this host (default $ORCHESTRATE_GATE_SLOTS or 4)
 #   --wait      longest wait for a slot (default $ORCHESTRATE_GATE_WAIT or 1800); then exit 75
 #   --class     an exclusive class (#396; lower-case letters, digits, . _ -; repeatable): CMD also
 #               holds that class's one slot, so no two commands of one class run at once on this
@@ -42,7 +42,11 @@
 # Every gate runs with lane-private build output (#213): ORCHESTRATE_LANE_BUILD_DIR, and TMPDIR,
 # XDG_CACHE_HOME and per-tool flags pointed into it from the build-dirs table (_build_dirs.sh;
 # ORCHESTRATE_BUILD_DIRS=off disables), exported before the gate environment is sourced.
-# Exit: CMD's exit code | 75 no slot within --wait | 2 usage
+# ORCHESTRATE_BUILD_DAEMON=1 (_build_daemon.sh): the build daemon schedules the gate instead
+# (`waaagh build run`, its classes as `class:NAME` resources, the gate environment sourced by the
+# grant's launcher); Gradle, Xcode and fastlane keep heavy-build-slot.sh's slot until their adapters
+# exist. When the daemon is unavailable (69) the slots are taken as without the flag.
+# Exit: CMD's exit code | 75 no slot within --wait, or the disk is nearly full (_disk.sh, #812) | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -50,8 +54,10 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_slots.sh"
 # shellcheck source=_build_dirs.sh
 source "$here/_build_dirs.sh"
+# shellcheck source=_build_daemon.sh
+source "$here/_build_daemon.sh"
 
-slots=${ORCHESTRATE_GATE_SLOTS:-3} wait_s=${ORCHESTRATE_GATE_WAIT:-1800} label=gate env_file=${ORCHESTRATE_GATE_ENV:-}
+slots=${ORCHESTRATE_GATE_SLOTS:-4} wait_s=${ORCHESTRATE_GATE_WAIT:-1800} label=gate env_file=${ORCHESTRATE_GATE_ENV:-}
 orig=("$@")
 pass=() classes="" retries=0 tpattern="" retry_wait=${ORCHESTRATE_GATE_RETRY_WAIT:-300} fwd=()
 while (($#)); do
@@ -127,6 +133,9 @@ if ((retries > 0)); then
   exit "$rc"
 fi
 
+# shellcheck source=_disk.sh
+source "$here/_disk.sh" && disk_gate "$@"   # no build starts on a nearly full disk (#812)
+
 # The per-repo gate environment, found without any network call. Resolved before routing, so heavy
 # builds (which most need the repo JDK/SDK settings) get it too (#288).
 if [[ -z "$env_file" ]] && sd=$(repo_state_dir); then env_file="$sd/gate-env.sh"; fi
@@ -144,6 +153,20 @@ for c in $(printf '%s\n' $classes | LC_ALL=C sort -u); do
   slot_class_held "$c" || take+=("$c")
 done
 set +f
+
+if [[ "${ORCHESTRATE_BUILD_DAEMON:-}" == 1 ]]; then
+  native=no
+  for word in "$@"; do
+    case "$(basename -- "${word%% *}")" in gradle | gradlew | xcodebuild | fastlane) native=yes ;; esac
+  done
+  if [[ "$native" == no ]]; then
+    res=()
+    for c in ${take[@]+"${take[@]}"}; do res+=(--resource "class:$c"); done
+    [[ -z "$env_file" ]] || export ORCHESTRATE_GRANT_ENV_FILE="$env_file"
+    build_daemon_run "$wait_s" ${res[@]+"${res[@]}"} -- "$@"
+    unset ORCHESTRATE_GRANT_ENV_FILE
+  fi
+fi
 
 # classes_try: take every class in take (sorted, so two gates never cross); on a miss, release the
 # ones taken and say which class is busy in $busy.
@@ -212,7 +235,14 @@ for word in "$@"; do
   esac
 done
 
-if held=$(slot_held); then
+held=$(slot_held) || held=""
+# The marker of a cargo build or a timing run (--alone) covers cargo commands only (they went to
+# heavy-build-slot.sh above): any other gate takes its slot, with no cargo budget.
+if [[ "$held" == cargo ]]; then
+  held=""
+  unset CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
+fi
+if [[ -n "$held" ]]; then
   # Nested: waiting for a slot would wait on this process's own ancestor (a gate inside a heavy
   # build never starts; a gate inside a gate can use up every slot).
   echo "gate-slot: already inside a $held slot; running in it" >&2

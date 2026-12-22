@@ -90,7 +90,7 @@ calls() { if [ -f "$FX/calls" ]; then grep -c update-branch "$FX/calls" || true;
   [ "$output" = "last=never pr=- cap=3 gap=0 host-gate=on next=now" ]
 }
 
-@test "the host gate waits on HOLD, BACKOFF, an unreadable verdict and a heavy build" {
+@test "the host gate waits on HOLD, BACKOFF, an unreadable verdict, a heavy build and a cargo build" {
   export ORCHESTRATE_UPDATE_HOST_GATE=1
   run up gate
   [ "$output" = go ]
@@ -111,6 +111,15 @@ calls() { if [ -f "$FX/calls" ]; then grep -c update-branch "$FX/calls" || true;
   run up gate
   [ "$output" = "wait host: a heavy build holds its slot" ]
   run up gate --no-host-gate
+  [ "$output" = go ]
+  # Cargo builds hold cores of the cargo pool, not the heavy slot (#813): they hold updates too.
+  rm -rf "$ORCHESTRATE_SLOT_DIR/heavy"
+  mkdir -p "$ORCHESTRATE_SLOT_DIR/cargo/slot-3"
+  echo $$ >"$ORCHESTRATE_SLOT_DIR/cargo/slot-3/holder"
+  run up gate
+  [ "$output" = "wait host: a cargo build holds cargo cores" ]
+  rm -rf "$ORCHESTRATE_SLOT_DIR/cargo"
+  run up gate
   [ "$output" = go ]
 }
 

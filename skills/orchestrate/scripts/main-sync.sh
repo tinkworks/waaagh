@@ -138,8 +138,15 @@ frc=0
 # exec 9>&- first: the $(...) subshell itself would otherwise hold the lock as long as the fetch runs.
 # orch_git_net's own time limit is the fetch limit (one timer, no nested orch_timeout); 124 on expiry.
 fout=$(exec 9>&-; ORCHESTRATE_GIT_NET_TIMEOUT=$fetch_s orch_git_net -C "$dir" fetch -q "$remote" "+refs/heads/$branch:refs/remotes/$remote/$branch" 2>&1 </dev/null) || frc=$?
-if ((frc == 124)); then echo "main-sync: fetch of $remote/$branch timed out after ${fetch_s}s"; exit 3; fi
-((frc == 0)) || { echo "main-sync: fetch of $remote/$branch failed: $(head -n 1 <<<"$fout")"; exit 3; }
+if ((frc != 0)); then
+  # What the owner has to do about the ssh agent (#809); with a hung one, git did not even run.
+  owner=$(exec 9>&-; sed -nE 's/^orch_git_net: ((agent-not-answering|approval-pending): .*)/\1/p' <<<"$fout")
+  if [[ "$owner" == *"git fetch was not run"* ]]; then why="failed: $owner"
+  elif ((frc == 124)); then why="timed out after ${fetch_s}s${owner:+; $owner}"
+  else why="failed: $(exec 9>&-; sed -n 1p <<<"$fout")${owner:+; $owner}"; fi
+  echo "main-sync: fetch of $remote/$branch $why"
+  exit 3
+fi
 ref="refs/remotes/$remote/$branch"
 if g merge-base --is-ancestor "$ref" HEAD 2>/dev/null; then echo "main-sync: $branch already up to date with $remote/$branch"; exit 0; fi
 from=$(exec 9>&-; g rev-parse --short HEAD)

@@ -213,7 +213,9 @@ async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
         ServerMsg::Forgot { runs } => println!("forgot {runs} runs"),
         ServerMsg::History { entries, .. } => {
             for e in entries {
-                println!("{}\truns {}\tp50 {:.1}s wall, {:.1}s CPU\tpeak {} MB", e.key, e.runs, e.p50_wall_s, e.p50_cpu_s, e.peak_rss_mb);
+                let peak = if e.peak_rss_mb > 0 { format!("{} MB", e.peak_rss_mb) } else { "not seen".to_owned() };
+                let least = e.peak_at_least_mb.map_or_default(|mb| format!("\tat least {mb} MB where not all could be read"));
+                println!("{}\truns {}\tp50 {:.1}s wall, {:.1}s CPU\tpeak {peak}{least}", e.key, e.runs, e.p50_wall_s, e.p50_cpu_s);
             }
         }
         ServerMsg::Error { message } => {

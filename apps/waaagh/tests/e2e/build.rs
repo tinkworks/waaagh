@@ -327,17 +327,18 @@ fn an_alone_run_gets_the_real_cores_not_the_promised_ones() {
     assert_eq!(exit_code(t), Some(0));
 }
 
-/// Other programs crowd the host: `queue` and the log say so and name them, builds still start, and
-/// it is over when the load is. Every core is busy outside, and 10 are promised on 8.
+/// Other programs crowd the host: `queue` and the log say so and name them, also with no build to watch
+/// (waaagh#876), builds still start, and it is over when the load is. Every core is busy outside, and 10
+/// are promised on 8.
 #[test]
 fn a_crowded_host_is_said_with_who_crowds_it_and_builds_still_start() {
     let h = Host::with("build-crowd", &["--cores", "8"]);
     std::fs::write(h.path("busy.load"), "21").expect("load");
     std::fs::write(h.path("busy"), "8").expect("busy");
+    // The first warning comes before the daemon has looked at the processes, and names none yet.
+    let q = h.queue_until("the warning to name them", |q| q["warning"].as_str().is_some_and(|w| w.contains(" processes, ")));
     let a = h.run("a", &["--tool", "generic"], &child("a"));
     h.env_of("a");
-    // The first warning can come before the second look at the processes, and names none yet.
-    let q = h.queue_until("the warning", |q| q["warning"].as_str().is_some_and(|w| w.contains(" processes, ")));
     let w = q["warning"].as_str().unwrap_or_default().to_owned();
     assert!(w.starts_with("other programs crowd this host: ") && w.contains(" processes, "), "{w}");
     std::fs::write(h.path("busy.load"), "15").expect("load");
@@ -345,7 +346,8 @@ fn a_crowded_host_is_said_with_who_crowds_it_and_builds_still_start() {
     h.stop("a");
     assert_eq!(exit_code(a), Some(0));
     let log = h.read("daemon.log").unwrap_or_default();
-    assert_eq!((log.matches("build.crowded:").count(), log.matches("build.crowded.over").count()), (1, 1), "said once: {log}");
+    let said = ["build.crowded:", "build.crowded.named:", "build.crowded.over"].map(|m| log.matches(m).count());
+    assert_eq!(said, [1, 1, 1], "each said once: {log}");
 }
 
 /// The default minimum is an eighth of the cores, 1 of this daemon's 8: with 4, a build waited for as
@@ -673,11 +675,12 @@ fn a_build_that_leaves_processes_behind_is_logged() {
 }
 
 /// macOS gives no one but root the memory of a root program, `top` (setuid root) here: a build that runs one
-/// for longer than a sample says so and leaves no history, and one that doesn't is learned.
+/// for longer than a sample says so and leaves its peak as a lower bound, which a daemon started anew
+/// reserves, and one that doesn't is learned whole.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_build_whose_memory_cannot_all_be_read_says_so_and_is_not_learned() {
-    let h = Host::new("build-unread");
+fn a_build_whose_memory_cannot_all_be_read_says_so_and_is_learned_as_a_lower_bound() {
+    let mut h = Host::new("build-unread");
     let script = format!("top -l 0 -s 1 > top.out & t=$!; {}; kill $t; wait $t; exit 0", child("a"));
     let a = h.run("a", &["--tool", "generic"], &script);
     let event = |name: &str, lane: &str| {
@@ -695,11 +698,31 @@ fn a_build_whose_memory_cannot_all_be_read_says_so_and_is_not_learned() {
     h.stop("b");
     assert_eq!(exit_code(b), Some(0));
     assert_eq!(wait("b's end", || event("ended", "b")).get("unread"), None);
-    let runs = wait("b's record", || h.read("build-daemon/history.jsonl").filter(|t| t.ends_with('\n')));
-    let lanes: Vec<Value> = runs.lines().map(|l| serde_json::from_str::<Value>(l).expect("a record")["lane"].clone()).collect();
-    assert_eq!(lanes, ["b"], "a left none");
+    let text = wait("both records", || h.read("build-daemon/history.jsonl").filter(|t| t.matches('\n').count() == 2));
+    let runs: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).expect("a record")).collect();
+    let peaks: Vec<_> = runs.iter().map(|r| (r["lane"].as_str(), r["peak_at_least_mb"].is_u64(), r["peak_rss_mb"].is_u64())).collect();
+    assert_eq!(peaks, [(Some("a"), true, false), (Some("b"), false, true)], "{text}");
     let known: Value = serde_json::from_slice(&h.build(&["history", "--json"]).stdout).expect("history json");
-    assert_eq!(entries(&known).len(), 1, "nor does the running daemon know it: {known}");
+    let of = |r: &Value| (r["runs"].as_u64(), r["peak_at_least_mb"].is_u64());
+    let mut all: Vec<_> = entries(&known).iter().map(of).collect();
+    all.sort_unstable();
+    assert_eq!(all, [(Some(0), true), (Some(1), false)], "{known}");
+    let said = String::from_utf8(h.build(&["history"]).stdout).expect("utf-8");
+    assert_eq!(said.matches(" MB where not all could be read").count(), 1, "{said}");
+
+    // As if more had been read: that much is reserved for the command's next run.
+    h.stop_daemon();
+    let mut least = runs[0].clone();
+    least["peak_at_least_mb"] = 90_000.into();
+    std::fs::write(h.path("build-daemon/history.jsonl"), format!("{least}\n")).expect("history");
+    std::fs::write(h.path("memory"), "30000").expect("memory");
+    h.start_daemon();
+    let a = h.run("a", &["--tool", "generic"], &script);
+    h.queue_until("a to wait for memory", |q| {
+        let reason = entry(q, "a").and_then(|e| e["reason"].as_str());
+        reason.is_some_and(|r| r.contains("needs 108000 as its earlier runs did"))
+    });
+    a.kill().expect("stop the waiting run");
 }
 
 /// waaagh#853: when the host's busy cores can't be read, the daemon still reads memory. The busy

@@ -179,6 +179,14 @@ fn a_window_of_a_history_is_asked_for_as_recorded() {
     assert_eq!(history.peak(&bash, 1).mb, 600, "500 with the margin");
     let (_, history) = memory::lanes(&text, Window { wrong_record: true, ..w }, 1.0);
     assert_eq!(history.peak(&bash, 1).mb, 72_000);
+    // One from before the window is learned once: three runs later it is an outlier.
+    let earlier = format!("{}\n{text}", run(80, "bash", 70_000));
+    let (_, mut history) = memory::lanes(&earlier, Window { wrong_record: true, ..w }, 1.0);
+    assert_eq!(history.peak(&bash, 1).mb, 84_000);
+    for _ in 0..3 {
+        history.record(serde_json::from_str(&run(90, "bash", 500)).expect("a run"));
+    }
+    assert_eq!(history.peak(&bash, 1).mb, 2_458, "twice 1,024 MB");
     let (lanes, _) = memory::lanes(&text, Window { new_scripts: true, ..w }, 1.0);
     assert_ne!(lanes[0].builds[0].1.key, bash);
     assert_eq!(lanes[1].builds[0].1.key.argv, ["make"]);

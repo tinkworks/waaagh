@@ -33,17 +33,16 @@ pub(crate) fn lanes(text: &str, w: Window, seen: f64) -> (Vec<Lane>, History) {
     let ended = |r: &Run| r.ended_unix.map(|t| t as f64);
     let before: Vec<Run> = runs().filter(|r| ended(r).is_none_or(|t| t < w.from)).collect();
     let mut history = History::default();
-    for r in before {
-        history.record(r);
-    }
-    if let Some(r) = runs().filter(|_| w.wrong_record).max_by_key(|r| r.peak_rss_mb) {
+    let wrong = runs().filter(|_| w.wrong_record).max_by_key(|r| r.peak().mb());
+    // Learned once: twice, it would be how the key is, not an outlier.
+    for r in before.into_iter().filter(|r| Some(r) != wrong.as_ref()).chain(wrong.clone()) {
         history.record(r);
     }
     // The wrong record is a question about the queue, not a build of the window.
-    let largest = runs().map(|r| r.peak_rss_mb).max();
+    let largest = runs().map(|r| r.peak().mb()).max();
     let lanes = runs()
         .filter_map(|r| Some((ended(&r)?, r)))
-        .filter(|(t, r)| (w.from..w.to).contains(t) && Some(r.peak_rss_mb) < largest)
+        .filter(|(t, r)| (w.from..w.to).contains(t) && Some(r.peak().mb()) < largest)
         .enumerate()
         .map(|(i, (t, mut r))| {
             let start = (t - r.wall_s - r.waited_s.unwrap_or(0.0) - w.from).max(0.0);
@@ -56,7 +55,7 @@ pub(crate) fn lanes(text: &str, w: Window, seen: f64) -> (Vec<Lane>, History) {
                 wall_s: r.wall_s,
                 cpu_s: r.cpu_s,
                 peak_cores: r.peak_parallelism,
-                peak_mb: r.peak_rss_mb,
+                peak_mb: r.peak().mb(),
                 cores: r.cores,
                 key: r.key,
             };

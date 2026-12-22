@@ -229,7 +229,11 @@ pub struct HistoryEntry {
     pub runs: u32,
     pub p50_wall_s: f64,
     pub p50_cpu_s: f64,
+    /// The largest peak read in full; 0 without one.
     pub peak_rss_mb: u64,
+    /// The largest of the peaks that are only lower bounds. Their runs aren't among `runs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_at_least_mb: Option<u64>,
 }
 
 /// A message from the daemon to a client.
@@ -489,6 +493,7 @@ mod tests {
             p50_wall_s: 1.0 / 3.0,
             p50_cpu_s: 1e9 / 3.0,
             peak_rss_mb: u64::MAX,
+            peak_at_least_mb: (i % 2 == 1).then_some(u64::MAX),
         };
         for (n, len) in [(0, 0), (1, 10), (2_000, 10), (300, 1_000), (3, MAX_LINE / 2 - 300)] {
             let all: Vec<HistoryEntry> = (0..n).map(|i| entry(i, len)).collect();

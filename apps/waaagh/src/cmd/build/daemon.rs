@@ -193,7 +193,8 @@ struct RunAcc {
     granted_at: Instant,
     cores: u32,
     cpu_s: f64,
-    peak_rss_mb: u64,
+    /// `None` until a sample reads the memory of one of its processes.
+    peak_rss_mb: Option<u64>,
     peak_live: f64,
     /// A program of it whose memory couldn't be read (`GroupReading::unread`): the peak is too low.
     unread: Option<String>,
@@ -201,6 +202,33 @@ struct RunAcc {
     lane: String,
     /// Core-seconds held.
     held_core_s: f64,
+}
+
+impl RunAcc {
+    /// Adds the memory one sample read.
+    fn saw_memory(&mut self, rss_bytes: Option<u64>) {
+        // 0 in a record stands for no sample, so what was read is 1 MB at least.
+        self.peak_rss_mb = self.peak_rss_mb.max(rss_bytes.map(|b| (b >> 20).max(1)));
+    }
+
+    /// Its line in the history, as it ended at `now` with `exit_code`.
+    fn ended(&self, now: Instant, unix: Duration, exit_code: i32) -> Run {
+        let low = self.unread.is_some();
+        Run {
+            key: self.key.clone(),
+            wall_s: now.saturating_duration_since(self.granted_at).as_secs_f64(),
+            cpu_s: self.cpu_s,
+            peak_rss_mb: self.peak_rss_mb.filter(|_| !low),
+            peak_at_least_mb: self.peak_rss_mb.filter(|_| low),
+            peak_parallelism: self.peak_live,
+            cores: self.cores,
+            exit_code,
+            waited_s: self.waited.map(|w| w.as_secs_f64()),
+            ended_unix: Some(unix.as_secs()),
+            held_core_s: Some(self.held_core_s),
+            lane: Some(self.lane.clone()),
+        }
+    }
 }
 
 enum Ev {
@@ -235,6 +263,8 @@ struct Daemon {
     last_load_line: Option<Instant>,
     /// The warning last logged: who crowds the host.
     warning: Option<String>,
+    /// The warning names the programs.
+    warning_names: bool,
     exit_when_idle: bool,
     exit: bool,
 }
@@ -298,6 +328,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         last_tick: None,
         last_load_line: None,
         warning: None,
+        warning_names: false,
         exit_when_idle: false,
         exit: false,
     };
@@ -782,7 +813,7 @@ impl Daemon {
                     granted_at: now,
                     cores: ad.cores,
                     cpu_s: 0.0,
-                    peak_rss_mb: 0,
+                    peak_rss_mb: None,
                     peak_live: 0.0,
                     unread: None,
                     adopted: true,
@@ -864,31 +895,20 @@ impl Daemon {
         if r.adopted {
             return;
         }
-        let run = Run {
-            key: r.key.clone(),
-            wall_s: now.saturating_duration_since(r.granted_at).as_secs_f64(),
-            cpu_s: r.cpu_s,
-            peak_rss_mb: r.peak_rss_mb,
-            peak_parallelism: r.peak_live,
-            cores: r.cores,
-            exit_code,
-            waited_s: r.waited.map(|w| w.as_secs_f64()),
-            ended_unix: Some(self.clock.unix().as_secs()),
-            held_core_s: Some(r.held_core_s),
-            lane: Some(r.lane.clone()),
-        };
+        let run = r.ended(now, self.clock.unix(), exit_code);
         let mut ended = json!({
             "id": id, "lane": run.lane, "cores": run.cores, "wall_s": run.wall_s, "waited_s": run.waited_s,
             "cpu_s": run.cpu_s, "held_core_s": run.held_core_s, "peak_cores": run.peak_parallelism,
-            "peak_rss_mb": run.peak_rss_mb, "exit_code": exit_code,
+            "peak_rss_mb": r.peak_rss_mb, "exit_code": exit_code,
         });
         if let Some(program) = &r.unread {
-            // Its peak and CPU time are too low by that program's: learned, they would reserve too little.
             ended["unread"] = program.as_str().into();
-            self.note("ended", &ended);
-            return;
         }
         self.note("ended", &ended);
+        if r.unread.is_some() && r.peak_rss_mb.is_none() {
+            // Nothing of it could be read: it says nothing of memory, and its CPU time is too low.
+            return;
+        }
         if let Ok(line) = serde_json::to_string(&run) {
             self.append_history(&line);
         }
@@ -936,12 +956,13 @@ impl Daemon {
         let now = self.now();
         let dt = self.last_tick.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
         self.last_tick = Some(now);
-        // The process table is read only for grants, and for waiters, to name who keeps them waiting:
-        // with neither, the tick needs the host's CPU times alone for `E`, and skipping the table is
-        // most of the idle cost (section 8). The sampler forgets its tables, so a grant's live CPU is
-        // never averaged across the gap.
+        // The process table is read only for grants, for waiters, to name who keeps them waiting, and
+        // for a warning that names no one yet: with none of them, the tick needs the host's CPU times alone
+        // for `E`, and skipping the table is most of the idle cost (section 8). The sampler forgets its
+        // tables, so a grant's live CPU is never averaged across the gap.
         let idle = self.state.grants().next().is_none() && self.state.waiters().is_empty();
-        if idle {
+        let unnamed = self.warning.is_some() && !self.warning_names;
+        if idle && !unnamed {
             self.sampler.clear();
         } else {
             match kae_spectra_proc::snapshot() {
@@ -958,16 +979,16 @@ impl Daemon {
             };
             let r = self.sampler.group(pgid);
             let alive = self.sampler.group_alive(pgid).unwrap_or(true) || sys::group_alive(pgid);
-            let rss_mb = r.rss_bytes >> 20;
+            let rss_mb = r.rss_bytes.unwrap_or(0) >> 20;
             obs.grants.insert(g.id.clone(), GrantObservation { group_alive: alive, live: r.live, rss_mb, fifo_bytes });
             if let Some(acc) = self.runs.get_mut(&g.id) {
                 acc.cpu_s += r.live * dt;
                 acc.held_core_s += f64::from(g.jobs(&self.state.cfg)) * dt;
-                acc.peak_rss_mb = acc.peak_rss_mb.max(rss_mb);
+                acc.saw_memory(r.rss_bytes);
                 acc.peak_live = acc.peak_live.max(r.live);
                 if let Some(program) = r.unread.filter(|_| acc.unread.is_none()) {
                     acc.unread = Some(program.clone());
-                    tracing::warn!(id = %g.id, lane = %g.spec.lane, program, "build.sample.unread: its peak reads too low and is not learned");
+                    tracing::warn!(id = %g.id, lane = %g.spec.lane, program, "build.sample.unread: its peak reads too low and is learned as a lower bound");
                     self.note("unread", &json!({ "id": g.id, "lane": g.spec.lane, "program": program }));
                 }
             }
@@ -1031,10 +1052,11 @@ impl Daemon {
     }
 
     /// Says once that programs outside the grants crowd the host, and who; once more when it is over.
+    /// Where the process table wasn't being read, who it is is said as soon as two tables show it.
     /// Nothing is stopped.
     fn warn(&mut self) {
         match (self.state.crowded(), self.warning.is_some()) {
-            (true, false) => {
+            (true, said) if !said || !self.warning_names => {
                 let held: BTreeSet<u32> = self.state.grants().filter_map(|g| g.pgid).collect();
                 let who: Vec<String> = self
                     .sampler
@@ -1042,17 +1064,27 @@ impl Daemon {
                     .iter()
                     .map(|o| format!("{} ({} processes, {:.1} cores, group {})", o.command, o.processes, o.cores, o.pgid))
                     .collect();
+                if said && who.is_empty() {
+                    return;
+                }
+                self.warning_names = !who.is_empty();
                 let who = if who.is_empty() { "programs not seen yet".to_owned() } else { who.join(", ") };
                 let w = format!("other programs crowd this host: {who}");
                 let (busy, load1, waiting) = (self.state.host_busy(), self.load1(), self.state.waiters().len());
-                tracing::warn!(busy, load1, waiting, used = self.state.used(), "build.crowded: {w}");
-                self.note("crowded", &json!({ "warning": w, "busy": busy, "load1": load1, "waiting": waiting }));
+                if said {
+                    tracing::warn!("build.crowded.named: {w}");
+                    self.note("crowded_named", &json!({ "warning": w }));
+                } else {
+                    tracing::warn!(busy, load1, waiting, used = self.state.used(), "build.crowded: {w}");
+                    self.note("crowded", &json!({ "warning": w, "busy": busy, "load1": load1, "waiting": waiting }));
+                }
                 self.warning = Some(w);
             }
             (false, true) => {
                 tracing::info!("build.crowded.over");
                 self.note("crowded_over", &json!({}));
                 self.warning = None;
+                self.warning_names = false;
             }
             _ => {}
         }
@@ -1136,7 +1168,7 @@ impl Daemon {
                                 granted_at: now,
                                 cores,
                                 cpu_s: 0.0,
-                                peak_rss_mb: 0,
+                                peak_rss_mb: None,
                                 peak_live: 0.0,
                                 unread: None,
                                 adopted: false,
@@ -1244,6 +1276,39 @@ mod tests {
     use kae_spectra_sys::LaunchError;
 
     use super::*;
+    use waaagh_builds::history::RunPeak;
+
+    /// waaagh#877: a run that no sample saw used some memory, not 0 MB, and one with a program that
+    /// couldn't be read used at least what was.
+    #[test]
+    fn a_run_is_recorded_with_the_peak_its_samples_saw() {
+        let now = waaagh_core::clock::Fake::default().now();
+        let peak = |samples: &[Option<u64>], unread: Option<&str>| {
+            let mut r = RunAcc {
+                key: Key { repo: String::new(), tool: Tool::Generic, kind: Kind::Other, argv: vec!["x".into()], cold: false },
+                waited: None,
+                granted_at: now,
+                cores: 1,
+                cpu_s: 0.0,
+                peak_rss_mb: None,
+                peak_live: 0.0,
+                unread: unread.map(str::to_owned),
+                adopted: false,
+                lane: "a".into(),
+                held_core_s: 0.0,
+            };
+            for s in samples {
+                r.saw_memory(*s);
+            }
+            r.ended(now, Duration::ZERO, 0).peak()
+        };
+        assert_eq!(peak(&[], None), RunPeak::Unseen);
+        assert_eq!(peak(&[None, None], None), RunPeak::Unseen, "sampled, and nothing to read");
+        assert_eq!(peak(&[None, Some(9 << 20), Some(3 << 20), None], None), RunPeak::Read(9));
+        assert_eq!(peak(&[Some(4096)], None), RunPeak::Read(1), "a small one was seen");
+        assert_eq!(peak(&[Some(9 << 20)], Some("sudo")), RunPeak::AtLeast(9));
+        assert_eq!(peak(&[None], Some("sudo")), RunPeak::Unseen);
+    }
 
     /// waaagh#830: a job with no `Listeners` socket binds its own, as one launchd didn't start.
     #[test]

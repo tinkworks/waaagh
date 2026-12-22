@@ -312,7 +312,9 @@ being counted idle. Nothing is killed or reniced after the start; grants start a
   least half the host's. On 2026-12-21 a storm of forking processes and test programs outside the grants
   kept a dozen builds waiting for an hour at a load that never passed 27 on 16 cores.
 
-Then the daemon logs `build.crowded` once, and `queue` shows the same line until it is over: the two
+Then the daemon logs `build.crowded` once, and `queue` shows the same line until it is over. An idle daemon reads no
+process table, so a warning that begins then names no one at first: the daemon reads the table until two samples
+show who it is, then renews the line and logs it once more (`build.crowded.named`, waaagh#876). It names the two
 programs outside the grants that use the most cores, and the two with the most processes, each with its
 count, cores and largest process group. The count is what finds a storm: each of its processes is too short
 to be seen using a core. Nothing is killed. Outside load counts for at most `C`, so on 3 cores or more some
@@ -323,7 +325,7 @@ the limit and a grant runs; it is off by default because it saves few threads an
 **To compare with the simulation**, the daemon appends what happens to `build-daemon/events.jsonl`, in the state
 directory so that it outlives a restart of the host, a JSON line each with `at` in Unix seconds: `started`, `granted`
 (lane, cores, seconds waited), `ended` (cores, wall, wait, CPU, core-seconds held, peaks), `expired`, `gave_back`, `grew`,
-`crowded`, and every 30 s while builds run or wait `load`: cores promised, granted, used, busy and used outside, the
+`crowded`, `crowded_named`, `crowded_over`, `unread`, `left_running`, `forgot`, and every 30 s while builds run or wait `load`: cores promised, granted, used, busy and used outside, the
 load, and how many run and wait. Past 10 MB it becomes `events.1.jsonl`. `replay live EVENTS` prints them in the
 simulation's numbers. `history.jsonl` has each run's end time, wait, lane and core-seconds held too. "Used" reads low
 for short builds, by about half for builds of 3 s.
@@ -476,6 +478,15 @@ runs granted `C` cores, or of all the key's runs when none was (section 8, 2026-
 build 300 s, test 600 s: settings, replaced by the first run). `w.peak` is the max of the last 20
 peaks × 1.2, but for an outlier.
 
+**A run that no sample saw** (most that end within a second) has no peak, not one of 0 MB (waaagh#877): its line has no
+`peak_rss_mb`, and an older line with 0 there is read the same. Its time counts. It takes no peak's place among the last 20 and
+doesn't count as a run after an outlier, so 20 short runs no longer make a large key ask for 0 MB. A command
+that always ends that soon keeps the default, and `history` shows its peak as "not seen". In the live history 100 of the 1,893
+runs that ended on 2026-12-22 from 06:00 to 20:35 UTC had 0 MB, none of them longer than a second. `replay memory` over those hours (16
+cores, 6 busy outside) gives the same waits as before with 110,000 MB available, and 35 s on average against 36 with 40,000 MB; with the
+largest record of the file learned last and 40,000 MB it is 70 s against 77. Small changes of the machine move that last number far more than the
+rule does: over 15 machines of 38,000 to 42,000 MB and 5.9 to 6.1 cores busy outside, it is 29 to 132 s, and 74 on average with either rule.
+
 **An outlier** (waaagh#871) is the largest peak of a key where it is over 4 times the next largest (taken for 1 GB at least)
 and 3 runs came after it. It then counts for twice the next largest, and for the default at least. Only runs that ended with exit
 code 0 count as after it. Until those 3 runs it counts in full, and so it does while another of the last 20 runs took a quarter of it
@@ -496,10 +507,20 @@ grant, which is now logged.
 
 **Unread memory:** a build can run a program whose memory the system won't give: on macOS one of another user, such as what
 `sudo` starts, or any setuid root program. The build's memory and CPU then read too low by that program's. A build with a program
-that two samples in a row couldn't read is named in the log and in `events.jsonl` (`unread`, and on its `ended` line), and leaves no line in
-`history.jsonl`: learned, it would reserve too little the next time. So a command that always runs such a program
-for longer than two samples keeps the default, or what its older records say, even where the part that was read is larger
-(waaagh#877). A program that a single sample missed doesn't count, since every
+that two samples in a row couldn't read is named in the log and in `events.jsonl` (`unread`, and on its `ended` line), and its peak is
+learned as a lower bound (waaagh#877): `peak_at_least_mb` in its line of `history.jsonl`, in place of `peak_rss_mb`. A
+lower bound can raise what its key reserves, with the same margin, and never lowers it:
+
+- It takes no other peak's place among the last 20, doesn't count as a run after an outlier, and says nothing of other scripts
+  of its shell. A key with lower bounds alone reserves the largest or what it would without history, whichever is more.
+- It goes when 20 runs whose memory was all read came after it, or after 3 where it is an outlier. Later lower bounds
+  don't age it, since they don't say that the key needs less. So a command that always runs such a program keeps
+  its largest until `history forget`, and doesn't start before that where the host can't free as much.
+- Its time isn't learned: the CPU time is too low as well. A run of which nothing could be read leaves no line.
+- `history` shows it apart, as "at least N MB". A daemon from before skips the line, since it has no `peak_rss_mb`, and keeps it
+  in the file; its `forget` leaves such a line there.
+
+A program that a single sample missed doesn't count, since every
 `ps` is setuid root on macOS. A zombie has no memory and doesn't count either. On Linux a process whose files are refused
 (`hidepid`) isn't in the table at all, so nothing is said of it.
 
@@ -587,7 +608,7 @@ without it `E` would read 0. This is the only wait for a window: the sampler doe
 a new grant never refills the live FIFO of an old one.
 
 **Persisted: history only**, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build-daemon/history.jsonl`,
-one JSON line per ended run (none for one with unread memory, section 4), appended, capped at 10,000 lines (past that, the newest 5,000 are
+one JSON line per ended run (none for one of which no memory could be read, section 4), appended, capped at 10,000 lines (past that, the newest 5,000 are
 rewritten to a temporary file and renamed into place). The daemon reads it at its start, and again to forget a key.
 
 **PID watching:** the 1-second sample lists every PID with its pgid and start time, so a group is
@@ -765,7 +786,8 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
   0.38 %. Both were over section 5's idle budget of 0.1 % of one core, by three to four times. Most
   of it was the full process table read through `kae-spectra-proc` each tick, which an idle daemon
   doesn't need: groups are read only for grants, and `E` needs only the host's CPU times. Since
-  waaagh#830 the daemon reads the table only while it holds a grant, and clears the sampler while it
+  waaagh#830 the daemon reads the table only while it holds a grant (or a build waits, or for two samples to name who
+  crowds the host), and clears the sampler while it
   holds none, so a grant's live CPU is never averaged across an idle spell. Measured 2026-12-21
   13:05:01 to 13:15:11 UTC on the same Mac (1-minute load 5.3 falling to 2.6), two release builds
   side by side on temporary state dirs, `waaagh build --state-dir DIR serve` with no build and
@@ -1160,7 +1182,7 @@ cargo build --release && cargo build --release -p waaagh-builds --example replay
 
 ### To confirm
 
-Chosen in waaagh#871, not by the owner:
+Chosen in waaagh#871 and #877, not by the owner:
 
 - **A drain for memory lasts 5 minutes, then pauses for 5, then 10 and 10, and so on**, and lets in what the waiter fits beside.
   Without pauses a build that runs for hours could stop most others that long; with a limit and no second drain, a
@@ -1170,6 +1192,12 @@ Chosen in waaagh#871, not by the owner:
   starts with too little reserved, which this doesn't rule out either.
 - **A new script is judged by its shell's other runs** (nine in ten of them), not by the default alone. With two of the last 20 at
   40,000 MB it gets the default, 2,048 MB; with three, 48,000.
+- **A lower bound ages only by runs that were read in full** (waaagh#877), so one that is far too large stays until such runs
+  come or it is forgotten. The other choice, letting 20 later lower bounds push it out, could reserve less than is
+  known to be needed.
+- **A run that no sample saw says nothing of memory** (waaagh#877), so a command that always ends within a second reserves the
+  default instead of 0 MB. The other choice, a small amount for such keys, starts more beside a full
+  host, and too little is reserved the day the command has work to do.
 - **`forget` is no MCP tool**: like `run`, it is left to the shell.
 
 From before:

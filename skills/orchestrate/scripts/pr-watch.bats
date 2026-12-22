@@ -188,6 +188,33 @@ S
   [ "$(grep -c '^event listen --resource https://github.com/o/r/pull/' "$FX/calls")" -eq 2 ]
 }
 
+@test "a gh that still runs when the PR leaves the open state is stopped; one that ended gets no signal" {
+  declare -f pr checks status >"$FX/helpers"
+  # Every signal the watch sends, as "ARGS".
+  export KILLS="$BATS_TEST_TMPDIR/kills"
+  kill() { echo "$*" >>"$KILLS"; builtin kill "$@"; }
+  export -f kill
+  stream 5 <<'S'
+attached; reads 2
+echo $$ >"$FX/ended"
+. "$FX/helpers"; pr 5 closed aaaaaaaa clean true; ev state.changed
+S
+  stream 6 <<'S'
+attached; reads 2
+. "$FX/helpers"; pr 6 closed aaaaaaaa clean; ev state.changed
+hang
+S
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5,6
+  unset -f kill
+  [ "$status" -eq 0 ]
+  GHPID=$(cat "$FX/gh-pid")
+  gone "$GHPID"
+  run grep -cx "$GHPID" "$KILLS"
+  [ "$output" -eq 1 ]
+  run grep -v '^-0 ' "$KILLS"
+  [[ " ${output//$'\n'/ } " != *" $(cat "$FX/ended") "* ]]
+}
+
 @test "a PR already merged at the start ends its stream with no subscription" {
   pr 5 closed aaaaaaaa clean true
   run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5

@@ -242,7 +242,7 @@ alive and takes its own cost from `getrusage`.
 probe in the appendix (`cc -O2 -o sample sample.c && ./sample 200`, three runs of 200 samples): one
 sample of every process, 739 pids, costs **0.58 ms of CPU**. 444 of them were read in full; the other
 295 are root's and other users', which `proc_pidinfo` refuses in both flavors: they count only in the host-wide
-busy cores, but for one a build started itself (`sudo`; Unread memory, below). A variant five minutes earlier, at 775 to
+busy cores, also one that a build started itself (`sudo`; Unread memory, below). A variant five minutes earlier, at 775 to
 788 pids, took 0.81 to 0.87 ms. The same reading through `ps -A -o pid=,ppid=,%cpu=,rss=` cost
 **14 ms** a call (10 calls, 0.14 s user + system, `/usr/bin/time -p`). At 1 Hz the sample is under
 0.1% of one core.
@@ -497,7 +497,9 @@ grant, which is now logged.
 **Unread memory:** a build can run a program whose memory the system won't give: on macOS one of another user, such as what
 `sudo` starts, or any setuid root program. The build's memory and CPU then read too low by that program's. A build with a program
 that two samples in a row couldn't read is named in the log and in `events.jsonl` (`unread`, and on its `ended` line), and leaves no line in
-`history.jsonl`: learned, it would reserve too little the next time. A program that a single sample missed doesn't count, since every
+`history.jsonl`: learned, it would reserve too little the next time. So a command that always runs such a program
+for longer than two samples keeps the default, or what its older records say, even where the part that was read is larger
+(waaagh#877). A program that a single sample missed doesn't count, since every
 `ps` is setuid root on macOS. A zombie has no memory and doesn't count either. On Linux a process whose files are refused
 (`hidepid`) isn't in the table at all, so nothing is said of it.
 

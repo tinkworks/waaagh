@@ -252,6 +252,13 @@ mod tests {
         }
         assert_eq!(s.group(20).unread, None);
         assert_eq!(s.group(10).unread.as_deref(), Some("sudo"));
+        // One in a group of its own, as `sudo` starts it on a terminal of its own.
+        let mut s = GroupSampler::default();
+        for i in 0..2 {
+            let own = Process { pgid: 11, ..refused(1) };
+            s.observe(Fake::default().now() + Duration::from_secs(i), vec![p(10, 1, 10, 1, 0), own]);
+        }
+        assert_eq!(s.group(10).unread.as_deref(), Some("sudo"));
     }
 
     #[test]

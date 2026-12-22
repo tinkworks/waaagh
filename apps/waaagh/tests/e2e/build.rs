@@ -698,6 +698,8 @@ fn a_build_whose_memory_cannot_all_be_read_says_so_and_is_not_learned() {
     let runs = wait("b's record", || h.read("build-daemon/history.jsonl").filter(|t| t.ends_with('\n')));
     let lanes: Vec<Value> = runs.lines().map(|l| serde_json::from_str::<Value>(l).expect("a record")["lane"].clone()).collect();
     assert_eq!(lanes, ["b"], "a left none");
+    let known: Value = serde_json::from_slice(&h.build(&["history", "--json"]).stdout).expect("history json");
+    assert_eq!(entries(&known).len(), 1, "nor does the running daemon know it: {known}");
 }
 
 /// waaagh#853: when the host's busy cores can't be read, the daemon still reads memory. The busy

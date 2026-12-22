@@ -36,8 +36,16 @@ pub struct Context<'a> {
     pub config_target_dir: Option<&'a str>,
 }
 
-/// The default `cores_min` of cargo, nextest and make: today's `ORCHESTRATE_CARGO_MIN_JOBS`.
+/// The default `cores_min` of cargo, nextest and make on a host of 16 cores or more: today's
+/// `ORCHESTRATE_CARGO_MIN_JOBS`.
 pub const CARGO_CORES_MIN: u32 = 4;
+
+/// The most a default `cores_min` may be on a host of `cpus` cores: a quarter of them, at least 1 and
+/// at most [`CARGO_CORES_MIN`]. With 4 on a host of 4, any outside load kept every cargo build out.
+pub fn default_cores_min(cpus: u32) -> u32 {
+    (cpus / 4).clamp(1, CARGO_CORES_MIN)
+}
+
 /// cargo's memory default before history, in MB.
 pub const CARGO_MEM_MB: u64 = 4096;
 /// Every other tool's memory default before history, in MB.
@@ -310,5 +318,11 @@ mod tests {
         assert_eq!(key_argv(&v("cargo nextest run --target-dir /a/t some::test")), v("cargo nextest run --target-dir"));
         assert_eq!(key_argv(&v("cargo build --manifest-path=/a/Cargo.toml --release")), v("cargo build --manifest-path --release"));
         assert_eq!(key_argv(&v("cargo build ./x")), v("cargo build"));
+    }
+
+    #[test]
+    fn a_default_minimum_is_a_quarter_of_a_small_host() {
+        let got = [1, 2, 4, 8, 10, 16, 64].map(default_cores_min);
+        assert_eq!(got, [1, 1, 1, 2, 2, 4, 4]);
     }
 }

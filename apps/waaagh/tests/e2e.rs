@@ -891,7 +891,9 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
 
 /// The license is chosen once, in root Cargo.toml (`scripts/template/init.py --license` switches
 /// it): every manifest that names one, the license files and every crate's links to them, the
-/// README's License section, CONTRIBUTING and `deny.toml`'s allow list must all say the same.
+/// README's License section, CONTRIBUTING and `deny.toml` must all say the same. Someone else's code
+/// (init.py's rule: a vendor folder, or a folder with a license file of its own that isn't a link)
+/// keeps its license.
 #[test]
 #[cfg(unix)]
 fn license_is_one_choice_everywhere() {
@@ -905,8 +907,19 @@ fn license_is_one_choice_everywhere() {
     };
 
     let tracked = git(&root, &["ls-files"]);
+    let others: Vec<String> = tracked
+        .lines()
+        .filter_map(|path| {
+            let (dir, name) = path.rsplit_once('/')?;
+            (name.starts_with("LICENSE") && !root.join(path).is_symlink()).then(|| format!("{dir}/"))
+        })
+        .collect();
+    let vendored = |path: &str| {
+        path.split('/').rev().skip(1).any(|d| ["vendor", "third_party", "third-party", "node_modules"].contains(&d))
+            || others.iter().any(|d| path.starts_with(d.as_str()))
+    };
     let mut crate_dirs = std::collections::BTreeMap::<&str, Vec<&str>>::new();
-    for path in tracked.lines() {
+    for path in tracked.lines().filter(|p| !vendored(p)) {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
         if name == "Cargo.toml" {
             if let Some(own) = manifest_license(&repo_file(path)) {
@@ -934,10 +947,15 @@ fn license_is_one_choice_everywhere() {
     let contributing = repo_file("CONTRIBUTING.md").replace('\n', " ");
     assert!(contributing.contains(&format!("licensed under {spdx}, as in")), "CONTRIBUTING.md names {spdx}");
     let deny = repo_file("deny.toml");
-    // FSL-1.1-ALv2 is never an allowed dependency license: our own crates are private to cargo-deny.
-    let allowed: Vec<&str> = if spdx == "FSL-1.1-ALv2" { vec![] } else { spdx.split(" OR ").collect() };
-    for id in allowed {
-        assert!(deny.contains(&format!("\"{id}\",")), "deny.toml's license allow list lacks {id}");
+    if spdx == "FSL-1.1-ALv2" {
+        // Never an allowed dependency license: our own crates are private to cargo-deny.
+        let private = deny.split("\n[licenses.private]\n").nth(1).expect("deny.toml has [licenses.private]");
+        let private = private.split("\n[").next().unwrap_or(private);
+        assert!(private.lines().any(|l| l == "ignore = true"), "deny.toml: [licenses.private] ignore = true, for {spdx}");
+    } else {
+        for id in spdx.split(" OR ") {
+            assert!(deny.contains(&format!("\"{id}\",")), "deny.toml's license allow list lacks {id}");
+        }
     }
 }
 

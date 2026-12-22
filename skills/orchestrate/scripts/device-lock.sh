@@ -54,9 +54,12 @@
 # not owned (record, check).
 # Lock file (host and device locks alike): line 1 "<pid> <ISO-8601 UTC timestamp> <name>" (an epoch timestamp is also read; this
 # is the original format); line 2 "token=<T> start=<process start time>" (absent in old locks);
-# line 3 "devices=<id,...>" (only when devices are recorded).
+# then "devices=<id,...>" (only when devices are recorded) and "proc=<start time>", the start time that is
+# compared: the same whatever the caller's time zone (_proc_start.sh, #870). Line 2's is as ps prints it in
+# the claimer's time zone, for older copies; a lock with only that one is judged by _slots.sh's start_alike.
 # A lock is stale (reclaimable by anyone) when its PID is dead, the PID now belongs to a different
-# process (start time differs: PID reuse), or it is older than --stale-hours (default 9). An empty
+# process (start time differs: PID reuse; one that cannot be read says nothing), or it is older than
+# --stale-hours (default 9). An empty
 # or partly written lock file (line 1 without a pid and a time: an older copy's claim between its
 # create and its write) is held, not stale, until it is 10 s old by its mtime: a claim writes it
 # in one printf, so a file left half-written that long has a dead writer. This copy never leaves
@@ -68,7 +71,8 @@
 # included: nothing stale to judge. Every child and $(...) run while it is held has fd 9 closed.
 # Holding the flock, a run also takes the older copies' guard, the directory <path>.guard with
 # the file pid ($$, the format older copies read) and the file start (its start time; older
-# copies ignore it), so an older copy of this script excludes against this one. It removes that
+# copies read its first line, or ignore it), so an older copy of this script excludes against this
+# one. It removes that
 # directory on exit only while pid and start are still its own. A <path>.guard left there is
 # judged by its holder: waited on while that pid is alive (and, when a start file is there, has
 # that start time); removed once it is dead, after re-reading that pid and start just before the
@@ -124,7 +128,7 @@
 # host, so a host claim and a device claim in any repo never both pass their checks) and its
 # directory stays <path>.guard (older copies'). Older copies read only <path>: while the host
 # claim is live, every guarded run (claim, release, record, and a status or check that finds a
-# stand-in out of date) writes in its <path> a copy of the host lock, its lines then
+# stand-in out of date) writes in its <path> a copy of the host lock, its lines and
 # "copy=host-claim", in place of the marker. An older copy reads the copy as the live holder
 # (same name, pid, start and time), so in the claimant's repo, and in any repo where this copy
 # has run since, it claims no device and no host; in other repos it does not see the claim (it
@@ -138,6 +142,8 @@ set -euo pipefail
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_slots.sh
+source "$here/_slots.sh"
 orch_gh_priority normal
 
 case "${1:-}" in -h | --help) orch_usage; exit 0 ;; -*) echo "device-lock.sh: unknown argument: $1" >&2; exit 2 ;; esac
@@ -145,7 +151,7 @@ cmd=${1:-}
 if [[ -n "$cmd" ]]; then shift; fi
 name="" pid=$PPID path="" hpath="" repo="" stale=9 token="" sdir="" devs="" avd="" sim=0 host=0
 marker_name=per-device-locks marker_at=9999999999   # the marker in <path> (see the header)
-copy_line=copy=host-claim   # the last line of a copy of the host claim in <path> (see the header)
+copy_line=copy=host-claim   # the line that marks a copy of the host claim in <path> (see the header)
 # add_dev ID: append ID to devs once; exit 2 when its lock file name would be too long, or when
 # another ID of this call differs from it only in case.
 add_dev() {
@@ -229,8 +235,6 @@ if [[ "$cmd" == where ]]; then printf 'path %s\nhost %s\n' "$path" "$hpath"; exi
 
 # Every child below closes fd 9 (9>&-, or exec 9>&- first in a $(...)): while a claim, release or
 # record holds the guard's flock there, no child may keep it after the run ends.
-# Process start time, or empty when the process does not exist.
-proc_start() { ps -o lstart= -p "$1" 2>/dev/null 9>&- | sed 's/^ *//; s/ *$//; s/  */ /g' 9>&- || true; }
 # mtime_age FILE: seconds since FILE last changed (the real clock, not ORCHESTRATE_NOW); empty
 # when it is gone.
 mtime_age() { perl -e '@s = stat($ARGV[0]) or exit 1; print time - $s[9]' "$1" 9>&- 2>/dev/null || true; }
@@ -243,20 +247,28 @@ ddir="$path.d"
 dev_file_into() { local e=${2//./%2E}; e=${e//:/%3A}; printf -v "$1" '%s/%s.lock' "$ddir" "$e"; }
 dev_of() { o_dev=${1##*/}; o_dev=${o_dev%.lock}; o_dev=${o_dev//%2E/.}; o_dev=${o_dev//%3A/:}; }
 lk=$path   # the lock file read_lock and lock_unchanged read
+h_raw=""
 split=no   # yes when the host claim has its own file (#626)
 if [[ "$hpath" != "$path" ]]; then split=yes; fi
+# raw_lines_into VAR: the first five lines of $lk, all that a lock has; a missing one is empty.
+raw_lines_into() {
+  local a="" b="" c="" d="" e=""
+  { read -r a || true; read -r b || true; read -r c || true; read -r d || true; read -r e || true; } <"$lk"
+  printf -v "$1" '%s\n%s\n%s\n%s\n%s' "$a" "$b" "$c" "$d" "$e"
+}
 
-# Sets h_pid h_at h_name h_token h_start h_devs age live and h_raw (the first three lines, as read)
+# Sets h_pid h_at h_name h_token h_start h_devs h_proc h_copy age live and h_raw (the lines, as read)
 # from the lock file $lk; returns 1 when there is no lock.
 read_lock() {
   [[ -f "$lk" ]] || return 1
-  local l1="" a
-  h_pid="" h_at="" h_name="" h_token="" h_start="" h_devs="" h_copy=no extra="" third="" fourth=""
-  { read -r l1 || true; read -r extra || true; read -r third || true; read -r fourth || true; } <"$lk"
-  h_raw=$l1$'\n'$extra$'\n'$third$'\n'$fourth
+  local l1="" extra="" l a
+  h_pid="" h_at="" h_name="" h_token="" h_start="" h_devs="" h_proc="" h_copy=no
+  raw_lines_into h_raw
+  { read -r l1; read -r extra; } <<<"$h_raw"
   read -r h_pid h_at h_name <<<"$l1" || true
-  if [[ "$third" == devices=* ]]; then h_devs=${third#devices=}; fi
-  if [[ "$third" == "$copy_line" || "$fourth" == "$copy_line" ]]; then h_copy=yes; fi
+  while IFS= read -r l; do
+    case "$l" in devices=*) h_devs=${l#devices=} ;; proc=*) h_proc=${l#proc=} ;; "$copy_line") h_copy=yes ;; esac
+  done <<<"${h_raw#*$'\n'*$'\n'}"
   if [[ "${extra:-}" == token=* ]]; then
     h_token=${extra#token=}
     h_token=${h_token%% *}
@@ -280,17 +292,17 @@ read_lock() {
   elif ((h_pid > 0)); then
     if ! kill -0 "$h_pid" 2>/dev/null; then
       live=no
-    elif [[ -n "$h_start" && "$(exec 9>&-; proc_start "$h_pid")" != "$h_start" ]]; then
+    elif ! (exec 9>&-; start_same "$h_pid" "$h_start" "$h_proc"); then
       live=no # PID was reused by an unrelated process
     fi
   fi
 }
 # lock_unchanged: the lock file still reads exactly as read_lock read it (h_raw).
 lock_unchanged() {
-  local a="" b="" c="" e=""
+  local raw
   [[ -f "$lk" ]] || return 1
-  { read -r a || true; read -r b || true; read -r c || true; read -r e || true; } <"$lk"
-  [[ "$a"$'\n'"$b"$'\n'"$c"$'\n'"$e" == "$h_raw" ]]
+  raw_lines_into raw
+  [[ "$raw" == "$h_raw" ]]
 }
 
 # The guard: a kernel flock on $flock (fd 9), and, holding it, the older copies' guard directory
@@ -305,20 +317,21 @@ case "$cmd" in
   *) wait_s=0 ;;
 esac
 flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2; flock($f, LOCK_EX|LOCK_NB) or exit 1'; }
-# read_guard [DIR]: g_pid and g_start from the guard directory's files (empty when absent); DIR
-# defaults to this repo's guard, as for own_guard, write_guard and free_guard.
+# read_guard [DIR]: g_pid, g_start and g_id (the start time that is compared, _proc_start.sh) from the
+# guard directory's files (empty when absent); DIR defaults to this repo's guard, as for own_guard,
+# write_guard and free_guard.
 read_guard() {
   local d=${1:-$guard}
-  g_pid="" g_start=""
+  g_pid="" g_start="" g_id=""
   { read -r g_pid <"$d/pid"; } 2>/dev/null || true
-  { read -r g_start <"$d/start"; } 2>/dev/null || true
+  { { read -r g_start; read -r g_id; } <"$d/start"; } 2>/dev/null || true
 }
 own_guard() { read_guard "${1:-$guard}"; [[ "$g_pid" == "$$" && "$g_start" == "$mystart" ]]; }
 # write_guard [DIR] (just made by mkdir): start first (a run killed before its pid write leaves a
 # pid-less guard, judged by age), then pid, then read back as this run's.
 write_guard() {
   local d=${1:-$guard}
-  { printf '%s\n' "$mystart" >"$d/start" && printf '%s\n' "$$" >"$d/pid"; } 2>/dev/null && own_guard "$d"
+  { printf '%s\n%s\n' "$mystart" "$myid" >"$d/start" && printf '%s\n' "$$" >"$d/pid"; } 2>/dev/null && own_guard "$d"
 }
 # free_guard [DIR]: remove the guard directory (its caller has just read it back as this run's).
 free_guard() {
@@ -326,10 +339,10 @@ free_guard() {
   rm -f "$d/pid" "$d/start" 9>&-
   rmdir "$d" 9>&- 2>/dev/null || true
 }
-# holder_alive PID START: PID runs and, when START is known, still has that start time.
+# holder_alive PID START ID: PID runs and can be the process with these start times (start_same).
 holder_alive() {
   kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1 9>&- || return 1
-  [[ -z "$2" || "$(exec 9>&-; proc_start "$1")" == "$2" ]]
+  (exec 9>&-; start_same "$1" "$2" "$3")
 }
 # guard_busy: 0 while a live holder (or a fresh pid-less mkdir) has the guard directory; 1 when it
 # is gone or was just removed as dead, so the caller tries its mkdir again at once.
@@ -348,7 +361,7 @@ guard_busy() {
     rmdir "$guard" 9>&- 2>/dev/null || true
     return 1
   fi
-  if [[ "$p" =~ ^[0-9]+$ ]] && holder_alive "$p" "$s"; then return 0; fi
+  if [[ "$p" =~ ^[0-9]+$ ]] && holder_alive "$p" "$s" "$g_id"; then return 0; fi
   # Dead: remove it only while it is still the guard judged.
   read_guard
   [[ "$g_pid" == "$p" && "$g_start" == "$s" ]] || return 1
@@ -358,7 +371,7 @@ guard_busy() {
 }
 take_guard() {
   local i rc flocked=no
-  mystart=$(proc_start $$)
+  mystart=$(proc_start $$) myid=$(proc_id $$)
   { exec 9>>"$flock"; } 2>/dev/null || { echo "device-lock.sh: cannot open $flock" >&2; return 1; }
   for ((i = 0; i <= wait_s * 20; i++)); do
     if [[ "$flocked" == no ]]; then
@@ -391,7 +404,7 @@ sweep_old() {
     [[ -e "$f" ]] || continue
     p=${f##*.}
     [[ "$p" =~ ^[0-9]+$ ]] || continue
-    if ! holder_alive "$p" ""; then rm -f "$f" 9>&-; fi
+    if ! holder_alive "$p" "" ""; then rm -f "$f" 9>&-; fi
   done
 }
 # drop_guard (the EXIT trap): remove the guard directory while it is still this run's; the
@@ -404,15 +417,16 @@ drop_guard() {
   held=no
 }
 
-# put_lock FILE DEVS: write the lock (pid ts name new_token start, DEVS when set) to a temp file,
-# then link(2) it into place only if no lock is there, so no reader ever sees it half-written;
+# put_lock FILE DEVS: write the lock (pid ts name new_token start, DEVS and proc when set) to a temp
+# file, then link(2) it into place only if no lock is there, so no reader ever sees it half-written;
 # 0 when it is there and reads back as this claim's.
 put_lock() {
   local tmp="$1.new.$$" fmt='%s %s %s\ntoken=%s start=%s\n' rc=1
   [[ -z "$2" ]] || fmt="${fmt}devices=%s\\n"
+  [[ -z "$proc" ]] || fmt="${fmt}proc=%s\\n"
   lk=$1
   # shellcheck disable=SC2059 # the format is built above from fixed pieces
-  if { printf "$fmt" "$pid" "$ts" "$name" "$new_token" "$start" ${2:+"$2"} >"$tmp"; } 2>/dev/null &&
+  if { printf "$fmt" "$pid" "$ts" "$name" "$new_token" "$start" ${2:+"$2"} ${proc:+"$proc"} >"$tmp"; } 2>/dev/null &&
     perl -e 'link($ARGV[0], $ARGV[1]) or exit 1' "$tmp" "$1" 9>&- 2>/dev/null &&
     read_lock && [[ "$h_name" == "$name" && "$h_pid" == "$pid" && "$h_token" == "$new_token" ]]; then rc=0; fi
   rm -f "$tmp" 9>&- 2>/dev/null || true
@@ -483,13 +497,13 @@ is_marker() { [[ "$h_name" == "$marker_name" && "$h_pid" == 0 && "$h_at" == "$ma
 # writes in <path> for older copies, never a holder of its own.
 is_stand_in() { is_marker || [[ "$h_copy" == yes ]]; }
 # want_stand_in: what <path> should hold for older copies; sets want to copy (a live host claim in
-# its own file; want_key is its h_key and want_lines its lines), marker (a live device lock) or none.
+# its own file; want_key is its h_key, want_lines its lines without proc=, want_proc that one), marker (a live device lock) or none.
 want_stand_in() {
   local f
-  want=none want_key="" want_lines=""
+  want=none want_key="" want_lines="" want_proc=""
   if read_host && [[ "$live" == yes ]]; then
-    want=copy want_key=$h_key
-    want_lines=$(exec 9>&-; sed -n '1,3p' "$hpath")
+    want=copy want_key=$h_key want_proc=$h_proc
+    want_lines=$(exec 9>&-; sed -n -e '1,2p' -e '3,$s/^devices=/&/p' "$hpath")
     [[ "$want_lines" == *$'\n'token=* ]] || want=none   # still being written: next time
     return 0
   fi
@@ -521,7 +535,8 @@ sync_marker() {
     rm -f "$path" 9>&-
   fi
   case "$want" in
-    copy) { printf '%s\n%s\n' "$want_lines" "$copy_line" >"$tmp"; } 2>/dev/null || return 0 ;;
+    # The copy line before proc=: the copies between #626 and #870 look for it in lines 3 and 4 only.
+    copy) { printf '%s\n%s\n' "$want_lines" "$copy_line${want_proc:+$'\n'proc=$want_proc}" >"$tmp"; } 2>/dev/null || return 0 ;;
     marker)
       t=$(exec 9>&-; od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
       { printf '0 %s %s\ntoken=%s start=\n' "$marker_at" "$marker_name" "$t" >"$tmp"; } 2>/dev/null || return 0 ;;
@@ -571,7 +586,7 @@ host_record() {
   for d in ${devs//,/ }; do
     [[ ",$all," == *",$d,"* ]] || all=${all:+$all,}$d
   done
-  { sed -n '1,2p' "$lk" 9>&-; echo "devices=$all"; } >"$lk.tmp.$$"
+  { sed -n '1,2p' "$lk" 9>&-; echo "devices=$all"; [[ -z "$h_proc" ]] || echo "proc=$h_proc"; } >"$lk.tmp.$$"
   lock_unchanged || { rm -f "$lk.tmp.$$" 9>&-; return 1; }
   mv "$lk.tmp.$$" "$lk" 9>&-
 }
@@ -653,8 +668,8 @@ case "$cmd" in
   claim)
     # Before the guard, so these children never see fd 9.
     new_token=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
-    start=""
-    ((pid == 0)) || start=$(proc_start "$pid")
+    start="" proc=""
+    ((pid == 0)) || { start=$(proc_start "$pid"); proc=$(proc_id "$pid"); }
     trap drop_guard EXIT
     take_guard || exit 3
     n=""; orch_now_into n
@@ -774,7 +789,7 @@ case "$cmd" in
       if read_lock && [[ "$live" == yes && "$h_token" == "$token" ]]; then found=yes; break; fi
     done
     [[ "$found" == yes ]] || { echo "not the holder: no live lock with that token"; exit 4; }
-    pid=$h_pid ts=$h_at name=$h_name new_token=$token start=$h_start
+    pid=$h_pid ts=$h_at name=$h_name new_token=$token start=$h_start proc=$h_proc
     # A new ID that differs only in case from one of the claim's devices is one lock file on a
     # case-insensitive disk: check would then find the claim's lock, listing the other spelling.
     token_devices_into mine

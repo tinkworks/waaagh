@@ -1075,7 +1075,7 @@ dependencies = [
 [[package]]
 name = "kae-spectra-proc"
 version = "0.1.0"
-source = "git+https://github.com/tinkworks/kae-spectra-proc?rev=753f98680ba205e79b867efd6789a245492e1823#753f98680ba205e79b867efd6789a245492e1823"
+source = "git+https://github.com/tinkworks/kae-spectra-proc?rev=e1a1e026d91f6bea28efd3590148746a97b1c850#e1a1e026d91f6bea28efd3590148746a97b1c850"
 dependencies = [
  "libc",
 ]

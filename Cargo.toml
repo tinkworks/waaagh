@@ -75,7 +75,7 @@ tracing-opentelemetry = { version = "0.34", default-features = false }
 webpki-roots = "1"
 # The process table (pid, parent, group, start time, CPU time, RSS) for the build scheduler
 # (docs/build-scheduler.md). Not on crates.io yet: pinned to a commit until 0.1.0 is published.
-kae-spectra-proc = { git = "https://github.com/tinkworks/kae-spectra-proc", rev = "753f98680ba205e79b867efd6789a245492e1823", default-features = false }
+kae-spectra-proc = { git = "https://github.com/tinkworks/kae-spectra-proc", rev = "e1a1e026d91f6bea28efd3590148746a97b1c850", default-features = false }
 # The host's busy cores between two readings and its available memory, for the build scheduler's
 # external load and memory admission (docs/build-scheduler.md, section 8). Not on crates.io yet:
 # pinned to a commit.

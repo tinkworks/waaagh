@@ -43,6 +43,13 @@ pub const OPS: &[Op] = &[
         input: "repo, key",
         output: "learned time and peak per key",
     },
+    Op {
+        name: "forget",
+        cli: "waaagh build history forget KEY [--over-mb N]",
+        mcp: None,
+        input: "key, over_mb",
+        output: "how many runs went",
+    },
     Op { name: "shutdown", cli: "waaagh build shutdown [--when-idle]", mcp: None, input: "when_idle", output: "ok" },
     Op {
         name: "uninstall",
@@ -83,6 +90,7 @@ mod tests {
             ClientMsg::Status { target: Target::Id(id) },
             ClientMsg::Queue,
             ClientMsg::History { repo: None, key: None },
+            ClientMsg::Forget { key: String::new(), over_mb: None },
             ClientMsg::Shutdown { when_idle: false },
         ];
         let names: Vec<String> = msgs

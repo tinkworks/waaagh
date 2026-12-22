@@ -218,7 +218,8 @@ S
 @test "a gh whose start time ps could not give is still stopped when the PR leaves the open state" {
   declare -f pr checks status >"$FX/helpers"
   # Only the recording shell's call fails.
-  printf '#!/bin/sh\ncase "$*" in "-o lstart= -p "*) exit 1 ;; esac\nexec /bin/ps "$@"\n' >"$BATS_TEST_TMPDIR/bin/ps"
+  export ORCHESTRATE_PROC_ROOT="$BATS_TEST_TMPDIR/no-proc"
+  printf '#!/bin/sh\ncase "$(/bin/ps -o args= -p "$PPID")" in *"proc_record \$\$"*) exit 1 ;; esac\nexec /bin/ps "$@"\n' >"$BATS_TEST_TMPDIR/bin/ps"
   chmod +x "$BATS_TEST_TMPDIR/bin/ps"
   stream 5 <<'S'
 attached; reads 2
@@ -366,6 +367,30 @@ o/r#5 merged" ]
   [ ! -e "$FX/extra-reads" ]
 }
 
+@test "events that never pause for a second are read all the same, 5 s after the first (#870)" {
+  declare -f pr checks status >"$FX/helpers"
+  # Ten events a second, until the watch has read the PR again or 15 s have passed.
+  stream 5 <<'S'
+. "$FX/helpers"
+attached; reads 2
+checks pass
+t0=$(date +%s)
+while [ "$(grep -c "pulls/$n/reviews" "$FX/calls")" -lt 3 ]; do
+  [ $(($(date +%s) - t0)) -lt 15 ] || { touch "$FX/never-read"; break; }
+  ev check_suite.status.changed
+  sleep 0.1
+done
+echo $(($(date +%s) - t0)) >"$FX/took"
+pr 5 closed aaaaaaaa clean true; ev state.changed
+S
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5
+  [ "$status" -eq 0 ]
+  [ ! -e "$FX/never-read" ]
+  [ "$(cat "$FX/took")" -ge 3 ]
+  [ "$output" = "o/r#5 checks-done pass
+o/r#5 merged" ]
+}
+
 @test "an error right after the attach line is told apart: a 401 there is not tried again" {
   stream 5 <<'S'
 echo "Listening for events." >&2
@@ -464,9 +489,9 @@ arm_hanging() {
 
 @test "gh's PID is recorded with its start time; SIGTERM stops gh and removes the record (#789)" {
   arm_hanging
-  read -r pid start <"$SD/pr-watch.pids.$WPID/listen-5"
+  read -r pid _ <"$SD/pr-watch.pids.$WPID/listen-5"
   [ "$pid" = "$GHPID" ]
-  [ "$start" = "$(LC_ALL=C TZ=UTC ps -o lstart= -p "$GHPID" | sed 's/ *$//')" ]
+  [ "$(cat "$SD/pr-watch.pids.$WPID/listen-5")" = "$(. "$SCRIPTS/_proc_start.sh"; proc_record "$GHPID")" ]
   kill -TERM "$WPID"
   rc=0; wait "$WPID" || rc=$?
   [ "$rc" -eq 143 ]
@@ -534,10 +559,10 @@ stranger() {
   # The guard reads whom it guards once, at its start: give it the stranger from the first look.
   kill -KILL "$WPID" "$guard"
   wait "$WPID" 2>/dev/null || true
-  sed -n '/^look()/,/^}/p; /^is_gone()/,/^}/p; /^stop_recorded()/,/^}/p; /^guard()/,/^}/p' "$SCRIPTS/pr-watch.sh" >"$BATS_TEST_TMPDIR/guard.sh"
+  sed -n '/^read_record()/,/^}/p; /^is_gone()/,/^}/p; /^stop_recorded()/,/^}/p; /^guard()/,/^}/p' "$SCRIPTS/pr-watch.sh" >"$BATS_TEST_TMPDIR/guard.sh"
   mv "$BATS_TEST_TMPDIR/watch" "$SD/pr-watch.pids.$WPID/.watch"
-  run bash -c 'set -euo pipefail; . "$1"; pids=$2; pause() { :; }; cleanup() { stop_recorded "$pids"; }; guard' \
-    _ "$BATS_TEST_TMPDIR/guard.sh" "$SD/pr-watch.pids.$WPID"
+  run bash -c 'set -euo pipefail; . "$3"; . "$1"; pids=$2; pause() { :; }; cleanup() { stop_recorded "$pids"; }; guard' \
+    _ "$BATS_TEST_TMPDIR/guard.sh" "$SD/pr-watch.pids.$WPID" "$SCRIPTS/_proc_start.sh"
   [ "$status" -eq 0 ]
   until_ok gone "$GHPID"
   [ ! -e "$SD/pr-watch.pids.$WPID" ]
@@ -564,9 +589,15 @@ stranger() {
   [ -z "$(ls -A "$SD")" ]
 }
 
-@test "without a working ps: no subscription, the poll instead, and SIGTERM still ends it all" {
+# no_start_times: a host on which neither /proc nor ps says when a process started.
+no_start_times() {
+  export ORCHESTRATE_PROC_ROOT="$BATS_TEST_TMPDIR/no-proc"
   printf '#!/bin/sh\nexit 1\n' >"$BATS_TEST_TMPDIR/bin/ps"
   chmod +x "$BATS_TEST_TMPDIR/bin/ps"
+}
+
+@test "without a working ps: no subscription, the poll instead, and SIGTERM still ends it all" {
+  no_start_times
   PR_WATCH_FAKE_SLEEP=0 "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5 --poll 300 --polls 2 >"$BATS_TEST_TMPDIR/out" 2>&1 3>&- &
   WPID=$!
   until_ok grep -q 'poll READY' "$BATS_TEST_TMPDIR/out"
@@ -578,6 +609,110 @@ stranger() {
   rc=0; wait "$WPID" || rc=$?
   [ "$rc" -eq 143 ]
   until_ok gone "$poller"
+  [ -z "$(ls -A "$SD")" ]
+}
+
+@test "a watch without start times, killed with SIGKILL: its reused PID holds the repo no longer than expires= (#870)" {
+  no_start_times
+  export ORCHESTRATE_NOW=1000000
+  PR_WATCH_FAKE_SLEEP=0 "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5 --poll 300 --polls 2 >"$BATS_TEST_TMPDIR/out" 2>&1 3>&- &
+  WPID=$!
+  until_ok grep -q 'poll READY' "$BATS_TEST_TMPDIR/out"
+  poller=$(command -p ps -A -o pid=,ppid= | awk -v p="$WPID" '$2 == p { print $1 }')
+  kill -KILL $poller "$WPID"
+  wait "$WPID" 2>/dev/null || true
+  armed=$(cat "$SD/pr-watch.armed")
+  [[ "$armed" == *" mode=poll prs=5 reason=no-ps expires=1003900" ]]
+  # Its number is a stranger's now.
+  stranger
+  mv "$SD/pr-watch.pids.$WPID" "$SD/pr-watch.pids.$LIVE"
+  echo "${armed/pid=$WPID /pid=$LIVE }" >"$SD/pr-watch.armed"
+  ORCHESTRATE_NOW=1003900 run "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5 --polls 1
+  [ "$status" -eq 3 ]
+  export ORCHESTRATE_NOW=1003901
+  run "$SCRIPTS/pr-watch.sh" mode --repo o/r
+  [ "$output" = "mode o/r polling pr-watch=dead" ]
+  run "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5 --polls 1
+  [ "$status" -eq 0 ]
+  [ ! -e "$SD/pr-watch.armed" ]
+  kill -0 "$LIVE"
+  # Once the stranger ends too, the next watch removes the folder left under its number.
+  kill "$LIVE"
+  until_ok gone "$LIVE"
+  run "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5 --polls 1
+  [ "$status" -eq 0 ]
+  [ -z "$(ls -A "$SD")" ]
+}
+
+@test "the armed file without start times: written again at each pass; an older copy's counts for a day (#870)" {
+  no_start_times
+  # The second pass comes with the clock moved on: it writes a later expires=.
+  printf '#!/bin/sh\ngrep -o "expires=.*" "%s" >>"%s/expires"\nprintf "5\\tREADY\\tabc\\tMERGEABLE\\t3\\t-\\n"\n' \
+    "$SD/pr-watch.armed" "$BATS_TEST_TMPDIR" >"$BATS_TEST_TMPDIR/scripts/pr-ready.sh"
+  printf '#!/bin/sh\nn=$(cat "%s/tick" 2>/dev/null || echo 0); echo $((n + 700)) >"%s/tick"; echo $((5000 + n))\n' \
+    "$BATS_TEST_TMPDIR" "$BATS_TEST_TMPDIR" >"$BATS_TEST_TMPDIR/bin/date"
+  chmod +x "$BATS_TEST_TMPDIR/bin/date"
+  # bash 5 reads the time from EPOCHSECONDS, unset here so that both versions ask date.
+  printf 'unset EPOCHSECONDS\n' >"$BATS_TEST_TMPDIR/env"
+  BASH_ENV="$BATS_TEST_TMPDIR/env" run "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5 --polls 3
+  [ "$status" -eq 0 ]
+  [ "$(sort -u "$BATS_TEST_TMPDIR/expires" | wc -l)" -eq 3 ]
+  rm "$BATS_TEST_TMPDIR/bin/date"
+  sleep 300 3>&- &
+  LIVE=$!
+  echo "pid=$LIVE host=${HOSTNAME:-$(uname -n)} since=1000 mode=poll prs=5 reason=no-ps" >"$SD/pr-watch.armed"
+  ORCHESTRATE_NOW=87400 run "$SCRIPTS/pr-watch.sh" mode --repo o/r
+  [ "$output" = "mode o/r polling pr-watch=fallback:no-ps" ]
+  ORCHESTRATE_NOW=87401 run "$SCRIPTS/pr-watch.sh" mode --repo o/r
+  [ "$output" = "mode o/r polling pr-watch=dead" ]
+  # A watch that has a start time is not judged by the clock.
+  echo "pid=$LIVE host=${HOSTNAME:-$(uname -n)} since=1000 mode=poll prs=5 reason=cap" >"$SD/pr-watch.armed"
+  ORCHESTRATE_NOW=87401 run "$SCRIPTS/pr-watch.sh" mode --repo o/r
+  [ "$output" = "mode o/r polling pr-watch=fallback:cap" ]
+}
+
+@test "Linux: the clock is set while a watch runs: it stays the repo's watch, and SIGTERM stops its gh (#870)" {
+  # A Linux host: /proc/PID/stat, written by cat from what the real ps says, and a ps whose start times
+  # move with the clock ($BATS_TEST_TMPDIR/stepped).
+  export ORCHESTRATE_PROC_ROOT="$BATS_TEST_TMPDIR/proc"
+  mkdir -p "$ORCHESTRATE_PROC_ROOT/sys/kernel/random"
+  echo 0b7a4c1e-93f5-4b0e-8d5f-6f2f6d1f0a11 >"$ORCHESTRATE_PROC_ROOT/sys/kernel/random/boot_id"
+  cat >"$BATS_TEST_TMPDIR/bin/cat" <<'S'
+#!/bin/sh
+case "${1:-}" in
+  "$ORCHESTRATE_PROC_ROOT"/*/stat)
+    p=${1%/stat} p=${p##*/}
+    set -- $(LC_ALL=C TZ=UTC0 /bin/ps -o lstart= -o stat= -o ppid= -p "$p")
+    [ $# -eq 7 ] || exit 1
+    echo "$p (x) S $7 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 $(echo "$3$4" | tr -d :) 0 0" ;;
+  *) exec /bin/cat "$@" ;;
+esac
+S
+  cat >"$BATS_TEST_TMPDIR/bin/ps" <<'S'
+#!/bin/sh
+case "$*" in "-o lstart="*) if [ -e "$BATS_TEST_TMPDIR/stepped" ]; then /bin/ps "$@" | sed 's/ [0-9:]* \([0-9]\{4\}\)/ 03:04:05 \1/'; exit; fi ;; esac
+exec /bin/ps "$@"
+S
+  chmod +x "$BATS_TEST_TMPDIR/bin/cat" "$BATS_TEST_TMPDIR/bin/ps"
+  export PR_WATCH_GUARD=1
+  arm_hanging
+  before=$(ps -o lstart= -p "$WPID")
+  # Line 1 is all that an older copy reads: ps's time, so it sees a live watch until the clock is set.
+  [ "$(cat "$SD/pr-watch.pids.$WPID/.watch")" = "$(. "$SCRIPTS/_proc_start.sh"; hash -r; echo "$WPID $(proc_start_utc "$WPID")"; proc_id "$WPID")" ]
+  touch "$BATS_TEST_TMPDIR/stepped"
+  [ "$(ps -o lstart= -p "$WPID")" != "$before" ]
+  run "$SCRIPTS/pr-watch.sh" mode --repo o/r
+  [ "$output" = "mode o/r local-event prs=5" ]
+  run "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5
+  [ "$status" -eq 3 ]
+  # The guard has looked since.
+  read -r guard _ <"$SD/pr-watch.pids.$WPID/guard"
+  sleep 1.5
+  kill -0 "$guard"
+  kill -0 "$GHPID"
+  kill -TERM "$WPID"
+  wait "$WPID" || true
+  until_ok gone "$GHPID"
   [ -z "$(ls -A "$SD")" ]
 }
 

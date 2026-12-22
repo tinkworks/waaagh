@@ -3,6 +3,7 @@
 use waaagh_builds::history::Key;
 use waaagh_builds::protocol::{Kind, Tool};
 
+use crate::memory::{self, Window};
 use crate::sim::{Bound, Build, Lane, Machine, Outcome, Phase, Policy, Tuning, run};
 use crate::workload::{RECORDED, crowd, heavy, recorded, rows, shape};
 use crate::{BIG, live, summary};
@@ -158,4 +159,29 @@ fn a_script_that_gives_idle_cores_back_lets_a_build_start() {
     };
     assert!(wait(None) > 500.0);
     assert!((30.0..40.0).contains(&wait(Some(30.0))), "{}", wait(Some(30.0)));
+}
+
+/// `replay memory`: the runs before the window teach, those in it are asked for when they were, and
+/// the run with the largest peak is only ever a record.
+#[test]
+fn a_window_of_a_history_is_asked_for_as_recorded() {
+    let run = |ended: u64, argv: &str, mb: u64| {
+        format!(
+            r#"{{"key":{{"repo":"o/r","tool":"generic","kind":"other","argv":["{argv}"],"cold":false}},"wall_s":10.0,"cpu_s":10.0,"peak_rss_mb":{mb},"peak_parallelism":1.0,"cores":2,"exit_code":0,"ended_unix":{ended},"waited_s":5.0}}"#
+        )
+    };
+    let text =
+        [run(90, "bash", 500), run(120, "bash", 700), run(130, "make", 800), run(140, "bash", 60_000), run(200, "make", 1)].join("\n");
+    let w = Window { from: 100.0, to: 200.0, new_scripts: false, wrong_record: false };
+    let (lanes, history) = memory::lanes(&text, w, 1.0);
+    assert_eq!(lanes.iter().map(|l| l.start).collect::<Vec<_>>(), [5.0, 15.0], "ended, less 10 s running and 5 waiting");
+    let bash = lanes[0].builds[0].1.key.clone();
+    assert_eq!(history.peak(&bash, 1).mb, 600, "500 with the margin");
+    let (_, history) = memory::lanes(&text, Window { wrong_record: true, ..w }, 1.0);
+    assert_eq!(history.peak(&bash, 1).mb, 72_000);
+    let (lanes, _) = memory::lanes(&text, Window { new_scripts: true, ..w }, 1.0);
+    assert_ne!(lanes[0].builds[0].1.key, bash);
+    assert_eq!(lanes[1].builds[0].1.key.argv, ["make"]);
+    let said = memory::line(&text, w, Machine { cpus: 4, mem_mb: 20_000, external: 0.0, penalty: 0.0 }, 1.0);
+    assert!(said.starts_with("2 builds, 0 never ran"), "{said}");
 }

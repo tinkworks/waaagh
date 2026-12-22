@@ -44,7 +44,7 @@ for slow signals, not the process source.**
   table. No I/O: the clock (`waaagh_core::clock::Clock`), the process table, the FIFOs and the
   socket are traits, so the rules run as model tests on a fake clock and a fake process table.
 - No `unsafe` of ours (section 8, 2026-12-21): the process table from `kae-spectra-proc`
-  (`proc_listallpids`/`proc_pidinfo` and `mach_timebase_info` on macOS), host CPU load from
+  (`sysctl kern.proc`, `proc_pidinfo` and `mach_timebase_info` on macOS), host CPU load from
   `kae-spectra-host`, a new repository, tinkworks/kae-spectra-host, for macOS and Linux, with available
   memory, the jobserver FIFOs and launchd socket activation from `kae-spectra-sys`
   (tinkworks/kae-spectra-sys, its one module of FFI), and `killpg`, `statvfs` and `flock` through `rustix`.
@@ -89,7 +89,7 @@ deadlock. `_slots.sh` reclaims a crashed holder's slots by PID and start time.
 
 Under a launchd-owned socket (Q1) a connect succeeds even while the daemon is still starting, so the
 client waits for the daemon's answer to its `hello` for 2 s and exits **69** if none comes. After
-`hello`, `status`, `queue`, `cancel`, `history` and `shutdown` wait 2 s more for their answer, which
+`hello`, `status`, `queue`, `cancel`, `history`, `forget` and `shutdown` wait 2 s more for their answer, which
 the daemon gives from memory, and exit 69 without one (waaagh#830), so `host-load.sh` falls back on
 a stuck daemon without a timer of its own.
 
@@ -105,7 +105,7 @@ parser module denies `arithmetic_side_effects`). Every message carries `"v": 1`.
 and SIGHUP to the group and exits with CMD's code.
 
 A grant is freed by `end`, or when **its connection is closed and its process group is empty**. `end` frees the grant even if processes remain in the group: the daemon never kills, it logs
-them. Only a lost connection without `end` waits for the group to be empty. A killed
+them (`left_running` in `events.jsonl`), and from then on their memory and CPU count as other programs'. Only a lost connection without `end` waits for the group to be empty. A killed
 wrapper leaves cargo running, and its children reparent to PID 1, out of any tree walked from the
 wrapper; the group keeps them. A process that leaves the group (`setsid`) no longer keeps the grant
 held; while it descends from a process of the group its CPU still counts toward the grant (section
@@ -140,7 +140,8 @@ the one row the CLI does itself, without the daemon (`ops::LOCAL`).
 | `cancel` | `waaagh build cancel ID\|--lane L` | `build_cancel` | `id` or `lane` | `ok`; a running grant answers `running` (the daemon never kills) |
 | `status` | `waaagh build status ID\|--lane L` | `build_status` | `id` or `lane` | one grant or waiter |
 | `queue` | `waaagh build queue [--json]` | `build_queue` | | every grant and waiter; the cores promised, granted and used; who crowds the host; the daemon's own cost |
-| `history` | `waaagh build history [--repo R]` | `build_history` | `repo`, `key` | learned time and peak per key |
+| `history` | `waaagh build history [--repo R]` | `build_history` | `repo`, `key` | learned time and peak per key, in as many lines as it takes |
+| `forget` | `waaagh build history forget KEY [--over-mb N]` | (none) | `key`, `over_mb` | how many runs went; what waits or runs under the key gets its peak anew |
 | `shutdown` | `waaagh build shutdown [--when-idle]` | (none) | `when_idle` | `ok` |
 | `uninstall` | `waaagh build uninstall` | `build_uninstall` | | the launchd agent booted out and its plist deleted, or "nothing to remove"; exit 0 |
 
@@ -240,8 +241,8 @@ alive and takes its own cost from `getrusage`.
 **Cost**, measured on 2026-12-21 at 01:50 UTC, on the same Mac (1-minute load about 4), with the
 probe in the appendix (`cc -O2 -o sample sample.c && ./sample 200`, three runs of 200 samples): one
 sample of every process, 739 pids, costs **0.58 ms of CPU**. 444 of them were read in full; the other
-295 are root's and other users', which `proc_pidinfo` refuses in both flavors, so they never belong
-to a lane's tree and count only in the host-wide busy cores. A variant five minutes earlier, at 775 to
+295 are root's and other users', which `proc_pidinfo` refuses in both flavors: they count only in the host-wide
+busy cores, also one that a build started itself (`sudo`; Unread memory, below). A variant five minutes earlier, at 775 to
 788 pids, took 0.81 to 0.87 ms. The same reading through `ps -A -o pid=,ppid=,%cpu=,rss=` cost
 **14 ms** a call (10 calls, 0.14 s user + system, `/usr/bin/time -p`). At 1 Hz the sample is under
 0.1% of one core.
@@ -266,9 +267,10 @@ disk_ok(w) = free_disk(volume of w.serial_key) ≥ disk_floor        (section 6)
 order waiters by (priority, waited ≥ 5 min first by arrival, est_time(w) ascending, arrival)
 past = waiters memory held while 3 grants started                # the bound on passing (waaagh#852)
 d = first by arrival in past with mem_free < d.peak ≤ mem_room   # ending what runs makes room for it
+if d's drain pauses: d = none                                   # 5 min on, 5 off, 10 on, 10 off, …
 if no d: move the first by arrival in past with mem_free ≥ peak to the front
 for w in order:
-  if d and w ≠ d: skip, reason "behind d"                    # drain for d: start nothing else
+  if d and w ≠ d and not beside(d, w): skip, reason "behind d"   # drain for d: start only what leaves it room
   if a grant is alone: stop                                  # nothing beside a timing run
   if w.alone:
     if any grants: draining = true; stop
@@ -330,14 +332,24 @@ A waiter memory holds is passed by at most 3 grants (`mem_pass_max`, waaagh#830 
 grant that starts while memory holds a waiting build counts, whatever its place in the order: a
 later, shorter build sorts ahead of a memory-heavy one by `est_time`, and a stream of them would
 pass it forever, as it would an alone run. A grant to a waiter that is itself past the bound doesn't
-count: the drain let nothing else start. Past the bound, the scheduler drains for the waiter,
-starting nothing else at any priority, only while draining can make room for it: `mem_free < peak ≤
-mem_room`, i.e. what runs holds the memory it needs and gives it back when it ends. One whose peak
+count. Past the bound, the scheduler drains for the waiter, only while draining can make room for it:
+`mem_free < peak ≤ mem_room`, i.e. what runs holds the memory it needs and gives it back when it ends. One whose peak
 is over `mem_room`, because other programs hold the memory or because it needs more than the host
 less the floor (a peak from history can), holds nothing up: builds behind it run and it keeps
 waiting, with the reason, until memory frees or its `--wait` ends. It isn't failed at once, because
 outside memory comes and goes. Once it fits, it is tried first, so a shorter build can't take the
-memory it was drained for. This is deadlock-free: a drain never stops a running grant, it lasts only
+memory it was drained for.
+
+While it drains, a build of any priority still starts if the waiter could start beside it (`State::beside`): the peaks
+of the waiter, of the build and of all that started since the drain began are within `mem_room`, their most cores and the waiter's fewest
+within `B` less `E`, and the two share no serial key or resource. So nothing let in keeps the waiter out once what ran
+before has ended. And a drain pauses: it is on for 5 minutes (`Config::mem_drain`), off for 5, on for
+10, off for 10, and so on. In a pause other builds start as if no one were past the bound, so a build
+that runs for hours can't stop every other for hours; and since the drains get longer, a waiter whose room
+needs the end of every running build gets it once one drain outlasts them. Before (waaagh#871), one wrong record,
+a key said to need 67 GB on a host with 110 GB available, let one build at a time run beside idle cores.
+
+This is deadlock-free: a drain never stops a running grant, it lasts only
 while some grant holds memory or one has ended since the last sample (with neither, `mem_room` is
 `mem_free`), and each end brings `mem_free` closer to `mem_room`. A long build ahead of it makes for
 a long drain, as for an alone run. `freed` is the RSS, at the last sample, of the grants freed
@@ -389,6 +401,8 @@ every number of passes it tried brought the median to about 130 s.
   across priorities.
 - Memory: what other programs hold, or a peak over what this host can give. Or a volume below the
   disk floor.
+- A peak learned from a wrong record. The reason says that it was learned, and how to forget it (`waaagh build
+  history forget`) or to say another (`--mem-peak-mb`).
 - What runs already, for as long as it runs: the grant on its serial key or resource, an alone run, or
   the grants whose cores it needs.
 
@@ -460,7 +474,55 @@ is cold when its target dir is missing or its lock file changed since the key's 
 `est_time(n) = max(p50_wall_at_C, p50_cpu_s / n)`, `p50_wall_at_C` being the median wall time of the
 runs granted `C` cores, or of all the key's runs when none was (section 8, 2026-12-21); with no history, the kind's default (check 60 s,
 build 300 s, test 600 s: settings, replaced by the first run). `w.peak` is the max of the last 20
-peaks × 1.2.
+peaks × 1.2, but for an outlier.
+
+**An outlier** (waaagh#871) is the largest peak of a key where it is over 4 times the next largest (taken for 1 GB at least)
+and 3 runs came after it. It then counts for twice the next largest, and for the default at least. Only runs that ended with exit
+code 0 count as after it. Until those 3 runs it counts in full, and so it does while another of the last 20 runs took a quarter of it
+or more: a key that really grew keeps its peak. One that is rarely large doesn't always. Of runs that need 60 GB one time in ten, at
+random among runs of 3 GB, 36% start with less reserved, against 12% before this rule; one time in twenty, 68% against 36% (200,000
+simulated runs, 2026-12-22).
+
+**A shell's or an interpreter's command** (`bash`, `sh`, `python3`, `node`, `perl`, `ruby` and their like) is keyed by its script's file name
+and next word, or by a hash of its code (`bash -c #85944171f73967e8`), so two scripts of different names don't learn from each other. One without runs of its
+own takes the median time of the last 20 runs of its shell with the same options, and for its peak what nine in ten of those stayed within
+(× 1.2, from 5 runs on), if that is over the default. Lines from before count there. The file's fields are
+the same, so an older daemon reads the new lines and a newer one the old.
+
+**A build's peak is its own:** the sample counts the processes of its group and what descends from them, no other
+command of the same agent. The wrong-looking record of waaagh#871, 55,861 MB for a `bash -c`, was real: the command started
+scripts with a time limit that stopped only the script, not its children, and four of those ran away. They outlived the
+grant, which is now logged.
+
+**Unread memory:** a build can run a program whose memory the system won't give: on macOS one of another user, such as what
+`sudo` starts, or any setuid root program. The build's memory and CPU then read too low by that program's. A build with a program
+that two samples in a row couldn't read is named in the log and in `events.jsonl` (`unread`, and on its `ended` line), and leaves no line in
+`history.jsonl`: learned, it would reserve too little the next time. So a command that always runs such a program
+for longer than two samples keeps the default, or what its older records say, even where the part that was read is larger
+(waaagh#877). A program that a single sample missed doesn't count, since every
+`ps` is setuid root on macOS. A zombie has no memory and doesn't count either. On Linux a process whose files are refused
+(`hidepid`) isn't in the table at all, so nothing is said of it.
+
+**What one wrong record cost** (`replay memory`, 2026-12-22, a simulation of 16 cores with 110,000 MB available and 6 cores
+busy outside; the 552 builds of 3 hours of the live history, asked for when they were). "Learned last" puts the
+55,861 MB run in the history just before them; "new scripts" also takes each shell or interpreter run for a script never seen, the
+least the daemon can know, since the old lines don't say which it was:
+
+| | Wait, mean / p95 / longest, s | Ask to done, mean, s | Core-seconds idle while a build waited |
+|---|---|---|---|
+| before, no wrong record | 6 / 28 / 148 | 144 | 7,802 |
+| before, learned last | 2,095 / 3,902 / 4,416 | 2,244 | 52,806 |
+| now, no wrong record | 5 / 27 / 81 | 143 | 6,516 |
+| now, learned last | 73 / 384 / 1,134 | 212 | 17,988 |
+| now, learned last, new scripts | 6 / 27 / 146 | 142 | 6,569 |
+
+```bash
+cargo run --release -p waaagh-builds --example replay -- memory HISTORY FROM TO 110000 6   # a history.jsonl, Unix seconds
+```
+
+**To forget a wrong record:** `waaagh build history` prints each key's name, and `waaagh build history forget KEY` takes its runs (with
+`--over-mb N` only those over N MB) out of the file and of memory, without a restart. What waits or runs
+under that key gets its peak anew at once.
 
 ### Sharing
 
@@ -525,8 +587,8 @@ without it `E` would read 0. This is the only wait for a window: the sampler doe
 a new grant never refills the live FIFO of an old one.
 
 **Persisted: history only**, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build-daemon/history.jsonl`,
-one JSON line per ended run, appended, capped at 10,000 lines (past that, the newest 5,000 are
-rewritten to a temporary file and renamed into place). The daemon reads it once at start.
+one JSON line per ended run (none for one with unread memory, section 4), appended, capped at 10,000 lines (past that, the newest 5,000 are
+rewritten to a temporary file and renamed into place). The daemon reads it at its start, and again to forget a key.
 
 **PID watching:** the 1-second sample lists every PID with its pgid and start time, so a group is
 empty when no sampled process has its pgid, and a reused PID is told apart by its start time, as
@@ -1097,6 +1159,20 @@ cargo build --release && cargo build --release -p waaagh-builds --example replay
   used cores.
 
 ### To confirm
+
+Chosen in waaagh#871, not by the owner:
+
+- **A drain for memory lasts 5 minutes, then pauses for 5, then 10 and 10, and so on**, and lets in what the waiter fits beside.
+  Without pauses a build that runs for hours could stop most others that long; with a limit and no second drain, a
+  large build could wait for ever.
+- **An outlier is over 4 times the next largest, after 3 later runs, and then counts for twice that.** More caution (5 runs)
+  keeps a wrong record longer; less makes it likelier that a build that is rarely large
+  starts with too little reserved, which this doesn't rule out either.
+- **A new script is judged by its shell's other runs** (nine in ten of them), not by the default alone. With two of the last 20 at
+  40,000 MB it gets the default, 2,048 MB; with three, 48,000.
+- **`forget` is no MCP tool**: like `run`, it is left to the shell.
+
+From before:
 
 - **1.2 × `C` goes to the nearest whole core: 5 on 4 cores** (4.8). The rounding is ours, not the owner's number. The
   other choice, rounding down to 4, took 139 s against 117 with 7 agents and 164 against 154 with four heavy lanes, in

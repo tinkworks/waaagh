@@ -336,7 +336,8 @@ fn a_crowded_host_is_said_with_who_crowds_it_and_builds_still_start() {
     std::fs::write(h.path("busy"), "8").expect("busy");
     let a = h.run("a", &["--tool", "generic"], &child("a"));
     h.env_of("a");
-    let q = h.queue_until("the warning", |q| q["warning"].is_string());
+    // The first warning can come before the second look at the processes, and names none yet.
+    let q = h.queue_until("the warning", |q| q["warning"].as_str().is_some_and(|w| w.contains(" processes, ")));
     let w = q["warning"].as_str().unwrap_or_default().to_owned();
     assert!(w.starts_with("other programs crowd this host: ") && w.contains(" processes, "), "{w}");
     std::fs::write(h.path("busy.load"), "15").expect("load");
@@ -597,6 +598,108 @@ fn memory_admission_holds_on_a_known_shortfall_and_admits_on_cpu_alone_when_unkn
     h.env_of("b");
     h.stop("b");
     assert_eq!(exit_code(b), Some(0));
+}
+
+/// waaagh#871: a run recorded with far more memory than the host has keeps its key waiting. `history`
+/// prints 4,700 runs (it was one line over the protocol's limit), and `forget` starts the waiting build
+/// without a restart, leaving every other line of the file as it was.
+#[test]
+fn a_wrong_memory_record_is_forgotten_and_the_waiting_build_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Host::new("build-forget");
+    std::fs::write(h.path("memory"), "30000").expect("memory");
+    let once = |h: &Host| h.run("a", &["--tool", "generic"], &child("a"));
+    let a = once(&h);
+    h.env_of("a");
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
+    let file = h.path("build-daemon/history.jsonl");
+    let line = wait("the run's record", || std::fs::read_to_string(&file).ok().filter(|t| t.ends_with('\n')));
+    h.stop_daemon();
+    let mut wrong: Value = serde_json::from_str(&line).expect("a record");
+    wrong["peak_rss_mb"] = 90_000.into();
+    let mut other = wrong.clone();
+    let mut kept = String::from("a line of a newer daemon\n");
+    for i in 0..4_700 {
+        other["key"]["argv"] = serde_json::json!(["make", format!("{}-{}", "target".repeat(20), i % 780)]);
+        kept.push_str(&format!("{other}\n"));
+    }
+    std::fs::write(&file, format!("{kept}{wrong}\n")).expect("history");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    for f in ["a.env", "a.stop"] {
+        std::fs::remove_file(h.path(f)).expect("the first run's file");
+    }
+    h.start_daemon();
+
+    let a = once(&h);
+    let q = h.queue_until("a to wait for memory", |q| {
+        entry(q, "a").and_then(|e| e["reason"].as_str()).is_some_and(|r| r.contains("as its earlier runs did"))
+    });
+    let reason = entry(&q, "a").and_then(|e| e["reason"].as_str()).expect("a reason").to_owned();
+    let out = h.build(&["history", "--json"]);
+    let all: Value = serde_json::from_slice(&out.stdout).expect("history json");
+    assert_eq!(all["entries"].as_array().map(Vec::len), Some(781), "{}", String::from_utf8_lossy(&out.stderr));
+    let key = all["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["key"].as_str())
+        .find(|k| k.contains("[sh -c #"))
+        .expect("a's key");
+    assert!(reason.contains(&format!("`waaagh build history forget '{}'`", key.trim())), "{reason}");
+
+    assert_eq!(h.build(&["history", "forget", key.trim(), "--over-mb", "90000"]).status.code(), Some(2), "none is over it");
+    assert!(h.read("a.env").is_none(), "still waiting");
+    let out = h.build(&["history", "forget", key.trim()]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "forgot 1 runs\n");
+    h.env_of("a");
+    assert_eq!(std::fs::read_to_string(&file).expect("history"), kept);
+    assert_eq!(std::fs::metadata(&file).expect("history").permissions().mode() & 0o777, 0o600);
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
+}
+
+/// waaagh#871: a build's leftovers keep their memory once its grant has ended, so the log names them.
+#[test]
+fn a_build_that_leaves_processes_behind_is_logged() {
+    let h = Host::new("build-left");
+    let a = h.run("a", &["--tool", "generic"], "echo $$ > a.pid; sleep 60 & exit 0");
+    assert_eq!(exit_code(a), Some(0));
+    let events = wait("the event", || h.read("build-daemon/events.jsonl").filter(|t| t.contains("left_running")));
+    let pgid = h.read("a.pid").expect("a's pid");
+    assert!(events.contains(&format!("\"group\":{}", pgid.trim())), "{events}");
+    kill_group(pgid.trim().parse().expect("a pid"));
+    assert!(entries(&h.queue()).is_empty(), "its grant is free all the same");
+}
+
+/// macOS gives no one but root the memory of a root program, `top` (setuid root) here: a build that runs one
+/// for longer than a sample says so and leaves no history, and one that doesn't is learned.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_build_whose_memory_cannot_all_be_read_says_so_and_is_not_learned() {
+    let h = Host::new("build-unread");
+    let script = format!("top -l 0 -s 1 > top.out & t=$!; {}; kill $t; wait $t; exit 0", child("a"));
+    let a = h.run("a", &["--tool", "generic"], &script);
+    let event = |name: &str, lane: &str| {
+        let all = h.read("build-daemon/events.jsonl").unwrap_or_default();
+        all.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|e| e["event"] == name && e["lane"] == lane)
+    };
+    let said = wait("the daemon to name top", || event("unread", "a"));
+    assert_eq!(said["program"], "top");
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
+    assert_eq!(wait("a's end", || event("ended", "a"))["unread"], "top");
+
+    let b = h.run("b", &["--tool", "generic"], &child("b"));
+    h.env_of("b");
+    h.stop("b");
+    assert_eq!(exit_code(b), Some(0));
+    assert_eq!(wait("b's end", || event("ended", "b")).get("unread"), None);
+    let runs = wait("b's record", || h.read("build-daemon/history.jsonl").filter(|t| t.ends_with('\n')));
+    let lanes: Vec<Value> = runs.lines().map(|l| serde_json::from_str::<Value>(l).expect("a record")["lane"].clone()).collect();
+    assert_eq!(lanes, ["b"], "a left none");
+    let known: Value = serde_json::from_slice(&h.build(&["history", "--json"]).stdout).expect("history json");
+    assert_eq!(entries(&known).len(), 1, "nor does the running daemon know it: {known}");
 }
 
 /// waaagh#853: when the host's busy cores can't be read, the daemon still reads memory. The busy

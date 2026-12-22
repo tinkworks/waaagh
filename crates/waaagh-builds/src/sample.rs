@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use kae_spectra_proc::Process;
+use kae_spectra_proc::{Process, Reading};
 
 /// Live CPU is the CPU time used over this much wall time.
 pub const LIVE_WINDOW: Duration = Duration::from_secs(3);
@@ -24,14 +24,18 @@ struct Snap {
 }
 
 /// What a sample says of one process group and its descendants.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct GroupReading {
     /// Processes whose pgid is the group's.
     pub members: usize,
     /// Cores in use, averaged over up to [`LIVE_WINDOW`]; 0 until two samples exist.
     pub live: f64,
-    /// Resident size of the group and its descendants, in bytes; processes the system won't read count 0.
+    /// Resident size of the group and its descendants, in bytes, of those the system reads.
     pub rss_bytes: u64,
+    /// A program of theirs that runs and whose memory neither of the last two tables could read, such as
+    /// one under `sudo`: `rss_bytes` is too low by what it uses. One missed in a single table is not named: it
+    /// is as if it ran between two tables, and on macOS each `ps`, setuid root, would be one.
+    pub unread: Option<String>,
 }
 
 /// The programs of one name that run outside the grants.
@@ -64,6 +68,11 @@ fn tree(table: &[Process], pgid: u32) -> Vec<&Process> {
     out
 }
 
+/// Whether `p` runs and its memory couldn't be read. A zombie has none.
+fn unread(p: &Process) -> bool {
+    p.rss_bytes.is_none() && p.reading != Reading::Zombie
+}
+
 impl GroupSampler {
     /// Records the table read at `now`.
     pub fn observe(&mut self, now: Instant, table: Vec<Process>) {
@@ -92,6 +101,11 @@ impl GroupSampler {
         let procs = tree(&last.table, pgid);
         let members = procs.iter().filter(|p| p.pgid == pgid).count();
         let rss_bytes = procs.iter().filter_map(|p| p.rss_bytes).fold(0u64, u64::saturating_add);
+        let before = self.snaps.iter().rev().nth(1);
+        let twice = |p: &Process| {
+            unread(p) && before.is_some_and(|s| s.table.iter().any(|q| (q.pid, q.start_time) == (p.pid, p.start_time) && unread(q)))
+        };
+        let unread = procs.iter().find(|p| twice(p)).map(|p| p.command.clone());
         let live = match self.snaps.front() {
             Some(first) if self.snaps.len() > 1 => {
                 let wall = last.at.saturating_duration_since(first.at).as_secs_f64();
@@ -109,7 +123,7 @@ impl GroupSampler {
             }
             _ => 0.0,
         };
-        GroupReading { members, live, rss_bytes }
+        GroupReading { members, live, rss_bytes, unread }
     }
 
     /// Who runs outside the groups `held` and their descendants, by program name: the two that use the
@@ -162,6 +176,7 @@ mod tests {
             start_time: Duration::from_secs(start),
             cpu_time: Some(Duration::from_millis(cpu_ms)),
             rss_bytes: Some(1 << 20),
+            reading: Reading::Full,
             command: "x".into(),
         }
     }
@@ -190,6 +205,60 @@ mod tests {
         let g = s.group(10);
         assert_eq!(g.members, 1);
         assert!((g.live - 1.0).abs() < 1e-9);
+    }
+
+    /// waaagh#871: what else the caller of `build run` starts, another command of the same agent, is
+    /// no part of the build: only the group and what descends from it are.
+    #[test]
+    fn a_command_beside_the_wrapper_is_not_counted_and_a_reparented_child_of_the_group_is() {
+        let mut s = GroupSampler::default();
+        // 5 is the agent, 6 its wrapper, 10 the build, 11 the build's child whose parent died,
+        // 12 one in a group of its own, 20 another command of the agent.
+        let build = [p(10, 6, 10, 1, 0), p(11, 1, 10, 1, 0), p(12, 10, 12, 1, 0)];
+        s.observe(Fake::default().now(), [p(5, 1, 5, 1, 0), p(6, 5, 6, 1, 0), p(20, 5, 20, 1, 0)].into_iter().chain(build).collect());
+        assert_eq!(s.group(10).rss_bytes, 3 << 20, "10, 11 and 12");
+    }
+
+    fn unreadable(pid: u32, start: u64, reading: Reading) -> Process {
+        Process { cpu_time: None, rss_bytes: None, reading, command: "sudo".into(), ..p(pid, 10, 10, start, 0) }
+    }
+
+    #[test]
+    fn a_program_unread_in_two_tables_is_named_and_a_zombie_or_a_short_one_is_not() {
+        // The answer after each table of the build 10 and one more process.
+        let named = |tables: &[Process]| {
+            let mut s = GroupSampler::default();
+            let t0 = Fake::default().now();
+            let mut out = Vec::new();
+            for (i, q) in (0u64..).zip(tables) {
+                s.observe(t0 + Duration::from_secs(i), vec![p(10, 1, 10, 1, 0), q.clone()]);
+                let g = s.group(10);
+                assert_eq!(g.rss_bytes >> 20, 1 + u64::from(q.rss_bytes.is_some()));
+                out.push(g.unread.is_some());
+            }
+            out
+        };
+        let (refused, zombie) = (|start| unreadable(11, start, Reading::Refused), unreadable(11, 1, Reading::Zombie));
+        assert_eq!(named(&[refused(1), refused(1), refused(1)]), [false, true, true]);
+        assert_eq!(named(&[unreadable(11, 1, Reading::Unavailable), refused(1)]), [false, true], "whatever the reason");
+        assert_eq!(named(&[refused(1), refused(2)]), [false, false], "another process with the same pid");
+        assert_eq!(named(&[refused(1), p(11, 10, 10, 1, 0), refused(1)]), [false, false, false], "read in between");
+        assert_eq!(named(&[zombie.clone(), zombie.clone()]), [false, false], "it has no memory");
+        assert_eq!(named(&[refused(1), zombie]), [false, false]);
+        // Another build's, or nobody's.
+        let mut s = GroupSampler::default();
+        for i in 0..2 {
+            s.observe(Fake::default().now() + Duration::from_secs(i), vec![p(20, 1, 20, 1, 0), refused(1)]);
+        }
+        assert_eq!(s.group(20).unread, None);
+        assert_eq!(s.group(10).unread.as_deref(), Some("sudo"));
+        // One in a group of its own, as `sudo` starts it on a terminal of its own.
+        let mut s = GroupSampler::default();
+        for i in 0..2 {
+            let own = Process { pgid: 11, ..refused(1) };
+            s.observe(Fake::default().now() + Duration::from_secs(i), vec![p(10, 1, 10, 1, 0), own]);
+        }
+        assert_eq!(s.group(10).unread.as_deref(), Some("sudo"));
     }
 
     #[test]

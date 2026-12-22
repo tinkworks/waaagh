@@ -12,8 +12,8 @@ use waaagh_builds::protocol::{ClientMsg, LineBuf, ServerMsg, decode_server, enco
 /// succeeds while the daemon is still starting (section 1).
 pub(super) const HELLO_WAIT: Duration = Duration::from_secs(2);
 
-/// How long `status`, `queue`, `cancel`, `history` and `shutdown` wait for the answer after
-/// `hello` (waaagh#830): the daemon answers them from memory within a tick, so a daemon that
+/// How long `status`, `queue`, `cancel`, `history`, its `forget` and `shutdown` wait for the answer after
+/// `hello` (waaagh#830): the daemon answers them from memory, `forget` once its file is written, within a tick, so a daemon that
 /// doesn't is stuck, and the caller (host-load.sh among them) falls back.
 pub(super) const CALL_WAIT: Duration = Duration::from_secs(2);
 
@@ -80,9 +80,17 @@ impl Conn {
         }
     }
 
-    /// Sends `msg` and returns the answer.
+    /// Sends `msg` and returns the answer, a `history` in several lines as one.
     pub(super) async fn call(&mut self, msg: &ClientMsg) -> Option<ServerMsg> {
         self.send(msg).await.ok()?;
-        self.recv().await
+        let mut answer = self.recv().await?;
+        while let ServerMsg::History { entries, more } = &mut answer
+            && *more
+        {
+            let ServerMsg::History { entries: next, more: again } = self.recv().await? else { return None };
+            entries.extend(next);
+            *more = again;
+        }
+        Some(answer)
     }
 }

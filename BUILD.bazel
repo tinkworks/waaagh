@@ -21,7 +21,7 @@ filegroup(
             "CONTRIBUTING.md",
             "Cargo.lock",
             "Cargo.toml",
-            "LICENSE",
+            "LICENSE-FSL.md",
             "MODULE.bazel",
             "Makefile",
             "README.md",

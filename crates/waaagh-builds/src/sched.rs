@@ -236,11 +236,11 @@ impl Held {
         }
     }
 
-    /// Whether it needs cores it gave back: an empty FIFO, or, where no token says so, more live CPU
-    /// than it holds.
+    /// Whether it needs cores it gave back: an empty FIFO (a test's too: its compile takes tokens), or,
+    /// for a script or a test, whose threads take none, more live CPU than it holds.
     fn needs_back(&self) -> bool {
-        self.given_back > 0
-            && if self.spec.lends() { self.wants() } else { self.pgid.is_some() && self.live.ceil() > f64::from(self.allot()) }
+        let over = !self.spec.lends() && self.pgid.is_some() && self.live.ceil() > f64::from(self.allot());
+        self.given_back > 0 && (self.wants() || over)
     }
 
     /// Whether it may give cores back: started, not alone, not adopted, and in no loan.
@@ -384,7 +384,8 @@ pub struct Made {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Adopted {
     pub id: GrantId,
-    /// The cores it holds: fewer than asked when the pool had fewer, which the daemon logs.
+    /// The cores it holds: fewer than asked when the pool had fewer, which the daemon logs, and one
+    /// at least.
     pub cores: u32,
     /// The same adopt again (a retry after a dropped connection): nothing changed.
     pub again: bool,
@@ -399,8 +400,6 @@ pub enum AdoptRefused {
     IdHeld(GrantId),
     #[error("process group {pgid} is already held by grant {by}")]
     GroupHeld { pgid: u32, by: GrantId },
-    #[error("no token is free to adopt grant {0} with")]
-    NoTokens(GrantId),
 }
 
 /// The outcome of `cancel` for one grant or waiter.
@@ -419,6 +418,9 @@ pub struct State {
     boot: String,
     next_seq: u64,
     pool: u32,
+    /// Tokens adopted grants hold beyond the budget. Tokens that come back end these first, so the
+    /// pool is empty while there are any.
+    over: u32,
     grants: BTreeMap<GrantId, Held>,
     /// In arrival order.
     waiters: Vec<Waiter>,
@@ -456,6 +458,7 @@ impl State {
             boot: boot.into(),
             next_seq: 0,
             pool,
+            over: 0,
             grants: BTreeMap::new(),
             waiters: Vec::new(),
             e_samples: VecDeque::new(),
@@ -481,6 +484,19 @@ impl State {
     /// Tokens no grant holds.
     pub fn pool(&self) -> u32 {
         self.pool
+    }
+
+    /// Tokens held beyond the budget, by builds adopted when none was free: the grants' tokens and the
+    /// pool sum to the budget and these.
+    pub fn over(&self) -> u32 {
+        self.over
+    }
+
+    /// `n` tokens come back: those held beyond the budget are gone first, the rest goes to the pool.
+    fn put(&mut self, n: u32) {
+        let ends = n.min(self.over);
+        self.over = self.over.saturating_sub(ends);
+        self.pool = self.pool.saturating_add(n.saturating_sub(ends));
     }
 
     pub fn grants(&self) -> impl Iterator<Item = &Held> {
@@ -563,8 +579,10 @@ impl State {
     ///
     /// Idempotent: the same adopt again (same id, same group), as a wrapper retrying on a dropped
     /// connection sends, answers the grant already held and takes nothing. An id this daemon gave, an
-    /// id held with another group, a group another grant holds, or an empty pool is refused, so no
-    /// token is taken twice or lost with an overwritten grant.
+    /// id held with another group, or a group another grant holds is refused, so no token is taken
+    /// twice or lost with an overwritten grant. A build that finds the pool empty holds one token over
+    /// the budget: after cores were given back, the builds ask for more than there is, and one not
+    /// adopted would have neither its memory nor its FIFO kept.
     pub fn adopt(&mut self, spec: Spec, adopt: &Adopt, now: Instant) -> Result<Adopted, AdoptRefused> {
         if let Some(g) = self.grants.get(&adopt.id) {
             return if g.adopted && g.pgid == Some(adopt.pgid) {
@@ -579,10 +597,8 @@ impl State {
         if let Some(g) = self.grants.values().find(|g| g.pgid == Some(adopt.pgid)) {
             return Err(AdoptRefused::GroupHeld { pgid: adopt.pgid, by: g.id.clone() });
         }
-        let cores = adopt.cores.min(self.pool);
-        if cores == 0 {
-            return Err(AdoptRefused::NoTokens(adopt.id.clone()));
-        }
+        let cores = adopt.cores.min(self.pool).max(1);
+        self.over = self.over.saturating_add(cores.saturating_sub(self.pool));
         self.pool = self.pool.saturating_sub(cores);
         let held = Held {
             id: adopt.id.clone(),
@@ -777,7 +793,7 @@ impl State {
         let lent: u32 = g.lent.values().sum();
         let own = g.cores.saturating_sub(lent);
         let mut moves = Vec::new();
-        self.pool = self.pool.saturating_add(own);
+        self.put(own);
         if own > 0 {
             moves.push(TokenMove { from: from.clone(), to: Holder::Pool, n: own, why: Why::End });
         }
@@ -787,7 +803,7 @@ impl State {
                 l.fifo_bytes = l.fifo_bytes.saturating_add(n);
                 moves.push(TokenMove { from: from.clone(), to: Holder::Grant(lender), n, why: Why::End });
             } else {
-                self.pool = self.pool.saturating_add(n);
+                self.put(n);
                 moves.push(TokenMove { from: from.clone(), to: Holder::Pool, n, why: Why::End });
             }
         }
@@ -804,7 +820,7 @@ impl State {
                 g.fifo_bytes = g.fifo_bytes.saturating_sub(n);
                 g.given_back = g.given_back.saturating_add(n);
                 g.idle = None;
-                self.pool = self.pool.saturating_add(n);
+                self.put(n);
             }
             return;
         }
@@ -1302,8 +1318,9 @@ fn lenders(state: &State, now: Instant) -> Vec<&Held> {
 /// Last, unless halted, a grant that started short ([`Held::short`]) and wants tokens grows from the
 /// pool, as far as cores are free: to its `cores_max` while no one waits, else to its `cores_min`
 /// unless one of a higher priority waits. One that gave cores back and needs them gets them the same
-/// way, before any build starts with them. And while someone waits, a grant that has not needed all its
-/// cores for [`Config::idle_after`] gives back all but the most it needed since.
+/// way, unless one of a higher priority could start with them now. And while someone waits, a grant
+/// that has not needed all its cores for [`Config::idle_after`] gives back all but the most it needed
+/// since.
 pub fn rebalance(state: &State, now: Instant) -> Vec<TokenMove> {
     let cfg = &state.cfg;
     let mut moves = Vec::new();
@@ -1354,6 +1371,14 @@ pub fn rebalance(state: &State, now: Instant) -> Vec<TokenMove> {
     }
     let waiting = state.waiters.iter().filter(|w| w.left_at.is_none()).map(|w| w.spec.priority).min();
     let mut free = state.free_cores(now).min(state.pool);
+    // Whether a waiter of a higher priority than `p` could start with the free cores, but for the gap
+    // between starts. One held by a key, memory or too few cores keeps none from who gave them back.
+    let starts_before = |p: Priority| {
+        waiting.is_some_and(|w| w < p)
+            && admit(&State { last_start: None, ..state.clone() }, now)
+                .iter()
+                .any(|n| state.waiters.iter().any(|w| w.id == n.waiter && w.spec.priority < p))
+    };
     let grows = |g: &&Held| (g.short && g.spec.lends() && !g.lending() && g.wants()) || (g.needs_back() && !g.lending());
     for g in state.grants.values().filter(grows) {
         if given.contains(&g.id) || moves.iter().any(|m| m.to == Holder::Grant(g.id.clone())) {
@@ -1361,9 +1386,8 @@ pub fn rebalance(state: &State, now: Instant) -> Vec<TokenMove> {
         }
         let to = match waiting {
             None if g.short && g.spec.lends() => g.spec.cores_max,
-            // A waiter of a higher priority has the free cores first.
-            Some(p) if p < g.spec.priority => continue,
-            _ if g.short => g.spec.cores_min.max(g.allot().saturating_add(g.given_back)),
+            _ if starts_before(g.spec.priority) => continue,
+            _ if g.short && waiting.is_none_or(|p| p >= g.spec.priority) => g.spec.cores_min.max(g.allot().saturating_add(g.given_back)),
             _ => g.allot().saturating_add(g.given_back),
         };
         let n = to.saturating_sub(g.allot()).min(free);
@@ -1960,6 +1984,41 @@ mod tests {
         assert_eq!(m.iter().map(|m| (m.why, m.n)).collect::<Vec<_>>(), [(Why::Grow, 10)], "an empty FIFO wants them back");
     }
 
+    /// A `cargo test` that waited for a lock, then compiles: its FIFO keeps it at the cores it holds, so
+    /// its live CPU never passes them. Its tests, which take no tokens, do.
+    #[test]
+    fn a_test_that_gave_cores_back_gets_them_for_its_compile_and_for_its_tests() {
+        for (live, fifo) in [(2.0, 0), (2.5, 1)] {
+            let clock = Fake::default();
+            let (mut s, a, _) = holding(&clock, true);
+            s.grants.get_mut(&a).expect("held").spec.kind = Kind::Test;
+            live_for(&mut s, &clock, &a, 40, 0.1, Some(11));
+            assert_eq!(s.grant(&a).map(|g| (g.allot(), g.given_back)), Some((2, 10)));
+            assert_eq!(live_for(&mut s, &clock, &a, 5, 1.5, Some(1)), [], "two are enough");
+            let m = live_for(&mut s, &clock, &a, 1, live, Some(fifo));
+            assert_eq!(m.iter().map(|m| (m.why, m.n)).collect::<Vec<_>>(), [(Why::Grow, 10)], "{live} live, {fifo} bytes");
+        }
+    }
+
+    #[test]
+    fn only_a_higher_priority_that_could_start_keeps_cores_from_the_build_that_gave_them_back() {
+        // (the waiter needs the serial key that the build holds, its least cores, whether they return)
+        for (same_key, least, returns) in [(true, 2, true), (false, 16, true), (false, 2, false)] {
+            let clock = Fake::default();
+            let (mut s, a, _) = holding(&clock, false);
+            s.grants.get_mut(&a).expect("held").spec.serial_key = Some("shared".into());
+            live_for(&mut s, &clock, &a, 40, 0.1, None);
+            let mut red = spec("red", "red");
+            (red.priority, red.cores_min, red.est) = (Priority::RedMain, least, None);
+            red.serial_key = same_key.then(|| "shared".into());
+            s.request(red, clock.now());
+            // The gap between starts holds it for a moment only: the cores are still its own.
+            s.last_start = Some(clock.now());
+            let m = live_for(&mut s, &clock, &a, 1, 1.5, None);
+            assert_eq!(!m.is_empty(), returns, "same key {same_key}, at least {least}: {m:?}");
+        }
+    }
+
     #[test]
     fn nothing_is_given_back_while_no_one_waits_or_after_a_busy_moment_or_with_the_setting_off() {
         let clock = Fake::default();
@@ -2244,9 +2303,31 @@ mod tests {
         assert_eq!(s.pool(), 4);
         let full = Adopt { id: GrantId::new("a0", 4), pgid: 70, cores: 9 };
         assert_eq!(s.adopt(spec("z", "z"), &full, clock.now()).map(|a| a.cores), Ok(4), "clamped to the pool");
-        let empty = Adopt { id: GrantId::new("a0", 5), pgid: 71, cores: 2 };
-        assert_eq!(s.adopt(spec("w", "w"), &empty, clock.now()), Err(AdoptRefused::NoTokens(empty.id.clone())));
         assert_eq!(pool_and_allots(&s), 16);
+    }
+
+    /// After cores were given back, the wrappers ask for more than there is. All are adopted, and
+    /// nothing starts until what they hold is within the budget again.
+    #[test]
+    fn a_build_adopted_with_the_pool_empty_holds_one_token_over_the_budget() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let ids: Vec<GrantId> = (1..=6)
+            .map(|i| {
+                let a = Adopt { id: GrantId::new("a0", u64::from(i)), pgid: i, cores: 6 };
+                s.adopt(spec(&format!("l{i}"), "k"), &a, clock.now()).expect("adopted").id
+            })
+            .collect();
+        assert_eq!(s.grants().map(|g| g.cores).collect::<Vec<_>>(), [6, 6, 4, 1, 1, 1]);
+        assert_eq!((s.pool(), s.over()), (0, 3));
+        let mut w = spec("w", "w");
+        w.cores_min = 1;
+        s.request(w, clock.now());
+        for (i, held) in [(3, (0, 2)), (2, (2, 0)), (4, (3, 0))] {
+            assert_eq!(admit(&s, clock.now()).len(), usize::from(s.pool() > 0));
+            s.end(&ids[i]);
+            assert_eq!((s.pool(), s.over()), held);
+        }
     }
 
     /// The halt on and the load over 2.5 × 16.

@@ -28,7 +28,7 @@
 #   devices  <booted> <booted recently> <window seconds>   booted simulators and running emulators
 #            (spectra's devices block, kaeawc/spectra#602; omitted when spectra has none to report)
 #   devices-root  <root> <booted> <booted recently>   the devices the --worktree-root started
-#   cause    indexing|lanes|other|idle|unattributed|<spectra's kind>  <what leads, from spectra>
+#   cause    indexing|lanes|process-storm|other|idle|unattributed|<spectra's kind>  <what leads, from spectra>
 #   hint     <what to do about it>
 #   top-cpu|top-rss  <pid>  <cpu%>  <rss MB>  <command>  <worktree name or ->
 #   family   <name>  <kind>  <members>  <cpu%>  <rss MB>   (process families: xcode, simulator, ...)
@@ -46,15 +46,18 @@
 # two /proc/stat samples on Linux, the second `top` sample's idle% on macOS. At most
 # $HOST_LOAD_LAG_MAX_BUSY (default 0.6) x CPUs busy: ADMIT, reason "lag-admit ...", the load being a
 # memory of lanes that already finished. Without --lag-admit there is no re-check and no wait.
+# A process storm (kaeawc/spectra#1383: one job starting processes without end) or a critical alert that
+# spectra says holds: HOLD, whatever the load and the memory are, and --lag-admit doesn't lift it. The
+# reason has spectra's own words. A spectra without these fields holds nothing for them.
 # With ORCHESTRATE_BUILD_DAEMON=1 and the build daemon up (`waaagh build queue --json` answers;
 # ORCHESTRATE_WAAAGH names the binary, default `waaagh`), the readings are the daemon's instead and
 # spectra is not asked (docs/build-scheduler.md, section 8, 2026-12-21): the 1-minute load, the CPU
 # count and available memory from kae-spectra-host, and for the lag re-check the host's busy cores
 # averaged over the daemon's 10 s window, with no wait. It prints no devices or attribution rows but
 #   source   build-daemon  <busy cores>|unknown  busy cores over the daemon's window
-# and the same verdict. A daemon that is down, or gives no load reading, falls back to spectra.
+# and the same verdict, but for a storm or an alert, which only spectra knows. A daemon that is down, or gives no load reading, falls back to spectra.
 # Requires spectra (load) otherwise; without it, exit 5 and one line naming what is missing (_lib.sh).
-# Exit: 0 ADMIT | 3 HOLD (load, or memory or disk below its floor) | 4 BACKOFF (memory or disk) | 2 usage
+# Exit: 0 ADMIT | 3 HOLD (load, a storm or an alert, or memory or disk below its floor) | 4 BACKOFF (memory or disk) | 2 usage
 #   | 5 spectra missing, or its load reading failed
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -151,6 +154,18 @@ elif [[ "$verdict" == ADMIT ]] && disk_below "$DISK_FLOOR_GB"; then
 elif disk_below "$DISK_FLOOR_GB"; then
   reason="$reason; $disk_why < ${DISK_FLOOR_GB} GB"
 fi
+# A storm or a critical alert (spectra's) only makes a verdict stricter too. `critical_alerts` leaves out
+# nothing: its `holds` says which ones count (not load and disk, judged above).
+storm=""
+[[ -n "$from" ]] || storm=$(jq -r 'if .process_storm != null then "process storm: \(.process_storm.detail? // "spectra gave no detail")"
+  else ([.critical_alerts[]? | select(.holds? == true)] | if length == 0 then empty
+    else "critical alert: " + (map(.detail? // .title? // .key? // "spectra gave no detail") | join("; ")) end) end
+  | gsub("[[:space:][:cntrl:]]+"; " ")' <<<"$raw" 2>/dev/null) || storm=""
+if [[ -n "$storm" && "$verdict" == ADMIT ]]; then
+  verdict=HOLD rc=3 reason="$storm"
+elif [[ -n "$storm" ]]; then
+  reason="$reason; $storm"
+fi
 [[ "$free_gb" == unknown ]] || lt "$free_gb" "$third_gb" || slots=3
 printf 'verdict\t%s\t%s\n' "$verdict" "$reason"
 printf 'load\t%s\t%s CPUs, limit %s\n' "$load1" "$cpus" "$limit"
@@ -186,6 +201,7 @@ case "$kind" in
   indexing) hint="system indexing leads: remove finished worktrees (wt-cleanup.sh --apply), move the rest under a .noindex root Spotlight skips (wt-root.sh migrate, dry run first), and only then ask the owner to exclude ${root:-the worktree root} from Spotlight (System Settings > Spotlight > Search Privacy) or plan a reboot; fseventsd keeps its memory until a restart" ;;
   lanes) hint="lane processes lead${lead:+ (worktree $lead)}: start no lane; check gate-slot.sh is used and that finished lanes stopped the PIDs they started" ;;
   ci-runner) hint="a CI runner on this host leads: lower the lane cap for its duration; do not look for a runaway lane" ;;
+  process-storm) hint="one job starts processes without end: start nothing; stop it if it is yours, by the PID or folder in the cause, else tell the owner" ;;
   idle) hint="nothing leads the CPU table: the load is falling or brief" ;;
   unattributed) hint="processes not sampled on this call (a daemon ADMIT answers without a process table): nothing is attributed to a lane or an outside process; the verdict stands" ;;
   *) hint="a process outside the lanes leads: tell the owner what it is; do not stop it yourself" ;;

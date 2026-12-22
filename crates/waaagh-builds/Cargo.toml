@@ -25,3 +25,8 @@ thiserror.workspace = true
 [dev-dependencies]
 tear-pbt.workspace = true
 waaagh-core.workspace = true
+
+# Compares the scheduler with what came before it; its tests run with the crate's.
+[[example]]
+name = "replay"
+test = true

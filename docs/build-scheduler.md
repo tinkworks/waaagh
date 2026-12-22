@@ -627,7 +627,12 @@ otherwise idle and spectra's daemon running:
 
 2026-12-21 and 22 (UTC), on the owner's 16-core Mac. **As shipped, the daemon is slower than what it
 replaced.** With many agents it finishes later than the scripts' old fixed slots in every simulated
-case but one (about even if overload halves throughput), and on 4 cores with any outside load it starts no cargo build at all. Four settings change that.
+case but one (about even if overload halves throughput), and on 4 cores with any outside load it starts
+no cargo build at all. Other settings change that, at a price the owner has to choose (below). "As
+shipped" is the daemon of 2026-12-21, before waaagh#865, which lets every build start in the end but
+makes none of it faster: 4,761 s against 4,812 with 29 agents, the longest wait 415 s against 1,583.
+Its rows below come from the same tool in a checkout with it merged (head c6ff4a5); the new settings gave
+the same numbers there.
 Nearly all of this is simulation; the run described under "Measuring throughput" has not been made.
 
 **How.** `crates/waaagh-builds/examples/replay` runs the same builds under each policy on a modeled
@@ -636,13 +641,15 @@ daemon: 1,624 runs from 15:54 to 23:30 UTC, numbers only (`builds-2026-12-21.csv
 history and its log of grants. Neither holds the time a build was asked for, so that is the latest
 time the order of the grant ids allows, and a run was paired with its grant by its cores and end time.
 "Heavy lanes" are generated: the workload of "Measuring throughput", with CPU times around the largest
-recorded builds. Every number is the median of 5 seeds.
+recorded builds. Every number is the median of 5 seeds. The simulated daemon starts without history, so
+each key counts as 300 or 600 s the first time; the live one has history.
 
 ```bash
 cargo run --release -p waaagh-builds --example replay              # each policy, six cases
 cargo run --release -p waaagh-builds --example replay -- crowd     # 29 agents, each change alone
 cargo run --release -p waaagh-builds --example replay -- rank      # overload costs, CPU reads low
 cargo run --release -p waaagh-builds --example replay -- sweep     # settings chosen, then checked
+cargo run --release -p waaagh-builds --example replay -- options   # the owner's choices, two machines
 cargo run --release -p waaagh-builds --example replay -- tune      # each change, six cases
 ```
 
@@ -661,19 +668,19 @@ all. Outside load is 0 here.
 | | core budget | 7,535 | 7,535 | 709 / 4,139 | 1,251 / 4,128 | 0.46 / 0.91 |
 | | daemon as shipped | 11,840 | 11,840 | 328 / 7,775 | 2,321 / 7,631 | 0.19 / 0.94 |
 | | quarter slots | 3,576 | 3,576 | 3.3 / 35.4 | 0.4 / 2.0 | 0.53 / 1.17 |
-| | daemon as recommended | 3,589 | 3,589 | 3.5 / 37.7 | 0.6 / 2.3 | 0.53 / 1.10 |
+| | daemon, new settings | 3,589 | 3,589 | 3.5 / 37.7 | 0.6 / 2.3 | 0.53 / 1.10 |
 | 16 cores, ten heavy lanes | no limit | 701 | 997 | 28 / 73 | 0.1 / 0.1 | 4.56 / 5.69 |
 | | fixed slots | 736 | 858 | 33 / 91 | 25 / 80 | 2.25 / 3.00 |
 | | core budget | 1,326 | 1,326 | 83 / 282 | 95 / 276 | 0.88 / 1.00 |
 | | daemon as shipped | 1,170 | 1,170 | 36 / 456 | 87 / 492 | 1.00 / 1.00 |
 | | quarter slots | 785 | 833 | 47 / 91 | 0.9 / 4.0 | 1.81 / 2.00 |
-| | daemon as recommended | 797 | 841 | 48 / 87 | 0.2 / 0.8 | 1.75 / 1.94 |
+| | daemon, new settings | 797 | 841 | 48 / 87 | 0.2 / 0.8 | 1.75 / 1.94 |
 | 4 cores, four heavy lanes | no limit | 966 | 1,495 | 91 / 207 | 0.1 / 0.1 | 4.00 / 4.00 |
 | | fixed slots | 975 | 1,196 | 88 / 186 | 5.0 / 30 | 2.50 / 3.00 |
 | | core budget | 1,113 | 1,113 | 98 / 196 | 35 / 82 | 1.00 / 1.00 |
 | | daemon as shipped | 1,224 | 1,224 | 64 / 244 | 22 / 39 | 1.00 / 1.00 |
 | | quarter slots | 1,013 | 1,178 | 106 / 204 | 0.1 / 0.1 | 2.00 / 2.00 |
-| | daemon as recommended | 997 | 1,140 | 98 / 221 | 0.0 / 0.1 | 2.00 / 2.00 |
+| | daemon, new settings | 997 | 1,140 | 98 / 221 | 0.0 / 0.1 | 2.00 / 2.00 |
 
 On the recorded day at its own pace every policy finishes within 1% on 16 cores: builds asked for
 over 7.6 hours can't end sooner. Only the waits differ.
@@ -705,17 +712,18 @@ each change alone:
 Differences under about 10% in "all done" are within what the seeds vary, so lending, the reserving head
 and the bounds on being passed show no gain or loss there. The bounds change who waits.
 
-**Recommended** (`recommended` in `main.rs`), for `C` cores:
+**The new settings** (`new_settings` in `main.rs`), for `C` cores:
 
-- **Tokens for `2 × C`**, not `C`.
+- **Tokens for more than `C`**: `2 × C` in this section's tables; how many is the owner's choice, below.
 - **A build gets at most `C/4` cores (at least 2) and at least `C/8` (at least 1)**: 2 to 4 of 16, 1 to 2 of 4.
+  The cap is not a daemon setting yet: see "What the daemon needs first".
 - **Starts 0.5 s apart**, and the whole claim for 3 s.
 - **First in line after 5 minutes.** It changes nothing measurable once the queue is short, but keeps a
   long build from starving when it isn't.
 
 It was picked on seeds 1 to 5 and checked on 6 to 10, overload costing 30% and builds using 1.5 times
-the CPU the sample saw. "Worst" is its mean time from asking to done over the best policy's of the 38
-tried, in the case where that is largest:
+the CPU the sample saw. Outside load is 1 and 2 cores of 16, and 0.3 of 4. "Worst" is its mean time
+from asking to done over the best policy's of the 42 tried, in the case where that is largest:
 
 | Policy | Worst, seeds 1-5 / 6-10 | 16 cores: 29 agents / 10 heavy lanes, s | 4 cores: 7 agents / 4 heavy lanes, s |
 |---|---|---|---|
@@ -723,9 +731,12 @@ tried, in the case where that is largest:
 | fixed slots | 2.91 / 2.48 | 28 / 56 | 16 / 121 |
 | core budget | 10.57 / 8.91 | 102 / 108 | 28 / 110 |
 | daemon as shipped | never starts | 158 / 78 | never starts |
+| daemon with waaagh#865 | 16.07 / 16.70 | 192 / 80 | 40 / 137 |
 | daemon, asked for 2 to 6 cores | 5.44 / 4.79 | 55 / 74 | 51 / 129 |
 | measured use (a sketch), at least `C/8`, 0.5 s, 3 s | 2.14 / 2.04 | 21 / 52 | 28 / 130 |
-| **daemon as recommended** | **1.17 / 1.19** | 14 / 53 | 16 / 109 |
+| **daemon, new settings** | **1.17 / 1.19** | 14 / 53 | 16 / 109 |
+| the same, tokens for `1.5 × C` | 1.69 / 1.70 | 19 / 53 | 17 / 104 |
+| the same, tokens for `C` | 2.79 / 2.86 | 33 / 76 | 26 / 133 |
 | the same, but starts 2 s apart | 3.45 / 2.99 | 34 / 54 | 16 / 109 |
 | the same, but the whole claim for 10 s | 1.34 / 1.29 | 15 / 53 | 16 / 109 |
 | the same, but at least 4 cores (`C/4` on 4 cores) | 1.41 / 1.41 | 16 / 53 | 16 / 109 |
@@ -733,15 +744,36 @@ tried, in the case where that is largest:
 | as shipped, only at most `C/4` | 5.18 / 5.18 | 59 / 86 | 51 / 181 |
 | quarter slots | 1.27 / 1.23 | 13 / 56 | 14 / 119 |
 
-Doubling the tokens, the cap and the short gap are needed together. Plain slots are nearly as fast and
-much simpler. What the daemon adds, besides memory admission and one queue, is tests that aren't
-starved: with builds using twice the CPU the sample saw, no test run in these cases had its threads
-under half a core with the recommended settings, against up to 38% with quarter slots, 72% with fixed slots and 90%
-with no limit on 16 cores.
+**On a busy host** that 1.19 is 1.44. The same measure with 12 and 16 threads outside (29 agents), 14 (ten
+heavy lanes) and 4 of 4 cores (7 agents); the live readings below had 10.6 of 16 cores busy:
+
+| Policy | Worst, seeds 1-5 / 6-10 | 16 cores: 29 agents, 12 / 16 outside, s | 10 heavy lanes, 14 outside, s | 4 cores: 7 agents, 4 outside, s |
+|---|---|---|---|---|
+| no limit | 1.19 / 1.22 | 21 / 26 | 136 | 35 |
+| fixed slots | 2.07 / 2.11 | 44 / 55 | 119 | 34 |
+| daemon as shipped | never starts | 383 / never | never | never |
+| daemon with waaagh#865 | 18.87 / 19.78 | 326 / 517 | 1,101 | 124 |
+| **daemon, new settings** | **1.47 / 1.44** | 27 / 38 | 122 | 45 |
+| the same, tokens for `1.5 × C` | 2.34 / 2.56 | 43 / 67 | 151 | 53 |
+| the same, tokens for `C` | 10.98 / 11.98 | 218 / 313 | 525 | 102 |
+| quarter slots | 1.32 / 1.52 | 30 / 40 | 118 | 33 |
+
+Here no limit does best and quarter slots about as well as the new settings. The daemon counts outside
+load against its tokens and the others don't. Part of their lead is taken from the outside programs: in
+the model cores are shared by thread, so more build threads get a larger share, and what the other
+programs lose is not counted. For the choice of tokens it means: on a busy host each step down costs
+much more than on a quiet one, and tokens for `C` alone leave almost nothing to build with.
+
+Tokens over `C`, the cap and the short gap are needed together. Plain slots are nearly as fast and much
+simpler; the daemon adds memory admission and one queue.
+
+**Tests under half a core.** In the cases of `rank`, with overload free and the storm aside, no test run
+had its threads under half a core with the new settings. With overload costing 30% that is no longer so:
+see the table of choices.
 
 **If overload costs throughput** (0, 30 or 100% per unit of threads over cores) **or the CPU reading is
 low** (by 1.5 or 2 times): "no limit" loses its lead with ten heavy lanes, 722, 1,078 and 2,249 s
-against 836, 843 and 956 s for the recommended settings (at twice the CPU reading). The shipped daemon stays behind
+against 836, 843 and 956 s for the new settings (at twice the CPU reading). The shipped daemon stays behind
 the fixed slots in the agent crowds at every setting; with ten heavy lanes at 100% they are about even.
 
 **Real builds**, 2026-12-22 00:53 to 00:57 UTC, the Mac in use by other agents (1-minute load 5.2 to 6.9):
@@ -755,7 +787,7 @@ at most 2 threads, a budget of 8 cores, each policy twice in turn:
 | core budget | 33, 33 | 31 |
 | daemon as shipped | 27, 27 | 27 |
 | quarter slots | 13, 13 | 13 |
-| daemon as recommended | 13, 13 | 13 |
+| daemon, new settings | 13, 13 | 13 |
 
 So the model gets the waiting right for short, narrow builds. This run can't say anything about
 overload: at most 8 threads ran on 16 cores, and the daemons were told the host was otherwise idle.
@@ -764,8 +796,7 @@ It also measured the sampler: the daemon recorded 3.6 CPU seconds for cold build
 ends between two samples. The missing half reads as outside load, which makes the daemon admit less.
 
 **The live daemon.** 33 readings of `waaagh build queue --json` between 23:39 and 00:12 UTC, most
-before 23:48, found 17 builds
-waiting and 2.2 running on average, holding 8.0 cores, with 10.6 of the 16 busy. The model of 29 agents
+before 23:48, found 17 builds waiting and 2.2 running on average, holding 8.0 cores, with 10.6 of the 16 busy. The model of 29 agents
 has 19 waiting and 1.4 running. Some outside load came from a fault, a storm of forking processes from
 about 23:58 to 00:20. From 00:06 the lanes asked for 2 to 6 cores, not 4 to 16:
 
@@ -778,10 +809,14 @@ about 23:58 to 00:20. From 00:06 the lanes asked for 2 to 6 cores, not 4 to 16:
 The three spells had different builds and different outside load, so this doesn't show what the smaller
 requests gained.
 
-**Defects found on the way**, for the daemon:
+**Defects found on the way**, for the daemon (waaagh#865 fixes the first, and builds of unknown length no longer wait
+for ever):
 
 - On 4 cores a cargo build needs 4, and `free` is `⌊4 − E⌋`, so any outside load at all stops every cargo
-  build. On any machine, outside load near `C` stops everything. With `2 × C` tokens neither happens.
+  build. On any machine, outside load near `C` stops everything.
+- On a machine with 16 GB no cargo build may start, waaagh#865 or not: with 12 GB available, the 8 GB
+  floor leaves 3.8 GB, and a build without history asks for 4 GB. It never gets the history that would
+  let it ask for less.
 - A key without history counts as 300 s (600 for tests) and sorts behind every known one. One build of
   this work waited 1,800 s and was never started.
 - The halt at `1.25 × C` can't fire: it compares busy cores, which never exceed `C`. It would need
@@ -793,11 +828,48 @@ requests gained.
 - History should record when a build was asked for and granted, and its lane. This comparison had to infer
   the times.
 
-**For the owner to decide:** `2 × C` tokens breaks invariant 1, "tokens in use plus outside load stay within
-`C`" (section 8, 2026-12-21). Options: (a) the recommended settings, with threads up to about twice the
-cores and more memory in use (17,700 MB at most with ten heavy lanes, against 9,000); (b) `1.5 × C`, whose
-worst case is 1.70 against 1.19; (c) keep `C`, with the other settings but no cap, 3.53. Recommended: (a), after
-the run below.
+**What the daemon needs first.** None of this is built. With only `--cores 32 --start-gap-ms 500 --young-ms
+3000`, a request without a cap got 31 jobs and 31 test threads, and an `--alone` run 32 threads on 16
+cores (waaagh#864's review); the scripts pass no cap. So, on top of waaagh#865:
+
+1. **Tokens apart from cores.** `Config` gets `tokens` beside `cpus`, and `budget()` returns it. `serve
+   --tokens N` sets it (default `C`, at least `C`, at most `2 × C`). `cpus` stays the real count, for estimates
+   and the halt. Invariants 1 and 9 are checked against the tokens.
+2. **The cap.** A request without `cores_max` gets `max(2, ⌊C / 4⌋)`, never over `C`. A caller's own
+   `cores_max` still counts, up to `C`. The default `cores_min` is `max(1, ⌊C / 8⌋)`, where
+   waaagh#865 has a quarter, at most 4.
+3. **Alone runs get real cores.** A `--alone` grant takes every token, so nothing starts beside it, but its
+   FIFO holds `C − 1` bytes and its environment says `C`. It still waits for outside load under one core.
+4. **A halt that can fire.** While a grant runs, nothing starts from when the 1-minute load, which `queue`
+   already reads, passes `2.5 × C` until it is under `2 × C`. With no grant running, a build may start. Busy
+   cores can't tell 16 threads from 60; the load can, about a minute late. It buys little: with a storm of
+   48 threads on 16 cores that never ends, tokens for `2 × C` and this halt, builds take 1,449 s from asking to
+   done, not 177, and the most threads a core fall from 4.0 to 3.25, 3 of them the storm's. So the
+   proposal is to give the warning proposed above at that point, and to make holding builds back a
+   setting, off by default.
+5. **A memory floor for small machines:** `min(8 GB, a quarter of the memory)`.
+
+Tests: the model on 1, 2, 4 and 16 cores with tokens of 1, 1.5 and 2 times `C`; e2e, the environment of a
+request without a cap and of an alone run. About 100 lines of rules and 150 of tests, by estimate.
+
+**For the owner to decide:** how many cores to promise. More than `C` breaks invariant 1, "tokens in use plus
+outside load stay within `C`" (section 8, 2026-12-21). Each option is with the changes above, on seeds 6 to
+10, overload costing 30% (assumed) and builds using 1.5 times the CPU the sample saw. "Busy" is 12 of 16
+or 3 of 4 cores used outside. The second machine has 12 of its 16 GB available:
+
+| Option | 16 cores: agents / busy / heavy lanes, s | Test runs under half a core | Peak MB | 4 cores, 16 GB: agents / busy / heavy lanes, s | Test runs under half a core | Peak MB |
+|---|---|---|---|---|---|---|
+| A. tokens for `1.5 × C` | 19 / 45 / 51 | 0 / 0 / 0% | 15,400 | 35 / 59 / 145 | 0 / 0 / 0% | 5,700 |
+| B. tokens for `2 × C` | 14 / 27 / 49 | 0 / 13 / 60% | 19,600 | 30 / 44 / 145 | 0 / 27 / 0% | 5,700 |
+| C. tokens for `C`, as decided | 33 / 218 / 73 | 0 / 0 / 0% | 12,800 | 38 / 78 / 164 | 0 / 0 / 0% | 5,700 |
+| D. plain slots instead, 8 of 4 cores or 4 of 2 | 13 / 30 / 51 | 0 / 56 / 68% | 18,800 | 14 / 26 / 119 | 28 / 68 / 81% | 12,000 |
+| for comparison: waaagh#865 alone | 192 / 326 / 78 | 0 / 0 / 0% | 7,900 | never starts | | |
+
+D checks no memory: on the small machine it fills all 12 GB, and the model doesn't slow it down for that.
+
+**Recommended: A now, and B if the quiet-machine run below shows that overload costs little.** A gives most of
+the gain, keeps every test run above half a core even if overload costs 30%, and uses less memory. Its
+price is waiting on a busy host, 45 s against 27.
 
 **What remains unproven:**
 
@@ -806,7 +878,7 @@ the run below.
 - Waits on a light day. On the recorded day at its own pace the model has short builds wait 49 s on
   average under the shipped daemon, where the log shows about 5 s for all builds. The replay asks at
   fixed times, while an agent that waits asks later. The crowd and the heavy lanes don't have that fault.
-- Small memory. The modeled 4-core machine has 28 GB free; with 16 GB the 8 GB floor may hold builds back.
+- Small memory. Except in the table of choices, the modeled 4-core machine has 28 GB available.
 - Other tools than cargo, timing runs (`--alone`) and shared target folders are not in the workloads.
 
 The run that would settle the first, on this Mac with nothing else on it, is one command, about an hour

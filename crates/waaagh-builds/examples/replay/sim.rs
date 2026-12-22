@@ -111,6 +111,11 @@ pub(crate) struct Tuning {
     pub(crate) room_for_one: bool,
     /// The budget in tokens, over the machine's cores.
     pub(crate) budget: f64,
+    /// Memory kept free beside the builds, in MB; `None` is the daemon's 8 GB.
+    pub(crate) floor_mb: Option<u64>,
+    /// While a build runs, no other starts from the moment the 1-minute load passes this many
+    /// threads a core until it is under four fifths of that.
+    pub(crate) halt_load: Option<f64>,
     /// The share of a build's CPU time the daemon's sample attributes to it; the rest reads as
     /// external load.
     pub(crate) seen: f64,
@@ -137,6 +142,8 @@ impl Tuning {
         bound: None,
         room_for_one: false,
         budget: 1.0,
+        floor_mb: None,
+        halt_load: None,
         seen: 1.0,
     };
 
@@ -362,11 +369,21 @@ struct World {
     decider: Decider,
     running: BTreeMap<Id, Running>,
     started: BTreeMap<Id, f64>,
+    /// The 1-minute load, and whether it holds starts back ([`Tuning::halt_load`]).
+    load1: f64,
+    halted: bool,
 }
 
 /// Runs `lanes` on `machine` under `policy` until every build ended.
 pub(crate) fn run(lanes: &[Lane], machine: Machine, policy: Policy) -> Outcome {
-    let mut w = World { m: machine, decider: Decider::new(policy, machine), running: BTreeMap::new(), started: BTreeMap::new() };
+    let mut w = World {
+        m: machine,
+        decider: Decider::new(policy, machine),
+        running: BTreeMap::new(),
+        started: BTreeMap::new(),
+        load1: machine.external,
+        halted: false,
+    };
     let mut out = Outcome::default();
     // When each lane asks for its next build, and which that is.
     let mut next: Vec<(f64, usize)> = lanes.iter().map(|l| (l.start + l.builds.first().map_or(f64::INFINITY, |b| b.0), 0)).collect();
@@ -486,8 +503,14 @@ impl World {
     }
 
     fn load(&mut self, runnable: f64) {
-        if let Decider::Scripts(Scripts { budget: Some(b), .. }) = &mut self.decider {
-            b.load1 += (runnable - b.load1) * (1.0 - (-DT / 60.0).exp());
+        self.load1 += (runnable - self.load1) * (1.0 - (-DT / 60.0).exp());
+        match &mut self.decider {
+            Decider::Scripts(Scripts { budget: Some(b), .. }) => b.load1 = self.load1,
+            Decider::Daemon(d) => {
+                let most = d.tuning.halt_load.map_or(f64::INFINITY, |l| l * f64::from(self.m.cpus));
+                self.halted = self.load1 > if self.halted { 0.8 * most } else { most };
+            }
+            _ => {}
         }
     }
 
@@ -521,6 +544,9 @@ impl World {
     }
 
     fn admit(&mut self, step: u64) {
+        if self.halted && !self.running.is_empty() {
+            return;
+        }
         let Decider::Daemon(d) = &mut self.decider else { return };
         for (id, r) in d.admit(&mut self.running) {
             self.start(id, r, step);
@@ -569,6 +595,9 @@ impl Daemon {
         let mut cfg = Config::new(threads(f64::from(m.cpus) * tuning.budget));
         cfg.start_gap = Duration::from_secs_f64(tuning.start_gap_s);
         cfg.young = Duration::from_secs_f64(tuning.young_s);
+        if let Some(mb) = tuning.floor_mb {
+            cfg.floor_mem_mb = mb;
+        }
         if !tuning.reserve {
             cfg.head_reserve = Duration::from_hours(1000);
         }

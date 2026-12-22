@@ -50,6 +50,9 @@ export ORCHESTRATE_STATE_DIR="${BATS_TEST_TMPDIR:-$BATS_FILE_TMPDIR}/orch-state-
 # No suite reaches GitHub through orch_state_dir's repository-id read (#667): a new state dir beside
 # another one would otherwise run the host's real gh. state-repo-id.bats turns it on, with a stub.
 export ORCHESTRATE_REPO_ID_LOOKUP=off
+# No suite asks the user's real SSH agent whether it answers (orch_git_net, #809): ssh reads the real
+# ~/.ssh/config whatever HOME says. git-net-agent.bats turns the check on, with agents of its own.
+export ORCHESTRATE_SSH_AGENT_TIMEOUT=0
 # No suite paces its stubbed gh through gh-budget.sh unless it puts the shim on PATH itself.
 unset ORCHESTRATE_GH_BUDGET GH_BUDGET_ACTIVE
 # No suite posts review comments unless it sets ORCHESTRATE_REVIEW_POST itself: waaagh's own

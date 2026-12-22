@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Host-wide counting semaphores for gate-slot.sh, heavy-build-slot.sh and boot-slot.sh.
 # Source, do not execute. (The process-cwd listing is _lib.sh's proc_cwds, from spectra, #331.)
-# A slot is a directory (mkdir is atomic) holding "holder": four lines, PID, process start time as `ps`
-# prints it in the holder's time zone and locale, label, and that start time in UTC and the C locale.
-# The fourth line is the one compared (#867). Older copies of this file write three lines and compare the
-# second as text, so it stays while they still share the slots; start_alike reads theirs.
-# A holder whose PID is gone, or whose PID now belongs to a different process (start time differs),
+# A slot is a directory (mkdir is atomic) holding "holder": PID, process start time as `ps` prints it in the
+# holder's time zone and locale, label, that start time in UTC and the C locale, and on Linux a fifth line
+# with /proc's form of it (_proc_start.sh). The last of these is the one compared (start_id): a set clock
+# moves what ps says on Linux, not /proc's form (#874). Older copies of this file share the slots, so the
+# other lines stay: they compare the fourth (#867) or, before that, the second as text, and can still take
+# a live holder for gone once the clock is set. start_alike reads what the oldest write.
+# A holder whose PID is gone, or whose PID now belongs to a different process (start time or boot differs),
 # is stale: its slot is renamed away atomically (mv) and taken. A live PID whose start time cannot be
 # read (ps failed under load, now or at claim time) is live: nothing sweeps a slot it cannot disprove.
 # Sweeping and claiming run under a per-pool lock (a flock on POOL/.lock.flock, fd 8, and under it
@@ -26,7 +28,7 @@
 
 slot_root() { echo "${ORCHESTRATE_SLOT_DIR:-${ORCHESTRATE_STATE_DIR:-$HOME/.claude/orchestrate}/slots}"; }
 
-# proc_start, proc_start_utc, proc_id and proc_look: when a process started.
+# proc_start, proc_start_utc, proc_boot and proc_look: when a process started.
 # shellcheck source=_proc_start.sh
 source "${BASH_SOURCE[0]%/*}/_proc_start.sh"
 
@@ -64,22 +66,30 @@ start_same() {
   start_alike "$2" "$now" || [[ "$(proc_start "$1")" == "$2" ]]
 }
 
+# start_id FILE UTC BOOT: the start time to compare from a record: its line BOOT when that has /proc's form
+# and this host has a Linux /proc to compare it with, else its line UTC (empty in the oldest copies' records).
+start_id() {
+  local boot=""
+  [[ ! -r "${ORCHESTRATE_PROC_ROOT:-/proc}/sys/kernel/random/boot_id" ]] || boot="${3}{/^boot [0-9A-Za-z-][0-9A-Za-z-]* [0-9][0-9]*\$/h;};"
+  sed -n "${2}h;$boot\${x;p;}" "$1" 2>/dev/null || true
+}
+
 # slot_live DIR: the slot's holder is a running process (the same one that claimed it, as far as
 # can be told: a start time that cannot be read, then or now, does not make a live PID stale).
 slot_live() {
-  local pid start utc
+  local pid start
   [[ -f "$1/holder" ]] || return 1
   pid=$(sed -n 1p "$1/holder" 2>/dev/null || true)
   start=$(sed -n 2p "$1/holder" 2>/dev/null || true)
   [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
-  utc=$(sed -n 4p "$1/holder" 2>/dev/null || true)
-  start_same "$pid" "$start" "$utc"
+  start_same "$pid" "$start" "$(start_id "$1/holder" 4 5)"
 }
 
 # The pool lock (#524): a kernel flock on POOL/.lock.flock, on fd 8 (fd 9 is the flock of
 # shared-build.sh, which sources this file, and of hold.sh and main-sync.sh; nothing that sources
 # this file may use fd 8), and, held under it, the directory POOL/.lock with files start (as the
-# holder's: the ps line, then its UTC form) and pid: the process that holds both (slot_try's own process, a $(...) subshell in the wrappers).
+# holder's: the ps line, its UTC form, on Linux /proc's form) and pid: the process that holds both
+# (slot_try's own process, a $(...) subshell in the wrappers).
 # Only the flock holder judges or removes the directory, after re-reading it, so two waiters never
 # both break it and a verdict on a lock that changed hands is never acted on. The directory is
 # stale when its pid is gone, or alive with another start time; a pid without a start time (an
@@ -92,10 +102,10 @@ slot_flock_try() { perl -MFcntl=:flock -e 'open(my $f, ">&=", 8) or exit 2; floc
 # slot_lock_busy LOCKDIR (with the flock held): 0 while the lock is a live holder's, or young and
 # not provably dead; 1 when it is gone or was just removed, so the caller runs mkdir again.
 slot_lock_busy() {
-  local lock=$1 p s u p2 s2
+  local lock=$1 p s u p2 s2 u2
   [[ -d "$lock" ]] || return 1
   p=$(sed -n 1p "$lock/pid" 2>/dev/null || true) s=$(sed -n 1p "$lock/start" 2>/dev/null || true)
-  u=$(sed -n 2p "$lock/start" 2>/dev/null || true)
+  u=$(start_id "$lock/start" 2 3)
   if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then
     if [[ -n "$s$u" ]]; then
       ! start_same "$p" "$s" "$u" || return 0
@@ -107,7 +117,8 @@ slot_lock_busy() {
   fi
   # Remove it only while it is still the lock judged, and holds nothing else (else leave it, and wait).
   p2=$(sed -n 1p "$lock/pid" 2>/dev/null || true) s2=$(sed -n 1p "$lock/start" 2>/dev/null || true)
-  [[ "$p2" == "$p" && "$s2" == "$s" ]] || return 0
+  u2=$(start_id "$lock/start" 2 3)
+  [[ "$p2" == "$p" && "$s2" == "$s" && "$u2" == "$u" ]] || return 0
   [[ -z "$(find "$lock" -mindepth 1 -maxdepth 1 ! -name pid ! -name start 2>/dev/null)" ]] || return 0
   slot_pause lockbreak
   slot_lock_bury "$lock" || return 0
@@ -135,11 +146,11 @@ slot_lock_sweep() {
 # slot_lock POOLDIR: take the pool's sweep/claim lock (about 1 s of tries); 1 if still busy (fd 8
 # is then closed). Sets slot_me and slot_mystart, the holder written into the lock.
 slot_lock() {
-  local lock="$1/.lock" _ rc flocked=no said=no
+  local lock="$1/.lock" _ rc flocked=no said=no boot
   { exec 8>>"$1/.lock.flock"; } 2>/dev/null || return 1
   # This process's own pid, also in a $(...) subshell; bash 3.2 has no BASHPID.
   slot_me=${BASHPID:-$(exec sh -c 'echo "$PPID"')}
-  slot_mystart=$(proc_start "$slot_me")
+  slot_mystart=$(proc_start "$slot_me") boot=$(proc_boot "$slot_me")
   for _ in $(seq 1 20); do
     if [[ "$flocked" == no ]]; then
       rc=0; slot_flock_try || rc=$?
@@ -149,7 +160,7 @@ slot_lock() {
     if [[ "$flocked" == yes ]]; then
       if mkdir "$lock" 2>/dev/null; then
         # start first: a process killed before its pid write leaves a pid-less lock, judged by age.
-        { printf '%s\n%s\n' "$slot_mystart" "$(proc_start_utc "$slot_me")" >"$lock/start" && printf '%s\n' "$slot_me" >"$lock/pid"; } 2>/dev/null && return 0
+        { printf '%s\n' "$slot_mystart" "$(proc_start_utc "$slot_me")" ${boot:+"$boot"} >"$lock/start" && printf '%s\n' "$slot_me" >"$lock/pid"; } 2>/dev/null && return 0
         slot_lock_bury "$lock" || true
         break
       fi
@@ -173,8 +184,9 @@ slot_unlock() {
 
 # slot_try POOL N PID LABEL: take a free (or stale) slot of POOL for PID; prints the slot dir.
 slot_try() {
-  local pool n=$2 pid=$3 label=$4 i d tomb _ lost rc=1
-  pool="$(slot_root)/$1"
+  # A line break in the label would move the lines below it.
+  local pool n=$2 pid=$3 label=${4//$'\n'/ } i d tomb _ lost rc=1 boot
+  pool="$(slot_root)/$1" boot=$(proc_boot "$3")
   mkdir -p "$pool"
   slot_lock "$pool" || return 1
   for _ in 1 2 3; do
@@ -193,7 +205,7 @@ slot_try() {
         slot_pause claim
         # Written aside and hard-linked in (ln fails if a holder exists), so no reader ever sees a
         # half-written holder and no claim overwrites another's.
-        if { printf '%s\n%s\n%s\n%s\n' "$pid" "$(proc_start "$pid")" "$label" "$(proc_start_utc "$pid")" >"$d/.holder-$pid"; } 2>/dev/null &&
+        if { printf '%s\n' "$pid" "$(proc_start "$pid")" "$label" "$(proc_start_utc "$pid")" ${boot:+"$boot"} >"$d/.holder-$pid"; } 2>/dev/null &&
           ln "$d/.holder-$pid" "$d/holder" 2>/dev/null; then
           rm -f "$d/.holder-$pid"
           echo "$d"
@@ -248,28 +260,27 @@ trial_held() {
 }
 
 # First come, first served between cargo builds and timing runs (#820). A build that has to wait puts
-# a file in the cargo-wait folder, named by its PID: its start time and the second it came. A timing
-# run names the second it came in its cargo-drain holder's label ("trial-alone since=EPOCH"). Its drain
-# holds back only the builds that came in that second or later, and it takes no core while an earlier
-# build waits. So a stream of timing runs cannot keep a build out.
+# a file in the cargo-wait folder, named by its PID: its start time in UTC, the second it came, and on
+# Linux /proc's form of the start time, the one compared there. A timing run names the second it came in
+# its cargo-drain holder's label ("trial-alone since=EPOCH"). Its drain holds back only the builds that
+# came in that second or later, and it takes no core while an earlier build waits. So a stream of timing
+# runs cannot keep a build out.
 # cargo_wait_enter EPOCH / cargo_wait_leave: this process's file.
 cargo_wait_enter() {
-  local dir
-  dir="$(slot_root)/cargo-wait"
+  local dir boot
+  dir="$(slot_root)/cargo-wait" boot=$(proc_boot $$)
   mkdir -p "$dir" 2>/dev/null || return 0
-  { printf '%s\n%s\n' "$(proc_start_utc $$)" "$1" >"$dir/.$$" && mv -f "$dir/.$$" "$dir/$$"; } 2>/dev/null || true
+  { printf '%s\n' "$(proc_start_utc $$)" "$1" ${boot:+"$boot"} >"$dir/.$$" && mv -f "$dir/.$$" "$dir/$$"; } 2>/dev/null || true
 }
 cargo_wait_leave() { rm -f "$(slot_root)/cargo-wait/$$" 2>/dev/null || true; }
 # cargo_wait_before EPOCH: a live build that came before EPOCH waits. Files of ended builds are removed.
 cargo_wait_before() {
-  local f pid start now came rc=1
+  local f pid came rc=1
   for f in "$(slot_root)"/cargo-wait/*; do
     [[ -f "$f" ]] || continue
-    pid=${f##*/} start=$(sed -n 1p "$f" 2>/dev/null || true) came=$(sed -n 2p "$f" 2>/dev/null || true)
+    pid=${f##*/} came=$(sed -n 2p "$f" 2>/dev/null || true)
     [[ "$pid" =~ ^[0-9]+$ ]] || continue
-    now=""
-    if kill -0 "$pid" 2>/dev/null; then now=$(proc_start_utc "$pid"); else start=gone now=none; fi
-    if [[ -n "$start" && -n "$now" && "$now" != "$start" ]]; then rm -f "$f" 2>/dev/null || true; continue; fi
+    if ! kill -0 "$pid" 2>/dev/null || ! start_same "$pid" "" "$(start_id "$f" 1 3)"; then rm -f "$f" 2>/dev/null || true; continue; fi
     [[ ! "$came" =~ ^[0-9]+$ ]] || ((came >= $1)) || rc=0
   done
   return "$rc"

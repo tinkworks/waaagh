@@ -71,3 +71,5 @@ proc_record() {
 
 # proc_id PID: print its start time in the best form here; nothing when it is gone or cannot be read.
 proc_id() { (proc_look "$1"; [ -z "$look_start" ] || printf '%s\n' "$look_start"); }
+# proc_boot PID: the same in the first form only; nothing where there is no Linux /proc.
+proc_boot() { (proc_look "$1" "boot "; [ -z "$look_start" ] || printf '%s\n' "$look_start"); }

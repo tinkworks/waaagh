@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 # When a process started (_proc_start.sh, #870), and the locks judged by it: hold.sh, lane-claim.sh,
-# shared-build.sh and device-lock.sh. A live holder's lock is never free, whatever the time zone and locale
+# shared-build.sh and device-lock.sh, and the records of _slots.sh (#874). A live holder's lock is never free, whatever the time zone and locale
 # of the two, a set clock on Linux or an unreadable start time; a dead or reused PID's is. Linux's
 # /proc is a folder of files written here in its format (ORCHESTRATE_PROC_ROOT); one case reads the real
 # one where there is one. Run: bats scripts/proc-start.bats
@@ -280,4 +280,162 @@ SCRIPTS_WITH_LOCKS="hold lane guard shared device"
   dl release --token "$tok"
   [ "$output" = released ]
   [ ! -e "$ST/device.lock" ]
+}
+
+# --- the slot records (_slots.sh, #874) ----------------------------------------------------------
+# Three kinds: a slot's holder, the pool lock, a cargo-wait file. Beside this copy ("$SCRIPTS"), the real
+# ones of #862 and #873, which know only what ps says: copies sets them up in $T/862 and $T/873.
+copies() {
+  mkdir -p "$T/862" "$T/873"
+  cp "$SCRIPTS/testdata/slots862/_slots.sh.txt" "$T/862/_slots.sh"
+  cp "$SCRIPTS/testdata/slots873/_slots.sh.txt" "$T/873/_slots.sh"
+  cp "$SCRIPTS/testdata/slots873/_proc_start.sh.txt" "$T/873/_proc_start.sh"
+}
+# keep COPY [TICKS]: a process, $kept, holds one record of each kind as COPY writes them, until let_go.
+# With TICKS it started then, on a Linux.
+keep() {
+  export -f linux
+  export BOOT ORCHESTRATE_SLOT_DIR="$T/slots"
+  rm -rf "$T/slots" "$T/kept" "$T/let-go"
+  bash -c 'set -euo pipefail
+    [ -z "$2" ] || linux $$ "$2"
+    source "$1/_slots.sh"
+    slot_try gate 1 $$ unit >/dev/null
+    slot_lock "$ORCHESTRATE_SLOT_DIR/gate"
+    cargo_wait_enter 5
+    touch "$T/kept"
+    for _ in $(seq 1 1200); do [ ! -e "$T/let-go" ] || break; /bin/sleep 0.05; done' _ "$1" "${2:-}" 3>&- &
+  kept=$!
+  for _ in $(seq 1 400); do [ ! -e "$T/kept" ] || return 0; /bin/sleep 0.05; done
+  echo "keep $1: not ready"; return 1
+}
+let_go() { touch "$T/let-go"; [ -z "${kept:-}" ] || wait "$kept" || true; }
+teardown() { let_go; }
+# judge COPY: the kinds whose holder COPY takes for alive, asked on a copy of the records.
+judge() {
+  rm -rf "$T/asked"
+  cp -R "$T/slots" "$T/asked"
+  ORCHESTRATE_SLOT_DIR="$T/asked" bash -c 'set -euo pipefail
+    source "$1/_slots.sh"
+    p=$ORCHESTRATE_SLOT_DIR/gate live=""
+    if slot_live "$p/slot-1"; then live="$live slot"; fi
+    if slot_lock_busy "$p/.lock"; then live="$live lock"; fi
+    if cargo_wait_before 100; then live="$live wait"; fi
+    echo "live:$live"' _ "$1"
+}
+all="live: slot lock wait"
+# judged COPY WANT WHEN: judge COPY says WANT.
+judged() { local got; got=$(judge "$1"); [ "$got" = "$2" ] || { echo "$3: ${1##*/} says $got"; false; }; }
+
+@test "slot records: older copies' lines as they were, and on Linux one more with /proc's form (#874)" {
+  export TZ=Asia/Tokyo
+  for ticks in "" 777; do
+    keep "$SCRIPTS" "$ticks"
+    here=$(lstart "$kept") utc=$(LC_ALL=C TZ=UTC0 lstart "$kept") boot=${ticks:+$'\n'"boot $BOOT $ticks"}
+    [ "$here" != "$utc" ]
+    [ "$(cat "$T/slots/gate/slot-1/holder")" = "$kept"$'\n'"$here"$'\nunit\n'"$utc$boot" ]
+    [ "$(cat "$T/slots/gate/.lock/start")" = "$here"$'\n'"$utc$boot" ]
+    [ "$(cat "$T/slots/cargo-wait/$kept")" = "$utc"$'\n5'"$boot" ]
+    let_go
+  done
+}
+
+@test "Linux: a set clock frees no live holder's slot, pool lock or place in the queue (#874)" {
+  ps_says "Tue Dec 22 10:00:00 2026"
+  keep "$SCRIPTS" 777
+  for now in "Tue Dec 22 09:59:59 2026" "Mon Jan 5 03:04:05 2026" "Fri Jan 1 00:00:00 2038"; do
+    ps_says "$now"
+    judged "$SCRIPTS" "$all" "ps says $now"
+  done
+  # The same through a wrapper: the one slot is held, so the command never runs beside its holder.
+  rm -rf "$T/slots/gate/.lock"
+  run "$SCRIPTS/gate-slot.sh" --slots 1 --wait 0 -- touch "$T/ran"
+  [ "$status" -eq 75 ]
+  [ ! -e "$T/ran" ]
+  # Its own command still finds the slot it runs in.
+  ORCHESTRATE_SLOT_HELD="$T/slots/gate/slot-1" ORCHESTRATE_SLOT_HOLDER=$kept \
+    ORCHESTRATE_SLOT_START="$kept Tue Dec 22 10:00:00 2026" run slot_held
+  [ "$output" = gate ]
+}
+
+@test "Linux: a reused PID, a reboot and a dead holder free every slot record, whatever ps says (#874)" {
+  ps_says "Tue Dec 22 10:00:00 2026"
+  keep "$SCRIPTS" 777
+  linux "$kept" 778
+  judged "$SCRIPTS" "live:" "other ticks"
+  linux "$kept" 777
+  judged "$SCRIPTS" "$all" "the same process"
+  echo 11111111-2222-3333-4444-555555555555 >"$T/proc/sys/kernel/random/boot_id"
+  judged "$SCRIPTS" "live:" "after a reboot"
+  echo "$BOOT" >"$T/proc/sys/kernel/random/boot_id"
+  let_go
+  judged "$SCRIPTS" "live:" "dead"
+}
+
+@test "a slot record's /proc line that cannot be compared: a live holder stays, and without a /proc ps decides (#874)" {
+  ps_says "Tue Dec 22 10:00:00 2026"
+  keep "$SCRIPTS" 777
+  # Linux, and the holder's stat cannot be read just now.
+  mv "$T/proc/$kept/stat" "$T/stat"
+  judged "$SCRIPTS" "$all" "no stat"
+  mv "$T/stat" "$T/proc/$kept/stat"
+  # A line cut short is none: ps's line decides.
+  for f in "$T/slots/gate/slot-1/holder" "$T/slots/gate/.lock/start" "$T/slots/cargo-wait/$kept"; do
+    sed 's/^\(boot [0-9a-z-]*\) .*/\1/' "$f" >"$T/cut"
+    [ "$(tail -n 1 "$T/cut")" = "boot $BOOT" ]
+    cat "$T/cut" >"$f"
+  done
+  judged "$SCRIPTS" "$all" "cut short"
+  let_go
+  keep "$SCRIPTS" 777
+  rm -rf "$T/proc"
+  judged "$SCRIPTS" "$all" "no /proc"
+  ps_says "Mon Jan 5 03:04:05 2026"
+  judged "$SCRIPTS" "live:" "no /proc, another start time"
+}
+
+@test "copies of #862 and #873 and this one read each other's slot records (#874)" {
+  copies
+  for old in "$T/862" "$T/873"; do
+    for ticks in "" 777; do
+      for pair in "$old|$SCRIPTS" "$SCRIPTS|$old"; do
+        writer=${pair%|*} reader=${pair#*|}
+        rm -rf "$T/proc"
+        ps_says "Tue Dec 22 10:00:00 2026"
+        keep "$writer" "$ticks"
+        judged "$reader" "$all" "written by ${writer##*/}, ticks '$ticks'"
+        # A reused PID, as ps tells it, and a holder that ended.
+        ps_says "Tue Dec 22 11:22:33 2026"
+        judged "$reader" "live:" "reused, written by ${writer##*/}, ticks '$ticks'"
+        let_go
+        judged "$reader" "live:" "dead, written by ${writer##*/}, ticks '$ticks'"
+      done
+    done
+  done
+}
+
+@test "a slot label with a line break keeps its live holder's slot (#874)" {
+  export ORCHESTRATE_SLOT_DIR="$T/slots"
+  slot_try gate 1 $$ $'two\nlines' >/dev/null
+  slot_live "$T/slots/gate/slot-1"
+  [ "$(sed -n 3p "$T/slots/gate/slot-1/holder")" = "two lines" ]
+}
+
+@test "Linux: a trial inside a trial runs in place after the clock was set (#874)" {
+  export -f linux
+  export BOOT SCRIPTS ORCHESTRATE_TRIAL_LOCK="$T/trial.lock" ORCHESTRATE_TRIAL_MAX_LOAD=100000 ORCHESTRATE_TRIAL_SLOTS=1
+  unset ORCHESTRATE_TRIAL_IN ORCHESTRATE_TRIAL_IN_BOOT ORCHESTRATE_TRIAL_HELD
+  ps_says "Mon Jan 5 03:04:05 2026"
+  mv "$T/bin/ps" "$T/ps-later"
+  ps_says "Tue Dec 22 10:00:00 2026"
+  # A trial that started at tick 777; inside it, the clock is set and TICKS becomes the start of its PID.
+  outer() { TICKS=$1 bash -c 'linux $$ 777; exec "$SCRIPTS/trial-slot.sh" --wait 0 -- bash -c "$0"' \
+    'cp "$T/ps-later" "$T/bin/ps"; linux "${ORCHESTRATE_TRIAL_IN%% *}" "$TICKS"; "$SCRIPTS/trial-slot.sh" --wait 0 -- echo ran'; }
+  run outer 777
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"already inside a trial; running in it"*ran ]]
+  # The marker of a trial whose PID went to another process counts for nothing: the slot is waited for.
+  ps_says "Tue Dec 22 10:00:00 2026"
+  run outer 778
+  [ "$status" -eq 75 ] || { echo "$output"; false; }
 }

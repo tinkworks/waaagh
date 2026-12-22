@@ -464,6 +464,23 @@ wrap() { printf '%s' "${1//@/$2}"; }
   run_checks
 }
 
+@test "round 4: a function header after time or !, and cd that only prints or cannot run, do not move the directory (#782, #783)" {
+  L=$T/home/worktrees.noindex/widget
+  mkdir -p "$L"
+  local c
+  for c in 'time f() { cd D; }' 'time -p f () { cd D; }' 'time -- f() { cd D; }' '! f() { cd D; }' 'time ! f() { cd D; }' $'time f()\n{ cd D; }' $'time f ()\n{ cd D; }' $'! f()\n{ cd D; }' \
+    'time function f { cd D; }' 'command -v cd D' 'command -V cd D' 'command -pv cd D' 'env cd D' 'nohup cd D' 'exec cd D'; do
+    check deny "$T/widget" "${c//D/$L}; git worktree add y"
+    check allow "$T/widget" "${c//D/$T/tmp}; git worktree add $L/ok"
+  done
+  # A cd that does move the shell is still believed.
+  check allow "$T/widget" "command -p cd $L; git worktree add a"
+  check allow "$T/widget" "command cd $L; git worktree add a"
+  check allow "$T/widget" "builtin cd $L; git worktree add a"
+  check deny "$T/home" "command -p cd $T/widget; git worktree add a"
+  run_checks
+}
+
 # What bash does to the directory (found by running each form) against what the hook believes. D is
 # where the form cd's. In the first setting the shell starts outside the lane and D is the lane root:
 # when the cd does not run, `git worktree add y` lands outside, and the hook must refuse. In the
@@ -480,8 +497,6 @@ wrap() { printf '%s' "${1//@/$2}"; }
   local body conn form real start dir moved
   for body in "${BODY[@]}"; do
     for conn in "${CONN[@]}"; do
-      # time and ! in front only of a command or a compound, not of a function definition.
-      case "$conn:$body" in 'time '*:f* | 'time '*:function* | '! BODY'*:f* | '! BODY'*:function*) continue ;; esac
       for setting in out-in in-out; do
         if [[ "$setting" == out-in ]]; then start=$O dir=$L; else start=$L dir=$O; fi
         form=${conn//BODY/${body//D/$dir}}

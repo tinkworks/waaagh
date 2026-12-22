@@ -42,8 +42,8 @@
 #     the background, in a ( ) subshell, in a function body, inside if, for, while, until, case or
 #     select, nor in a { } group that is piped, backgrounded or behind && or ||; a { } group run
 #     plainly is this shell. Before a command, time (with -p, --), !, function NAME (its { may be on a
-#     later line), then/do/else and the openers above are modelled; a cd behind any other word is not
-#     the command word, so it is never believed. Everything else a cd may do makes the directory UNKNOWN from there on (or
+#     later line), then/do/else and the openers above are modelled; a cd behind a word the hook does not
+#     model is not believed. Everything else a cd may do makes the directory UNKNOWN from there on (or
 #     is undone at the end of a subshell or group): popd, a cd the hook cannot place, git -C "$UNKNOWN"
 #     (git -C $NAME is read when NAME is a known literal), env -C/--chdir. A relative PATH with an
 #     unknown directory is refused; an absolute PATH is judged as ever. PATH is read through quotes, ~,
@@ -106,7 +106,7 @@ temps=${WAAAGH_LANE_TEMP:-/tmp:/private/tmp:/var/folders${TMPDIR:+:$TMPDIR}}
 denies=""
 # Where the command has got to: cwd is only believed while cwd_ok is yes (a cd the hook cannot follow
 # makes it no), cdpath_maybe is yes when a relative `cd NAME` may land elsewhere (CDPATH, zsh's cdablevars).
-fn_keep=no env_chdir=no cwd0=$cwd cwd_ok=${WAAAGH_GUARD_CWD_OK:-yes} cdpath_maybe=${WAAAGH_GUARD_CDPATH:-no} tmp_reset=${WAAAGH_GUARD_TMP:-no} unread_done=no pipe_start=0 hd_shell=no fn_pending=no
+fn_keep=no env_chdir=no cd_blind=no cwd0=$cwd cwd_ok=${WAAAGH_GUARD_CWD_OK:-yes} cdpath_maybe=${WAAAGH_GUARD_CDPATH:-no} tmp_reset=${WAAAGH_GUARD_TMP:-no} unread_done=no pipe_start=0 hd_shell=no fn_pending=no
 cd_stack_cwd=() cd_stack_ok=() cd_stack_kind=() cd_stack_sub=() kw_depth=0 loop_name="" loop_vals=() loop_off=no
 [[ -z "${CDPATH:-}" ]] || cdpath_maybe=yes
 case "$cmd" in *[Cc][Dd][Pp][Aa][Tt][Hh]* | *[Cc][Dd][Aa][Bb][Ll][Ee]*) cdpath_maybe=yes ;; esac
@@ -538,7 +538,7 @@ scan_other() {
 analyze() {
   local k a nm
   local -a cl=()
-  env_chdir=no
+  env_chdir=no cd_blind=no
   # Redirections are not words of the command: >f 2>&1 <f &>f, and > f with its target next.
   for ((k = 0; k < ${#words[@]}; k++)); do
     a=${words[k]}
@@ -558,7 +558,11 @@ analyze() {
       function) shift; [[ "${1:-}" =~ $re_name ]] && shift ;;
       env | exec | command | builtin | nohup | time)
         nm=$1; shift
+        # env, nohup and exec cannot run cd (it is no program): the directory is not known after them.
+        case "$nm" in env | nohup | exec) cd_blind=yes ;; esac
         while [[ "${1:-}" == -* ]]; do
+          # command -v and -V only print what cd is.
+          case "$nm$1" in command-*[vV]*) cd_blind=print ;; esac
           case "$nm$1" in env-S* | env-[A-Za-z]*S* | env--split-string*) has_add "$*" && unread "env -S" ;; esac
           case "$nm$1" in env-C* | env--chdir*) env_chdir=yes ;; esac
           case "$nm$1" in env-u | env-C | env-S | env--chdir | env--unset | env--split-string | exec-a) shift ;; esac
@@ -587,7 +591,13 @@ run_cmd() {
   local base="" d
   [[ "$cwd_ok" == yes && "$env_chdir" == no ]] && base=$cwd
   case "${1##*/}" in
-    cd | pushd | popd) cwd_move "$@"; return 0 ;;
+    cd | pushd | popd)
+      case "$cd_blind" in
+        print) ;;
+        yes) cwd_ok=no ;;
+        *) cwd_move "$@" ;;
+      esac
+      return 0 ;;
     git)
       shift
       while (($#)); do
@@ -753,6 +763,20 @@ subst() {
   while [[ "$rest" == *"$pat"* ]]; do out+=${rest%%"$pat"*}$3; rest=${rest#*"$pat"}; done
   printf '%s' "$out$rest"
 }
+# fn_head: the words so far are a function header before its (: NAME, or function NAME, after any
+# time (with its options) and !.
+fn_head() {
+  local k=0
+  while ((k < ${#words[@]})); do
+    case "${words[k]}" in
+      '!') k=$((k + 1)) ;;
+      time) k=$((k + 1)); while [[ "${words[k]:-}" == -* ]]; do k=$((k + 1)); done ;;
+      *) break ;;
+    esac
+  done
+  [[ "${words[k]:-}" == function ]] && return 0
+  ((${#words[@]} - k == 1))
+}
 flush_cmd() {
   flush_word
   local top
@@ -787,7 +811,7 @@ flush_cmd() {
     fn_keep=no
   fi
   case "$1" in
-    '(') if ((${#words[@]} == 1)) || [[ "${words[0]:-}" == function ]]; then fn_pending=yes; fi
+    '(') if fn_head; then fn_pending=yes; fi
       cd_stack_cwd+=("$cwd"); cd_stack_ok+=("$cwd_ok"); cd_stack_kind+=(paren); cd_stack_sub+=(yes) ;;
     ')') if ((${#cd_stack_cwd[@]})); then
         top=$((${#cd_stack_cwd[@]} - 1))

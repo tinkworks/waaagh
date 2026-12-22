@@ -219,3 +219,7 @@ X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:238
 xargs rm -r	lane	deny	xargs-rm-r	spec:64
 xargs rm -r	main	deny	xargs-rm-r	spec:64
 /usr/bin/xargs rm -rf	main	deny	xargs-rm-r	spec:64
+S=$(date +%s)	lane	allow	plain	spec:255
+S=$(date +%s)	main	allow	plain	spec:255
+set -euo pipefail	lane	allow	plain	spec:258
+set -euo pipefail	main	allow	plain	spec:258

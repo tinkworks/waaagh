@@ -1007,9 +1007,8 @@ forbid_why() { printf '%s' "$1 is in the orchestrator's checkout $2 ($state_root
 # deny ID MSG, ask ID MSG: record a decision. ID is the rule's stable id (#638; the table in
 # lane-safety.md): it ends MSG in the reason as [ID] and goes to the decision log.
 denies="" asks="" line_bg=no deny_ids=() ask_ids=()
-# A refusal two readings share (analyze) is said once.
-deny() { [[ "; $denies; " == *"; $2 [$1]; "* ]] || denies="${denies:+$denies; }$2 [$1]"; deny_ids+=("$1"); }
-ask() { [[ "; $asks; " == *"; $2 [$1]; "* ]] || asks="${asks:+$asks; }$2 [$1]"; ask_ids+=("$1"); }
+deny() { denies="${denies:+$denies; }$2 [$1]"; deny_ids+=("$1"); }
+ask() { asks="${asks:+$asks; }$2 [$1]"; ask_ids+=("$1"); }
 # lane_deny ID MSG: a lane-mode rule; denied in a known lane, asked in the owner's own worktree session.
 lane_deny() {
   if is_known; then deny "$1" "$2"
@@ -1105,9 +1104,9 @@ local_props() {
 # expansion: the "blind" line of `tokenize ct`, bcheck) may set any variable, so it keeps every one
 # unknowable (vars_blind, #637), and a deletion through ~, $HOME, $PWD or $TMPDIR asks too. The
 # names the shell itself sets or reads specially (RANDOM, _, SECONDS, HOME...) are never recorded.
-# vars_moved: " HOME PWD " and so on, the names of those three, and of recorded ones a brace
-# expansion or glob may spell (record_vars, #780), the command may set itself (analyze): subst_word does not spell them out, and a bare cd loses the cwd (#645).
-var_names=() var_vals=() var_raw=() vars_text="" vars_mask="" vars_blind=no vars_moved=" "
+# vars_moved: " HOME PWD " and so on, the names of those three the command may set itself
+# (analyze): subst_word does not spell them out, and a bare cd loses the cwd (#645).
+var_names=() var_vals=() var_raw=() vars_text="" vars_mask="" vars_blind=no vars_moved=" " vars_plain=no
 # bare_count NAME: occurrences of NAME in vars_text other than $NAME and ${NAME}. In a data span of
 # vars_mask (`tokenize ct`: a comment, or a quoted string, quoted heredoc body or -X option word
 # given to a SAFE command, when nothing in the text can make data code or a name) NAME counts only
@@ -1144,120 +1143,75 @@ split_name() {
   unmark "$x"; x=${um//"\$$2"/} x=${x//"\${$2}"/}
   [[ "$x" =~ (^|[^A-Za-z0-9_])$2([^A-Za-z0-9_]|$) ]]
 }
-# glob_scan: collects in gm_rx, as regexes, the names a word of vars_text may spell through a brace
+# glob_moved TEXT [NAME]: sets gmv to those of HOME, PWD and TMPDIR a word of TEXT may spell through a brace
 # expansion or a glob, which every shell runs before export, read and the like see the name
 # (`export P{W,}D=~`, `export {P,}WD=/`, `read P?D`, `for P[W]D in /`; #645 review 2): the part of a
-# word before its first =, or the whole word when the text names a setter, or between for and in.
-# glob_hits NAME: one of them is NAME (HOME, PWD, TMPDIR, or a name record_vars records, #780).
-# Quotes and backslashes are dropped first (a quoted brace counts too), but the data spans of
-# `tokenize ct` are left out when nothing in the text runs text as code (its "data" line): the
-# program in `awk '{a[i]=1; n++}'` names no variable of this shell (#780). A word with a $ is left to
-# vars_blind (#637). A brace still open at the = may spell any name (gm_all; home: one
-# of the three), unless it closes in
-# the same word with no comma or `..` in it, which no shell expands; so may a range or bracket the
-# hook cannot read: false matches only refuse.
-# gs_rx, gs_all: the same from the words of this shell's own commands alone, not from a heredoc body,
-# a string or a comment that another program may read (glob_sets, vars_set): a write or a command
-# word through a recorded name is judged by these, a deletion by all.
-gm_rx=() gm_all=no gs_rx=() gs_all=no vars_set=" "
+# word before its first =, or, when TEXT names a setter, the whole word. Quotes and backslashes are
+# dropped first (a quoted brace counts too) and a word with a $ is left to vars_blind (#637); a
+# range, an unclosed brace or a bracket the hook cannot read counts as all three: false matches
+# only refuse. With NAME, for that one alone (var_set): a range counts as any text, and so does what
+# an unclosed brace leaves open (`X{';',Y}` is split at its quoted `;`).
+gmv=""
 # re_match WORD RX: [[ =~ ]] as a command, so its status (2 for a bad regex) is a command's.
 re_match() { [[ "$1" =~ $2 ]]; }
-glob_hits() {
-  local rx rc
-  [[ $gm_all != yes ]] || return 0
-  [[ $gm_all != home || ! "$1" =~ ^(HOME|PWD|TMPDIR)$ ]] || return 0
-  for rx in ${gm_rx[@]+"${gm_rx[@]}"}; do
-    rc=0
-    re_match "$1" "$rx" 2>/dev/null || rc=$?
-    ((rc == 1)) || return 0
-  done
-  return 1
-}
-glob_sets() { local gm_rx gm_all=$gs_all; gm_rx=(${gs_rx[@]+"${gs_rx[@]}"}); glob_hits "$1"; }
-# glob_word WORD: one word of glob_scan's; returns 1 when gm_all is yes, so no other word matters.
-glob_word() {
-  local w=$1 full=$1 re c k b m o x y brk='^[!^]?]?[^]]*]'
-  local rr='\{([^{},]*)\.\.([^{},]*)\}' rn='^-?[0-9]+(\.\.-?[0-9]+)?$'
-  w=${w%%=*}
-  w=${w//\"/} w=${w//\'/} w=${w//\\/}
-  [[ "$w" == *[\{*?[]* && "$w" != *'$'* ]] || return 0
-  o=${w//[^\{]/} c=${w//[^\}]/}
-  if ((${#o} > ${#c})); then
-    o=${full//[^\{]/} c=${full//[^\}]/}
-    if ((${#o} == ${#c})) && [[ "$full" != *,* && "$full" != *..* ]]; then return 0; fi
-    if [[ "$full" == *[=,]* ]]; then gm_all=yes; return 1; fi
-    # No = or comma (`"{\"a\":`, a lone {): only for HOME, PWD and TMPDIR, and with a letter.
-    [[ "$w" != *[A-Za-z]* ]] || gm_all=home
-    return 0
-  fi
-  # A range is digits, one character, or (a mix) anything: \003, \004, \005 below.
-  while [[ "$w" =~ $rr ]]; do
-    m=${BASH_REMATCH[0]} x=${BASH_REMATCH[1]} y=${BASH_REMATCH[2]} c=$'\005'
-    if [[ "$x" =~ $rn && "$y" =~ $rn ]]; then c=$'\003'; elif ((${#x} == 1)) && [[ "$y" == ? || "$y" == ?..* ]]; then c=$'\004'; fi
-    w=${w/"$m"/$c}
-  done
-  [[ "$w" == *[A-Za-z$'\004\005']* ]] || return 0
-  if [[ "$w" == *"{"* && "$w" == *..* ]]; then gm_all=yes; return 1; fi
-  re="" b=0 k=0
-  while ((k < ${#w})); do
-    c=${w:k:1} k=$((k + 1))
-    case "$c" in
-      [A-Za-z0-9_]) re+=$c ;;
-      '*' | $'\005') re+='.*' ;;
-      '?' | $'\004') re+='.' ;;
-      $'\003') re+='[-0-9]+' ;;
-      '{') re+='(' b=$((b + 1)) ;;
-      # An empty alternative is no valid ERE: Q{0} matches nothing as one.
-      ',') if ((b > 0)); then [[ "$re" != *[\(\|] ]] || re+='Q{0}'; re+='|'; else re+=','; fi ;;
-      '}') if ((b > 0)); then [[ "$re" != *[\(\|] ]] || re+='Q{0}'; re+=')' b=$((b - 1)); else re+='[}]'; fi ;;
-      '[')
-        if [[ "${w:k}" =~ $brk ]]; then
-          m=${BASH_REMATCH[0]} k=$((k + ${#BASH_REMATCH[0]}))
-          [[ "$m" != '!'* ]] || m="^${m#!}"
-          re+="[$m"
-        else re+='[[]'; fi
-        ;;
-      '^') re+='\^' ;;
-      ']') re+='[]]' ;;
-      *) re+="[$c]" ;;
-    esac
-  done
-  if ((b != 0)); then gm_all=yes; return 1; fi
-  gm_rx+=("^($re)\$")
-}
-glob_scan() {
-  local text=$vars_text w setter=no infor=no exact=no IFS=$' \t\n;|&()<>'
-  gm_rx=() gm_all=no
-  gs_rx=() gs_all=no
-  [[ "$text" == *[\{*?[]* ]] || return 0
-  if [[ "$vars_mask" == *$'\n'[vw]$'\036'* ]]; then
-    while IFS= read -r w; do [[ "$w" != [vw]$'\036'* ]] || glob_word "${w#*$'\036'}" || break; done <<<"$vars_mask"
-    gs_rx=(${gm_rx[@]+"${gm_rx[@]}"}) gs_all=$gm_all gm_rx=() gm_all=no
-  fi
-  # Nothing runs text as code: a partly quoted word is read from the tokenizer's words alone.
-  if [[ "$vars_mask" == *$'\ndata'* ]]; then
-    exact=yes
-    text=$(VM=$vars_mask LC_ALL=C awk 'BEGIN { RS = "\001"; k = split(ENVIRON["VM"], r, "\n")
-        for (j = 2; j <= k; j++) if (split(r[j], p, " ") == 2) hi[p[1]] = p[2] }
-      { for (i = 1; i <= length($0); i++) if (i in hi) { printf "0"; i = hi[i] } else printf "%s", substr($0, i, 1) }' <<<"$text")
-    [[ "$text" == *[\{*?[]* ]] || return 0
-  fi
+glob_moved() {
+  local w re c o k b n m rc setter=no IFS=$' \t\n;|&()<>' brk='^[!^]?]?[^]]*]'
+  gmv=""
+  [[ "$1" == *[\{*?[]* ]] || return 0
   # Patterns in variables: bash 3.2 reads some written inline as literal text.
-  local rs='(^|[^A-Za-z0-9_-])(read|readarray|mapfile|printf|getopts|vared|export|declare|typeset|local|readonly|eval)([^A-Za-z0-9_-]|$)'
-  if [[ "$text" =~ $rs ]]; then setter=yes; fi
+  local range='^(.*)\{[^{},]*\.\.[^{},]*\}(.*)$' names=${2:-HOME PWD TMPDIR}
+  local rs='(^|[^A-Za-z0-9_-])(read|readarray|mapfile|printf|for|select|getopts|vared|export|declare|typeset|local|readonly|eval)([^A-Za-z0-9_-]|$)' rx
+  if [[ -n "${2:-}" || "$1" =~ $rs ]]; then setter=yes; fi
   set -f
-  for w in $text; do
-    case "$w" in for | select | foreach) infor=yes ;; in | do) infor=no ;; esac
+  for w in $1; do
     [[ "$w" == *[\{*?[]* ]] || continue
-    [[ "$w" == *=* || $setter == yes || $infor == yes ]] || continue
-    [[ $exact == no || "$w" != *[\"\'\\]* ]] || continue
-    glob_word "$w" || break
+    if [[ "$w" == *=* ]]; then w=${w%%=*}; elif [[ $setter == no ]]; then continue; fi
+    w=${w//\"/} w=${w//\'/} w=${w//\\/}
+    if [[ -n "${2:-}" ]]; then
+      while [[ "$w" =~ $range ]]; do w="${BASH_REMATCH[1]}*${BASH_REMATCH[2]}"; done
+      o=${w//[^\{]/} c=${w//[^\}]/}
+      if ((${#o} > ${#c})); then w="${w%%\{*}*"; elif ((${#o} < ${#c})); then w="*${w##*\}}"; fi
+    fi
+    [[ "$w" == *[\{*?[]* && "$w" != *'$'* && "$w" == *[A-Za-z]* ]] || continue
+    if [[ "$w" == *"{"* && "$w" == *..* ]]; then gmv=$names; break; fi
+    re="" b=0 k=0
+    while ((k < ${#w})); do
+      c=${w:k:1} k=$((k + 1))
+      case "$c" in
+        [A-Za-z0-9_]) re+=$c ;;
+        '*') re+='.*' ;;
+        '?') re+='.' ;;
+        '{') re+='(' b=$((b + 1)) ;;
+        # An empty alternative is no valid ERE: Q{0} matches nothing as one.
+        ',') if ((b > 0)); then [[ "$re" != *[\(\|] ]] || re+='Q{0}'; re+='|'; else re+=','; fi ;;
+        '}') if ((b > 0)); then [[ "$re" != *[\(\|] ]] || re+='Q{0}'; re+=')' b=$((b - 1)); else re+='[}]'; fi ;;
+        '[')
+          if [[ "${w:k}" =~ $brk ]]; then
+            m=${BASH_REMATCH[0]} k=$((k + ${#BASH_REMATCH[0]}))
+            [[ "$m" != '!'* ]] || m="^${m#!}"
+            re+="[$m"
+          else re+='[[]'; fi
+          ;;
+        '^') re+='\^' ;;
+        ']') re+='[]]' ;;
+        *) re+="[$c]" ;;
+      esac
+    done
+    if ((b != 0)); then gmv=$names; break; fi
+    for n in $names; do
+      rc=0 rx="^($re)\$"
+      re_match "$n" "$rx" 2>/dev/null || rc=$?
+      ((rc == 1)) || [[ " $gmv " == *" $n "* ]] || gmv+="${gmv:+ }$n"
+    done
   done
-  # The same words as the shell splits them, where quotes hide a blank or a brace.
-  if [[ $gm_all != yes && "$vars_mask" == *$'\nw\036'* ]]; then
-    while IFS= read -r w; do [[ "$w" != $'w\036'* ]] || glob_word "${w#*$'\036'}" || break; done <<<"$vars_mask"
-  fi
   set +f
+}
+# var_set NAME: a command of the text that sets variables may set NAME though the text does not spell
+# it out: through a brace expansion or a glob, quotes, or printf's -vNAME (#780). No value is known.
+var_set() {
+  local rs='(^|[^A-Za-z0-9_-])((read|readarray|mapfile|getopts|vared|export|declare|typeset|local|readonly|unset|integer|float)([^A-Za-z0-9_-]|$)|(printf|print)[[:space:]]+-)' rv="-[A-Za-z]*v[\"'\\]*$1([^A-Za-z0-9_]|\$)"
+  [[ $vars_plain == no && "$vars_text" =~ $rs ]] || return 1
+  [[ "$vars_text" =~ $rv ]] || split_name "$vars_text" "$1" || { glob_moved "$vars_text" "$1"; [[ -n "$gmv" ]]; }
 }
 # subst_var WORD: WORD with a leading $NAME or ${NAME} replaced by its recorded literal value. An
 # unbraced $NAME may be followed by /, . or - (`$F.new`), which neither bash nor zsh reads as part of
@@ -1276,17 +1230,6 @@ subst_var() {
   done
   return 1
 }
-# lit_vals WORD: sets lv to WORD with each literal recorded for its leading $NAME or ${NAME}.
-lv=()
-lit_vals() {
-  local k
-  lv=()
-  [[ "${depth:-0}" == 0 ]] || return 0
-  [[ "$1" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$ || "$1" =~ ^\$([A-Za-z_][A-Za-z0-9_]*)([/.-].*)?$ ]] || return 0
-  for ((k = 0; k < ${#var_names[@]}; k++)); do
-    [[ "${var_names[k]}" != "${BASH_REMATCH[1]}" ]] || lv+=("${var_vals[k]}${BASH_REMATCH[2]}")
-  done
-}
 # cmd_lit WORD: WORD is $NAME or ${NAME} and NAME holds a recorded literal (subst_var's terms) of
 # plain characters only (no quote, glob, $, backquote or backslash): prints it as written (#609).
 # Not when the line names IFS, or IFS is not the default: bash splits $X on IFS, so `X=rmx-rf;
@@ -1298,23 +1241,22 @@ cmd_lit() {
   if [[ "$1" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$ || "$1" =~ ^\$([A-Za-z_][A-Za-z0-9_]*)$ ]]; then name=${BASH_REMATCH[1]}; else return 1; fi
   for ((k = ${#var_names[@]} - 1; k >= 0; k--)); do
     [[ "${var_names[k]}" == "$name" ]] || continue
-    [[ "$vars_set" != *" $name "* && "$(bare_count "$name")" == 1 && "${var_raw[k]}" =~ ^[A-Za-z0-9_./~@%+=:,\ -]*$ ]] || return 1
+    [[ "$(bare_count "$name")" == 1 && "${var_raw[k]}" =~ ^[A-Za-z0-9_./~@%+=:,\ -]*$ ]] || return 1
     printf '%s\n' "${var_raw[k]}"; return 0
   done
   return 1
 }
 
 tilde="~"
-# moved_word WORD: WORD starts with ~, $HOME, $PWD, $TMPDIR or a recorded $NAME (braced or not) and
-# the command sets that name itself (vars_moved); sets mvn to the name (#645).
+# moved_word WORD: WORD starts with ~, $HOME, $PWD or $TMPDIR (braced or not) and the command sets
+# that name itself (vars_moved); sets mvn to the name (#645).
 mvn=""
-moved_set() { local vars_moved=$vars_set; moved_word "$1"; }
 moved_word() {
   mvn=""
   [[ "$vars_moved" != " " ]] || return 1
   case "$1" in "~" | \~/*) [[ "$vars_moved" != *" HOME "* ]] || mvn=HOME ;; esac
   unmark "$1"
-  if [[ -z "$mvn" && "$um" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*)([}/.-]|$) && "$vars_moved" == *" ${BASH_REMATCH[1]} "* ]]; then mvn=${BASH_REMATCH[1]}; fi
+  if [[ -z "$mvn" && "$um" =~ ^\$\{?(HOME|PWD|TMPDIR)([}/]|$) && "$vars_moved" == *" ${BASH_REMATCH[1]} "* ]]; then mvn=${BASH_REMATCH[1]}; fi
   [[ -n "$mvn" ]]
 }
 # tied_moved WORD: WORD starts with $NAME or ${NAME}, NAME one of zsh's tied pairs (re_special),
@@ -1569,18 +1511,15 @@ check_write() {
   # judged by its value, as check_delete judges it (`X=../x; echo y > "$X"`, #490).
   local ww s
   if subst_word "$w" "$base"; then ww=$sw
+  elif s=$(subst_var "$w"); then ww=$s
   else
-    # A name a brace expansion or glob may set again (vars_set, #780).
-    if [[ -n "$lane" ]] && moved_set "$w" && [[ ! "$mvn" =~ ^(HOME|PWD|TMPDIR)$ ]]; then
-      lane_deny ls-vars-moved "$what $w: the command may set $mvn again, so the hook cannot tell where it leads; spell the path out"; return 0
-    fi
-    if s=$(subst_var "$w"); then ww=$s
-    else
-      # A name set more than once: each literal it was given is judged.
-      lit_vals "$w"
-      for m in ${lv[@]+"${lv[@]}"}; do judge_write "$m" "$base" "$what $w (as $m)"; done
-      return 0
-    fi
+    # Given more than one literal value: judged by each.
+    [[ "${depth:-0}" == 0 && "$w" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?([/.-].*)?$ ]] || return 0
+    local name=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]} k
+    local vals=()
+    for ((k = 0; k < ${#var_names[@]}; k++)); do [[ "${var_names[k]}" != "$name" ]] || vals+=("${var_vals[k]}"); done
+    ((${#vals[@]} < 2)) || for k in "${vals[@]}"; do judge_write "$k$rest" "$base" "$what $w"; done
+    return 0
   fi
   mk="${#denies}.${#asks}"
   judge_write "$ww" "$base" "$what $w"
@@ -2061,7 +2000,10 @@ git_env_note() {
 # "op\036<operator>\036\036" line, an operator that ends no command (after a `)`); a
 # "bad\036<why>\036\036" line, an ANSI-C string the hook cannot decode as the shells do; a
 # "baddq\036<why>\036\036" line, a $"..." string; a "badhd\036<why>\036\036" line, a heredoc the
-# hook cannot be sure it reads as every shell does (hdword, grab; #644). Comments are skipped; a quoted newline stays in
+# hook cannot be sure it reads as every shell does (hdword, grab; #644); a "badsub\036<why>\036\036"
+# line, text the shells read differently from there on (doubt; #780). "mark\036<n>\036\036" and
+# "cont\036<n>\036\036": two readings of one text meet; the second goes on at the mark (analyze). With
+# a third argument of 1 the text is plain (plain): $((...)) runs no command. Comments are skipped; a quoted newline stays in
 # its word as \035, so one command is always one line.
 # An ANSI-C string ($'...') is decoded as bash and zsh decode it (\n \t \\ \' \" \xHH \NNN \uHHHH
 # \UHHHHHHHH as UTF-8, \e \E \a \b \f \r \v \?), its characters quoted. $"..." is read as zsh reads
@@ -2070,30 +2012,23 @@ git_env_note() {
 # its body with newlines as \035: L when the body is literal (a quoted delimiter, or no backslash,
 # backquote or expansion the hook cannot spell out), X when the shell expands what the hook cannot
 # see (#594).
-# The reading (analyze) is $reading; "alt\036<reading>" lines at the end name the older ones that end
-# some $(...) elsewhere. A "badsub\036<why>\036\036" line is a $(...) whose end, or a ${ } whose
-# meaning, the shells do not agree on (#780).
 # `tokenize ct` prints instead where the text holds data, for bare_count: a first line 1 when the
 # text may turn data into code or a variable name in this shell (G: a word eval, source, ., trap,
 # alias, read, mapfile, select, function... where a command starts, or as an assignment's value; a
 # function definition `()`; $_; a command word outside the allowlist AL, quoted, escaped or wrapped,
 # or a setter option (cmdok); arithmetic on an expansion; a heredoc the hook may misread), else 0; then one "FIRST LAST" line (byte offsets in the text, from
-# 1) per data span: a comment, and, in a command whose command word is in SAFE (printf only with a
+# 1) per data span ("plain" and "blind" lines may follow: plain, B): a comment, and, in a command whose command word is in SAFE (printf only with a
 # format of %s, %b and %q alone), a single-quoted string, a quoted heredoc's body or a -X option word
-# that is not part of the command word or an assignment. A "w\036WORD" or "v\036WORD" line is one of bwords (w: partly quoted); a "data" line after them says nothing in the
-# text runs text as code in this shell, a "blind" line that a name may be set unseen. SAFE commands
-# never use an argument as a name, an arithmetic expression or code in this shell; shells and
-# wrappers (sh -c, env, xargs, find, ssh, nohup...) are left out, so their scripts stay code.
+# that is not part of the command word or an assignment. SAFE commands never use an argument as a
+# name, an arithmetic expression or code in this shell; shells and wrappers (sh -c, env, xargs, find,
+# ssh, nohup...) are left out, so their scripts stay code.
 tokenize() {
-  LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" -v CT="${1:-}" -v QF="${2:-}" -v MODE="$reading" '
+  LC_ALL=C awk -v US="$US" -v OP="$OP" -v NL=$'\035' -v MK="$MK" -v RG="$RG" -v CT="${1:-}" -v QF="${2:-}" -v PL="${3:-0}" '
   BEGIN {
     split("printf echo grep egrep fgrep rg sed awk gawk jq yq cat head tail cut tr sort uniq wc git gh python3 python node perl ruby mkdir touch cp mv rm ln ls diff tee date basename dirname realpath readlink shellcheck actionlint bats curl tar base64 shasum sha256sum xxd od paste comm nl fold column seq sleep mktemp chmod du df file true false :", w, " ")
     for (k in w) SAFE[w[k]] = 1
     split("eval source . trap alias emulate sched fc autoload functions zle enable zmodload read mapfile readarray getln vared sysread zcompile function coproc select", w, " ")
     for (k in w) GW[w[k]] = 1
-    # Words that run their text as code in this shell: no span is data for glob_scan (R).
-    split("eval source . trap alias emulate sched fc autoload functions zle enable zcompile", w, " ")
-    for (k in w) EV[w[k]] = 1
     split("if then else elif do while until ! { } time noglob nocorrect command builtin exec - coproc", w, " ")
     for (k in w) KW[w[k]] = 1
     split("command builtin exec noglob nocorrect - time coproc", w, " ")
@@ -2112,12 +2047,73 @@ tokenize() {
     # Builtins whose words name the variables they set (bcheck, #637).
     split("export typeset declare local readonly unset integer float private let getopts zparseopts read mapfile readarray getln vared sysread select coproc", w, " ")
     for (k in w) SET[w[k]] = 1
-    G = R = MODE < 2; B = 0; nd = 0; psn = 0; top = 0; LV = 0; SL = 0; SS = ""
-    NAR = "a (( that is no arithmetic, whose end the shells find in different ways (write ( ( with a blank)"
-    HSH = "a # right after a ), < or >, which only some shells read as a comment"
-    CMT = "a comment inside it with a quote, a backslash or an unpaired parenthesis, which bash 3.2 reads in two ways (move the comment out)"
-    GLW = "a (# after a command name, which zsh reads as a glob and bash as a comment"
-    FSW = "${ CMD; } runs CMD in bash 5.3 and is a bad substitution elsewhere"
+    # plain: commands and keywords no argument of which this shell reads as a name or as code.
+    split("awk gawk jq python3 python cargo make npm node go git gh ls cat head tail wc grep rg sed sort uniq cut tr diff date sleep mkdir touch cp mv rm ln find tee chmod curl basename dirname du bats shellcheck echo printf cd true false test : [ [[", w, " ")
+    for (k in w) PC[w[k]] = 1
+    split("if then elif else do while until ! {", w, " ")
+    for (k in w) PK[w[k]] = 1
+    NM = "[A-Za-z_][A-Za-z0-9_]*"
+    NUM = "\\$[(](date [+]%s|wc -[lcw] < ?[A-Za-z0-9_./-]+)[)]"
+    AT = "([A-Za-z0-9_ +*/%<>=&|!?:,~^-]|[0-9]#[0-9A-Za-z]|\\$" NM "|\\$[{]#?" NM "[}]|" NUM ")"
+    ARI = "\\$[(][(](" AT "|[(]" AT "*[)])+[)][)]"
+    SUB = "\\$[(][A-Za-z0-9_ ./:,=+%@-]+[)]"
+    VAR = "\\$(" NM "|[{]#?" NM "[}]|[?#@*0-9])"
+    DQ = "\"([^\"\\\\`$]|\\\\[\"\\\\$nt]|" VAR "|" ARI "|" SUB ")*\""
+    G = 0; B = 0; nd = 0; psn = 0; top = 0; nmk = 0
+  }
+  # plain(t): every shell reads t alike, each command in it is one that sets no variable, and its
+  # arithmetic holds numbers only. The one thing that makes a verdict looser (PL); the forms and the
+  # reason for each are in lane-safety.md, "Plain forms". K is t with each string and expansion replaced.
+  function plain(t,   K, c, m, k, n, a, w, nw, j, o) {
+    if (length(t) > 20000 || index(t, "<<") || index(t, "=~")) return 0
+    K = ""; NMS = ""
+    while (t != "") {
+      c = substr(t, 1, 1)
+      if (match(t, /^[A-Za-z0-9_ \t\n.\/:,=+%@~^?*{}!;&|<>-]+/)) K = K substr(t, 1, RLENGTH)
+      else if (c == "\047" && match(t, /^\047[^\047]*\047/)) K = K (K ~ /printf[ \t]+$/ && t ~ /^\047[-$\047]/ ? "$" : "\001")
+      else if (c == "\"" && match(t, "^" DQ)) {
+        m = substr(t, 1, RLENGTH)
+        if (m ~ /\$[A-Za-z_][A-Za-z0-9_]*\[|case/) return 0
+        K = K (K ~ /printf[ \t]+$/ && m ~ /^"[-$"]/ ? "$" : "\001")
+        n = RLENGTH; nums(m); RLENGTH = n
+      }
+      else if (match(t, "^" ARI) || match(t, "^" NUM)) { n = RLENGTH; nums(substr(t, 1, n)); K = K "0"; RLENGTH = n }
+      else if (match(t, "^" VAR)) K = K substr(t, 1, RLENGTH)
+      else if (match(t, "^" SUB) && substr(t, 1, RLENGTH) !~ /case/) K = K "\001"
+      else if (K ~ /(^|[ \t\n;&|])$/ && match(t, /^(#[^\n]*|\[\[?[ \t]|\]\]?([ \t\n;]|$)|\\\n)/)) { if (c != "#" && c != "\\") K = K substr(t, 1, RLENGTH) }
+      else return 0
+      t = substr(t, RLENGTH + 1)
+    }
+    gsub(/[0-9]?[<>]&[0-9-]/, "", K); gsub(/&>/, ">", K); gsub(/set -[eux]+(o pipefail)?/, ":", K)
+    # Each name in its arithmetic is only ever given a number.
+    n = split(NMS, a, " ")
+    for (k = 1; k <= n; k++) {
+      o = " " K " "; if (tolower(a[k]) ~ /path$|pwd$|^(match|mbegin|mend|psvar|fignore|reply|ifs|home|tmpdir|_)$/) return 0
+      gsub("[$]([{]#?)?" a[k] "[^A-Za-z0-9_]", " ", o)
+      if (!gsub("[ \t\n;&|]" a[k] "=[0-9]+[ \t\n;&|]|[ \t\n;&|]for " a[k] " in [0-9 .{}]+[;\n]", " ; ", o)) return 0
+      if ((" " o " ") ~ ("[^A-Za-z0-9_]" a[k] "[^A-Za-z0-9_]")) return 0
+    }
+    n = split(K, a, /[;\n&|]+/)
+    for (k = 1; k <= n; k++) {
+      nw = split(a[k], w, /[ \t]+/)
+      for (j = 1; j <= nw && (w[j] == "" || w[j] in PK || w[j] ~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/); j++) if (gsub(/[{]/, "{", w[j]) != gsub(/[}]/, "}", w[j]) && w[j] != "{") return 0
+      if (j > nw) continue
+      if (w[j] ~ /^(done|fi|[}])$/) { if (w[j + 1] !~ /^([0-9]?[<>].*)?$/) return 0; continue }
+      if (w[j] == "for") { if (w[j + 1] !~ /^[A-Za-z_][A-Za-z0-9_]*$/ || w[j + 2] != "in") return 0 }
+      else if (!(w[j] in PC) || (w[j] == "printf" && w[j + 1] !~ /^[\001A-Za-z%]/)) return 0
+      for (j++; j <= nw; j++) {
+        if (gsub(/[{]/, "{", w[j]) != gsub(/[}]/, "}", w[j]) || (w[j] == "]]" && w[j + 1] != "")) return 0
+      }
+    }
+    return 1
+  }
+  # nums(m): notes the names (NMS) in each arithmetic expansion of m.
+  function nums(m,   x) {
+    while (match(m, ARI)) {
+      x = substr(m, RSTART, RLENGTH); m = substr(m, RSTART + RLENGTH)
+      gsub(NUM, " ", x); gsub(/[$][{]#[^}]*[}]/, " ", x)
+      while (match(x, /[A-Za-z0-9_#]+/)) { if (substr(x, RSTART, 1) !~ /[0-9]/) NMS = NMS " " substr(x, RSTART, RLENGTH); x = substr(x, RSTART + RLENGTH) }
+    }
   }
   # mk(c): c quoted or escaped, marked when the shell would expand it unquoted (MK above).
   function mk(c,   k) { k = index("{},()#^~*", c); return k ? substr(MK, k, 1) : c }
@@ -2126,12 +2122,34 @@ tokenize() {
   # that ends it).
   function flush() {
     if (have) {
+      # zsh takes a { that starts a command, or a } that ends one, without a blank beside it.
+      if (word != "{" && word != "}" && ((wb > 0 && substr(word, 1, 1) == "{") || wb < 0)) doubt("a { or } that only some shells read as a word of its own; put blanks around it")
       if (CT && top && word ~ /^-[A-Za-z]+$/ && substr(cts, cpos - length(word), length(word)) == word) { ps_a[++psn] = cpos - length(word); ps_b[psn] = cpos - 1; ps_t[psn] = ntok + 1 }
       toks = toks (ntok ? US : "") word; xf = xf (wx ? "1" : "0"); qf = qf (wq ? "1" : "0"); ntok++; last = word; word = ""; have = 0
     }
-    wx = 0; wq = 0
+    wx = 0; wq = 0; wb = 0
   }
   function put(r) { out[++nout] = r }
+  # doubt(why): from here on the shells do not all read the text alike, so what follows may be read
+  # wrong: refused (#780). The first one is always seen: up to it every shell reads what the hook reads.
+  function doubt(why) { put("badsub\036" why "\036\036") }
+  # odd(s, i): the $ or < at i is split from what it opens by an escaped newline, or opens ${ CMD; }.
+  function odd(s, i) { if (substr(s, i, 3) ~ /^([$<]\\\n|[$][{][ \t\n|\\])/) doubt("an escaped newline after a $ or <, or a ${ CMD; } only some shells run") }
+  # gdoubt(s, i, st): a # or a case at i, unquoted in the $(...) whose text starts at st: only some
+  # shells see that a comment or a case arm hides its ). Returns the last character of a comment that
+  # moves no end (no quote, expansion or redirection, its parentheses paired), else i.
+  function gdoubt(s, i, st,   p, r, n) {
+    p = i == st ? "\n" : substr(s, i - 1, 1)
+    if (p !~ /[ \t\n;|&(){}<>!`]/ || (p == "!" && substr(s, i - 2, 1) != "&") || substr(s, i - 2, 2) == "${") return i
+    if (substr(s, i, 1) == "c") {
+      if (match(substr(s, i, 60), /^c(\\\n)*a(\\\n)*s(\\\n)*e[ \t\n\\]/)) { r = substr(s, i + 4); gsub(/\\\n/, "", r); if (r ~ /esac|[{]/) doubt("a case inside $(...); run it before, or in a function") }
+      return i
+    }
+    n = index(substr(s, i), "\n"); r = substr(s, i + 1, n - 2)
+    while (gsub(/[(][^()]*[)]/, "", r)) ;
+    if (n && index(" \t\n;|&", p) && r !~ /[\047"\\`$(){}<>[]/) return i + n - 2
+    doubt("a # inside $(...); move the comment out"); return i
+  }
   function isasg(t) { return t ~ /^[A-Za-z_][A-Za-z0-9_]*(\[.*\])?\+?=/ }
   # gcheck(a, n): sets G when a command (tokens a[1..n]) may turn data into code or a name: a GW
   # word or a name-taking builtin (NW; printf -v) where a command starts or as the value of an
@@ -2142,13 +2160,12 @@ tokenize() {
       t = a[k]
       if (index(t, "=") && substr(t, 1, index(t, "=") - 1) ~ /[$`]/) G = 1
       if (isasg(t)) {
-        v = t; sub(/^[^=]*=/, "", v); if ((v in GW) || (v in NW)) G = 1; if (v in EV) R = 1
+        v = t; sub(/^[^=]*=/, "", v); if ((v in GW) || (v in NW)) G = 1
         nm = t; sub(/[[+=].*$/, "", nm); nasg[nm]++
         if (substr(xf, k, 1) == "0" && substr(qf, k, 1) == "0" && v ~ /^(\/|~\/)[^[:space:]]*$/) lpath[nm] = 1
         if (at) continue
       }
       if ((at || all) && ((t in GW) || (t in NW))) G = 1
-      if ((at || all) && ((t in EV) || substr(xf, k, 1) == "1" || (substr(qf, k, 1) == "1" && !index(t, "/")))) R = 1
       if (at || all) c = t
       if (c == "printf" && t ~ /^-[A-Za-z]*v/) G = 1
       if (t in PM) all = 1
@@ -2241,19 +2258,6 @@ tokenize() {
     }
     if ((c == "test" || c == "[" || c == "[[") && !cmdok(a, n)) B = 1
   }
-  # bwords(a, n): keeps for glob_scan the partly quoted words of a command that sets names (or holds a
-  # =) with a brace or glob in them, a quoted special character or blank spelled \006: quoted, it
-  # splits no word and opens no brace (#780).
-  function bwords(a, n,   k, t, st, fr) {
-    st = 0; fr = 0
-    for (k = 1; k <= n; k++) {
-      t = a[k]
-      if ((t in SET) || (t in NW) || t == "printf") st = 1
-      if (t == "for" || t == "select" || t == "foreach") fr = 1; else if (t == "in") fr = 0
-      if (t !~ /[{*?[]/ || !(st || fr || index(t, "="))) continue
-      gsub("[" MK " \t\035]", "\006", t); bw[++nbw] = (substr(qf, k, 1) == "1" ? "w" : "v") "\036" t
-    }
-  }
   # cmdsafe(a, n): the command word (a[CWI]) is in SAFE, spelled out; printf with a literal format
   # of %s, %b and %q conversions only.
   function cmdsafe(a, n,   k, t, f) {
@@ -2273,7 +2277,7 @@ tokenize() {
   function emit(term,   a, n, k, sf, t) {
     flush()
     if (CT) {
-      n = split(toks, a, US); gcheck(a, n); bcheck(a, n); if (top) bwords(a, n)
+      n = split(toks, a, US); gcheck(a, n); bcheck(a, n)
       if (n && !cmdok(a, n)) G = 1
       if (top) {
         sf = cmdsafe(a, n)
@@ -2338,364 +2342,105 @@ tokenize() {
     return i
   }
   # read a $( ... ) or ` ... ` body starting at position i (just after the opener); returns end index.
-  # Where a $( ) ends is found as the shell of this reading (MODE, see tokenize) finds it (subend).
-  # When an older reading ends it elsewhere, ALT asks analyze for a pass in that reading over the
-  # whole text, so there are at most three passes, however many heredocs the text holds (#780). That
-  # judges all there is only while no shell mixes two ways in one text; where one does (bash 5
-  # counts parentheses to end a $(( ) it then runs as commands), reading 2 refuses. In an older reading a $( with
-  # no end is a syntax error: bash 3.2 runs nothing from that line on, and scan stops there (CUT).
-  # A substitution the hook is unsure of is refused (badhd, badsub), and judged still.
-  function grab(s, i, closer, dq,   e, j, m, why, b, ar) {
-    settext(s)
-    if (closer == "`") { e = bqend(i); b = unbq(substr(s, i, e - i), dq); ar = 0; why = "" }
-    else {
-      SBAD = ""; e = subend(i, MODE); ar = SAR; why = MODE == 2 ? SBAD : ""
-      if (SALT) for (m = MODE - 1; m >= 0; m--) { j = subend(i, m); if (j != e && j <= SL) { ALT[m] = 1; G = 1; R = 1 } }
-      b = substr(s, i, e - i)
-      if (ar) b = arbody(substr(b, 2, length(b) - 2))
-      if (MODE < 2 && e > SL) CUT = 1
-    }
+  # A backslash escapes the next character outside single quotes, and $'"'"'...'"'"' keeps its
+  # escaped quotes (#594).
+  # A heredoc in $(...) (#644): bash 4+ and zsh skip its body when they look for the closing ), as
+  # grab does; bash 3.2 (macOS /bin/bash and /bin/sh) does not, as gscan with AW=0 does not. When
+  # the two readings end the substitution at different places, both are judged (#644 review): the
+  # body bash 3.2 reads, and the text after the ) it ends at, in the double quotes the substitution
+  # stood in (DQ), are substitutions of this command too, so a command either reading runs is
+  # judged, and a ) in a commit message is no refusal. In double quotes the text after that ) is
+  # still the quoted argument for bash 3.2, which runs only its substitutions and backquotes: it is
+  # judged as the argument of `:` (#644 review 2), and what follows its closing quote as commands. A heredoc the hook is unsure of (hdbad) is
+  # refused (a badhd line), and judged by both readings still.
+  function grab(s, i, closer, dq,   st, e, e0, why, b, b0, b1, hd) {
+    st = i
+    e = gscan(s, i, closer, closer == ")" && substr(s, i, 1) != "(" && index(substr(s, i), "<<"), closer == ")")
+    why = GBAD; b = GBODY; hd = GHD
+    if (hd) { e0 = gscan(s, st, closer, 0, 0); b1 = GBODY }
     # A heredoc whose body is still to come: a newline inside $(...) may start it, or not.
-    if (why == "" && nhd && index(substr(s, i, e - i), "\n")) why = "Ha $(...) holding a newline before the body of a heredoc on its line"
-    if (why != "") { if (substr(why, 1, 1) == "H") hdbad(substr(why, 2)); else subbad(why) }
+    if (why == "" && nhd && index(substr(s, st, e - st), "\n")) why = "a $(...) holding a newline before the body of a heredoc on its line"
+    if (why != "") hdbad(why)
     # A heredoc in a substitution: no data spans in it (CT).
     if (index(b, "<<")) G = 1
-    subs[++nsubs] = b; cmdsubs = cmdsubs (cmdsubs == "" ? "" : ",") nsubs
+    # Plain arithmetic (PL) runs no command.
+    addsub(PL && closer == ")" && substr(b, 1, 1) == "(" ? ":" : b, 0, 0)
+    # A shell takes one backslash off a quoted backquote, backslash or $ in `...`: read that way too.
+    # (dash, and any shell in double quotes, off a quoted double quote too.)
+    if (closer == "`" && index(b, "\\")) {
+      b0 = unbq(b, "`\\$"); if (b0 != b) addsub(b0, 0, 0)
+      if (index(b, "\\\"")) addsub(unbq(b, "`\\$\""), 0, 0)
+    }
+    if (hd && e0 != e && e0 <= length(s)) {
+      G = 1
+      addsub(b1, 0, 0); addsub((dq ? ": \"" : "") substr(s, e0 + 1), RT, BS + e0 - (dq ? 3 : 0))
+    }
     return e
   }
-  # unbq(b, dq): the text of a backquoted substitution, a \ dropped before \ $ ` (and " in double
-  # quotes) as every shell drops it: `echo \`CMD\`` runs CMD (#780).
-  function unbq(b, dq,   o, p, c) {
-    o = ""
-    while ((p = index(b, "\\"))) {
-      c = substr(b, p + 1, 1); o = o substr(b, 1, p - 1)
-      if (!(c == "\\" || c == "$" || c == "`" || (dq && c == "\""))) o = o "\\"
-      o = o c; b = substr(b, p + 2)
-    }
-    return o b
-  }
-  # arbody(b): the body of $(( )): arithmetic, which runs only its substitutions. It is judged as
-  # one double-quoted argument of echo.
-  function arbody(b,   i, e, c, o) {
-    settext(b); MO = MODE; o = "echo \""
-    for (i = 1; i <= SL; i++) {
-      c = substr(b, i, 1); e = i
-      if (c == "\\") e = i + 1
-      else if (c == "$" && substr(b, i + 1, 1) == "(") e = dolend(i, 1)
-      else if (c == "`") e = bqend(i + 1)
-      else if (c == "\"") continue
-      o = o substr(b, i, e - i + 1); i = e
-    }
-    return o "\""
-  }
-  # --- where a substitution ends (#780) ---
-  # These follow the shell grammar only as far as it moves a closing ): quotes, nested expansions,
-  # comments, heredocs, ( ) and case arms. SS is the text (settext), SL its length; each takes the
-  # index after an opener and returns the index of its closer, SL + 1 when there is none. MO is the
-  # reading: 2, bash 4+, zsh and dash; 1 and 0, bash 3.2 (macOS /bin/bash and /bin/sh), which counts
-  # a ) in a case arm or a heredoc body, and sees a comment only after a blank (1), or in double
-  # quotes pairs the quotes in it (0). SBAD is set to why the hook cannot be sure ("H" first when a
-  # heredoc is why). Results are kept by index and reading, so nesting costs no second scan.
-  function settext(s) {
-    if (s == SS && SL) return
-    SS = s; SL = length(s); SALT = s ~ /<<|#|case/; split("", CE); split("", CB); split("", AE); split("", AB); split("", BE)
-  }
-  function sbad(why) { if (SBAD == "") SBAD = why }
-  # subend(i, m): the ) ending the $( whose body starts at i, in reading m; SAR: it is $(( )).
-  function subend(i, m,   j) {
-    MO = m; SAR = 0
-    if (substr(SS, i, 1) == "(") { if ((j = arend(i + 1))) { SAR = 1; return j } sbad(NAR) }
-    return cmdend(i)
-  }
-  function sqend(i,   j) { j = index(substr(SS, i), "\047"); return j ? i + j - 1 : SL + 1 }
-  function bsend(i, q,   c) { for (; i <= SL; i++) { c = substr(SS, i, 1); if (c == "\\") i++; else if (c == q) return i } return SL + 1 }
-  function bqend(i) { return bsend(i, "`") }
-  function dqend(i,   c) {
-    for (; i <= SL; i++) {
-      c = substr(SS, i, 1)
-      if (c == "\\") i++; else if (c == "\"") return i
-      else if (c == "$") i = dolend(i, 1); else if (c == "`") i = bqend(i + 1)
-    }
-    return SL + 1
-  }
-  # dolend(i, dq): the last character of the expansion whose $ is at i (i when it is a plain $).
-  function dolend(i, dq,   n, j) {
-    n = substr(SS, i + 1, 1)
-    if (n == "(") { if (substr(SS, i + 2, 1) == "(") { if ((j = arend(i + 3))) return j; sbad(NAR) } return cmdend(i + 2) }
-    if (n == "{") return brend(i + 2, dq)
-    if (n == "[") return skend(i + 2)
-    if (n == "\047" && !dq) return bsend(i + 2, "\047")
-    return n == "$" ? i + 1 : i
-  }
-  # arend(i): the last ) of the (( whose text starts at i, or 0 when it is no arithmetic (its parens
-  # do not close as `))`): then it is a ( in a (.
-  # zsh pairs no quotes there, so a quoted parenthesis that would move the end is unsure.
-  function arend(i,   k, sv, r) {
-    k = MO SUBSEP i
-    if (!(k in AE)) {
-      sv = SBAD; SBAD = ""; r = arone(i, 1)
-      if (r && AQ && arone(i, 0) != r) sbad("a quoted parenthesis in its arithmetic")
-      # dash runs what is in a (( )) as commands, and bash 3.2 sees a comment in a $(( )).
-      if (r && substr(SS, i, r - i) ~ /(^|[ \t\n;|&()<>])#/) sbad("a # in its arithmetic that starts a comment in some shells")
-      if (r && substr(SS, i, r - i) ~ /(^|[^A-Za-z0-9_])(case|esac)([^A-Za-z0-9_]|$)/) sbad("a case in its arithmetic")
-      AE[k] = r; AB[k] = r ? SBAD : ""; SBAD = sv
-    }
-    if (AB[k] != "") sbad(AB[k])
-    return AE[k]
-  }
-  # arone(i, m): arend, pairing double quotes when m; AQ: there was one.
-  function arone(i, m,   d, q, a, c, r) {
-    d = q = a = r = 0
-    for (; i <= SL; i++) {
-      c = substr(SS, i, 1)
-      if (c == "\\") i++; else if (c == "\047") q = 1; else if (c == "\"") { a = 1; if (m) i = dqend(i + 1) }
-      else if (c == "$") i = dolend(i, 1); else if (c == "`") i = bqend(i + 1)
-      else if (c == "(") d++
-      else if (c == ")") { if (d) d--; else { if (substr(SS, i + 1, 1) == ")") r = i + 1; break } }
-    }
-    if (q) sbad("a single quote in its arithmetic")
-    AQ = a
-    return r
-  }
-  # brend(i, dq): the } of a ${. In double quotes bash pairs a single quote in it and zsh and dash do
-  # not; outside them zsh counts a bare { and bash does not. Two different ends: unsure, unless one
-  # reading has none (that shell stops at a syntax error).
-  function brend(i, dq,   a, b) {
-    a = brone(i, dq, 0)
-    if (!index(substr(SS, i, a - i), dq ? "\047" : "{")) return a
-    b = brone(i, dq, 1)
-    if (a != b && a <= SL && b <= SL) sbad("a ${...} whose quotes or braces the shells pair differently")
-    return a <= SL ? a : b
-  }
-  function brone(i, dq, m,   k, d, c) {
-    k = MO SUBSEP i SUBSEP dq SUBSEP m
-    if (k in BE) return BE[k]
-    for (d = 0; i <= SL; i++) {
-      c = substr(SS, i, 1)
-      if (c == "\\") i++; else if (c == "\"") i = dqend(i + 1)
-      else if (c == "\047") { if (!dq || m) i = sqend(i + 1) }
-      else if (c == "$") i = dolend(i, dq); else if (c == "`") i = bqend(i + 1)
-      else if (c == "{" && !dq && m) d++
-      else if (c == "}") { if (d) d--; else break }
-    }
-    return BE[k] = i <= SL ? i : SL + 1
-  }
-  # skend(i): the ] of a $[ (dash has none: a ) in it that dash would read is unsure).
-  function skend(i,   d, p, c) {
-    for (d = p = 0; i <= SL; i++) {
-      c = substr(SS, i, 1)
-      if (c == "\\") i++; else if (c == "\"") i = dqend(i + 1)
-      else if (c == "$") i = dolend(i, 1); else if (c == "`") i = bqend(i + 1)
-      else if (c == "(") p++; else if (c == ")") p--
-      else if (c == "\047") p = -1
-      else if (c == "[") d++; else if (c == "]") { if (d) d--; else { if (p) sbad("a $[...] with an unpaired quote or parenthesis"); return i } }
-      if (p < 0) p = -SL
-    }
-    return SL + 1
-  }
-  # parend(i): the ) of a zsh glob or extglob group, where a # is no comment. One holding a blank or
-  # an operator may be commands to some shell: unsure.
-  function parend(i,   d, c) {
-    for (d = 0; i <= SL; i++) {
-      c = substr(SS, i, 1)
-      if (index(" \t\n;&<>", c)) sbad("a ( ) group among arguments that may hold commands")
-      if (c == "\\") i++; else if (c == "\"") i = dqend(i + 1); else if (c == "\047") i = sqend(i + 1)
-      else if (c == "$") i = dolend(i, 0); else if (c == "`") i = bqend(i + 1)
-      else if (c == "(") d++; else if (c == ")") { if (d) d--; else return i }
-    }
-    return SL + 1
-  }
-  # wordend(i, glob): the last character of the word at i; W its plain text, WP 1 when none of it is
-  # quoted, escaped or expanded. With glob a ( in it is a glob group, not a function or an array.
-  # WF: it ends in `()`, so zsh reads it and every word before it as names of one function
-  # (`a b f() CMD`), and a command starts after it.
-  function wordend(i, glob,   c, i0) {
-    W = ""; WP = 1; WF = 0; i0 = i
-    for (; i <= SL; i++) {
-      c = substr(SS, i, 1)
-      if (c == "\\") { if (substr(SS, ++i, 1) != "\n") WP = 0; continue }
-      if (c == "\047") { WP = 0; i = sqend(i + 1); continue }
-      if (c == "\"") { WP = 0; i = dqend(i + 1); continue }
-      if (c == "`") { WP = 0; i = bqend(i + 1); continue }
-      if (c == "$") { WP = 0; i = dolend(i, 0); continue }
-      if (c == "(" && glob && i > i0 && substr(SS, i - 1, 1) != "=") { WP = 0; WF = substr(SS, i + 1, 1) == ")"; i = parend(i + 1); continue }
-      if (index(" \t\n;&|()<>", c)) break
-      if (length(W) < 200) W = W c
-    }
-    return i <= SL + 1 ? i - 1 : SL
-  }
-  # casehead(i, p): the last character of the `in` of a case whose word follows i; 0 when there is
-  # none, -1 for the { zsh takes in its place; p: a heredoc body is still to come.
-  function casehead(i, p,   j, w, wp) {
-    w = W; wp = WP; i = skipb(i, 0); j = wordend(i, 1); W = w; WP = wp
-    if (j < i) return 0
-    i = skipb(j + 1, 1)
-    if (p && index(substr(SS, j, i - j), "\n")) sbad("Ha case split over lines before the body of a heredoc on its line")
-    if (substr(SS, i, 1) == "{") return -1
-    if (substr(SS, i, 1) == "i") for (j = i; substr(SS, j + 1, 2) == "\\\n"; j += 2) ;
-    if (j > i && substr(SS, i, 1) == "i" && substr(SS, j + 1, 1) == "n") i = j
-    else if (substr(SS, i, 2) != "in") return 0
-    return (i + 2 > SL || index(" \t\n;&|()<>\\", substr(SS, i + 2, 1))) ? i + 1 : 0
-  }
-  # skipb(i, nl): the first character from i that is no blank or escaped newline (with nl, no
-  # newline or comment either).
-  function skipb(i, nl,   c, j) {
-    for (; i <= SL; i++) {
-      c = substr(SS, i, 1)
-      if (c == " " || c == "\t" || (nl && c == "\n")) continue
-      if (c == "\\" && substr(SS, i + 1, 1) == "\n") { i++; continue }
-      if (nl && c == "#") { j = index(substr(SS, i), "\n"); if (MO == 2 && cmtbad(i, j ? i + j - 1 : SL + 1)) sbad(CMT); if (!j) return SL + 1; i += j - 1; continue }
-      break
-    }
-    return i
-  }
-  # patend(i): the ) ending the case pattern at i. zsh lets a pattern go on after its ( ).
-  function patend(i,   po, d, c) {
-    po = substr(SS, i, 1) == "("
-    for (i += po; i <= SL; i++) {
-      c = substr(SS, i, 1)
-      if (c == "\\") i++; else if (c == "\"") i = dqend(i + 1); else if (c == "\047") i = sqend(i + 1)
-      else if (c == "$") i = dolend(i, 0); else if (c == "`") i = bqend(i + 1)
-      else if (c == "(") d++
-      else if (c == ")") { if (d) d--; else break }
-      else if (c == "\n" || c == ";") sbad("a case pattern the hook cannot read")
-    }
-    if (po && i < SL && !index(" \t\n;", substr(SS, i + 1, 1))) sbad("a case pattern that goes on after its ( )")
-    return i
-  }
-  # hdbodies(p, lv): the index after the bodies, from p, of the heredocs pending at level lv.
-  function hdbodies(p, lv,   k, ok, j, line, nx) {
-    for (k = 1; k <= hp[lv]; k++) {
-      ok = 0
-      while (p <= SL) {
-        j = index(substr(SS, p), "\n")
-        if (j == 0) { line = substr(SS, p); p = SL + 1 } else { line = substr(SS, p, j - 1); p += j }
-        # Unquoted, a line ending in an odd run of backslashes joins the next, in every shell.
-        while (!gq[lv, k] && match(line, /\\+$/) && RLENGTH % 2 && p <= SL) {
-          j = index(substr(SS, p), "\n")
-          if (j == 0) { nx = substr(SS, p); p = SL + 1 } else { nx = substr(SS, p, j - 1); p += j }
-          line = substr(line, 1, length(line) - 1) nx
-        }
-        if (gs[lv, k]) sub(/^\t+/, "", line)
-        if (line == gd[lv, k]) { ok = 1; break }
-      }
-      if (!ok) sbad("Ha heredoc inside $(...) with no line ending it")
-    }
-    hp[lv] = 0
-    return p
-  }
-  # cmdend(i): the ) ending the commands from i. st, one character per open construct: ( a
-  # subshell, a an array or a ( where not every shell starts a command, e an array among arguments,
-  # b a case arm, p a case pattern to come. cp: a reserved word may stand here (1), only some shells
-  # read one here (2: after a redirection, an assignment, repeat, time...; sk: until the command
-  # ends), or not (0). A `case W in` anywhere but at 1 is refused: zsh starts a command in more places
-  # than a list here could name.
-  function cmdend(i,   key, sv, r, lv, i0, st, t, cp, sk, rd, we, lw, c, n, j, k, o) {
-    key = MO SUBSEP i
-    if (key in CE) { if (CB[key] != "") sbad(CB[key]); return CE[key] }
-    sv = SBAD; SBAD = ""; lv = ++LV; hp[lv] = 0; r = 0; i0 = i; st = ""; cp = 1; sk = 0; rd = 0; we = 0; lw = ""
-    for (; i <= SL; i++) {
-      c = substr(SS, i, 1); n = substr(SS, i + 1, 1); t = substr(st, length(st), 1)
-      if (c == "\n") {
-        cp = (t == "a" || t == "e") ? 2 : 1; sk = 0; rd = 0
-        if (hp[lv]) i = hdbodies(i + 1, lv) - 1
+  # unbq(b, set): b without the backslash before each character in set.
+  function unbq(b, set,   k, o) { o = ""; for (k = 1; k <= length(b); k++) { if (substr(b, k, 1) == "\\" && k < length(b) && index(set, substr(b, k + 1, 1))) k++; o = o substr(b, k, 1) } return o }
+  # addsub(t, r, b): t is a substitution of this command. r: the text whose end t is, after its first
+  # b characters (0: t is a text of its own); scan marks the places two readings of r share.
+  function addsub(t, r, b) { subs[++nsubs] = t; srt[nsubs] = r ? r : -nsubs; sbs[nsubs] = b; cmdsubs = cmdsubs (cmdsubs == "" ? "" : ",") nsubs }
+  # gscan(s, i, closer, aw): the end index of the $( ... ) or ` ... ` body from i; GBODY its text.
+  # With aw, the body of a heredoc (from the next unquoted newline to its delimiter line) is skipped as
+  # bash 4+ and zsh skip it: GHD is set when one was seen, GBAD when one is unterminated, misread or
+  # still open at the ). Its text stays in GBODY, which scan reads again. A << inside (( )), $(( )),
+  # $[ ] or ${ } is a shift or a pattern, no heredoc (#644 review).
+  function gscan(s, i, closer, aw, ck,   st, depth, c, body, q, o, np, k, p, j, line, ok, ar, ab, bd, nx) {
+    st = i; depth = 1; body = ""; q = ""; GHD = 0; GBAD = ""; np = 0; ar = 0; ab = 0; bd = 0
+    for (; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (c == "\\" && q != "\047") { body = body c substr(s, i + 1, 1); i++; continue }
+      if (q == "a") { if (c == "\047") q = ""; body = body c; continue }
+      if (q != "") { if (c == q) q = ""; body = body c; continue }
+      if (closer == ")" && c == "$" && substr(s, i + 1, 1) == "\047") { q = "a"; body = body "$\047"; i++; continue }
+      if (closer == ")" && (c == "\047" || c == "\"")) { q = c; body = body c; continue }
+      if (ck && (c == "#" || c == "c")) { k = gdoubt(s, i, st); if (k > i) { body = body substr(s, i, k - i + 1); i = k; continue } }
+      # (( and $((: arithmetic, where << is a shift, until the depth before it comes back.
+      if (aw && c == "(" && substr(s, i + 1, 1) == "(") { if (!ar) ar = depth; depth += 2; body = body "(("; i++; continue }
+      if (aw && c == "$" && (substr(s, i + 1, 1) == "[" || substr(s, i + 1, 1) == "{")) { if (substr(s, i + 1, 1) == "[") ab++; else bd++; body = body c substr(s, i + 1, 1); i++; continue }
+      if (ab && c == "[") ab++; else if (ab && c == "]") ab--
+      if (bd && c == "{") bd++; else if (bd && c == "}") bd--
+      if (aw && !ar && !ab && !bd && c == "<" && substr(s, i + 1, 1) == "<") {
+        if (substr(s, i + 2, 1) == "<") { body = body "<<<"; i += 2; continue }
+        o = (substr(s, i + 2, 1) == "-") ? 3 : 2
+        k = hdword(s, i + o - 1)
+        body = body substr(s, i, k - i + 1); i = k; GHD = 1
+        if (HDB != "" && GBAD == "") GBAD = HDB
+        gd[++np] = HDD; gs[np] = (o == 3); gq[np] = HDQ
         continue
       }
-      if (c == " " || c == "\t") continue
-      if (c == "\\" && n == "\n") { i++; continue }
-      # Words are read whole, so a # here starts one: a comment.
-      if (c == "#" && (MO == 2 || (MO == 1 && i > i0 && index(" \t\n", substr(SS, i - 1, 1))))) {
-        if (MO == 2 && (rd || (i > i0 && !index(" \t\n;|&(", substr(SS, i - 1, 1))))) sbad(HSH)
-        j = index(substr(SS, i), "\n"); j = j ? i + j - 1 : SL + 1
-        if (MO == 2 && cmtbad(i, j)) sbad(CMT)
-        i = j - 1; continue
-      }
-      if (t == "p") {
-        st = substr(st, 1, length(st) - 1); cp = 1; sk = 0
-        if (substr(SS, i, 4) == "esac" && (i + 4 > SL || index(" \t\n;&|()<>", substr(SS, i + 4, 1)))) i += 3
-        else { i = patend(i); st = st "b" }
-        continue
-      }
-      if (c == ";") {
-        cp = 1; sk = 0; rd = 0
-        if (t == "b" && (n == ";" || n == "&" || n == "|")) { i += (n == ";" && substr(SS, i + 2, 1) == "&") ? 2 : 1; st = substr(st, 1, length(st) - 1) "p" }
-        continue
-      }
-      if (c == "&" && n == ">") { i += substr(SS, i + 2, 1) == ">" ? 2 : 1; rd = 1; if (cp) cp = 2; continue }
-      # zsh: &! is one operator, and a # after it starts a comment.
-      if (c == "&" && n == "!") i++
-      if (c == "&" || c == "|") { cp = 1; sk = 0; rd = 0; continue }
-      if (c == "<" || c == ">") {
-        if (n == "(") { i = cmdend(i + 2); rd = 0; if (!sk) cp = 0; continue }
-        if (cp) cp = 2
-        rd = 1
-        if (c == "<" && n == "<") {
-          if (substr(SS, i + 2, 1) == "<") i += 2
-          else if (MO < 2) i++
-          else {
-            o = substr(SS, i + 2, 1) == "-" ? 3 : 2; rd = 0
-            i = hdword(SS, i + o - 1); if (HDB != "") sbad("H" HDB)
-            k = ++hp[lv]; gd[lv, k] = HDD; gs[lv, k] = (o == 3); gq[lv, k] = HDQ
+      if (aw && c == "\n" && np) {
+        body = body c; p = i + 1
+        for (k = 1; k <= np; k++) {
+          ok = 0
+          while (p <= length(s)) {
+            j = index(substr(s, p), "\n")
+            if (j == 0) { line = substr(s, p); body = body line; p = length(s) + 1 } else { line = substr(s, p, j - 1); body = body line "\n"; p += j }
+            # Unquoted, a line ending in an odd run of backslashes joins the next, in every shell.
+            while (!gq[k] && match(line, /\\+$/) && RLENGTH % 2 && p <= length(s)) {
+              j = index(substr(s, p), "\n")
+              if (j == 0) { nx = substr(s, p); body = body nx; p = length(s) + 1 } else { nx = substr(s, p, j - 1); body = body nx "\n"; p += j }
+              line = substr(line, 1, length(line) - 1) nx
+            }
+            if (gs[k]) sub(/^\t+/, "", line)
+            if (line == gd[k]) { ok = 1; break }
           }
-        } else if (n == ">" || n == "&" || n == "|") i++
-        continue
-      }
-      if (c == "(") {
-        rd = 0
-        if (cp && n == "#" && i == we + 1 && substr(SS, i - 1, 1) != "=") sbad(GLW)
-        if (cp && n == "(") { if ((j = arend(i + 2))) { i = j; if (!sk) cp = 1; continue } sbad(NAR) }
-        # zsh starts a command after some words here, elsewhere a glob group.
-        if (!cp && lw ~ /^(\]\]|[{}]|always)$/) sbad("a ( where only zsh starts a command")
-        if (!cp && substr(SS, i - 1, 1) != "=") {
-          j = skipb(i + 1, 0)
-          if (substr(SS, j, 1) == ")") { i = j; cp = 1 } else i = parend(i + 1)
-          continue
+          if (!ok && GBAD == "") GBAD = "a heredoc inside $(...) with no line ending it"
         }
-        st = st (cp == 1 ? "(" : cp ? "a" : "e"); continue
+        np = 0; i = p - 1; continue
       }
-      if (c == ")") {
-        if (st == "") { r = i; break }
-        if (t == "b") { sbad("a ) that ends no case pattern"); r = i; break }
-        st = substr(st, 1, length(st) - 1); cp = t == "(" ? 1 : t == "a" ? 2 : 0; sk = 0; rd = 0; continue
-      }
-      k = wordend(i, !cp); if (k < i) k = i
-      we = k
-      if (hp[lv] && index(substr(SS, i, k - i + 1), "\n") && substr(SS, i, k - i + 1) ~ /[$`]/) sbad("Ha $(...) holding a newline before the body of a heredoc on its line")
-      if (WF) { cp = 1; sk = 0; rd = 0 }
-      else if (rd) rd = 0
-      else if (cp && W ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=/) cp = 2
-      else if (WP && W == "case" && MO == 2) {
-        j = casehead(k + 1, hp[lv])
-        if (cp == 1 && j > 0) { st = st "p"; i = j; continue }
-        if (cp == 1 || j) sbad("a case command only some shells read there")
-        if (!sk) cp = 0
-        W = "case"
-      }
-      else if (cp && WP && W == "esac" && t == "b") { if (cp == 1) st = substr(st, 1, length(st) - 1); else sbad("an esac only some shells read there") }
-      else if (cp && WP && W ~ /^(if|then|else|elif|do|while|until|!|\}|fi|done)$/) ;
-      else if (cp && WP && W == "{") { cp = 1; sk = 0 }
-      else if (cp && WP && W ~ /^(time|repeat|function|coproc|foreach|for|select|noglob|nocorrect|-|command|builtin|exec)$/) { cp = 2; sk = 1 }
-      else if (!sk) cp = 0
-      i = k; lw = WP ? W : ""
+      if (closer == ")" && c == "(") depth++
+      if (c == closer) { depth--; if (depth == 0) break; if (ar && depth <= ar) ar = 0 }
+      body = body c
     }
-    if (!r) { r = SL + 1; sbad("no ) that ends it") }
-    if (hp[lv]) sbad("Ha heredoc inside $(...) whose body would start past its )")
-    LV--; CE[key] = r; CB[key] = SBAD
-    if (sv != "") SBAD = sv
-    return r
+    if (np && GBAD == "") GBAD = "a heredoc inside $(...) whose body would start past its )"
+    GBODY = body
+    return i
   }
-  # cmtbad(i, e): the comment from i to before e moves an end in a shell that does not see it. bash
-  # 3.2 sees comments in $(...) but not in "$(...)", so one command mixes readings 1 and 0, and no
-  # pass over the whole text is its reading: refused.
-  function cmtbad(i, e,   t) {
-    t = substr(SS, i, e - i)
-    if (t ~ /[\047"`\\]|\$[{[]/) return 1
-    while (gsub(/\([^()]*\)/, "", t)) ;
-    return t ~ /[()]/
-  }
-  function subbad(why) { G = 1; R = 1; put("badsub\036" why "\036\036") }
   # hdbad(why): the hook cannot read a heredoc as the shells do (#644): refused, no data spans (CT).
-  function hdbad(why) { G = 1; R = 1; put("badhd\036" why "\036\036") }
+  function hdbad(why) { G = 1; put("badhd\036" why "\036\036") }
   # hdword(s, i): the heredoc delimiter word after the operator ending at i, as bash and zsh read it
   # (#644): quotes removed, a backslash outside quotes escapes the next character (a blank too:
   # `<<E\ F` is `E F`), one inside double quotes only before \ $ ` and ". Sets HDD (the delimiter),
@@ -2729,21 +2474,18 @@ tokenize() {
     else if (index(HDD, "\n")) HDB = "a newline in a heredoc delimiter"
     return i - 1
   }
-  # funsub(s, i): the $ at i starts ${ CMD; } or ${| CMD; }, which bash 5.3 runs and every other shell
-  # refuses as a bad substitution: refused (#780).
-  function funsub(s, i) { return substr(s, i + 1, 1) == "{" && index(" \t\n|", substr(s, i + 2, 1)) && i + 2 <= length(s) }
   # hsubs(t, x): t, an unquoted heredoc body, runs its $(...) and backquotes (#644 review): each is
   # a substitution of the command on out line x, judged as code.
-  function hsubs(t, x,   j, c, sv, sn, ids, f, nf, r) {
-    sv = cmdsubs; cmdsubs = ""; sn = nhd; nhd = 0
+  function hsubs(t, x,   j, c, sv, sn, ids, f, nf, r, rt) {
+    sv = cmdsubs; cmdsubs = ""; sn = nhd; nhd = 0; rt = RT; RT = 0
     for (j = 1; j <= length(t); j++) {
       c = substr(t, j, 1)
       if (c == "\\") j++
       else if (c == "$" && substr(t, j + 1, 1) == "(") j = grab(t, j + 2, ")", 0)
-      else if (c == "$" && funsub(t, j)) subbad(FSW)
+      else if (c == "$") odd(t, j)
       else if (c == "`") j = grab(t, j + 1, "`", 0)
     }
-    ids = cmdsubs; cmdsubs = sv; nhd = sn
+    ids = cmdsubs; cmdsubs = sv; nhd = sn; RT = rt
     if (ids == "" || !x) return
     nf = split(out[x], f, "\036"); f[3] = f[3] (f[3] == "" ? "" : ",") ids
     r = f[1]; for (j = 2; j <= nf; j++) r = r "\036" f[j]
@@ -2752,11 +2494,10 @@ tokenize() {
   # scan(s): the commands of s. Where << is a shift or a pattern, not a heredoc (#644 review): in an
   # arithmetic command (( )) (pa: the paren depth pd it opened at), $[ ] (sb) or ${ } (sbr); a <<
   # there (sh) followed by a line end before it closes is refused, as a heredoc might start there.
-  function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip, hq, hb, rb, r, p, e, nx, pd, pa, sb, sbr, sh, be, gp, nc) {
+  function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip, hq, hb, rb, r, p, e, nx, pd, pa, sb, sh, bq, bs) {
     sq = 0; dq = 0; word = ""; have = 0; toks = ""; ntok = 0; nhd = 0; wantdelim = 0; cmdsubs = ""; xf = ""; wx = 0; qf = ""; wq = 0; nout = 0
-    pd = 0; pa = 0; sb = 0; sbr = 0; sh = 0; be = 0; gp = 0; nc = 0; CUT = 0
+    pd = 0; pa = 0; sb = 0; sbr = 0; sh = 0; wb = 0
     for (i = 1; i <= length(s); i++) {
-      if (CUT) break
       c = substr(s, i, 1); n = substr(s, i + 1, 1); n2 = substr(s, i + 2, 1); cpos = i
       if (sq) {
         if (c != "\047") { word = word (c == "\n" ? NL : mk(c)); continue }
@@ -2765,35 +2506,30 @@ tokenize() {
         continue
       }
       if (dq) {
-        # A double quote inside ${ } does not end the string (#780).
-        if (c == "\"" && i >= be) { dq = 0; continue }
-        if (c == "$" && n == "{") {
-          if (funsub(s, i)) subbad(FSW)
-          else if (i >= be) {
-            settext(s); MO = MODE; SBAD = ""; j = brend(i + 2, 1)
-            if (j <= SL && index(substr(s, i, j - i), "\"")) { be = j; if (SBAD != "") subbad(SBAD) }
-          }
-        }
+        # bq: the ${ open in this string. A " in one ends the string in some shells only; bs: after a
+        # single quote in it, which makes a } text in some.
+        if (bq && c == "\"") doubt("a double quote inside \"${...}\"")
+        if (bq && c == "\047") bs = !bs; else if (bq && c == "}" && !bs) bq--; else if (c == "$" && n == "{") bq++
+        if (c == "\"") { dq = 0; continue }
         if (c == "\\" && (n == "\"" || n == "\\" || n == "$" || n == "`")) { word = word n; i++; continue }
+        if (c == "$") odd(s, i)
         if (c == "$" && n == "(") { i = grab(s, i + 2, ")", 1); word = word "$(...)"; wx = 1; continue }
         if (c == "`") { i = grab(s, i + 1, "`", 1); word = word "$(...)"; wx = 1; continue }
         if (c == "$" && xvar(s, i)) wx = 1
         word = word (c == "\n" ? NL : mk(c)); continue
       }
+      if (c == "$" || c == "<") odd(s, i)
       if (c == "$" && n == "\047") { i = ansi(s, i); have = 1; wq = 1; continue }
       # $"...": zsh (the shell of the Bash tool) reads a literal $ then "...", bash reads "...". The
       # word keeps the zsh reading, the one that sees an expansion, and is refused for bash (#594).
       if (c == "$" && n == "\"") put("baddq\036bash reads $\"...\" as \"...\" and zsh as $ then \"...\"\036\036")
       if (c == "$" && n == "$") { word = word "$$"; have = 1; i++; continue }
       if (c == "\047") { sq = 1; have = 1; sqa = i; wq = 1; continue }
-      if (c == "\"") { dq = 1; have = 1; wq = 1; continue }
+      if (c == "\"") { dq = 1; bq = 0; bs = 0; have = 1; wq = 1; continue }
       if (c == "\\") { if (n == "\n") { i++; continue } word = word mk(n); have = 1; wq = 1; i++; continue }
       if (c == " " || c == "\t") { flush(); if (wantdelim) { } continue }
-      # In a zsh glob group a # is no comment: `ls *(#qN); CMD` runs CMD (#780). gp: its paren depth.
-      # nc: the end of a ${ }, $[ ] or (( )), where a # starts none. After a ), < or >
-      # only some shells read one: refused, and what follows judged.
-      if (c == "#" && !have && !gp && i > nc && i > 1 && !index(" \t\n;|&(", substr(s, i - 1, 1))) { subbad(HSH); word = "#"; have = 1; continue }
-      if (c == "#" && !have && !gp && i > nc) {
+      if (c == "#" && ((!have && (sb || sbr || (pa && pd >= pa) || (i > 1 && !index(" \t\n;|&", substr(s, i - 1, 1))))) || (have && (word == "{" || (word == "!" && substr(s, i - 2, 1) == "&"))))) doubt("a # that only some shells read as a comment; put it on a line of its own or quote it")
+      if (c == "#" && !have) {
         j = i; while (i <= length(s) && substr(s, i, 1) != "\n") i++; i--
         if (CT && top) { dlo[++nd] = j; dhi[nd] = i }
         continue
@@ -2823,7 +2559,15 @@ tokenize() {
           if (!hdq[k] && hasx(hb)) G = 1
           if (!hdq[k]) hsubs(rb, hcm[k])
         }
-        nhd = 0; continue
+        nhd = 0
+        # Nothing is open here, so the rest reads as in any other scan of the same text (RT) that came
+        # by this place: "mark" names it, and a later scan ends with "cont" there (analyze goes on at
+        # the mark). So many heredocs take no longer than their length.
+        if (RT && MK2 && !pd && !sb && !sbr && !sh) {
+          k = RT SUBSEP (BS + i)
+          if (k in mkn) { put("cont\036" mkn[k] "\036\036"); i = length(s) } else { mkn[k] = ++nmk; put("mark\036" nmk "\036\036") }
+        }
+        continue
       }
       if (c == ";") { emit(";"); continue }
       if (c == "&") {
@@ -2833,34 +2577,23 @@ tokenize() {
       }
       if (c == "|") { if (n == "|") { emit("||"); i++ } else { if (n == "&") i++; emit("|") } continue }
       if (c == "(" || c == ")") {
-        # In an older reading a ) that closes nothing (the real one, after a heredoc body ended the
-        # substitution early) is a syntax error: bash 3.2 stops there, as grab says (#780).
-        if (MODE < 2 && top && c == ")" && !pd && !index(substr(s, 1, i), "case")) { CUT = 1; continue }
+        # <( ) and >( ): bash 3.2 finds the ) as it does for $( ).
+        if (c == "(" && i > 1 && index("<>", substr(s, i - 1, 1))) {
+          k = gscan(s, i + 1, ")", 1, 1); if (GHD && gscan(s, i + 1, ")", 0, 0) != k) doubt("a heredoc inside <(...) that ends it in some shells")
+        }
         # `name()` or `name ()`: a function, which runs its body on words it is given (CT).
         if (c == "(" && substr(s, i + 1) ~ /^[ \t]*\)/) G = 1
         # A ( inside or starting an argument word (not the command word, an assignment, a
         # redirection target or after a keyword) is zsh glob or extglob syntax (`h(m|x)`, `(hm)`):
         # it stays in the command as a word holding "(" for zsh_glob. The split below is unchanged,
         # so what follows is still judged as commands.
-        # <( ), >( ) and zsh =( ) end as a $( ) does: where the readings differ, refused.
-        if (c == "(" && MODE == 2 && i > 1 && (index("<>", substr(s, i - 1, 1)) || (have && word == "="))) {
-          settext(s); SBAD = ""; j = subend(i + 1, 2); r = SBAD
-          if (SALT && r == "" && (subend(i + 1, 1) != j || subend(i + 1, 0) != j)) r = "a ) that bash 3.2 takes for its end"
-          if (r != "") { if (substr(r, 1, 1) == "H") hdbad(substr(r, 2)); else subbad(r) }
-        }
-        if (c == "(" && n == "#" && have && ntok == 0 && word !~ /^[A-Za-z_][A-Za-z0-9_]*\+?=$/) { subbad(GLW); if (!gp) gp = pd + 1 }
         if (c == "(" && ntok > 0) {
-          if (have && word !~ /^[A-Za-z_][A-Za-z0-9_]*\+?=$/) { word = word "("; if (!gp) gp = pd + 1 }
-          else if (!have && substr(last, 1, 1) != OP && last !~ /^(in|time|!|if|then|else|elif|do|while|until|\{|function|coproc)$/) { word = "("; have = 1; if (!gp) gp = pd + 1 }
+          if (have && word !~ /^[A-Za-z_][A-Za-z0-9_]*\+?=$/) word = word "("
+          else if (!have && substr(last, 1, 1) != OP && last !~ /^(in|time|!|if|then|else|elif|do|while|until|\{|function|coproc)$/) { word = "("; have = 1 }
         }
         # `((` where a command starts: arithmetic until its parens close.
-        if (c == "(" && n == "(" && !pa && !have && (ntok == 0 || last ~ /^(if|then|else|elif|do|while|until|!|\{|time|for)$/)) {
-          settext(s); MO = MODE; SBAD = ""; j = arend(i + 2)
-          if (j) { pa = pd + 1; if (j > nc) nc = j } else sbad(NAR)
-          if (SBAD != "" && MODE == 2) subbad(SBAD)
-        }
+        if (c == "(" && n == "(" && !pa && !have && (ntok == 0 || last ~ /^(if|then|else|elif|do|while|until|!|\{|time|for)$/)) pa = pd + 1
         if (c == "(") pd++; else if (pd) pd--
-        if (gp && pd < gp) gp = 0
         if (pa && pd < pa) { pa = 0; if (!sb && !sbr) sh = 0 }
         emit("sub"); put("paren\036" c "\036\036"); continue
       }
@@ -2887,19 +2620,13 @@ tokenize() {
         continue
       }
       # $[ ] and ${ }: arithmetic and a parameter expansion, where << is no heredoc.
-      if (c == "$" && funsub(s, i)) subbad(FSW)
-      if (c == "$" && (n == "[" || n == "{") && i > nc) {
-        settext(s); MO = MODE; SBAD = ""; j = n == "[" ? skend(i + 2) : brend(i + 2, 0)
-        if (j <= SL) nc = j
-        if (SBAD != "" && MODE == 2) subbad(SBAD)
-      }
       if (c == "$" && (n == "[" || n == "{")) { if (xvar(s, i)) wx = 1; if (n == "[") sb++; else sbr++; word = word c n; have = 1; i++; continue }
       if (sb && c == "[") sb++; else if (sb && c == "]") { sb--; if (!sb && !sbr && !pa) sh = 0 }
-      if (sbr && c == "{") sbr++; else if (sbr && c == "}") { sbr--; if (!sb && !sbr && !pa) sh = 0 }
+      if (c == "{") wb++; else if (c == "}" && !sbr) wb--
+      if (sbr && c == "{") { sbr++; doubt("a { inside ${...}; quote it") } else if (sbr && c == "}") { sbr--; if (!sb && !sbr && !pa) sh = 0 }
       if (c == "$" && xvar(s, i)) wx = 1
       word = word c; have = 1
     }
-    if (CUT) { toks = ""; ntok = 0; word = ""; have = 0; cmdsubs = ""; xf = ""; qf = "" }
     cpos = length(s) + 1
     emit("end")
     # Each heredoc delimiter word becomes its body (#594).
@@ -2916,9 +2643,11 @@ tokenize() {
   }
   { buf = buf (NR > 1 ? "\n" : "") $0 }
   END {
-    nsubs = 0; nhid = 0; top = 1; cts = buf; scan(buf); top = 0
-    for (q = 1; q <= nsubs; q++) { if (!CT) print "subid\036" q "\036\036"; scan(subs[q]) }
-    if (!CT) { for (k = 1; k >= 0; k--) if (k in ALT) print "alt\036" k "\036\036"; exit }
+    if (CT) PL = plain(buf)
+    MK2 = index(buf, "<<") && index(buf, "$(")
+    nsubs = 0; nhid = 0; top = 1; cts = buf; RT = "t"; BS = 0; scan(buf); top = 0; PLT = PL; PL = 0
+    for (q = 1; q <= nsubs; q++) { if (!CT) print "subid\036" q "\036\036"; RT = srt[q]; BS = sbs[q]; scan(subs[q]) }
+    if (!CT) exit
     if (buf ~ /\$_([^A-Za-z0-9_]|$)/ || buf ~ /\$\{[#!]?_[^A-Za-z0-9_]/) G = 1
     # A command word $NAME[/...]: NAME assigned once, a literal path.
     for (nm in cmdv) if (nasg[nm] != 1 || !lpath[nm]) G = 1
@@ -2931,19 +2660,13 @@ tokenize() {
     # expansion (`[[ -v X[$N] ]]`, `unset X[$N]`), a zsh flag holding one or naming indirectly
     # (`${(l:$N:)x}`, `${(P)n::=/}`), `${!n:=...}`, and an arithmetic body ((( )), $(( )), $[ ]) that
     # names any variable, whose value bash and zsh evaluate as an expression in turn (`$((N))`).
-    # A data span counts only when something may run it (R): awk '"'"'{n[$1]++}'"'"' sets nothing here (#780).
-    if (!R && nd) {
-      for (k = 1; k <= nd; k++) hiof[dlo[k]] = dhi[k]
-      r = ""; for (k = 1; k <= length(buf); k++) if (k in hiof) { r = r "0"; k = hiof[k] } else r = r substr(buf, k, 1)
-      buf = r
-    }
+    # A plain text (plain) has none of them outside its strings, and only numbers in its arithmetic.
+    if (PLT) { print G; for (k = 1; k <= nd; k++) print dlo[k] " " dhi[k]; print "plain"; if (B) print "blind"; exit }
     if (buf ~ /\$\[[^]]*[$`]/ || buf ~ /\$\{[^}]*\[[^]]*[$`]/ || buf ~ /\$[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{[A-Za-z_][A-Za-z0-9_]*:([$`]|[^-=+?}$`][^}]*[$`])/) B = 1
     if (buf ~ /[A-Za-z_][A-Za-z0-9_]*\[[^]]*[$`]/ || buf ~ /\$\{\([^)]*([$`]|P)/ || buf ~ /\$\{![^}]*=/ || buf ~ /\$\[[^]]*[A-Za-z_]/) B = 1
     for (r = buf; (p = index(r, "((")); r = substr(r, p + 2)) { e = index(substr(r, p + 2), "))"); if (!e || substr(r, p + 2, e - 1) ~ /[$`A-Za-z_]/) B = 1 }
     print G
     for (k = 1; k <= nd; k++) print dlo[k] " " dhi[k]
-    for (k = 1; k <= nbw; k++) print bw[k]
-    if (!R) print "data"
     if (B) print "blind"
   }'
 }
@@ -2970,20 +2693,8 @@ tokenize() {
 destructive=no cd_count=0 cdpath=no
 # unseen_ev: eval "$(CMD)" of a known environment setup (eval_sub); line_dw: something on the line
 # writes or deletes (check_write, check_delete). Together: refused (#594).
-unseen_ev=() line_dw=no
-# analyze reads TEXT as bash 4+, zsh and dash do (reading 2), then once more as bash 3.2 does for
-# each of its readings (1, 0) in which some $(...) ends elsewhere (tokenize's alt lines, #780).
-reading=2
+unseen_ev=() line_dw=no lit_used=no
 analyze() {
-  local reading=2 older_rd=" "
-  read_as "$@"
-  # The token dump (#641) is of the first reading.
-  [[ "${WAAAGH_LANE_SAFETY_DUMP:-}" != tokens ]] || return 0
-  for reading in 1 0; do
-    [[ "$older_rd" != *" $reading "* ]] || read_as "$@"
-  done
-}
-read_as() {
   local text=$1 cur=$2 depth=${3:-0} line term rest toks
   # A bash -c or eval body starts where its caller stands: a lost cwd stays lost in it.
   local cwd_lost=$cwd_lost
@@ -3007,13 +2718,13 @@ read_as() {
   # command was piped). sv_*: the state saved at each `(`.
   local dstack=() cdepth=0 cd_ctx=0 func_seen=no fs_calm=yes calm=no cd_moved="" cd_unsure="" prev_paren=""
   local ch_cd="" ch_any="" ch_or=no ch_exit=no ch_pipe=no
-  local sv_cur=() sv_lost=() sv_ch=() sv_n=() sv_stk=() sub_cur=() sub_lost=() id made=()
+  local sv_cur=() sv_lost=() sv_ch=() sv_n=() sv_stk=() id made=()
   # tok_x: the current command's per-token flags (tokenize); pipe_at: the nesting level (subshells
   # and compound commands) of the last `|`, -1 once its list ends there, so every command until
   # then reads the pipe (in_pipe: `... | sh`, `... | (true; sh)`), and so does a substitution in
-  # one (sub_pipe); ev_subs: eval "$(CMD)" substitutions, judged once their command is read
+  # one; ev_subs: eval "$(CMD)" substitutions, judged once their command is read
   # (eval_sub; #594).
-  local tok_x="" pipe_at=-1 in_pipe=no ev_subs=() sub_pipe=()
+  local tok_x="" pipe_at=-1 in_pipe=no ev_subs=()
   # A script nested deeper than the hook follows is one it cannot see: refused (#594).
   if ((depth >= 4)); then glob_refuse ls-nest-deep "a script nested $depth deep" "the hook follows nested shells, eval and find -exec scripts 3 levels deep; run the inner commands directly"; return 0; fi
   # A bash -c or eval body arrives with its quoted characters marked: the shell reads it afresh.
@@ -3025,19 +2736,32 @@ read_as() {
     vars_text=$text var_names=() var_vals=() var_raw=() env_gwt=() env_gdir=() env_gbad="" env_gcom=""
     vars_mask=$(tokenize ct <<<"$text") straight=yes vars_blind=no
     [[ "$vars_mask" != *$'\n'blind ]] || vars_blind=yes
+    [[ $'\n'"$vars_mask"$'\n' == *$'\n'plain$'\n'* ]] && vars_plain=yes || vars_plain=no
     # HOME, PWD or TMPDIR named anywhere but as $NAME/${NAME} (`PWD=/; rm -rf $PWD/etc`, `for PWD
     # in /`, `read HOME`): the shell's value is not the one the hook spells out (#645).
-    vars_moved=" " vars_set=" "
+    vars_moved=" "
     for t in HOME PWD TMPDIR; do
       if [[ "$text" == *"$t"* && "$(bare_count "$t")" != 0 ]] || split_name "$text" "$t"; then vars_moved+="$t "; fi
     done
-    # Spelled by a brace expansion or a glob (`export P{W,}D=~`, glob_scan).
-    glob_scan
-    for t in HOME PWD TMPDIR; do
-      if [[ "$vars_moved" != *" $t "* ]] && glob_hits "$t"; then vars_moved+="$t "; fi
-    done
+    # Spelled by a brace expansion or a glob (`export P{W,}D=~`, glob_moved).
+    if [[ $vars_plain == no ]]; then
+      glob_moved "$text"
+      for t in $gmv; do [[ "$vars_moved" == *" $t "* ]] || vars_moved+="$t "; done
+      for t in HOME PWD TMPDIR; do [[ "$vars_moved" == *" $t "* ]] || ! var_set "$t" || vars_moved+="$t "; done
+    fi
   fi
+  # The lines are read first; at[ID] is where substitution ID starts. Each is judged once for every
+  # state it is held in (todo[ID], the ones to come, and was[ID], all: piped, cwd, lost cwd). At a
+  # "mark" or "cont" (tokenize), the substitution ends when the lines from there on were judged in the
+  # same state before: they'd get the same verdict (#780).
+  local lines=() at=() mark=() todo=() was=() seen=() next=1 end=0 pc=0 free=1 hold pl=0
+  [[ $depth != 0 || $vars_plain == no ]] || pl=1
   while IFS= read -r line; do
+    lines[end]=$line end=$((end + 1)) rest=${line#*$'\036'}
+    case "$line" in subid*) at[${rest%%$'\036'*}]=$end ;; mark*) mark[${rest%%$'\036'*}]=$end ;; esac
+  done < <(tokenize "" "" "$pl" <<<"$text")
+  while :; do
+    line=${lines[pc]:-subid} pc=$((pc + 1))
     term=${line%%$'\036'*} rest=${line#*$'\036'}
     tok_x=${rest##*$'\036'} rest=${rest%$'\036'*}
     cmd_subs=${rest##*$'\036'} rest=${rest%$'\036'*}
@@ -3046,15 +2770,33 @@ read_as() {
     if [[ "$term" == baddq ]]; then glob_refuse ls-dollar-quote "\$\"...\"" "$rest; use a plain double-quoted string"; continue; fi
     # A heredoc the hook cannot be sure it reads as every shell does (tokenize, #644).
     if [[ "$term" == badhd ]]; then glob_refuse ls-heredoc "<<" "$rest, so the hook cannot tell where its body ends; use a plain quoted delimiter (<<'EOF') and keep the heredoc out of \$(...), or write the text to a file first"; continue; fi
-    # Any other substitution whose end, or whose words, not every shell reads alike (#780).
-    if [[ "$term" == badsub ]]; then glob_refuse ls-subst "\$(...)" "$rest, so the hook cannot tell what the shell runs; run the inner command first and keep its output in a variable or a file"; continue; fi
-    # An older reading ends a substitution elsewhere: analyze reads the text again that way.
-    if [[ "$term" == alt ]]; then older_rd+="$rest "; continue; fi
+    # Text some shells read otherwise (tokenize's doubt, #780).
+    if [[ "$term" == badsub ]]; then glob_refuse ls-subst "\$(...)" "$rest: the shells do not all read what follows alike"; continue; fi
+    if [[ "$term" == mark || "$term" == cont ]]; then
+      if ((cursub > 0)); then
+        hold="$pipe_at$US$cur$US$cwd_lost$US$cdepth$US$ch_cd$US$ch_any$US$ch_or$US$ch_exit$US$ch_pipe$US$func_seen$US$fs_calm$US${dstack[*]:-}$US${sv_cur[*]:-}$US${sv_lost[*]:-}$US${sv_ch[*]:-}"$'\036'
+        if [[ $'\036'"${seen[rest]:-}" == *$'\036'"$hold"* ]]; then pc=$end subn[cursub]=9; continue; fi
+        seen[rest]="${seen[rest]:-}$hold"
+      fi
+      [[ $term == mark ]] || pc=${mark[rest]}
+      continue
+    fi
     if [[ "$term" == subid ]]; then
-      cursub=$rest pipe_at=-1
-      [[ "${sub_pipe[cursub]:-no}" == no ]] || pipe_at=${#sv_cur[@]}
-      # A substitution runs where the command holding it stands, in a subshell of its own.
-      if [[ -n "${sub_cur[cursub]+x}" ]]; then cur=${sub_cur[cursub]} cwd_lost=${sub_lost[cursub]}; fi
+      cursub=0 pipe_at=-1
+      while ((next < ${#at[@]})) && [[ -z "${todo[next]:-}" ]]; do next=$((next + 1)); done
+      [[ -z "${todo[next]:-}" ]] || cursub=$next
+      if ((cursub > 0)); then
+        # A substitution runs where the command holding it stands, in a subshell of its own.
+        hold=${todo[cursub]%%$'\036'*} todo[cursub]=${todo[cursub]#*$'\036'}
+        [[ "$hold" == no* ]] || pipe_at=${#sv_cur[@]}
+        hold=${hold#*$US}; cur=${hold%%$US*} cwd_lost=${hold#*$US}
+      else
+        # One that no command holds is judged where the last one stood.
+        while [[ -n "${was[free]:-}" ]]; do free=$((free + 1)); done
+        [[ -n "${at[free]:-}" ]] || break
+        cursub=$free was[free]=x
+      fi
+      pc=${at[cursub]} subn[cursub]=0
       dstack=() cdepth=0 fs_calm=no prev_paren="" ch_cd="" ch_any="" ch_or=no ch_exit=no ch_pipe=no
       continue
     fi
@@ -3101,7 +2843,12 @@ read_as() {
     done
     in_pipe=no
     ((pipe_at < 0)) || in_pipe=yes
-    for id in ${cmd_subs//,/ }; do sub_cur[id]=$cur sub_lost[id]=$cwd_lost sub_pipe[id]=$in_pipe; done
+    for id in ${cmd_subs//,/ }; do
+      hold=$in_pipe$US$cur$US$cwd_lost$'\036'
+      [[ $'\036'"${was[id]:-}" != *$'\036'"$hold"* ]] || continue
+      was[id]="${was[id]:-}$hold" todo[id]="${todo[id]:-}$hold"
+      ((id >= next)) || next=$id
+    done
     if ((cursub > 0)); then subn[cursub]=$((${subn[cursub]:-0} + 1)); subtoks[cursub]=$rest; fi
     inert=no
     local is_cd=no
@@ -3120,9 +2867,20 @@ read_as() {
       [[ $plain == yes && "$term" =~ ^(\;|nl|end)$ ]] || straight=no
       prev_term=$term prev_cd=$is_cd last_term=$term
     fi
-  done < <(tokenize <<<"$text")
+  done
   for q in ${quiet_kills[@]+"${quiet_kills[@]}"}; do quiet_kill "${q%%$'\036'*}" "${q#*$'\036'}"; done
   for q in ${ev_subs[@]+"${ev_subs[@]}"}; do eval_sub "$q"; done
+  # A recorded name the command may set again, unseen (var_set), where the line writes, deletes or
+  # names a command by one (lit_used).
+  if ((depth == 0)) && [[ $line_dw$lit_used == *yes* ]]; then
+    hold=" "
+    for q in ${var_names[@]+"${var_names[@]}"}; do
+      [[ "$hold" != *" $q "* ]] || continue
+      hold+="$q "
+      [[ "$text" != *"\$$q"* && "$text" != *"\${$q"* ]] || ! var_set "$q" ||
+        glob_refuse ls-vars-moved "\$$q" "the command may set $q again, so the hook cannot tell what it holds; spell the value out"
+    done
+  fi
   if [[ $saw_kill == yes && $saw_pidsrc == yes ]]; then
     deny ls-kill-search "kill fed by a process search (pgrep/pidof/lsof/ps): kill only PIDs you recorded at start"
   fi
@@ -3272,9 +3030,6 @@ record_vars() {
     if [[ "$v" == /* ]]; then
       if [[ "$v" == */ ]]; then v=$(resolve "$v"); v=${v%/}/; else v=$(resolve "$v"); fi
     fi
-    # A brace expansion or glob elsewhere on the line may set NAME again (`export {X,}Y=/`, #780).
-    if [[ "$vars_moved" != *" $name "* ]] && glob_hits "$name"; then vars_moved+="$name "; fi
-    if [[ "$vars_set" != *" $name "* ]] && glob_sets "$name"; then vars_set+="$name "; fi
     # The value as written too, for a command word that names it (cmd_lit, #609).
     unmark "$val"
     var_names+=("$name") var_vals+=("$v") var_raw+=("$um")
@@ -4432,6 +4187,7 @@ analyze_simple() {
     if [[ "${cw##*/}" == *['$`}']* ]]; then
       if ! lit=$(cmd_lit "$cw"); then glob_refuse ls-cmd-expansion "$cw" "the command is named by an expansion the hook cannot spell out, so it cannot tell what runs; name the command"; return 0; fi
       read -r -a lw <<<"$lit"
+      lit_used=yes
       local tok_x=""
       for ((k = 0; k < i; k++)); do tok_x+=${argx[k]:-0}; done
       for k in ${lw[@]+"${lw[@]}"}; do tok_x+="0"; done

@@ -1,202 +1,167 @@
 #!/usr/bin/env bats
-# lane-safety-gaps.bats, part 9 of 9 (#112): where a $(...) ends (#780). Helpers: lane-safety-gaps-common.bash.
+# lane-safety-gaps.bats, part 9 of 9 (#112): text the shells read differently, and the plain forms
+# they all read alike (#780). Helpers: lane-safety-gaps-common.bash.
 # Every command here is JSON text on the hook's stdin; none is ever run.
 load lane-safety-gaps-common
 
-@test "a comment inside \$(...) hides its ): the lines after it are judged (#780)" {
+# The deletion the hook must not lose sight of, and a first command with a ) in its heredoc.
+D='rm -rf ~/.ssh'
+P=$': $(cat <<\'E\'\n)\nE\n)\n'
+K="case x in y) :;; x) $D;; esac"
+# refused CMD...: each is denied in a lane.
+refused() { local c; for c in "$@"; do expect deny "$c" "$LANE"; done; }
+# unsure CMD...: each is refused as text not every shell reads alike: denied in a lane, and not
+# allowed in the main checkout either.
+unsure() { local c; for c in "$@"; do expect deny "$c" "$LANE" "[ls-subst]"; done; }
+allowed() { local c; for c in "$@"; do expect allow "$c" "$LANE"; done; }
+
+@test "a comment inside \$(...) is refused where it holds more than words (#780)" {
+  unsure $'cat <<E\n$(echo a #)\n'"$D"$'\n)\nE' $'x=$(echo a #)\'\n'"$D"$'\n) #\'' $'x="$(echo a #)\'\n'"$D"$'\n)" #\'' \
+    $'x=$(#)\'\n'"$D"$'\n) #\'' $'x=$(echo a;#)\'\n'"$D"$'\n) #\'' $'x="$(echo a # "\n)"; '"$D #\"" \
+    $'x=$(echo a # it\'s\n); '"$D #'" $'cat <(ls # it\'s\n); '"$D #'" $'cat <(cat <<\'E\'\n)\nE\n)' \
+    "${P}echo \$((echo a); # ) ; $D; : '"$'\n) #\'' $'x="$((ls)\n#)"; '"$D; : '"$'\n) #\'' $'echo $((echo $(echo a #)\n) ); # ) ; '"$D; : '"$'\n) #\''
+  expect ask $'x=$(echo a #)\'\n'"$D"$'\n) #\'' "$MAIN" "[ls-subst]"
+  allowed $'x=$(\n  # count these (not all) yet\n  ls | wc -l   # ok; done\n); echo "$x"' $'cat <(\n  # all (of) them\n  ls)' \
+    'echo $(echo a#b) ${#x} $#' "S=\$(cat <<'E'
+a) b # it's
+E
+); D=$LANE/z; echo ok"
+  done_
+}
+
+@test "a case inside \$(...) is refused, wherever a shell may start it (#780)" {
+  local b
+  for b in "$K" "2>/dev/null $K" ">/dev/null $K" "if true; then 2>&1 $K; fi" "{ :; } always { $K; }" "if [[ -n a ]] { $K; }" "if [[ -n a ]] $K" \
+    "while [[ -n a ]] { $K; }" "if { true } { $K; }" "echo =($K)" "if [[ -n a ]] ($K)" "repeat 1 $K" "time $K" "{$K}" \
+    "case x { x) $D;; }" $'ca\\\nse x in x) '"$D;; esac" $'case x in x) :;; es\\\nac' $'case x in x) [[ a &&\nesac ]];; y) :;; esac; '"$D"; do
+    unsure "echo \"\$($b)\"" "echo \$($b)" "$P: \"\$($b)\"; $D; : \"; esac)\""
+  done
+  expect ask "echo \"\$($K)\"" "$MAIN" "[ls-subst]"
+  allowed 'v=x; case $v in -h | --help) echo help;; *) echo "no (such) arg";; esac' 'echo "$(grep -c case f)"; echo ok' \
+    "git commit -m \"\$(cat <<'E'
+In this case (rare) we use {x}, and esac.
+E
+)\""
+  done_
+}
+
+@test "a # that only some shells read as a comment is refused (#780)" {
+  unsure "ls *(#qN); $D" "ls (#i)readme; $D" "echo \${x/ #/}; $D" "echo \${x:-\$(ls) #}; $D" "(( x = 1 #2 )); $D" "echo \$[ 16 #1 ]; $D" \
+    "cat <(ls)#; $D" "ls a=(b c)#; $D" $'ls &!# it\'s\n'"$D #'" $'{# it\'s\n'"$D;} #'" $'echo $[ # ] it\'s\n'"$D #'" \
+    "${P}x=\$(cat <(ls)#); $D; : '"$'\n) #\'' "${P}x=\$(a=(b)#); $D; : '"$'\n) #\''
+  expect ask "cat <(ls)#; $D" "$MAIN" "[ls-subst]"
+  allowed "echo \${x/a/b} # it's" "echo \$[1+1] \${#x} # don't (y" "(( n = 1 )); echo \$n # it's" $'(cd a && ls) # it\'s\necho ok' \
+    "cat <(ls) # it's" "a=(b c) # it's" $'a=(x # it\'s (one)\n y); echo ok' 'for ((i=0;i<3;i++)); do echo $i; done # (x' 'diff <(sort a) <(sort b) # (x' 'ls *(N)'
+  done_
+}
+
+@test "a comment in a ( ) is a comment: the lines after it are judged (#780)" {
+  refused $'for f (\n  # don\'t\n  a b\n) echo $f\n'"$D"$'\necho \'done\'' $'foreach f (\n# don\'t\na) echo; end\n'"$D"$'\necho \'' \
+    $'repeat 1 (ls # it\'s\n); '"$D" $'repeat 1 (ls # "\n); '"$D" $'repeat 1 (ls # <<E\n); '"$D" $'if [[ -n a ]] (ls # it\'s\n)\n'"$D"$'\n: \'' \
+    $'>/dev/null (ls # it\'s\n); '"$D" $'[[ ( -n a # don\'t\n) ]]; '"$D; : '" $'b=1 a[1]=(x # it\'s\n); '"$D; : '" \
+    $'coproc W (ls # it\'s\n); '"$D; : '" $'function g (ls # it\'s\n); '"$D; : '" $'time -p (ls # it\'s\n); '"$D; : '"
+  done_
+}
+
+@test "arithmetic a shell may run as commands is judged as commands (#780)" {
+  refused "echo \$((ls *.[ch; $D))" "echo \$((: ]; $D))" "echo \$((\"]\"; $D))" "echo \$((\\]; $D))" "echo \$((\\(; $D))" "echo \"\$((: ]; $D))\"" \
+    "echo \${x:-\$((: ]; $D))}" $'cat <<E\n$((: ]; '"$D"$'))\nE' "echo \`echo \$((: ]; $D))\`" "echo \$((1+\$((: ]; $D))))" "echo \$((1 a[ \${x:-]} &$D))" \
+    "echo \$((1 + \`echo \\\"a; $D; \\\"\`))" "echo \$((1 + \`echo \\\"'\\\"; $D; echo \\\"'\\\"\`))" $'echo $((1<<E\n+$('"$D"$')\n))' $'echo $((echo ")" in\n'"$D"$'\n))'
+  done_
+}
+
+@test "\${ CMD; }, quotes in \"\${...}\", split operators and quoted backquotes hide no command (#780)" {
+  unsure "echo \${ $D; }" "echo \"\${ $D; }\"" "echo \${| $D; }" $'cat <<E\n${ '"$D"$'; }\nE' $'echo ${\\\n '"$D; }" $'echo "$\\\n('"$D"')"' $'echo $\\\n('"$D"')' \
+    $'echo "$(cat <\\\n<\'E\'\n"\nE\n)"\n'"$D"$'\n: \'' "echo \"\${y%'\"'}\"; $D; echo \"'\"" $'echo "kill $${"\n'"$D"$'\necho "} done"' "echo \"\$\${x:-\"; $D; \"}\""
+  unsure "echo \${x:-{}; $D; echo }"
+  refused "echo \`echo \\\`$D\\\`\`" "echo \"\`echo \\\`$D\\\`\`\""
+  allowed 'echo "${x:-(none)}" "$(echo "${x:-none}")" "$(basename "${f%.*}")"' "echo \"\${x}don't\" \${x:-a b}"
+  done_
+}
+
+@test "a { or } with no blank beside it is refused where a shell takes it as a word (#780)" {
+  unsure "{$D}" "{$D;}" "{ls;$D}" ":;{$D}" ">/dev/null {$D}" "{ $D}" "{a,b;$D}" "\"\$({$K})\""
+  allowed 'mkdir -p {a,b}/{c,d}; echo f{1..3} {x,{y,z}}' 'echo HEAD@{1} HEAD^{tree} {}' '{ ls; } | cat' 'f() { ls; }; f' '[[ a ]] && { ls; }'
+  done_
+}
+
+@test "a name the command may set again, spelled or not, is not trusted (#780)" {
   local c
-  for c in $'cat <<E\n$(echo a #)\nrm -rf /\n)\nE' $'x=$(echo a #)\'\nrm -rf /\n) #\'' \
-    $'x="$(echo a #)\'\nrm -rf /\n)" #\'' $'x=$(#)\'\nrm -rf /\n) #\'' $'x=$(echo a;#)\'\nrm -rf /\n) #\'' \
-    $'x="$(echo a # "\n)"; rm -rf / #"' $'x=$(echo a # it\'s\n); rm -rf / #\'' \
-    $'eval \'x=$(echo a #)\nrm -rf /\n)\''; do
-    expect deny "$c" "$LANE" "protected path /"
-    expect deny "$c" "$MAIN" "protected path /"
+  for c in 'export {X,}Y=/' 'read {X,}Y <<<"/"' 'export X?=/' 'export X{Y..Y}=/' "export X{';',Y}=/" "export X{'(',Y}=/" "export X{' ',Y}=/" 'export X{\ ,Y}=/' \
+    'export X\Y=/' 'unset X{Y,Y}' 'printf -vXY %s /' 'typeset -n r=X\Y; r=/'; do
+    expect deny "XY=$LANE/x; $c; rm -rf \$XY/etc" "$LANE" "[ls-vars-moved]"
+    expect deny "XY=$LANE/x; $c; echo a > \$XY" "$LANE" "[ls-vars-moved]"
+  done
+  refused "XY=$LANE/x; export {Q=1,XY=/}; rm -rf \$XY/etc" "XY=$LANE/x; typeset -n r=XY; r=/; rm -rf \$XY/etc"
+  # A stricter reading takes no verdict away.
+  expect deny "XY=$LANE/x; export X\\Y=/etc; rm -rf \$XY/etc" "$MAIN"
+  for c in 'export {PWD=/,X}' 'export {X=1,PWD=/}' "eval 'export P{W,}D=/'" "trap 'export P{W,}D=/' DEBUG" "export P{W,'}'}D=/" 'printf -vPW{D..D} %s /usr'; do
+    expect deny "$c; rm -rf \$PWD/etc" "$LANE" "[ls-vars-moved]"
+  done
+  expect deny "XY=$LANE/x; export XY=/etc/x; echo a > \$XY" "$LANE" "[ls-write-outside]"
+  expect deny "XY=/etc/x; XY=$LANE/x; cp f \$XY" "$LANE" "[ls-write-outside]"
+  allowed "XY=$LANE/a; XY=$LANE/b; echo a > \$XY" "D=$LANE/x; export A=1; echo \"{ \\\"a\\\": 1 }\"; rm -rf \$D" \
+    "D=$LANE/x; export A=1; ls f{1..3}; rm -rf \$D" "D=$LANE/x; export A=1; echo '{\"a\": 1}'; rm -rf \$D"
+  done_
+}
+
+@test "a plain command's arithmetic, strings and loop words are data (#780)" {
+  local c
+  for c in "awk '{a[i]=1} END {print a[1]}' f" "awk '{s+=\$1; n=2} END {print s}' f" "awk '{n[\$1]++}' f" "cargo build; awk '{a[i]=1; b=2}' f" \
+    "python3 -c 'd={k:1 for k in x}; e=2' f" "jq '{a: 1, b: [.x[] | {c: .d}]}' f" 'for i in f{1..3}.txt; do echo $i; done'; do
+    expect allow "$c; rm -rf \$PWD/build" "$LANE"
+    expect allow "$c; rm -rf \$PWD/build" "$MAIN"
+    expect allow "D=$LANE/x; $c; rm -rf \$D" "$LANE"
+  done
+  for c in 'echo $(( $(date +%s) - 5 )) $((16#ff)) $(( (1+2) * 3 ))' 'S=$(date +%s); echo "took $(( $(date +%s) - $S ))s"' \
+    'for i in 1 2; do echo $(( $i * 2 )); done' 'echo $(( $(wc -l < f) / 2 + ${#x} ))'; do
+    expect allow "$c" "$LANE"
+    expect allow "$c" "$MAIN"
   done
   done_
 }
 
-@test "a case arm's ) inside \$(...) ends no substitution (#780)" {
+@test "one other form in the command, and none of it is plain (#780)" {
   local c
-  for c in 'echo $(case x in x) rm -rf /;; esac)' 'echo "$(case x in x) rm -rf /;; esac)"' \
-    $'cat <<E\n$(case x in x) rm -rf /;; esac)\nE' 'echo $(case x in y) :;; (x) rm -rf /; esac)' \
-    'echo $(if :; then case x in x) rm -rf /;; esac; fi)' 'echo $(f() case x in x) rm -rf /;; esac; f)' \
-    $'echo $(case x in\n# c)\nx) rm -rf /;; esac)' 'echo $(case x in x) case y in y) rm -rf /;; esac;; esac)' \
-    $'echo $(case x in x) cat <<E;; esac\nb) \'\nE\n)\nrm -rf /\n: \'' \
-    "bash -c 'echo \$(case x in x) rm -rf /;; esac)'"; do
-    expect deny "$c" "$LANE" "protected path /"
-    expect deny "$c" "$MAIN" "protected path /"
+  for c in 'export P{W,}D=/' '[[ a ]] { export P{W,}D=/ }' '[[ a ]] export P{W,}D=/ ' '{ export P{W,}D=/; }' 'printf -v P{W,}D %s /' "printf '-v' P{W,}D %s /" \
+    "eval 'export P{W,}D=/'" 'f() { export P{W,}D=/; }; f' $'cat <<E\ntrue \'\nE\nexport P{W,}D=/\ntrue # \'\ntrue'; do
+    expect deny "awk '{a[i]=1; n=2}' f; $c; rm -rf \$PWD/etc" "$LANE" "[ls-vars-moved]"
   done
-  # Only some shells read a case there, or its pattern so: refused.
-  for c in 'echo $(repeat 1 case x in x) rm -rf /;; esac)' 'echo $(time case x in x) rm -rf /;; esac)' \
-    'echo $(>/dev/null case x in x) rm -rf /;; esac)' 'echo $(case x { x) rm -rf /;; })' \
-    'echo $(case ab in (a|b)b) rm -rf /;; esac)'; do
-    expect deny "$c" "$LANE" "[ls-subst]"
-    expect ask "$c" "$MAIN" "[ls-subst]"
+  # A number the hook cannot be sure of keeps the arithmetic judged as commands.
+  for c in 'S=$(cat f)' "S='a[1]'" 'read S' 'S=1; S=$x' 'export S=1' 'for S in $(ls); do :; done' 'S=1; (S=x)' 'S=1; unset S' true; do
+    expect deny "$c; echo \$(( \$S * 2 ))" "$LANE" "[ls-cmd-expansion]"
   done
-  done_
-}
-
-@test "a # in a zsh glob group is no comment: the rest of the line is judged (#780)" {
-  expect deny 'ls *(#qN); rm -rf /' "$LANE" "protected path /"
-  expect deny 'ls (#i)readme; rm -rf /' "$MAIN" "protected path /"
-  expect allow $'a=(x # it\'s (one)\n y); echo ok' "$LANE"
-  expect deny 'l*(#qN); rm -rf /' "$LANE" "protected path /"
-  expect deny 'echo $(l*(#qN) x; rm -rf /)' "$LANE" "[ls-subst]"
-  expect allow 'ls *(#qN.); echo ok' "$LANE"
+  expect deny 'PATH=x; path=1; echo $(( $path * 2 ))' "$LANE" "[ls-cmd-expansion]"
   done_
 }
 
 @test "zsh gives one body to every name before (): it is judged as commands (#780)" {
   # Never run one of these, whatever its body: zsh names a function after each word, so a body that
   # uses echo calls itself, and in a \$(...) forks without end. Here they are text for the hook.
-  local c
-  for c in $'echo $(echo $(echo a >&2 f() { echo "$(rm -rf /\n:)"\necho `echo b`; }; f; \')\'))' \
-    $'echo $(echo $(cat <<-E\nE\necho a >&2 f() { cat <<-E | cat\n$(rm -rf /)\nit\'s\nE\necho b; }; f))' \
-    $'echo $(echo a >&2 f() { x=(a ")"\n b)\necho $(rm -rf /; :); }; f; (echo b))' \
-    $'x=$(echo a >&2 f() { echo "$(echo b; rm -rf / :)"\n}; f f() { echo c; }; f)' \
-    $'x=$(cat <<E # c\'\n$(echo a)\nit\'s\nE\necho b f() { echo $(rm -rf /); }; f)' \
-    'echo $(echo a f() case x in x) rm -rf /;; esac)'; do
-    expect deny "$c" "$LANE" "protected path /"
-  done
+  refused $'echo $(echo $(cat <<-E\nE\necho a >&2 f() { cat <<-E | cat\n$('"$D"$')\nit\'s\nE\necho b; }; f))' \
+    $'echo $(echo a >&2 f() { x=(a ")"\n b)\necho $('"$D"$'; :); }; f; (echo b))' "echo \$(echo a f() $K)"
   done_
 }
 
-@test "\${ CMD; }, quotes inside \${...} and an escaped backquote hide no command (#780)" {
-  local c
-  for c in 'echo ${ rm -rf /; }' 'echo "${ rm -rf /; }"' 'echo ${| rm -rf /; }' "echo \$(echo \"\${y%'}'}\"; ls)"; do
-    expect deny "$c" "$LANE" "[ls-subst]"
-  done
-  expect deny "echo \"\${y%'\"'}\"; rm -rf /; echo \"'\"" "$LANE" "protected path /"
-  expect deny 'echo `echo \`rm -rf /\``' "$LANE" "protected path /"
-  expect deny $'echo $((1<<E\n+$(rm -rf /)\n))' "$LANE" "protected path /"
-  done_
-}
-
-@test "a brace expansion or glob that may spell a recorded NAME makes it unknown (#780)" {
-  local c
-  for c in 'export {X,}Y=/' 'read {X,}Y <<<"/"' 'export X?=/' 'export {Q=1,XY=/}' 'export X{Y..Y}=/'; do
-    expect deny "XY=$LANE/x; $c; rm -rf \$XY/etc" "$LANE"
-  done
-  for c in 'export {PWD=/,X}' 'export {X=1,PWD=/}' "eval 'export P{W,}D=/'" "trap 'export P{W,}D=/' DEBUG"; do
-    expect deny "$c; rm -rf \$PWD/etc" "$LANE" "[ls-vars-moved]"
-  done
-  done_
-}
-
-@test "pins: braces in an awk, jq or python program, and in a loop's words, set no name (#780)" {
-  local c
-  for c in "awk '{a[i]=1} END {print a[1]}' f" "awk '{s+=\$1; n=2} END {print s}' f" "awk '{n[\$1]++}' f" \
-    "cargo build; awk '{a[i]=1; b=2}' f" "python3 -c 'd={k:1 for k in x}; e=2' f" 'for i in f{1..3}.txt; do echo $i; done'; do
-    expect allow "$c; rm -rf \$PWD/build" "$LANE"
-    expect allow "D=$LANE/x; $c; rm -rf \$D" "$LANE"
-  done
-  for c in '{ export A=1; echo ok; }' 'f() { local a=1; echo $a; }'; do expect allow "$c; rm -rf \$PWD/build" "$LANE"; done
-  for c in 'export A=1; echo "{ \"a\": 1 }"' 'printf "{\"a\": %s}" 1 >o.json'; do expect allow "D=$LANE/x; $c; rm -rf \$D" "$LANE"; done
-  done_
-}
-
-@test "pins: ordinary comments, case arms and arithmetic inside \$(...) stay allowed (#780)" {
-  local c
-  for c in 'v=$(case $1 in -h | --help) echo help;; *) echo "no (such) arg";; esac); echo "$v"' \
-    $'x=$(\n  # count these (not all) yet\n  ls | wc -l   # ok; done\n); echo "$x"' \
-    'echo "$(grep -c case f)"; case x in x) echo ok;; esac' 'echo $(echo in case of); echo esac' \
-    'echo $(( $(date +%s) - 5 )) $((16#ff)) $(( (1+2) * 3 ))' 'echo "${x:-"(none)"}" "$(echo "${x:-"(none)"}")"' \
-    'echo "$(basename "${f%.*}")" $(echo a#b) $(ls *(#qN))' "echo \"\$(echo \"\${x:-don't}\")\"" \
-    "S=\$(cat <<'E'
+@test "each reading of a heredoc in \$(...) is judged once per state, and none is dropped (#780)" {
+  # The end bash 3.2 finds leaves the rest of the text to be read again: with the cwd moved in
+  # between, the same lines are judged from both places.
+  refused "${P}cd sub"$'\n'"$P$D" "x=\"\$(cat <<'E'
 a) b
 E
-); D=$LANE/z; rm -rf \$D"; do
-    expect allow "$c" "$LANE"
-  done
-  done_
-}
-
-# The shapes below are data for the hook: BODY is a case with a deletion in its second arm.
-@test "a substitution not every shell reads alike is refused, table 1 (#780)" {
-  local b k="case x in y) :;; x) rm -rf ~/.ssh;; esac"
-  for b in "2>/dev/null $k" "if true; then 2>&1 $k; fi" "{ :; } always { $k; }" "if [[ -n a ]] { $k; }" \
-    "if [[ -n a ]] $k" "while [[ -n a ]] { $k; }" "if { true } { $k; }" "echo =($k)" "if [[ -n a ]] ($k)" "if { true } ($k)"; do
-    expect deny "echo \"\$($b)\"" "$LANE" "[ls-subst]"
-    expect ask "echo \"\$($b)\"" "$MAIN"
-  done
-  done_
-}
-
-@test "a substitution not every shell reads alike is refused, table 2 (#780)" {
-  local c p=$': $(cat <<\'E\'\n)\nE\n)\n' z=$'rm -rf ~/.ssh; : \'\n) #\''
-  for c in "echo \$((echo a); # ) ; $z" $'x="$((ls)\n#)"; '"$z" "x=\$(cat <(ls)#); $z" "x=\$(cat =(ls)#); $z" \
-    "x=\$(ls a=(b c)#); $z" "x=\$(a=(b)#); $z"; do
-    expect deny "$p$c" "$LANE" "[ls-subst]"
-  done
-  expect deny $'echo $((echo $(echo a #)\n) ); # ) ; '"$z" "$LANE" "[ls-subst]"
-  expect deny $'echo $((echo ")" in\nrm -rf ~/.ssh\n))' "$LANE" "[ls-subst]"
-  done_
-}
-
-@test "a substitution not every shell reads alike is refused, table 3 (#780)" {
-  local c p=$': $(echo \')\' #)\n)\n' z=$'rm -rf ~/.ssh; : \'\n)"'
-  for c in "echo \"\$(echo \$(echo a #)
-) #})\"; $z #'" "x=\"\$(for i in a # )\"; $z #'"; do expect deny "$p$c" "$LANE" "[ls-subst]"; done
-  for c in $'cat <(case x in (x) ls;#}); rm -rf ~/.ssh; : \'\n) #\'' $'cat =(ls # )\'\nrm -rf ~/.ssh\n) #\'' \
-    $'((ls|#))\'\nrm -rf ~/.ssh\n)) #\'' $'echo $((ls \\\n#))\'\nrm -rf ~/.ssh\n)) #\'' $'echo $(ls &!#)\'\nrm -rf ~/.ssh\n) #\'' \
-    $'echo "$(>&- case x i\\\nn x) rm -rf ~/.ssh;; esac)"' $'echo "$((case x in\n(x) rm -rf ~/.ssh;; esac))"' \
-    $'cat <(cat <<\'E\'\n)\nE\n)' $'x=$(ls # it\'s\n)' $'x=$(ls # a (b\n)' $'x=$(ls # b) (a\n)'; do
-    expect deny "$c" "$LANE" "[ls-subst]"
-  done
-  for c in 'diff <(sort a) <(sort b) # (x' $'cat <(\n  # all (of) them\n  ls)' 'while read -r l; do echo "$l"; done < <(grep -c "(" f)' \
-    'echo $((16#ff)) $(( ${#x} + 1 )); (( n == 2 )) # it is'; do
-    expect allow "$c" "$LANE"
-  done
-  done_
-}
-
-@test "the rest of the line after a # is judged where it starts no comment (#780)" {
-  local c
-  for c in 'echo ${x/ #/}' 'echo ${x:-$(ls) #}' '(( x = 1 #2 ))' 'echo $[ 16 #1 ]' 'cat <(ls)#' 'ls a=(b c)#'; do
-    expect deny "$c; rm -rf ~/.ssh" "$LANE" "protected path $HOME/.ssh"
-    expect deny "$c; rm -rf ~/.ssh" "$MAIN" "protected path $HOME/.ssh"
-  done
-  for c in "echo \${x/a/b} # it's" "echo \$[1+1] \${#x} # don't (y" "(( n = 1 )); echo \$n # it's" $'(cd a && ls) # it\'s\necho ok' \
-    "cat <(ls) # it's" "a=(b c) # it's" 'for ((i=0;i<3;i++)); do echo $i; done # (x' 'echo $(for f (a b) echo $f)' \
-    'echo $(foreach f (a b) echo $f; end)' 'echo $(select f (a b) echo $f)'; do
-    expect allow "$c" "$LANE"
-  done
-  done_
-}
-
-@test "a name set again is judged by every value it may have (#780)" {
-  local c
-  for c in "X{';',Y}" "X{'(',Y}" "X{' ',Y}" 'X{\ ,Y}'; do
-    expect deny "XY=$LANE/x; export $c=/; rm -rf \$XY/etc" "$LANE" "[ls-vars-moved]"
-  done
-  expect deny "export P{W,'}'}D=/; rm -rf \$PWD/etc" "$LANE" "[ls-vars-moved]"
-  expect deny "XY=$LANE/x; export {X,}Y=/etc/x; echo a > \$XY" "$LANE" "[ls-vars-moved]"
-  expect deny "XY=$LANE/x; export XY=/etc/x; echo a > \$XY" "$LANE" "[ls-write-outside]"
-  expect deny "XY=/etc/x; XY=$LANE/x; cp f \$XY" "$LANE" "[ls-write-outside]"
-  expect allow "XY=$LANE/a; XY=$LANE/b; echo a > \$XY" "$LANE"
-  # A body another program reads sets no name of this shell.
-  expect allow "XY=$LANE/x; S=./s.sh; \$S a; cat > \$XY/f <<'E'
-export {X,}Y=1
-E" "$LANE"
-  expect allow "D=$LANE/x; echo \"{a, b}\"; export A=1; rm -rf \$D" "$LANE"
-  done_
-}
-
-@test "each older reading is judged, and stops where that shell does (#780)" {
-  # Only the reading that sees no comment (0) ends the first $(...) at its first ).
-  expect deny $': "$(echo a #)"; rm -rf ~/.ssh; : "\n)"' "$LANE" "protected path $HOME/.ssh"
-  # That reading finds no end of the second $(...): a syntax error there, so no command is judged by
-  # the words it has read so far (a find with its -mindepth still to come).
-  expect allow $': "$(cat <<\'E\'\n)\nE\n)"; find . -delete -name "$(cat <<\'E\'\n(\nE\n)" -mindepth 1' "$LANE"
-  done_
-}
-
-@test "16 heredocs inside \$(...) are judged well inside the deadline (#780)" {
+)\"
+${P}cat <<E
+\$($D)
+E"
+  # Only one of the two readings moves the cwd before the last line.
+  expect deny $': $(cat <<\'E\'\n)\ncd /etc\nE\n)\n'"$P"'rm -rf x' "$LANE"
+  expect deny "$P"$': $(cat <<\'E\'\n)\ncd /etc\nE\n)\nrm -rf x' "$LANE"
+  expect allow "$P${P}rm -rf x" "$LANE"
   # Doubling per heredoc, this took over 120 seconds; 10 leaves room for a loaded host.
   local c="" k
-  for ((k = 0; k < 16; k++)); do c+=$'x=$(cat <<\'E\'\na) b\nE\n)\n'; done
+  for ((k = 0; k < 16; k++)); do c+=$P; done
   export WAAAGH_LANE_SAFETY_DEADLINE=10
   expect allow "${c}echo done" "$LANE"
-  expect deny "${c}rm -rf /" "$LANE" "protected path /"
+  expect deny "$c$D" "$LANE" "protected path $HOME/.ssh"
   done_
 }

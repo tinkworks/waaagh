@@ -164,8 +164,12 @@ shfmt --to-json
 E F
 (( ))
 x=$(echo a #)
-case x {
-( )
 ${ CMD; }
-$( (
-case W in
+_ . / : , = + % @ ~ ^ * ? ! -
+$(date +%s)
+$(wc -l < FILE)
+for S in 1 2
+for NAME in
+{ ...; }
+[ ]
+[[ ]]

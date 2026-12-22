@@ -429,9 +429,11 @@ the host's `Monitor`: `"$SCRIPTS/pr-watch.sh" watch --repo <repo> --mine` (or `-
 follows each open PR with `gh event listen --follow` (gh 2.106+; a subscription lasts 24 h and
 missed events are not replayed) and prints one line per change, `<repo>#<n>
 checks-done|merged|closed|review|conflict|pushed`: each line is a tick. A repeated event prints
-nothing, since the watch re-reads the PR. When `gh event listen` is missing, more PRs are open than
-`--cap`, or a stream drops, it says `pr-watch: fallback=poll reason=...` and runs the bounded
-`pr-ready.sh --delta` poll instead; re-arm it when it exits. Keep any timed tick only as a long
+nothing, since the watch re-reads the PR. A stream that ends (the 24 h timeout, a drop, a rate limit)
+is subscribed again after growing waits, and the re-read on attach covers the gap. When `gh event
+listen` is missing, more PRs are open than `--cap`, auth is refused, or a stream keeps dropping, it
+says `pr-watch: fallback=poll reason=...` and runs the bounded `pr-ready.sh --delta` poll instead;
+re-arm it when it exits. It ends with the process that started it and takes its `gh` along. Keep any timed tick only as a long
 heartbeat (30 minutes or more). `"$SCRIPTS/pr-watch.sh" mode` tells, per repository with state,
 which mode drives it: `traveling` (ci-tick, broker and the webhook routine; `traveling-mode.md`),
 `local-event` (a live pr-watch) or `polling`; report it with the startup status.

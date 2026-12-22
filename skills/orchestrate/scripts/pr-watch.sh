@@ -19,30 +19,42 @@
 #          leaves no gh behind for longer), its events tagged by --jq and its stderr merged in.
 #          Each event only wakes the watch: it re-reads the PR (pulls/<n>, the head's check runs
 #          and commit statuses, the review count) and prints what differs from the last reading,
-#          so an event GitHub repeats, or one that changes nothing above, prints nothing. Every
-#          status line gh prints (it prints one each time the stream attaches or reattaches, and
-#          events are not replayed across a reconnect) re-reads it the same way. The reading
-#          before the stream starts is the baseline and prints nothing.
+#          so an event GitHub repeats, or one that changes nothing above, prints nothing. Events
+#          are not replayed, so each attach and reattach of the stream re-reads it the same way.
+#          Lines less than a second apart (an attach prints two) share one reading. A read that fails is tried again until it
+#          succeeds, after 5, 10, 20 ... at most 300 s. The reading before the stream starts is
+#          the baseline and prints nothing.
+#          A stream that ends while the PR is open is subscribed again, after the same growing
+#          waits, and says `pr-watch: resubscribe pr=<n> reason=timeout|rate-limit|stream-dropped
+#          exit=<gh's status> wait=<s>` on stderr: timeout is gh's exit 8, the 24 h bound. A
+#          stream that lasted a minute starts the waits over.
 #          Falls back to the bounded `pr-ready.sh --repo R --delta` poll (every --poll seconds,
 #          default 600, at most --polls passes, default 6; each changed row printed as
 #          `<repo>#<n> poll <VERDICT> <detail>`) and says so on stderr with
 #          `pr-watch: fallback=poll reason=<reason> ...` where reason is no-gh-event (no `gh event
 #          listen`, or a gh that refuses its flags: said once), cap (more PRs open than --cap,
-#          default 8; accounts have a limited number of subscriptions), auth (gh exit 4),
-#          timeout (gh exit 8, the 24 h bound) or stream-dropped (the stream ended while the PR
-#          is still open). A stream's line carries `pr=<n> exit=<gh's status>` and gh's own
-#          last stderr line (`stderr=...`). Other streams keep running.
+#          default 8; accounts have a limited number of subscriptions), auth (gh exit 4 or HTTP
+#          401), not-found (HTTP 404), forbidden (a sixth HTTP 403 in a row on a read, rate limits
+#          aside), no-ps (`ps -o lstart` does not work, so a gh could not be stopped safely), or timeout or stream-dropped for a sixth stream in a row that
+#          lasted under a minute (a rate limit never counts). A stream's line carries `pr=<n>
+#          exit=<gh's status>` and gh's own last stderr line (`stderr=...`). Other streams keep
+#          running.
 #          --mine: the open PRs authored by ORCHESTRATE_AUTHOR (else the gh user).
 #          While it runs, <state dir>/pr-watch.armed holds `pid= host= since= mode=events|poll
-#          prs= [reason=]`; it is removed on exit.
+#          prs= [reason=]`, and <state dir>/pr-watch.pids.<pid>/ one file per process it started
+#          (each gh included), `<pid> <start time>`; both are removed on exit. The watch ends when
+#          the process that started it ends. Killed with SIGKILL, its guard process stops the
+#          recorded processes within 10 s; the next watch of the repo stops any that are left. A
+#          PID is signalled only while it has its recorded start time, checked right before.
 #   mode   for each --repo, else each repository with a state dir: one line
 #            mode <repo> traveling since=<iso>        the host's TRAVELING marker (travel.sh enter:
 #                                                     ci-tick, broker and webhook routine drive it)
 #            mode <repo> local-event prs=<list>       a live pr-watch.sh on event streams
 #            mode <repo> polling [pr-watch=<state>]   no live watch, or one in fallback=poll
 #          `modes none` when no repository has a state dir.
-# Env: PR_WATCH_FAKE_SLEEP=1 (tests: waits logged as "pr-watch: wait <s>"), ORCHESTRATE_STATE_DIR,
-#   ORCHESTRATE_AUTHOR, ORCHESTRATE_NOW
+# Env: PR_WATCH_FAKE_SLEEP=1 (tests: waits logged as "pr-watch: wait <s>"), PR_WATCH_GUARD (seconds
+#   between the guard's checks, 10), PR_WATCH_STEADY (seconds after which a stream counts as having
+#   worked, 60), ORCHESTRATE_STATE_DIR, ORCHESTRATE_AUTHOR, ORCHESTRATE_NOW
 # Exit: 0 every watched PR left the open state, the poll bound was reached, or mode printed |
 #       2 usage | 3 another live pr-watch.sh already watches the repo on this host (one watch per
 #       session) | 4 --mine could not read the gh user or the open PRs
@@ -76,6 +88,31 @@ done
 host=${HOSTNAME:-$(uname -n)}
 
 # --- mode -------------------------------------------------------------------------------------
+# look PID: set look_start (when it started, always in this one form, whatever the caller's time zone
+# and locale), look_stat and look_ppid from one ps call; all empty when ps cannot say.
+look() {
+  local a="" b="" c="" d="" e=""
+  look_stat="" look_ppid=""
+  read -r a b c d e look_stat look_ppid < <(LC_ALL=C TZ=UTC ps -o lstart= -o stat= -o ppid= -p "$1" 2>/dev/null) || true
+  look_start="${e:+$a $b $c $d $e}"
+}
+# is_gone PID START: PID is no longer the process that started at START: it ended (a zombie is one its
+# parent has not reaped yet), or the number is somebody else's now. When ps cannot say, it is not gone.
+is_gone() {
+  look "$1"
+  kill -0 "$1" 2>/dev/null || return 0
+  [[ -n "$look_start" ]] || return 1
+  [[ "$look_start" == "$2" ]] || return 0
+  case "$look_stat" in Z*) return 0 ;; esac
+  return 1
+}
+# watch_gone DIR: the watch that made DIR (its .watch holds "PID START") is gone.
+watch_gone() {
+  local p="" s=""
+  read -r p s 2>/dev/null <"$1/.watch" || true
+  [[ "$p" =~ ^[1-9][0-9]*$ && -n "$s" ]] || return 1
+  is_gone "$p" "$s"
+}
 # armed_state FILE: "events <prs>" / "poll <reason>" for a live watch, "dead" for one whose PID is
 # gone on this host, empty when FILE is absent.
 armed_state() {
@@ -85,7 +122,9 @@ armed_state() {
   for kv in ${kvs[@]+"${kvs[@]}"}; do
     case "$kv" in pid=*) pid=${kv#*=} ;; host=*) h=${kv#*=} ;; mode=*) mode=${kv#*=} ;; prs=*) p=${kv#*=} ;; reason=*) reason=${kv#*=} ;; esac
   done
-  if [[ "$h" == "$host" && -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then echo dead; return; fi
+  if [[ "$h" == "$host" && -n "$pid" ]]; then
+    if ! kill -0 "$pid" 2>/dev/null || watch_gone "${f%/*}/pr-watch.pids.$pid"; then echo dead; return; fi
+  fi
   if [[ "$mode" == events ]]; then echo "events $p"; else echo "poll ${reason:-unknown}"; fi
 }
 if [[ "$cmd" == mode ]]; then
@@ -135,15 +174,87 @@ if [[ -n "$prior" && "$prior" != dead ]]; then
   exit 3
 fi
 work=$(mktemp -d)
-streams=()
+# A pipe nobody writes to: `read -t` on it waits with no sleep process to leave behind.
+mkfifo "$work/never"
+pause() { local _; read -r -t "$1" _ <>"$work/never" || true; }
+
+# Every process that can outlive a killed watch has a file in $pids, "PID START" (START from ps, so
+# a reused PID is never signalled). A program is started as `sh -c "$recorded" sh FILE CMD ...`: the
+# shell writes FILE, then becomes CMD, so CMD never runs unrecorded, and never starts once
+# stop_recorded has moved the directory away. $$ stays the PID that `$!` names.
+pids="$sd/pr-watch.pids.$$"
+# shellcheck disable=SC2016 # expanded by the sh it runs in
+recorded='f=$1; shift
+s=$(LC_ALL=C TZ=UTC ps -o lstart= -p $$ 2>/dev/null)
+{ printf "%s %s\n" $$ "$s" >"$f.$$" && mv "$f.$$" "$f"; } 2>/dev/null || exit 1
+exec "$@"'
+record() { # NAME PID: a shell of this script
+  look "$2"
+  { printf '%s %s\n' "$2" "$look_start" >"$pids/$1"; } 2>/dev/null || true
+}
+# stop_recorded DIR: SIGTERM every process recorded in DIR, SIGKILL one still there after 1 s. The
+# streams' shells go first, so none of them acts on its gh ending.
+stop_recorded() {
+  local dir="$1.stop.$$" f p a b c d e i live sig=TERM
+  mv "$1" "$dir" 2>/dev/null || return 0
+  for ((i = 1; i <= 20; i++)); do
+    live=no
+    for f in "$dir"/stream-* "$dir"/*; do
+      [[ -f "$f" ]] || continue
+      p="" a="" b="" c="" d="" e=""
+      read -r p a b c d e <"$f" || true
+      [[ "$p" =~ ^[1-9][0-9]*$ && -n "$e" ]] || continue
+      look "$p"
+      [[ "$look_start" == "$a $b $c $d $e" ]] || continue
+      live=yes
+      kill "-$sig" "$p" 2>/dev/null || true
+    done
+    [[ "$live" == yes ]] || break
+    ((i < 10)) || sig=KILL
+    sleep 0.1
+  done
+  rm -rf "$dir"
+}
 cleanup() {
-  local p
-  for p in ${streams[@]+"${streams[@]}"}; do kill "$p" 2>/dev/null || true; done
+  trap '' TERM INT HUP
+  # Without start times nothing is recorded: stop this shell's own running children.
+  if [[ -z "$self" ]]; then for p in $(jobs -pr); do kill "$p" 2>/dev/null || true; done; fi
+  stop_recorded "$pids"
   [[ ! -f "$armed" ]] || ! grep -q "^pid=$$ " "$armed" || rm -f "$armed"
   rm -rf "$work"
 }
+look "$$"
+self=$look_start
 trap cleanup EXIT
-trap 'exit 143' TERM INT
+trap 'exit 143' TERM INT HUP
+
+# guard: ends the watch when the process that started it is gone, and cleans up after a watch that
+# was killed before it could. It checks who has the PID right before each signal: once the watch is
+# gone, the number may be a stranger's.
+guard() {
+  local p s sig
+  read -r p s <"$pids/.watch" || return 0
+  while :; do
+    pause "${PR_WATCH_GUARD:-10}"
+    ! is_gone "$p" "$s" || break
+    [[ -n "$look_ppid" && "$look_ppid" != "$PPID" ]] || continue
+    for sig in TERM KILL; do
+      ! is_gone "$p" "$s" || break
+      [[ -n "$look_start" ]] || continue 2   # ps failed just now: look again
+      kill "-$sig" "$p" 2>/dev/null || true
+      pause 5   # on TERM, its cleanup stops this guard
+    done
+    break
+  done
+  rm -f "$pids/guard"
+  cleanup
+}
+
+# What a watch killed together with its guard left behind.
+for d in "$sd"/pr-watch.pids.*; do
+  [[ -d "$d" ]] && watch_gone "$d" || continue
+  stop_recorded "$d"
+done
 
 if [[ "$mine" == yes ]]; then
   author=$(orch_author) || { echo "pr-watch: cannot read the gh user" >&2; exit 4; }
@@ -159,8 +270,10 @@ arm() { # MODE [REASON]
 }
 
 nap() {
-  if [[ "${PR_WATCH_FAKE_SLEEP:-0}" == 1 ]]; then echo "pr-watch: wait $1" >&2; else sleep "$1"; fi
+  if [[ "${PR_WATCH_FAKE_SLEEP:-0}" == 1 ]]; then echo "pr-watch: wait $1" >&2; else pause "$1"; fi
 }
+# backoff_into VAR N: the wait after the Nth failure in a row: 5, 10, 20 ... at most 300 s.
+backoff_into() { printf -v "$1" '%s' "$(($2 > 6 ? 300 : 5 << ($2 - 1)))"; }
 
 # poll_loop REASON: the bounded pr-ready.sh --delta fallback. Runs once per watch, whichever
 # caller gets there first.
@@ -169,7 +282,7 @@ poll_loop() {
   arm poll "$1"
   local i out num verdict detail
   for ((i = 1; i <= polls; i++)); do
-    if out=$(orch_run pr-ready.sh --repo "$repo" --delta 2>/dev/null); then
+    if out=$(sh -c "$recorded" sh "$pids/poll" "$(orch_script_path pr-ready.sh)" --repo "$repo" --delta 2>/dev/null); then
       while IFS=$'\t' read -r num verdict _ _ _ detail; do
         [[ "$num" =~ ^[0-9]+$ ]] || continue
         echo "$repo#$num poll $verdict${detail:+ $detail}"
@@ -186,27 +299,58 @@ if ((${#nums[@]} == 0)); then
   echo "pr-watch: no open PR to watch in $repo" >&2
   exit 0
 fi
+# wait_all: `wait` is the one command a signal's trap interrupts, so the main shell only ever waits.
+streams=()
+start() { # NAME CMD ARGS...: a function of this script in the background, recorded
+  local name=$1 p
+  shift
+  "$@" &
+  p=$!
+  streams+=("$p")
+  record "stream-$name" "$p"
+}
+wait_all() { local p; for p in "${streams[@]}"; do wait "$p" || true; done; }
+
+mkdir -p "$pids"
+if [[ -z "$self" ]]; then
+  echo "pr-watch: fallback=poll reason=no-ps (ps -o lstart does not work here, so a gh could be left behind)" >&2
+  start poll poll_loop no-ps
+  wait_all
+  exit 0
+fi
+record .watch "$$"
+guard </dev/null >/dev/null 2>&1 &
+p=$!   # record's own process substitution changes $!
+record guard "$p"
+disown "$p"
 if ! gh event listen --help >/dev/null 2>&1; then
   echo "pr-watch: fallback=poll reason=no-gh-event (gh event listen needs gh 2.106+)" >&2
-  poll_loop no-gh-event
+  start poll poll_loop no-gh-event
+  wait_all
   exit 0
 fi
 if ((${#nums[@]} > cap)); then
   echo "pr-watch: fallback=poll reason=cap (${#nums[@]} PRs > --cap $cap)" >&2
-  poll_loop cap
+  start poll poll_loop cap
+  wait_all
   exit 0
 fi
 
 # pr_state N: one line "state head mergeable checks reviews": state open|closed|merged; checks
-# none|pending|pass|fail:<names> (for an open PR, else -); reviews the count submitted.
+# none|pending|pass|fail:<names> (for an open PR, else -); reviews the count submitted. gh's errors
+# go to $work/err-N. Fails with 4 when gh is not authenticated, 5 when the PR is not found, else 1.
 pr_state() {
-  local n=$1 pr st head ms checks="-" reviews runs sts
-  pr=$(gh api "repos/$repo/pulls/$n") || return 1
+  local n=$1 pr st head ms checks="-" reviews runs sts rc=0 err="$work/err-$1"
+  api() { sh -c "$recorded" sh "$pids/api-$n" gh api "$1" </dev/null 2>"$err"; }
+  pr=$(api "repos/$repo/pulls/$n") || rc=$?
+  if ((rc)); then
+    case "$rc:$(cat "$err")" in 4:* | *"HTTP 401"*) return 4 ;; *"HTTP 404"*) return 5 ;; *) return 1 ;; esac
+  fi
   read -r st head ms < <(jq -r '"\(if .merged then "merged" else .state end) \(.head.sha) \(.mergeable_state // "unknown")"' <<<"$pr") || return 1
   if [[ "$st" == open ]]; then
     # Check runs and commit statuses (CI that reports through the status API), first 100 each.
-    runs=$(gh api "repos/$repo/commits/$head/check-runs?per_page=100") || return 1
-    sts=$(gh api "repos/$repo/commits/$head/status?per_page=100") || return 1
+    runs=$(api "repos/$repo/commits/$head/check-runs?per_page=100") || return 1
+    sts=$(api "repos/$repo/commits/$head/status?per_page=100") || return 1
     checks=$(printf '%s\n%s\n' "$runs" "$sts" | jq -rs '
       [.[0].check_runs[] | {name, done: (.status == "completed"), bad: (.conclusion as $c | ["failure", "timed_out", "cancelled", "action_required", "startup_failure"] | index($c) != null)}]
       + [.[1].statuses[] | {name: .context, done: (.state != "pending"), bad: (.state == "failure" or .state == "error")}]
@@ -217,7 +361,7 @@ pr_state() {
           | if ($f | length) > 0 then "fail:" + ($f | join(",")) else "pass" end
         end') || return 1
   fi
-  reviews=$(gh api "repos/$repo/pulls/$n/reviews?per_page=100" | jq -r 'length') || return 1
+  reviews=$(api "repos/$repo/pulls/$n/reviews?per_page=100" | jq -r 'length') || return 1
   echo "$st $head $ms $checks $reviews"
 }
 
@@ -242,56 +386,118 @@ report() {
 events=com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.state.changed.v1,com.github.pull_request.review.submitted.v1,com.github.pull_request.head.changed.v1,com.github.pull_request.merge_conflict.v1
 # --jq tags each event so gh's status and error lines, merged into the same pipe, are told apart.
 evtag="pr-watch-event"
-# follow N: one event stream. Each event line, and each status line gh prints (the attach message,
-# first and after every reconnect), re-reads the PR. Ends when the PR leaves the open state; a
-# stream that ends while it is open starts the poll fallback, with gh's exit status and message.
-follow() {
-  local n=$1 last now line ev="" msg="" bad="" gp rc=0 reason fifo="$work/stream-$1"
-  last=$(pr_state "$n") || last=""
-  case "${last%% *}" in merged | closed) echo "$repo#$n ${last%% *}"; return 0 ;; esac
-  mkfifo "$fifo"
-  gh event listen --resource "https://github.com/$repo/pull/$n" --follow --event "$events" \
-    --timeout 24h --jq "\"$evtag \" + (.type // \"-\")" >"$fifo" 2>&1 &
-  gp=$!
-  # Stopped by the watch's cleanup: take the stream down too.
-  trap 'kill "$gp" 2>/dev/null; exit 143' TERM
-  while IFS= read -r line; do
-    case "$line" in
-      "$evtag "*) ev=${line#"$evtag "} ;;
-      "") continue ;;
-      *)
-        # A gh that refuses the flags prints its usage after the error: keep the error, read no more.
-        [[ -z "$bad" ]] || continue
-        msg=$line
-        case "$line" in "unknown flag"* | "unknown shorthand flag"* | "unknown command"*) bad=yes; continue ;; esac
-        ;;
+# reread N: read the PR until it succeeds, report what changed since the last reading, and keep the
+# new one (follow's `last`). An event is spent once it was read, so a failed read is never skipped.
+# Fails only when trying again cannot help: with pr_state's status, or 6 for the sixth HTTP 403 in a
+# row that is no rate limit (a token that may not read this).
+reread() {
+  local now rc fails=0 refused=0 wait err
+  while :; do
+    rc=0
+    now=$(pr_state "$1") || rc=$?
+    if ((rc == 0)); then break; fi
+    ((rc == 1)) || return "$rc"
+    fails=$((fails + 1))
+    err=$(cat "$work/err-$1" 2>/dev/null || true)
+    case "$err" in
+      *"rate limit"* | *"abuse detection"*) refused=0 ;;
+      *"HTTP 403"*) refused=$((refused + 1)) ;;
+      *) refused=0 ;;
     esac
-    now=$(pr_state "$n") || continue
-    report "$n" "$last" "$now"
-    last=$now
-    case "${now%% *}" in merged | closed) break ;; esac
-  done <"$fifo"
-  case "${last%% *}" in merged | closed) kill "$gp" 2>/dev/null || true; wait "$gp" 2>/dev/null || true; return 0 ;; esac
-  wait "$gp" 2>/dev/null || rc=$?
-  if [[ -z "$bad" ]] && now=$(pr_state "$n"); then report "$n" "$last" "$now"; last=$now; fi
-  case "${last%% *}" in merged | closed) return 0 ;; esac
-  case "$bad:$rc" in
-    yes:*) reason=no-gh-event ;;
-    *:4) reason=auth ;;
-    *:8) reason="timeout" ;;
-    *) reason=stream-dropped ;;
-  esac
-  # A gh without these flags fails every stream the same way: say it once.
-  if [[ "$reason" != no-gh-event ]] || mkdir "$work/said-no-gh-event" 2>/dev/null; then
-    echo "pr-watch: fallback=poll reason=$reason pr=$n exit=$rc${msg:+ stderr=${msg:0:120}}${ev:+ last-event=${ev:0:80}}" >&2
+    ((refused < 6)) || return 6
+    backoff_into wait "$fails"
+    err=${err%%$'\n'*}
+    echo "pr-watch: reread pr=$1 failed=$fails wait=$wait${err:+ stderr=${err:0:120}}" >&2
+    nap "$wait"
+  done
+  report "$1" "$last" "$now"
+  last=$now
+}
+left_open() { case "${last%% *}" in merged | closed) return 0 ;; esac; return 1; }
+
+# follow N: PR N's event streams, one after another, until it leaves the open state. Each event, and
+# each attach, re-reads the PR. See the header for when it subscribes again and when it gives up.
+follow() {
+  local n=$1 last="" line due burst=0 ev="" msg="" why="" gp rc=- bad=0 fails=0 wait t0 now fifo="$work/stream-$1"
+  reread "$n" || bad=$?
+  if left_open; then echo "$repo#$n ${last%% *}"; return 0; fi
+  mkfifo "$fifo"
+  while ((bad == 0)); do
+    kill -0 "$$" 2>/dev/null || return 0
+    ev="" msg="" why="" rc=0 t0=$SECONDS
+    # GH_BUDGET_ACTIVE: past the pacer (gh-shim), which holds stderr back until gh ends, so an
+    # attach would go unseen, and which would be the recorded process in gh's place.
+    GH_BUDGET_ACTIVE=1 sh -c "$recorded" sh "$pids/listen-$n" \
+      gh event listen --resource "https://github.com/$repo/pull/$n" --follow --event "$events" \
+      --timeout 24h --jq "\"$evtag \" + (.type // \"-\")" >"$fifo" 2>&1 &
+    gp=$!
+    # A burst of lines (an attach is two, a push several events) costs one reading: read the PR once
+    # the stream was quiet for a second, or 5 s after the burst began.
+    due=no
+    while :; do
+      if [[ "$due" == no ]]; then
+        IFS= read -r line || break
+      elif ((SECONDS - burst >= 5)) || ! IFS= read -r -t 1 line; then
+        due=no
+        reread "$n" || { bad=$?; break; }
+        ! left_open || break
+        continue
+      fi
+      [[ -n "$line" ]] || continue
+      case "$line" in
+        "$evtag "*) ev=${line#"$evtag "} why="" ;;
+        "Listening for events"*) msg=$line why="" ;;   # "Changes made before this point ..." follows
+        # After an error that ends the stream, only advice or usage follows: keep the error.
+        *) [[ -z "$why" ]] || continue ;;
+      esac
+      case "$line" in
+        "$evtag "* | "Listening for events"*) ;;
+        *", retrying"* | *", reconnecting"* | "Timed out waiting for events"*) msg=$line; continue ;;   # an attach follows, or the end
+        "unknown flag"* | "unknown shorthand flag"* | "unknown command"*) msg=$line why=no-gh-event; continue ;;
+        *"HTTP 401"*) msg=$line why=auth; continue ;;
+        *"HTTP 404"*) msg=$line why=not-found; continue ;;
+        *"rate limit"* | *"HTTP 429"*) msg=$line why=rate-limit; continue ;;
+        *) msg=$line ;;
+      esac
+      [[ "$due" == yes ]] || burst=$SECONDS
+      due=yes
+    done <"$fifo"
+    if ((bad)) || left_open; then
+      # Its stream may have ended minutes ago, while the PR was read again, and its number may be a
+      # stranger's by now. gh is this shell's child: `jobs -pr` lists it only while it runs.
+      case " $(jobs -pr | tr '\n' ' ') " in *" $gp "*) kill "$gp" 2>/dev/null || true ;; esac
+      wait "$gp" 2>/dev/null || rc=$?
+      break
+    fi
+    wait "$gp" 2>/dev/null || rc=$?
+    ((rc != 4)) || why=auth
+    case "$why" in no-gh-event | auth | not-found) break ;; esac
+    ((rc != 8)) || why="timeout"
+    why=${why:-stream-dropped}
+    ((SECONDS - t0 < ${PR_WATCH_STEADY:-60})) || fails=0
+    fails=$((fails + 1))
+    if ((fails >= 6)) && [[ "$why" != rate-limit ]]; then
+      if now=$(pr_state "$n"); then report "$n" "$last" "$now"; last=$now; fi
+      break
+    fi
+    backoff_into wait "$fails"
+    echo "pr-watch: resubscribe pr=$n reason=$why exit=$rc wait=$wait${msg:+ stderr=${msg:0:120}}" >&2
+    nap "$wait"
+  done
+  if left_open; then return 0; fi
+  if ((bad)); then
+    # Reading the PR failed for good: that error, not the stream's last message.
+    msg=""
+    case "$bad" in 4) why=auth ;; 5) why=not-found ;; *) why=forbidden ;; esac
+    read -r msg <"$work/err-$n" || true
   fi
-  poll_loop "$reason"
+  # A gh without these flags fails every stream the same way: say it once.
+  if [[ "$why" != no-gh-event ]] || mkdir "$work/said-no-gh-event" 2>/dev/null; then
+    echo "pr-watch: fallback=poll reason=$why pr=$n exit=$rc${msg:+ stderr=${msg:0:120}}${ev:+ last-event=${ev:0:80}}" >&2
+  fi
+  poll_loop "$why"
 }
 
 arm events
-for n in "${nums[@]}"; do
-  follow "$n" &
-  streams+=("$!")
-done
-for p in "${streams[@]}"; do wait "$p" || true; done
-streams=()
+for n in "${nums[@]}"; do start "$n" follow "$n"; done
+wait_all

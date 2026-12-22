@@ -44,7 +44,7 @@ for slow signals, not the process source.**
   table. No I/O: the clock (`waaagh_core::clock::Clock`), the process table, the FIFOs and the
   socket are traits, so the rules run as model tests on a fake clock and a fake process table.
 - No `unsafe` of ours (section 8, 2026-12-21): the process table from `kae-spectra-proc`
-  (`proc_listallpids`/`proc_pidinfo` and `mach_timebase_info` on macOS), host CPU load from
+  (`sysctl kern.proc`, `proc_pidinfo` and `mach_timebase_info` on macOS), host CPU load from
   `kae-spectra-host`, a new repository, tinkworks/kae-spectra-host, for macOS and Linux, with available
   memory, the jobserver FIFOs and launchd socket activation from `kae-spectra-sys`
   (tinkworks/kae-spectra-sys, its one module of FFI), and `killpg`, `statvfs` and `flock` through `rustix`.
@@ -241,8 +241,8 @@ alive and takes its own cost from `getrusage`.
 **Cost**, measured on 2026-12-21 at 01:50 UTC, on the same Mac (1-minute load about 4), with the
 probe in the appendix (`cc -O2 -o sample sample.c && ./sample 200`, three runs of 200 samples): one
 sample of every process, 739 pids, costs **0.58 ms of CPU**. 444 of them were read in full; the other
-295 are root's and other users', which `proc_pidinfo` refuses in both flavors, so they never belong
-to a lane's tree and count only in the host-wide busy cores. A variant five minutes earlier, at 775 to
+295 are root's and other users', which `proc_pidinfo` refuses in both flavors: they count only in the host-wide
+busy cores, also one that a build started itself (`sudo`; Unread memory, below). A variant five minutes earlier, at 775 to
 788 pids, took 0.81 to 0.87 ms. The same reading through `ps -A -o pid=,ppid=,%cpu=,rss=` cost
 **14 ms** a call (10 calls, 0.14 s user + system, `/usr/bin/time -p`). At 1 Hz the sample is under
 0.1% of one core.
@@ -494,6 +494,15 @@ command of the same agent. The wrong-looking record of waaagh#871, 55,861 MB for
 scripts with a time limit that stopped only the script, not its children, and four of those ran away. They outlived the
 grant, which is now logged.
 
+**Unread memory:** a build can run a program whose memory the system won't give: on macOS one of another user, such as what
+`sudo` starts, or any setuid root program. The build's memory and CPU then read too low by that program's. A build with a program
+that two samples in a row couldn't read is named in the log and in `events.jsonl` (`unread`, and on its `ended` line), and leaves no line in
+`history.jsonl`: learned, it would reserve too little the next time. So a command that always runs such a program
+for longer than two samples keeps the default, or what its older records say, even where the part that was read is larger
+(waaagh#877). A program that a single sample missed doesn't count, since every
+`ps` is setuid root on macOS. A zombie has no memory and doesn't count either. On Linux a process whose files are refused
+(`hidepid`) isn't in the table at all, so nothing is said of it.
+
 **What one wrong record cost** (`replay memory`, 2026-12-22, a simulation of 16 cores with 110,000 MB available and 6 cores
 busy outside; the 552 builds of 3 hours of the live history, asked for when they were). "Learned last" puts the
 55,861 MB run in the history just before them; "new scripts" also takes each shell or interpreter run for a script never seen, the
@@ -578,7 +587,7 @@ without it `E` would read 0. This is the only wait for a window: the sampler doe
 a new grant never refills the live FIFO of an old one.
 
 **Persisted: history only**, `${ORCHESTRATE_STATE_DIR:-~/.claude/orchestrate}/build-daemon/history.jsonl`,
-one JSON line per ended run, appended, capped at 10,000 lines (past that, the newest 5,000 are
+one JSON line per ended run (none for one with unread memory, section 4), appended, capped at 10,000 lines (past that, the newest 5,000 are
 rewritten to a temporary file and renamed into place). The daemon reads it at its start, and again to forget a key.
 
 **PID watching:** the 1-second sample lists every PID with its pgid and start time, so a group is

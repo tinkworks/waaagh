@@ -195,6 +195,8 @@ struct RunAcc {
     cpu_s: f64,
     peak_rss_mb: u64,
     peak_live: f64,
+    /// A program of it whose memory couldn't be read (`GroupReading::unread`): the peak is too low.
+    unread: Option<String>,
     adopted: bool,
     lane: String,
     /// Core-seconds held.
@@ -782,6 +784,7 @@ impl Daemon {
                     cpu_s: 0.0,
                     peak_rss_mb: 0,
                     peak_live: 0.0,
+                    unread: None,
                     adopted: true,
                     lane: req.lane.clone(),
                     held_core_s: 0.0,
@@ -874,14 +877,18 @@ impl Daemon {
             held_core_s: Some(r.held_core_s),
             lane: Some(r.lane.clone()),
         };
-        self.note(
-            "ended",
-            &json!({
-                "id": id, "lane": run.lane, "cores": run.cores, "wall_s": run.wall_s, "waited_s": run.waited_s,
-                "cpu_s": run.cpu_s, "held_core_s": run.held_core_s, "peak_cores": run.peak_parallelism,
-                "peak_rss_mb": run.peak_rss_mb, "exit_code": exit_code,
-            }),
-        );
+        let mut ended = json!({
+            "id": id, "lane": run.lane, "cores": run.cores, "wall_s": run.wall_s, "waited_s": run.waited_s,
+            "cpu_s": run.cpu_s, "held_core_s": run.held_core_s, "peak_cores": run.peak_parallelism,
+            "peak_rss_mb": run.peak_rss_mb, "exit_code": exit_code,
+        });
+        if let Some(program) = &r.unread {
+            // Its peak and CPU time are too low by that program's: learned, they would reserve too little.
+            ended["unread"] = program.as_str().into();
+            self.note("ended", &ended);
+            return;
+        }
+        self.note("ended", &ended);
         if let Ok(line) = serde_json::to_string(&run) {
             self.append_history(&line);
         }
@@ -958,6 +965,11 @@ impl Daemon {
                 acc.held_core_s += f64::from(g.jobs(&self.state.cfg)) * dt;
                 acc.peak_rss_mb = acc.peak_rss_mb.max(rss_mb);
                 acc.peak_live = acc.peak_live.max(r.live);
+                if let Some(program) = r.unread.filter(|_| acc.unread.is_none()) {
+                    acc.unread = Some(program.clone());
+                    tracing::warn!(id = %g.id, lane = %g.spec.lane, program, "build.sample.unread: its peak reads too low and is not learned");
+                    self.note("unread", &json!({ "id": g.id, "lane": g.spec.lane, "program": program }));
+                }
             }
         }
         for w in self.state.waiters() {
@@ -1126,6 +1138,7 @@ impl Daemon {
                                 cpu_s: 0.0,
                                 peak_rss_mb: 0,
                                 peak_live: 0.0,
+                                unread: None,
                                 adopted: false,
                                 lane: lane.clone(),
                                 held_core_s: 0.0,

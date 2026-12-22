@@ -672,6 +672,34 @@ fn a_build_that_leaves_processes_behind_is_logged() {
     assert!(entries(&h.queue()).is_empty(), "its grant is free all the same");
 }
 
+/// macOS gives no one but root the memory of a root program, `top` (setuid root) here: a build that runs one
+/// for longer than a sample says so and leaves no history, and one that doesn't is learned.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_build_whose_memory_cannot_all_be_read_says_so_and_is_not_learned() {
+    let h = Host::new("build-unread");
+    let script = format!("top -l 0 -s 1 > top.out & t=$!; {}; kill $t; wait $t; exit 0", child("a"));
+    let a = h.run("a", &["--tool", "generic"], &script);
+    let event = |name: &str, lane: &str| {
+        let all = h.read("build-daemon/events.jsonl").unwrap_or_default();
+        all.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|e| e["event"] == name && e["lane"] == lane)
+    };
+    let said = wait("the daemon to name top", || event("unread", "a"));
+    assert_eq!(said["program"], "top");
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
+    assert_eq!(wait("a's end", || event("ended", "a"))["unread"], "top");
+
+    let b = h.run("b", &["--tool", "generic"], &child("b"));
+    h.env_of("b");
+    h.stop("b");
+    assert_eq!(exit_code(b), Some(0));
+    assert_eq!(wait("b's end", || event("ended", "b")).get("unread"), None);
+    let runs = wait("b's record", || h.read("build-daemon/history.jsonl").filter(|t| t.ends_with('\n')));
+    let lanes: Vec<Value> = runs.lines().map(|l| serde_json::from_str::<Value>(l).expect("a record")["lane"].clone()).collect();
+    assert_eq!(lanes, ["b"], "a left none");
+}
+
 /// waaagh#853: when the host's busy cores can't be read, the daemon still reads memory. The busy
 /// file is taken away (no sample) and the memory file changed: `queue` reports the new reading.
 #[test]

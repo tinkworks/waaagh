@@ -8,8 +8,14 @@
 #   - A nested run (WAAAGH_BUILD_NESTED=1) is inside a grant already mirrored: it takes nothing.
 #   - ORCHESTRATE_GRANT_ENV_FILE is sourced before CMD runs (the gates' environment file).
 #   - ORCHESTRATE_GRANT_SETTLE=N keeps the grant N seconds after CMD succeeds (boot-slot.sh's settle).
+#     A CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS or RUST_TEST_THREADS it raises goes back to the grant's.
+#   - ORCHESTRATE_GRANT_CLAIM (_build_daemon.sh): a link this makes before anything else. When it cannot,
+#     the script that asked for the grant has given up on it and runs CMD itself, so this doesn't.
+# None of these variables reaches CMD, whose own grants set theirs.
 # Usage: _build_grant.sh [--] CMD...
-# Exit: CMD's exit code | 2 usage
+# Exit: CMD's exit code | 75 the claim was lost, CMD not run | 2 usage
+if [ -n "${BASH_VERSION:-}" ]; then set +o posix; else exec bash "$0" "$@"; fi
+# ^ `sh SCRIPT`: an sh that is bash leaves its POSIX mode, any other shell starts bash (#856).
 set -euo pipefail
 case "${1:-}" in
   -h | --help) awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"; exit 0 ;;
@@ -18,6 +24,11 @@ case "${1:-}" in
 esac
 (($#)) || { echo "usage: _build_grant.sh [--] CMD..." >&2; exit 2; }
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
+if [[ -n "${ORCHESTRATE_GRANT_CLAIM:-}" ]]; then
+  ln -s grant "$ORCHESTRATE_GRANT_CLAIM" 2>/dev/null || { echo "_build_grant.sh: this grant was given up; not run" >&2; exit 75; }
+fi
+env_file=${ORCHESTRATE_GRANT_ENV_FILE:-} settle=${ORCHESTRATE_GRANT_SETTLE:-0}
+unset ORCHESTRATE_GRANT_CLAIM ORCHESTRATE_GRANT_ENV_FILE ORCHESTRATE_GRANT_SETTLE
 # shellcheck source=_slots.sh
 source "$here/_slots.sh"
 mirror=()
@@ -31,11 +42,10 @@ if [[ "${WAAAGH_BUILD_NESTED:-}" != 1 ]]; then
   while ((${#mirror[@]} < want)) && d=$(slot_try cargo "$budget" $$ "build-grant ${WAAAGH_BUILD_GRANT:-}"); do mirror+=("$d"); done
 fi
 rc=0
-if [[ -n "${ORCHESTRATE_GRANT_ENV_FILE:-}" ]]; then
-  # shellcheck disable=SC2016  # expanded by the inner bash
-  bash -c 'source "$1"; shift; "$@"' gate-env "$ORCHESTRATE_GRANT_ENV_FILE" "$@" || rc=$?
+if [[ -n "$env_file" ]]; then
+  bash -c "$(slot_env_run)" gate-env "$env_file" "$@" || rc=$?
 else
   "$@" || rc=$?
 fi
-if ((rc == 0)) && [[ "${ORCHESTRATE_GRANT_SETTLE:-0}" =~ ^[1-9][0-9]*$ ]]; then sleep "$ORCHESTRATE_GRANT_SETTLE"; fi
+if ((rc == 0)) && [[ "$settle" =~ ^[1-9][0-9]*$ ]]; then sleep "$settle"; fi
 exit "$rc"

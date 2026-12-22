@@ -16,7 +16,9 @@
 # inside that command finds the marker with slot_held and runs inside the ancestor's slot instead of
 # waiting on it: a holder waiting on itself is alive, so stale-holder reclaim never frees it. The
 # marker counts only while that PID still holds that slot, so one inherited by a process that
-# outlived its wrapper is ignored.
+# outlived its wrapper is ignored. ORCHESTRATE_SLOT_START, "PID START", is the holder's start time as its
+# holder file has it: a later wrapper given the same PID and slot is not taken for the ancestor (#820).
+# A START of another PID is an older wrapper's and says nothing.
 # Nothing here kills a process.
 
 slot_root() { echo "${ORCHESTRATE_SLOT_DIR:-${ORCHESTRATE_STATE_DIR:-$HOME/.claude/orchestrate}/slots}"; }
@@ -178,23 +180,69 @@ slot_busy() {
   echo "$c"
 }
 
+# slot_marked DIR PID START: PID holds DIR, alive, and is the process a marker named: START ("PID
+# START-TIME", may be empty) agrees with the holder file wherever both give this PID's start time.
+slot_marked() {
+  local start
+  [[ "$(sed -n 1p "$1/holder" 2>/dev/null || true)" == "$2" ]] && slot_live "$1" || return 1
+  [[ "$3" == "$2 "?* ]] || return 0
+  start=$(sed -n 2p "$1/holder" 2>/dev/null || true)
+  [[ -z "$start" || "$3" == "$2 $start" ]]
+}
+
 # slot_held: prints the pool (gate or heavy) of the slot an ancestor wrapper holds for this process,
 # from the marker it exported; returns 1 when there is none or it is no longer true.
 slot_held() {
   local d=${ORCHESTRATE_SLOT_HELD:-} pid=${ORCHESTRATE_SLOT_HOLDER:-}
   [[ -n "$d" && "$pid" =~ ^[0-9]+$ && "$d" == "$(slot_root)"/*/slot-* && -f "$d/holder" ]] || return 1
-  [[ "$(sed -n 1p "$d/holder" 2>/dev/null || true)" == "$pid" ]] && slot_live "$d" || return 1
+  slot_marked "$d" "$pid" "${ORCHESTRATE_SLOT_START:-}" || return 1
   basename -- "$(dirname -- "$d")"
 }
 
 # trial_held: the same for the timing run (trial-slot.sh --alone) an ancestor holds, from the
-# marker it keeps in ORCHESTRATE_TRIAL_HELD/HOLDER beside the slot marker. A gate or heavy build
+# marker it keeps in ORCHESTRATE_TRIAL_HELD/HOLDER/START beside the slot marker. A gate or heavy build
 # inside the trial replaces the slot marker with its own; this one stays, so a cargo build further
 # down still nests in the trial's tokens. Returns 1 when there is none or it is no longer true.
 trial_held() {
   local d=${ORCHESTRATE_TRIAL_HELD:-} pid=${ORCHESTRATE_TRIAL_HOLDER:-}
   [[ -n "$d" && "$pid" =~ ^[0-9]+$ && "$d" == "$(slot_root)"/cargo/slot-* && -f "$d/holder" ]] || return 1
-  [[ "$(sed -n 1p "$d/holder" 2>/dev/null || true)" == "$pid" ]] && slot_live "$d" || return 1
+  slot_marked "$d" "$pid" "${ORCHESTRATE_TRIAL_START:-}"
+}
+
+# First come, first served between cargo builds and timing runs (#820). A build that has to wait puts
+# a file in the cargo-wait folder, named by its PID: its start time and the second it came. A timing
+# run names the second it came in its cargo-drain holder's label ("trial-alone since=EPOCH"). Its drain
+# holds back only the builds that came in that second or later, and it takes no core while an earlier
+# build waits. So a stream of timing runs cannot keep a build out.
+# cargo_wait_enter EPOCH / cargo_wait_leave: this process's file.
+cargo_wait_enter() {
+  local dir
+  dir="$(slot_root)/cargo-wait"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  { printf '%s\n%s\n' "$(proc_start $$)" "$1" >"$dir/.$$" && mv -f "$dir/.$$" "$dir/$$"; } 2>/dev/null || true
+}
+cargo_wait_leave() { rm -f "$(slot_root)/cargo-wait/$$" 2>/dev/null || true; }
+# cargo_wait_before EPOCH: a live build that came before EPOCH waits. Files of ended builds are removed.
+cargo_wait_before() {
+  local f pid start now came rc=1
+  for f in "$(slot_root)"/cargo-wait/*; do
+    [[ -f "$f" ]] || continue
+    pid=${f##*/} start=$(sed -n 1p "$f" 2>/dev/null || true) came=$(sed -n 2p "$f" 2>/dev/null || true)
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    now=""
+    if kill -0 "$pid" 2>/dev/null; then now=$(proc_start "$pid"); else start=gone now=none; fi
+    if [[ -n "$start" && -n "$now" && "$now" != "$start" ]]; then rm -f "$f" 2>/dev/null || true; continue; fi
+    [[ ! "$came" =~ ^[0-9]+$ ]] || ((came >= $1)) || rc=0
+  done
+  return "$rc"
+}
+# cargo_drained EPOCH: a timing run holds the drain, and a build that came at EPOCH waits for it.
+cargo_drained() {
+  local d since
+  d="$(slot_root)/cargo-drain/slot-1"
+  slot_live "$d" || return 1
+  since=$(sed -n '3s/.* since=//p' "$d/holder" 2>/dev/null || true)
+  [[ ! "$since" =~ ^[0-9]+$ ]] || (($1 >= since))
 }
 
 # Exclusive classes (#396): class NAME is a one-slot pool, class-NAME, beside gate and heavy, so
@@ -263,5 +311,31 @@ slot_pause() {
   for _ in $(seq 1 200); do [[ -e "${spec#*:}/$1.go" ]] && return 0; sleep 0.05 8>&-; done
 }
 
-# Waits poll every SLOT_POLL seconds (default 2) up to a deadline; nothing waits unbounded.
-slot_sleep() { sleep "${SLOT_POLL:-2}"; }
+# Waits poll every SLOT_POLL seconds (default 2) up to a deadline; nothing waits unbounded. A whole number
+# of seconds varies by up to a quarter either way, so waiters that started together drift apart (#820).
+slot_sleep() {
+  local p=${SLOT_POLL:-2} ms
+  if [[ "$p" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    ms=$((p * (750 + RANDOM % 501)))
+    p=$(printf '%d.%03d' $((ms / 1000)) $((ms % 1000)))
+  fi
+  sleep "$p"
+}
+
+# slot_env_run: prints the script of `bash -c "$(slot_env_run)" gate-env FILE CMD...`: CMD after sourcing
+# the gate environment FILE, which may lower the build's jobs and test threads but not raise them past
+# the cores the build took (#820).
+slot_env_run() {
+  cat <<'EOF'
+_caps="${CARGO_BUILD_JOBS:-}/${NEXTEST_TEST_THREADS:-}/${RUST_TEST_THREADS:-}"
+source "$1"; shift
+IFS=/ read -r _j _n _r <<<"$_caps"
+_cap() {
+  [[ "$2" =~ ^[1-9][0-9]*$ ]] || return 0
+  [[ "${!1:-}" =~ ^[1-9][0-9]*$ ]] && ((${!1} <= $2)) || export "$1=$2"
+}
+_cap CARGO_BUILD_JOBS "$_j"; _cap NEXTEST_TEST_THREADS "$_n"; _cap RUST_TEST_THREADS "$_r"
+unset -f _cap; unset _caps _j _n _r
+"$@"
+EOF
+}

@@ -8,7 +8,10 @@ setup() {
   SCRIPTS="$(cd "$(dirname "$BATS_TEST_FILENAME")" && pwd)"
   export ORCHESTRATE_SLOT_DIR="$BATS_TEST_TMPDIR/slots" SLOT_POLL=0.05 ORCHESTRATE_BUILD_ROOT="$BATS_TEST_TMPDIR/build"
   unset ORCHESTRATE_GATE_ENV ORCHESTRATE_BUILD_DIRS ORCHESTRATE_LANE_ID CARGO_BUILD_JOBS HEAVY_BUILD_CARGO_JOBS \
-    NEXTEST_TEST_THREADS RUST_TEST_THREADS ORCHESTRATE_CARGO_MAX_LOAD ORCHESTRATE_CARGO_MIN_JOBS ORCHESTRATE_CARGO_NICE
+    NEXTEST_TEST_THREADS RUST_TEST_THREADS ORCHESTRATE_CARGO_MAX_LOAD ORCHESTRATE_CARGO_MIN_JOBS ORCHESTRATE_CARGO_NICE \
+    ORCHESTRATE_SLOT_HELD ORCHESTRATE_SLOT_HOLDER ORCHESTRATE_SLOT_START ORCHESTRATE_TRIAL_HELD \
+    ORCHESTRATE_TRIAL_HOLDER ORCHESTRATE_TRIAL_START ORCHESTRATE_TRIAL_JOBS ORCHESTRATE_TRIAL_IN ORCHESTRATE_TRIAL_SETTLE \
+    ORCHESTRATE_BUILD_DAEMON WAAAGH_BUILD_GRANT
   export ORCHESTRATE_CARGO_CORES=16 ORCHESTRATE_CARGO_STAGGER=0
   mkdir -p "$BATS_TEST_TMPDIR/bin"
   printf '#!/bin/sh\necho "jobs=${CARGO_BUILD_JOBS:-}|nextest=${NEXTEST_TEST_THREADS:-}|rust=${RUST_TEST_THREADS:-}|nice=$(ps -o nice= -p $$ | tr -d " ")|$*"\n' >"$BATS_TEST_TMPDIR/bin/cargo"
@@ -301,4 +304,203 @@ cores_held() { find "$ORCHESTRATE_SLOT_DIR/cargo" -name holder 2>/dev/null | wc 
   [ "$status" -eq 0 ]
   [[ "$output" == *"jobs=16|"* ]]
   [ "$(cores_held)" -eq 0 ]
+}
+
+# trial_env: a timing run's settings here: its own lock, and a load limit the stub load is under.
+trial_env() { export ORCHESTRATE_TRIAL_LOCK="$BATS_TEST_TMPDIR/trial.lock" ORCHESTRATE_TRIAL_MAX_LOAD=999; }
+
+@test "regression (#820): a build that waits before a second timing run came goes before it" {
+  trial_env
+  log_cargo
+  export ORCHESTRATE_CARGO_CORES=4
+  : >"$CARGO_LOG"
+  "$SCRIPTS/trial-slot.sh" --wait 60 --alone -- sh -c 'echo "$(date +%s) trial 1" >>"$CARGO_LOG"
+    while [ ! -e "$CARGO_LOG.go" ]; do sleep 0.05; done' 2>/dev/null & bg_pids+=($!)
+  for _ in $(seq 1 400); do grep -q "trial 1" "$CARGO_LOG" && break; sleep 0.05; done
+  # The build polls slowly and the trials fast, as at the defaults (2 s and 0.2 s), so by poll alone it loses.
+  SLOT_POLL=4 "$SCRIPTS/heavy-build-slot.sh" --wait 60 -- cargo build 2>/dev/null & bg_pids+=($!)
+  for _ in $(seq 1 400); do [ -n "$(ls "$ORCHESTRATE_SLOT_DIR/cargo-wait" 2>/dev/null)" ] && break; sleep 0.05; done
+  sleep 1.1 # the order is by whole seconds
+  "$SCRIPTS/trial-slot.sh" --wait 60 --alone -- sh -c 'echo "$(date +%s) trial 2" >>"$CARGO_LOG"' 2>/dev/null & bg_pids+=($!)
+  sleep 1 # the second trial is at the lock
+  touch "$CARGO_LOG.go"
+  for p in "${bg_pids[@]}"; do wait "$p"; done
+  bg_pids=()
+  order=$(awk '{ $1 = ""; print }' "$CARGO_LOG" | tr '\n' ',')
+  [ "$order" = " trial 1, start build, end build, trial 2," ] || { echo "$order"; false; }
+  [ -z "$(ls "$ORCHESTRATE_SLOT_DIR/cargo-wait")" ]
+}
+
+@test "a build that was killed while it waited does not hold a timing run back" {
+  trial_env
+  mkdir -p "$ORCHESTRATE_SLOT_DIR/cargo-wait"
+  sleep 60 & dead=$!
+  kill "$dead"; wait "$dead" || true
+  printf 'Mon Jan 1 00:00:00 2001\n1\n' >"$ORCHESTRATE_SLOT_DIR/cargo-wait/$dead"
+  # Its PID now another process's: the start time differs.
+  printf 'Mon Jan 1 00:00:00 2001\n1\n' >"$ORCHESTRATE_SLOT_DIR/cargo-wait/$$"
+  run "$SCRIPTS/trial-slot.sh" --wait 5 --alone -- echo ran
+  [ "$status" -eq 0 ]
+  [ "$output" = ran ]
+  [ -z "$(ls "$ORCHESTRATE_SLOT_DIR/cargo-wait")" ]
+}
+
+@test "regression (#820): a trial inside a trial runs in place; --alone inside one that shares the host, or a cargo build, is refused at once" {
+  trial_env
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- echo ran
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already inside a timing run; running in it"*ran ]]
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- "$SCRIPTS/trial-slot.sh" --wait 3 -- echo ran
+  [ "$status" -eq 0 ]
+  ORCHESTRATE_TRIAL_SLOTS=1 run "$SCRIPTS/trial-slot.sh" --wait 3 -- "$SCRIPTS/trial-slot.sh" --wait 3 -- echo ran
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already inside a trial; running in it"*ran ]]
+  run "$SCRIPTS/trial-slot.sh" --wait 3 -- "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- echo ran
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"can never start"* ]]
+  printf '#!/bin/sh\nexec "%s/trial-slot.sh" --wait 3 --alone -- echo ran\n' "$SCRIPTS" >"$BATS_TEST_TMPDIR/bin/cargo"
+  run "$SCRIPTS/gate-slot.sh" -- cargo bench
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"inside a cargo build can never start"* ]]
+}
+
+@test "regression (#820): inside a timing run a build without ORCHESTRATE_TRIAL_JOBS runs at the default jobs" {
+  trial_env
+  for j in "" 0 x; do
+    run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- env ORCHESTRATE_SLOT_HELD= ORCHESTRATE_TRIAL_JOBS="$j" "$SCRIPTS/heavy-build-slot.sh" --wait 1 -- cargo build
+    [ "$status" -eq 0 ] || { echo "jobs '$j': $output"; false; }
+    [[ "$output" == *"jobs=8|nextest=8|rust=8|"* ]] || { echo "jobs '$j': $output"; false; }
+  done
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- env -u ORCHESTRATE_SLOT_HELD -u ORCHESTRATE_TRIAL_JOBS "$SCRIPTS/heavy-build-slot.sh" --wait 1 -- cargo build
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"unbound variable"* ]]
+}
+
+@test "regression (#820): a timing run exports no budget; a lower CARGO_BUILD_JOBS inside it is kept through a gate" {
+  trial_env
+  # A daemon started in a timing run outlives it with this environment.
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- sh -c 'echo "[${CARGO_BUILD_JOBS:-}${NEXTEST_TEST_THREADS:-}${RUST_TEST_THREADS:-}]"'
+  [ "$output" = "[]" ]
+  "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- env >"$BATS_TEST_TMPDIR/env"
+  run env ORCHESTRATE_TRIAL_JOBS=16 "$(grep '^ORCHESTRATE_TRIAL_HELD=' "$BATS_TEST_TMPDIR/env")" "$(grep '^ORCHESTRATE_TRIAL_HOLDER=' "$BATS_TEST_TMPDIR/env")" \
+    "$SCRIPTS/heavy-build-slot.sh" -- cargo build
+  [[ "$output" == "jobs=8|"* ]]
+  printf '#!/bin/sh\nexec "%s/gate-slot.sh" --wait 3 -- cargo build\n' "$SCRIPTS" >"$BATS_TEST_TMPDIR/bin/make-wrapped"
+  chmod +x "$BATS_TEST_TMPDIR/bin/make-wrapped"
+  run "$SCRIPTS/trial-slot.sh" --wait 3 --alone -- "$SCRIPTS/gate-slot.sh" --wait 3 -- env CARGO_BUILD_JOBS=4 make-wrapped
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"jobs=4|nextest=4|rust=4|"* ]]
+}
+
+@test "regression (#820): a marker does not match a later holder with the same PID and slot" {
+  hold 1
+  export ORCHESTRATE_TRIAL_HELD="$ORCHESTRATE_SLOT_DIR/cargo/slot-1" ORCHESTRATE_TRIAL_HOLDER=$holder_pid
+  export ORCHESTRATE_SLOT_HELD=$ORCHESTRATE_TRIAL_HELD ORCHESTRATE_SLOT_HOLDER=$holder_pid
+  source "$SCRIPTS/_slots.sh"
+  now="$holder_pid $(sed -n 2p "$ORCHESTRATE_TRIAL_HELD/holder")"
+  ORCHESTRATE_TRIAL_START=$now ORCHESTRATE_SLOT_START=$now
+  trial_held
+  [ "$(slot_held)" = cargo ]
+  ORCHESTRATE_TRIAL_START="$holder_pid Mon Jan 1 00:00:00 2001" ORCHESTRATE_SLOT_START="$holder_pid Mon Jan 1 00:00:00 2001"
+  run trial_held
+  [ "$status" -eq 1 ]
+  run slot_held
+  [ "$status" -eq 1 ]
+  # Another PID's start time is an older wrapper's: it says nothing about this marker.
+  ORCHESTRATE_TRIAL_START="1 Mon Jan 1 00:00:00 2001"
+  trial_held
+}
+
+@test "regression (#820): a timing run gives the cores back when the load stays high, and starts when it has fallen" {
+  trial_env
+  export ORCHESTRATE_TRIAL_MAX_LOAD=24 ORCHESTRATE_TRIAL_SETTLE=1
+  # The load is LOAD_STUB's until $T/calm is there.
+  printf '#!/bin/sh\ncase "$2" in hw.ncpu) echo 16 ;; vm.loadavg) [ -e "%s/calm" ] && echo "{ 1.00 }" || echo "{ 30.00 }" ;; esac\n' "$BATS_TEST_TMPDIR" >"$BATS_TEST_TMPDIR/bin/sysctl"
+  "$SCRIPTS/trial-slot.sh" --wait 60 --alone -- touch "$BATS_TEST_TMPDIR/ran" 2>"$BATS_TEST_TMPDIR/err" & bg_pids+=($!)
+  for _ in $(seq 1 400); do grep -q "giving the cores back" "$BATS_TEST_TMPDIR/err" && break; sleep 0.05; done
+  run "$SCRIPTS/heavy-build-slot.sh" --wait 5 -- cargo build
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/ran" ]
+  touch "$BATS_TEST_TMPDIR/calm"
+  wait "${bg_pids[0]}"
+  bg_pids=()
+  [ -e "$BATS_TEST_TMPDIR/ran" ]
+  # One wait covers the slots and the load.
+  rm "$BATS_TEST_TMPDIR/calm"
+  run "$SCRIPTS/trial-slot.sh" --wait 0 --alone -- true
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"load 30.00 is still at or above 24; not started"* ]]
+  [ "$(cores_held)" -eq 0 ]
+}
+
+@test "regression (#820): a plain gate inside a cargo build keeps the build's jobs for the cargo below it" {
+  printf '#!/bin/sh\ncase "$1" in build) exec "%s/gate-slot.sh" --wait 3 -- make-plain ;; *) echo "inner=${CARGO_BUILD_JOBS:-}" ;; esac\n' "$SCRIPTS" >"$BATS_TEST_TMPDIR/bin/cargo"
+  printf '#!/bin/sh\nexec cargo inner\n' >"$BATS_TEST_TMPDIR/bin/make-plain"
+  chmod +x "$BATS_TEST_TMPDIR/bin/make-plain"
+  CARGO_BUILD_JOBS=5 run "$SCRIPTS/gate-slot.sh" -- cargo build
+  [ "$status" -eq 0 ]
+  [ "$output" = "inner=5" ]
+}
+
+@test "regression (#820): a heavy holder with cargo only in a label or a path is not a cargo build" {
+  source "$SCRIPTS/_slots.sh"
+  eval "$(sed -n '/^old_cargo_cores() {/,/^}/p' "$SCRIPTS/heavy-build-slot.sh")"
+  cpus=16 budget=16
+  slot_live() { return 0; }
+  while IFS='|' read -r want args; do
+    ps() { echo "$args"; }
+    [ "$(old_cargo_cores)" -eq "$want" ] || { echo "$args: $(old_cargo_cores), not $want"; false; }
+  done <<'EOF_ROWS'
+8|bash /x/heavy-build-slot.sh -- cargo build
+8|bash /x/heavy-build-slot.sh --label a -- env X=1 nice -n 5 /y/cargo +nightly test
+8|bash /x/heavy-build-slot.sh -- sh -c cargo test
+8|bash /x/heavy-build-slot.sh -- timeout 600 cargo test
+0|bash /x/heavy-build-slot.sh --label cargo -- gradle build
+0|bash /x/heavy-build-slot.sh -- ./gradlew -p /y/cargo build
+EOF_ROWS
+}
+
+@test "regression (#820): an env file may lower the jobs and test threads, not raise them past the cores taken" {
+  hold 12
+  printf 'export CARGO_BUILD_JOBS=12 NEXTEST_TEST_THREADS=2\nunset RUST_TEST_THREADS\n' >"$BATS_TEST_TMPDIR/env.sh"
+  run "$SCRIPTS/heavy-build-slot.sh" --env-file "$BATS_TEST_TMPDIR/env.sh" -- cargo build "two words"
+  [ "$status" -eq 0 ]
+  [[ "$output" == "jobs=4|nextest=2|rust=4|"*"|build two words" ]]
+}
+
+@test "waits of a whole number of seconds vary by up to a quarter; others are exact" {
+  source "$SCRIPTS/_slots.sh"
+  sleep() { echo "$1" >>"$BATS_TEST_TMPDIR/naps"; }
+  unset SLOT_POLL
+  for _ in $(seq 1 40); do slot_sleep; done
+  awk '$1 < 1.5 || $1 > 2.5 { exit 1 }' "$BATS_TEST_TMPDIR/naps"
+  [ "$(sort -u "$BATS_TEST_TMPDIR/naps" | wc -l)" -gt 5 ]
+  : >"$BATS_TEST_TMPDIR/naps"
+  SLOT_POLL=0.05 slot_sleep
+  [ "$(cat "$BATS_TEST_TMPDIR/naps")" = 0.05 ]
+}
+
+@test "every entry script runs when it is started with sh, dash or bash in POSIX mode (#856)" {
+  trial_env
+  n=0
+  for f in "$SCRIPTS"/gate-slot.sh "$SCRIPTS"/heavy-build-slot.sh "$SCRIPTS"/trial-slot.sh "$SCRIPTS"/_build_grant.sh; do
+    for sh in sh dash "bash --posix"; do
+      command -v "${sh%% *}" >/dev/null || continue
+      # shellcheck disable=SC2086  # "bash --posix" is two words
+      run $sh "$f" -- cargo build "two words"
+      [ "$status" -eq 0 ] || { echo "$sh $f: $output"; false; }
+      [[ "$output" == *"|build two words" ]] || { echo "$sh $f: $output"; false; }
+      n=$((n + 1))
+    done
+  done
+  [ "$n" -ge 8 ]
+  # No bash: one line that says so.
+  mkdir "$BATS_TEST_TMPDIR/nobash"
+  if command -v dash >/dev/null; then
+    dash=$(command -v dash)
+    rc=0
+    out=$(PATH="$BATS_TEST_TMPDIR/nobash" "$dash" "$SCRIPTS/gate-slot.sh" -- true 2>&1) || rc=$?
+    [ "$rc" -eq 127 ]
+    [[ "$out" == *"bash: not found"* && "$out" != *$'\n'* ]] || { echo "$out"; false; }
+  fi
 }

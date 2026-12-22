@@ -15,20 +15,37 @@ setup() {
   # HEAVY_BUILD_CARGO_JOBS: the fallback's want, which is otherwise half the host's CPUs.
   export HEAVY_BUILD_CARGO_JOBS=4 ORCHESTRATE_CARGO_CORES=4 ORCHESTRATE_CARGO_STAGGER=0 ORCHESTRATE_CARGO_MAX_LOAD=100000 ORCHESTRATE_WAAAGH="$T/bin/waaagh"
   unset ORCHESTRATE_BUILD_DAEMON ORCHESTRATE_BUILD_DIRS CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS \
-    WAAAGH_BUILD_GRANT WAAAGH_BUILD_WRAPPER WAAAGH_BUILD_NESTED ORCHESTRATE_SLOT_HELD ORCHESTRATE_SLOT_HOLDER \
-    ORCHESTRATE_TRIAL_HELD ORCHESTRATE_TRIAL_HOLDER ORCHESTRATE_BOOT_SLOT_HELD ORCHESTRATE_GRANT_ENV_FILE ORCHESTRATE_GRANT_SETTLE
+    WAAAGH_BUILD_GRANT WAAAGH_BUILD_WRAPPER WAAAGH_BUILD_NESTED ORCHESTRATE_SLOT_HELD ORCHESTRATE_SLOT_HOLDER ORCHESTRATE_SLOT_START ORCHESTRATE_TRIAL_HELD \
+    ORCHESTRATE_TRIAL_HOLDER ORCHESTRATE_TRIAL_START ORCHESTRATE_TRIAL_JOBS ORCHESTRATE_TRIAL_IN ORCHESTRATE_TRIAL_SETTLE \
+    ORCHESTRATE_BUILD_DAEMON_SKIP ORCHESTRATE_GRANT_CLAIM ORCHESTRATE_BOOT_SLOT_HELD ORCHESTRATE_GRANT_ENV_FILE ORCHESTRATE_GRANT_SETTLE
   mkdir -p "$T/bin" "$T/stubs"
   # The stub daemon client: STUB=down answers 69 having run nothing (its --unavailable-file
   # written), STUB=busy 75; otherwise it grants STUB_CORES (3) and runs the launcher with the
-  # command, as `waaagh build run` does.
+  # command, as `waaagh build run` does. The broken ones: `nothing` ends with 0 having run nothing,
+  # `garbage` prints noise and ends with 2, `crash` is killed, `hang` never answers (`build queue`
+  # neither) and ignores SIGTERM, `dies` waits in the queue of a daemon that is up until $T/dead is there.
+  # `slow` is granted after 4 s in the queue of a healthy daemon; `outlives` ignores its own --wait.
   cat >"$T/bin/waaagh" <<'STUB'
 #!/usr/bin/env bash
+if [[ "$*" == "build queue" ]]; then
+  echo asked >>"$T/queue.args"
+  case "${STUB:-}" in hang) exec sleep 60 ;; dies) [[ ! -e "$T/dead" ]] || exit 69 ;; esac
+  exit 0
+fi
 printf '%s\n' "$*" >>"$T/waaagh.args"
 launcher="" cmd=() down=""
 while (($#)); do
   case "$1" in --launcher) launcher=$2; shift 2 ;; --unavailable-file) down=$2; shift 2 ;; --) shift; cmd=("$@"); break ;; *) shift ;; esac
 done
-case "${STUB:-}" in down) [[ -z "$down" ]] || echo unavailable >"$down"; exit 69 ;; busy) exit 75 ;; esac
+case "${STUB:-}" in down) [[ -z "$down" ]] || echo unavailable >"$down"; exit 69 ;; busy) exit 75 ;;
+  nothing) exit 0 ;;
+  garbage) echo '{"v":9,"what":"noise"}' >&2; exit 2 ;;
+  crash) kill -9 $$ ;;
+  hang) trap '' TERM; echo $$ >"$T/hung"; while :; do sleep 0.1; done ;;
+  dies) (sleep 2; touch "$T/dead") >/dev/null 2>&1 3>&- & echo $$ >"$T/hung"; exec sleep 60 ;;
+  outlives) echo $$ >"$T/hung"; exec sleep 60 ;;
+  slow) sleep 4 ;;
+esac
 export WAAAGH_BUILD_CORES=${STUB_CORES:-3} WAAAGH_BUILD_GRANT=ab-1
 exec "$launcher" "${cmd[@]}"
 STUB
@@ -113,17 +130,17 @@ calls() { wc -l <"$T/waaagh.args" 2>/dev/null | tr -d ' ' || echo 0; }
 }
 
 @test "trial-slot.sh --alone asks the daemon for the host with the flag, takes every slot without it or on 69" {
-  run "$SCRIPTS/trial-slot.sh" --wait 5 --alone -- sh -c 'echo "alone jobs=$CARGO_BUILD_JOBS"'
+  run "$SCRIPTS/trial-slot.sh" --wait 5 --alone -- sh -c 'echo "alone slots=$(find "$ORCHESTRATE_SLOT_DIR/cargo" -name holder | wc -l | tr -d " ")"'
   [ "$status" -eq 0 ]
-  [[ "$output" == *"alone jobs=4"* ]]
+  [[ "$output" == *"alone slots=4"* ]]
   [ ! -e "$T/waaagh.args" ]
   ORCHESTRATE_BUILD_DAEMON=1 STUB_CORES=4 run "$SCRIPTS/trial-slot.sh" --wait 5 --alone -- sh -c 'echo "alone cores=$WAAAGH_BUILD_CORES slots=$(find "$ORCHESTRATE_SLOT_DIR/cargo" -name holder | wc -l | tr -d " ")"'
   [ "$status" -eq 0 ]
   [[ "$output" == *"alone cores=4 slots=4"* ]]
   grep -Eq -- "build run --unavailable-file [^ ]+ --wait 5s --launcher $SCRIPTS/_build_grant.sh --alone -- sh -c" "$T/waaagh.args"
-  ORCHESTRATE_BUILD_DAEMON=1 STUB=down run "$SCRIPTS/trial-slot.sh" --wait 5 --alone -- sh -c 'echo "alone jobs=$CARGO_BUILD_JOBS"'
+  ORCHESTRATE_BUILD_DAEMON=1 STUB=down run "$SCRIPTS/trial-slot.sh" --wait 5 --alone -- sh -c 'echo "alone slots=$(find "$ORCHESTRATE_SLOT_DIR/cargo" -name holder | wc -l | tr -d " ")"'
   [ "$status" -eq 0 ]
-  [[ "$output" == *"using the slots"* && "$output" == *"alone jobs=4"* ]]
+  [[ "$output" == *"using the slots"* && "$output" == *"alone slots=4"* ]]
   [ "$(held)" -eq 0 ]
 }
 
@@ -171,4 +188,75 @@ calls() { wc -l <"$T/waaagh.args" 2>/dev/null | tr -d ' ' || echo 0; }
   run "$SCRIPTS/gate-slot.sh" -- sh -c 'echo ran'
   [ "$status" -eq 0 ]
   [ "$(calls)" -eq 1 ]
+}
+
+# falls_back STUB MESSAGE: a cargo build through gate-slot.sh runs once, in the slots' cores, with MESSAGE on
+# stderr, and the daemon was tried once.
+falls_back() {
+  rm -f "$T/waaagh.args" "$T/hung" "$T/dead"
+  STUB=$1 run "$SCRIPTS/gate-slot.sh" --wait 60 -- cargo build
+  [ "$status" -eq 0 ] || { echo "$1: exit $status: $output"; return 1; }
+  [ "$(grep -c '^cargo jobs=4 build$' <<<"$output")" -eq 1 ] || { echo "$1: $output"; return 1; }
+  [[ "$output" == *"$2; using the slots"* ]] || { echo "$1: $output"; return 1; }
+  [ "$(calls)" -eq 1 ] || { echo "$1: asked $(calls) times"; return 1; }
+  [ "$(held)" -eq 0 ]
+}
+
+@test "fallback: a client that ends without running the command (nonsense, a crash, a false 0) never loses the build" {
+  export ORCHESTRATE_BUILD_DAEMON=1
+  falls_back down "the build daemon is unavailable"
+  falls_back nothing "ended with 0 without running the command"
+  falls_back garbage "ended with 2 without running the command"
+  falls_back crash "ended with 137 without running the command"
+  printf 'not a program\n' >"$T/bin/noise"
+  chmod +x "$T/bin/noise"
+  ORCHESTRATE_WAAAGH="$T/bin/noise" run "$SCRIPTS/gate-slot.sh" -- cargo build
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"using the slots"*"cargo jobs=4 build"* ]]
+}
+
+@test "fallback: a hung daemon, and one that dies while the build waits in its queue, are given up in seconds and the client is gone" {
+  export ORCHESTRATE_BUILD_DAEMON=1 ORCHESTRATE_BUILD_DAEMON_CHECK=1
+  for stub in hang dies; do
+    start=$SECONDS
+    falls_back "$stub" "the build daemon stopped answering"
+    # 1 s checks: far under the 60 s wait and the stub's 60 s sleep, with room for a loaded host.
+    ((SECONDS - start < 40)) || { echo "$stub took $((SECONDS - start)) s"; false; }
+    run kill -0 "$(cat "$T/hung")"
+    [ "$status" -ne 0 ]
+  done
+}
+
+@test "fallback: a client that outlives its --wait is stopped, and the time it took counts against the wait" {
+  # The limit is --wait and 15 s; build_daemon_client is given a short one here.
+  sed 's/limit + 15/limit + 1/' "$SCRIPTS/_build_daemon.sh" >"$T/_build_daemon.sh"
+  run env ORCHESTRATE_BUILD_DAEMON=1 STUB=outlives bash -c 'set -euo pipefail; here=$1; source "$1/_slots.sh"; source "$1/_build_dirs.sh"
+    source "$2/_build_daemon.sh"; wait_s=2; build_daemon_run "$wait_s" -- true; echo "down=$build_daemon_down left=$wait_s"' _ "$SCRIPTS" "$T"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"outlived its --wait; using the slots"* ]]
+  [[ "$output" == *"down=1 left=0"* ]]
+}
+
+@test "a long wait in a healthy daemon's queue is not given up: it is asked, and the command runs in the grant once" {
+  export ORCHESTRATE_BUILD_DAEMON=1 ORCHESTRATE_BUILD_DAEMON_CHECK=1 STUB=slow
+  run "$SCRIPTS/gate-slot.sh" --wait 60 -- sh -c 'echo "ran in $WAAAGH_BUILD_GRANT"'
+  [ "$status" -eq 0 ]
+  [ "$output" = "ran in ab-1" ]
+  [ -s "$T/queue.args" ]
+}
+
+@test "the grant's launcher runs nothing once the scripts gave the grant up, and hides its variables from the command" {
+  ln -s script "$T/claim"
+  ORCHESTRATE_GRANT_CLAIM="$T/claim" run "$SCRIPTS/_build_grant.sh" sh -c 'echo started'
+  [ "$status" -eq 75 ]
+  [[ "$output" != *started* ]]
+  # The scripts removed the claim's folder.
+  ORCHESTRATE_GRANT_CLAIM="$T/gone/claim" run "$SCRIPTS/_build_grant.sh" sh -c 'echo started'
+  [ "$status" -eq 75 ]
+  echo 'export FROM_ENV=1' >"$T/env.sh"
+  ORCHESTRATE_GRANT_CLAIM="$T/claim2" ORCHESTRATE_GRANT_ENV_FILE="$T/env.sh" ORCHESTRATE_GRANT_SETTLE=0 run "$SCRIPTS/_build_grant.sh" \
+    sh -c 'echo "ran $FROM_ENV [${ORCHESTRATE_GRANT_CLAIM:-}${ORCHESTRATE_GRANT_ENV_FILE:-}${ORCHESTRATE_GRANT_SETTLE:-}]"'
+  [ "$status" -eq 0 ]
+  [ "$output" = "ran 1 []" ]
+  [ "$(readlink "$T/claim2")" = grant ]
 }

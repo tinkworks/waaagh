@@ -164,12 +164,31 @@ tests. Such a check names an exclusive class (#396):
   value the caller set is kept). Another cargo build running means a gap of `ORCHESTRATE_CARGO_STAGGER`
   (20 s) between starts and a hold while the 1-minute load is at or over `ORCHESTRATE_CARGO_MAX_LOAD`
   (1.25 x CPUs); alone it starts at once. It runs under `nice` `ORCHESTRATE_CARGO_NICE` (5); at the wait
-  limit it exits 75 and names the reason; the trap releases the tokens. `trial-slot.sh --alone` also
-  takes every token and waits for cargo builds to end; no new one starts meanwhile (the `cargo-drain`
-  slot). The stagger check, the take and the start stamp run under one lock. An older copy's cargo build
-  in the heavy slot counts as that copy's default jobs. A cargo command inside `--alone` runs in its
-  tokens (A cargo command is a word whose basename is cargo, found anywhere in the command, so `env X=1 cargo build` and `cargo +nightly test` count, with a compiling subcommand (build, test, nextest, clippy, doc, check, bench, run and their short forms) for `gate-slot.sh`, and a script word whose first token is cargo (`sh -c 'cargo test'`) counts the same; `sh -c 'cd . && cargo test'` and `cargo fmt` do not (a plain gate for `gate-slot.sh`, cargo for `heavy-build-slot.sh`). A cargo build run by a script or Makefile through a wrapper (`gate-slot.sh -- cargo build`) nests in the trial even under another gate; a cargo run directly by a script, with no wrapper, is not seen and runs at cargo's defaults (the trial holds every token, so nothing else builds meanwhile).); any other command there (Gradle, Xcode, a gate) takes its slot as usual, and start nothing
-  long-lived inside it. Tests: `cargo-cores.bats`.
+  limit it exits 75 and names the reason; the trap releases the tokens. An env file
+  may lower the jobs and test threads, not raise them past the tokens. The stagger check, the take and
+  the start stamp run under one lock. An older copy's cargo build in the heavy slot counts as that
+  copy's default jobs.
+- **Timing runs.** `trial-slot.sh --alone` takes every token and waits for the running cargo builds to
+  end. Builds and timing runs go first come, first served (#820): while it waits (the `cargo-drain`
+  slot) no later build starts, and a build that was already waiting goes before it. It holds the
+  tokens at most `ORCHESTRATE_TRIAL_SETTLE` (120 s) for the 1-minute load to fall, then gives them back
+  until it has. A trial inside a timing run runs in place. Start nothing long-lived inside one.
+- **Cargo inside a timing run.** Through a wrapper (`gate-slot.sh -- cargo build`, also from a script or
+  Makefile, also under another gate) it runs in the timing run's tokens at once. Without a wrapper it
+  isn't seen, and runs at cargo's own defaults: the timing run exports no job count, so none leaks into
+  a process that outlives it, and it holds every token, so no other build runs meanwhile. Any other
+  command there (Gradle, Xcode, a gate) takes its slot as usual.
+- **What counts as a cargo command.** A word whose basename is `cargo`, anywhere in the command, so
+  `env X=1 cargo build` and `cargo +nightly test` count, and so does a script word whose first token is
+  cargo (`sh -c 'cargo test'`); `sh -c 'cd . && cargo test'` doesn't. `gate-slot.sh` also needs a
+  subcommand that compiles (build, test, nextest, clippy, doc, check, bench, run and their short
+  forms): `cargo fmt` and `cargo metadata` are plain gates there. `heavy-build-slot.sh` takes tokens for
+  any cargo command, since its caller asked for a build slot. So send `cargo fmt` through
+  `gate-slot.sh`. Tests: `cargo-cores.bats`.
+- **When the build daemon fails** (`ORCHESTRATE_BUILD_DAEMON=1`), whether missing, dead, hung or answering
+  nonsense, the wrappers take their own slots and the command runs once. A daemon that stops
+  answering is given up after three failed checks (`ORCHESTRATE_BUILD_DAEMON_CHECK`, 5 s;
+  `_build_daemon.sh`). Tests: `build-daemon.bats`.
 - The tick's `slot-stalled` line covers class slots too (`slot-stalled class-db pid=...`).
 
 ## Worktrees out of Spotlight

@@ -47,6 +47,8 @@
 # grant's launcher); Gradle, Xcode and fastlane keep heavy-build-slot.sh's slot until their adapters
 # exist. When the daemon is unavailable (69) the slots are taken as without the flag.
 # Exit: CMD's exit code | 75 no slot within --wait | 2 usage
+if [ -n "${BASH_VERSION:-}" ]; then set +o posix; else exec bash "$0" "$@"; fi
+# ^ `sh SCRIPT`: an sh that is bash leaves its POSIX mode, any other shell starts bash (#856).
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -223,6 +225,7 @@ if heavy_cargo "$@"; then route=1; fi
 for word in "$@"; do
   case "$route:$(basename -- "${word%% *}")" in
     1:* | 0:gradle | 0:gradlew | 0:xcodebuild | 0:fastlane)
+      [[ -z "$build_daemon_down" ]] || { export ORCHESTRATE_BUILD_DAEMON_SKIP=1; pass+=(--wait "$wait_s"); }
       ((${#take[@]})) || exec "$here/heavy-build-slot.sh" ${pass[@]+"${pass[@]}"} ${env_file:+--env-file "$env_file"} -- "$@"
       # Its classes first, held while heavy-build-slot.sh waits for and runs in the heavy slot.
       classes_wait; classes_export
@@ -234,11 +237,9 @@ done
 
 held=$(slot_held) || held=""
 # The marker of a cargo build or a timing run (--alone) covers cargo commands only (they went to
-# heavy-build-slot.sh above): any other gate takes its slot, with no cargo budget.
-if [[ "$held" == cargo ]]; then
-  held=""
-  unset CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
-fi
+# heavy-build-slot.sh above): any other gate takes its slot. A build's CARGO_BUILD_JOBS stays, since
+# cargo run below this gate still runs in that build's cores (#820).
+[[ "$held" != cargo ]] || held=""
 if [[ -n "$held" ]]; then
   # Nested: waiting for a slot would wait on this process's own ancestor (a gate inside a heavy
   # build never starts; a gate inside a gate can use up every slot).
@@ -259,6 +260,8 @@ else
     slot_sleep
   done
   export GATE_SLOT_KIND=gate ORCHESTRATE_SLOT_HELD="$slot" ORCHESTRATE_SLOT_HOLDER=$$
+  ORCHESTRATE_SLOT_START="$$ $(sed -n 2p "$slot/holder" 2>/dev/null || true)"
+  export ORCHESTRATE_SLOT_START
 fi
 classes_export
 build_dirs_apply "$@"

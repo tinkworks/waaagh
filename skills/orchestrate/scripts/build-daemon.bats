@@ -260,3 +260,13 @@ falls_back() {
   [ "$output" = "ran 1 []" ]
   [ "$(readlink "$T/claim2")" = grant ]
 }
+
+@test "a launcher that claims the grant while its client dies runs the command, and the scripts do not" {
+  # The first look finds no claim; the launcher makes it before the script can.
+  printf '#!/bin/sh\nif mkdir "%s/looked" 2>/dev/null; then ln -s grant "$1"; exit 1; fi\nexec %s "$@"\n' "$T" "$(command -v readlink)" >"$T/bin/readlink"
+  chmod +x "$T/bin/readlink"
+  ORCHESTRATE_BUILD_DAEMON=1 STUB=crash run "$SCRIPTS/gate-slot.sh" -- sh -c 'echo started'
+  [ "$status" -eq 137 ]
+  [ -d "$T/looked" ]
+  [[ "$output" != *started* && "$output" != *"using the slots"* ]]
+}

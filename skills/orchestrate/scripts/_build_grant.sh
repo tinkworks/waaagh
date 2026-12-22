@@ -7,8 +7,8 @@
 #     this process, so _slots.sh reclaims a crashed grant's slots by PID and start time.
 #   - A nested run (WAAAGH_BUILD_NESTED=1) is inside a grant already mirrored: it takes nothing.
 #   - ORCHESTRATE_GRANT_ENV_FILE is sourced before CMD runs (the gates' environment file).
-#   - ORCHESTRATE_GRANT_SETTLE=N keeps the grant N seconds after CMD succeeds (boot-slot.sh's settle).
 #     A CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS or RUST_TEST_THREADS it raises goes back to the grant's.
+#   - ORCHESTRATE_GRANT_SETTLE=N keeps the grant N seconds after CMD succeeds (boot-slot.sh's settle).
 #   - ORCHESTRATE_GRANT_CLAIM (_build_daemon.sh): a link this makes before anything else. When it cannot,
 #     the script that asked for the grant has given up on it and runs CMD itself, so this doesn't.
 # None of these variables reaches CMD, whose own grants set theirs.

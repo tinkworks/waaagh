@@ -82,7 +82,7 @@ if trial_held; then
 fi
 in=${ORCHESTRATE_TRIAL_IN:-} pid=${ORCHESTRATE_TRIAL_IN:-}
 pid=${pid%% *}
-if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && [[ $in == "$pid $(proc_start "$pid") $lock" ]]; then
+if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && [[ $in == "$pid $(proc_start_utc "$pid") $lock" ]]; then
   [[ $alone == no ]] || { echo "trial-slot: --alone inside a trial that shares the host can never start; put --alone on the outer trial" >&2; exit 2; }
   echo "trial-slot: already inside a trial; running in it" >&2
   exec "$@"
@@ -158,13 +158,13 @@ if [[ $alone == yes ]]; then
   # A cargo build inside CMD (cargo bench, a script that builds then times) is nested in these
   # tokens as in a build's: heavy-build-slot.sh and gate-slot.sh find the marker and run in them,
   # also under a plain gate (ORCHESTRATE_TRIAL_HELD). START tells this run from a later one with its PID.
-  mark="$$ $(sed -n 2p "${cores[0]}/holder" 2>/dev/null || true)"
+  mark="$$ $(sed -n 4p "${cores[0]}/holder" 2>/dev/null || true)"
   export ORCHESTRATE_SLOT_HELD="${cores[0]}" ORCHESTRATE_SLOT_HOLDER=$$ ORCHESTRATE_SLOT_START="$mark"
   # Kept when a gate or heavy build inside replaces the marker above (see trial_held).
   export ORCHESTRATE_TRIAL_HELD="${cores[0]}" ORCHESTRATE_TRIAL_HOLDER=$$ ORCHESTRATE_TRIAL_START="$mark" ORCHESTRATE_TRIAL_JOBS=$budget
   start "$@"
 fi
-ORCHESTRATE_TRIAL_IN="$$ $(proc_start $$) $lock"
+ORCHESTRATE_TRIAL_IN="$$ $(proc_start_utc $$) $lock"
 export ORCHESTRATE_TRIAL_IN
 while :; do
   for ((n = slots; n >= 1; n--)); do

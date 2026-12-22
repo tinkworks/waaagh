@@ -287,7 +287,7 @@ else
   done
   export GATE_SLOT_KIND=heavy GRADLE_OPTS="${GRADLE_OPTS:+$GRADLE_OPTS }-Dorg.gradle.workers.max=$workers"
   export ORCHESTRATE_SLOT_HELD="$slot" ORCHESTRATE_SLOT_HOLDER=$$
-  ORCHESTRATE_SLOT_START="$$ $(sed -n 2p "$slot/holder" 2>/dev/null || true)"
+  ORCHESTRATE_SLOT_START="$$ $(sed -n 4p "$slot/holder" 2>/dev/null || true)"
   export ORCHESTRATE_SLOT_START
 fi
 build_dirs_apply "$@"

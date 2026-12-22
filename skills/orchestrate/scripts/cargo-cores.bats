@@ -397,7 +397,8 @@ trial_env() { export ORCHESTRATE_TRIAL_LOCK="$BATS_TEST_TMPDIR/trial.lock" ORCHE
   export ORCHESTRATE_TRIAL_HELD="$ORCHESTRATE_SLOT_DIR/cargo/slot-1" ORCHESTRATE_TRIAL_HOLDER=$holder_pid
   export ORCHESTRATE_SLOT_HELD=$ORCHESTRATE_TRIAL_HELD ORCHESTRATE_SLOT_HOLDER=$holder_pid
   source "$SCRIPTS/_slots.sh"
-  now="$holder_pid $(sed -n 2p "$ORCHESTRATE_TRIAL_HELD/holder")"
+  now="$holder_pid $(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$holder_pid" | sed 's/^ *//; s/ *$//; s/  */ /g')"
+  printf '%s\n' "${now#* }" >>"$ORCHESTRATE_TRIAL_HELD/holder"
   ORCHESTRATE_TRIAL_START=$now ORCHESTRATE_SLOT_START=$now
   trial_held
   [ "$(slot_held)" = cargo ]
@@ -482,8 +483,13 @@ EOF_ROWS
 
 @test "every entry script runs when it is started with sh, dash or bash in POSIX mode (#856)" {
   trial_env
+  export ORCHESTRATE_BOOT_SETTLE=0 ORCHESTRATE_SCRIPTS_DIR="$BATS_TEST_TMPDIR/stubs" ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state"
+  mkdir "$BATS_TEST_TMPDIR/stubs"
+  # boot-slot.sh's view of the host: a quiet one.
+  printf '#!/bin/sh\nprintf "verdict\\tADMIT\\tok\\nload\\t1.00\\t16 CPUs, limit 24.0\\ndevices\\t0\\t0\\t300\\n"\n' >"$BATS_TEST_TMPDIR/stubs/host-load.sh"
+  chmod +x "$BATS_TEST_TMPDIR/stubs/host-load.sh"
   n=0
-  for f in "$SCRIPTS"/gate-slot.sh "$SCRIPTS"/heavy-build-slot.sh "$SCRIPTS"/trial-slot.sh "$SCRIPTS"/_build_grant.sh; do
+  for f in "$SCRIPTS"/gate-slot.sh "$SCRIPTS"/heavy-build-slot.sh "$SCRIPTS"/trial-slot.sh "$SCRIPTS"/_build_grant.sh "$SCRIPTS"/boot-slot.sh; do
     for sh in sh dash "bash --posix"; do
       command -v "${sh%% *}" >/dev/null || continue
       # shellcheck disable=SC2086  # "bash --posix" is two words
@@ -493,7 +499,7 @@ EOF_ROWS
       n=$((n + 1))
     done
   done
-  [ "$n" -ge 8 ]
+  [ "$n" -ge 10 ]
   # No bash: one line that says so.
   mkdir "$BATS_TEST_TMPDIR/nobash"
   if command -v dash >/dev/null; then
@@ -503,4 +509,18 @@ EOF_ROWS
     [ "$rc" -eq 127 ]
     [[ "$out" == *"bash: not found"* && "$out" != *$'\n'* ]] || { echo "$out"; false; }
   fi
+}
+
+@test "regression (#867): a build in another time zone or locale does not take a live build's cores" {
+  log_cargo
+  : >"$CARGO_LOG"
+  export ORCHESTRATE_CARGO_CORES=4
+  CARGO_SLEEP=4 "$SCRIPTS/heavy-build-slot.sh" --wait 5 -- cargo one & bg_pids+=($!)
+  for _ in $(seq 1 400); do grep -q "start one" "$CARGO_LOG" && break; sleep 0.05; done
+  TZ=Asia/Tokyo run "$SCRIPTS/heavy-build-slot.sh" --wait 0 -- cargo two
+  [ "$status" -eq 75 ]
+  wait "${bg_pids[0]}"
+  bg_pids=()
+  run grep -c two "$CARGO_LOG"
+  [ "$output" -eq 0 ]
 }

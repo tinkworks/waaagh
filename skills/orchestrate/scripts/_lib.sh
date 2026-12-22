@@ -44,10 +44,12 @@ orch_run() {
 # the process tree under CMD's PID (a process group would need job control), so only processes
 # descended from the one started here are signalled. CMD must be a program, not a shell function.
 # Output goes where the caller sends it.
+# CMD's stdin is /dev/null, as bash gives a background command, unless the caller set
+# _orch_timeout_stdin: then it is the caller's (no extra descriptor: bashcov's trace has one, #809).
 orch_timeout() {
   local secs=$1 pid wd rc=0 wdrc
   shift
-  "$@" &
+  if [[ -n "${_orch_timeout_stdin:-}" ]]; then "$@" <&0 & else "$@" & fi
   pid=$!
   # The watchdog runs its sleep as a child it waits on, with a TERM trap that kills and reaps that
   # sleep: `kill "$wd"` below would otherwise leave the sleep orphaned for the full SECONDS (#476).
@@ -323,6 +325,8 @@ _orch_repo_id_dup_warn() {
 #   that refuses the connection does not, because ssh and ssh-keygen then go on to key files; when
 #   git fails for want of a key, the same line follows. After a time limit a second check
 #   says which it was: `agent-not-answering`, or `approval-pending` when the agent does answer.
+# - A commit stopped by the limit after it was made (its post-commit hook was still running) has
+#   landed: `orch_git_net: commit-landed: ...`, exit 0, so nobody makes it twice.
 # - The optional per-repo <state root>/OWNER__REPO/git-net.env (the repo is ORCHESTRATE_REPO, else
 #   read from origin's URL of `-C DIR` or the cwd, with no gh call) is data, never sourced:
 #   `KEY=value` lines (an optional `export `, blank lines and # comments skipped, one pair of
@@ -334,6 +338,9 @@ _orch_repo_id_dup_warn() {
 # refusal, one more line follows it: `orch_git_net: prompt-refused: <first such stderr line>`.
 # Exit: git's own status, or 124 on the time limit or an agent that hangs. No temp file outlives the call: stderr is kept
 # in an unlinked one.
+# orch_git_net_quiet GIT-ARGS...: the same for a caller that wants no stderr: only the lines the owner
+# has to act on (`agent-not-answering`, `approval-pending`) are printed, so they are never discarded.
+orch_git_net_quiet() { local _orch_git_quiet=1; orch_git_net "$@"; }
 orch_git_net() {
   local dir="" slug="" envf="" url
   if [[ "${1:-}" == -C && $# -ge 2 ]]; then dir=$2; fi
@@ -351,7 +358,9 @@ orch_git_net() {
     set +eu
     secs=${ORCHESTRATE_GIT_NET_TIMEOUT:-90}
     [[ "$secs" =~ ^[0-9]+$ ]] || secs=90
-    if [[ -n "$envf" && -f "$envf" ]]; then _orch_git_net_env <"$envf"; fi
+    if [[ -n "$envf" && -f "$envf" ]]; then 
+      if [[ -n "${_orch_git_quiet:-}" ]]; then _orch_git_net_env <"$envf" 2>/dev/null; else _orch_git_net_env <"$envf"; fi
+    fi
     export GIT_TERMINAL_PROMPT=0
     if [[ -z "${GIT_SSH_COMMAND:-}${GIT_SSH:-}" ]]; then
       sshc=$(git ${dir:+-C "$dir"} config --get core.sshCommand 2>/dev/null) || sshc=ssh
@@ -360,21 +369,15 @@ orch_git_net() {
     _orch_git_split "$@"   # gopts, sub, subargs
     if [[ "$sub" == commit ]]; then
       if _orch_commit_signs; then
-        if [[ -z "${ORCHESTRATE_GIT_NET_TIMEOUT:-}" ]]; then
-          for h in pre-commit prepare-commit-msg commit-msg post-commit; do
-            hook=$(git "${gopts[@]}" rev-parse --git-path "hooks/$h" 2>/dev/null)
-            [[ -z "$hook" || "$hook" == /* ]] || hook="${dir:-.}/$hook"
-            [[ ! -x "$hook" ]] || secs=${ORCHESTRATE_GIT_NET_HOOK_TIMEOUT:-1800}
-          done
+        if [[ -z "${ORCHESTRATE_GIT_NET_TIMEOUT:-}" ]] && _orch_git_has_hook pre-commit prepare-commit-msg commit-msg post-commit; then
+          secs=${ORCHESTRATE_GIT_NET_HOOK_TIMEOUT:-1800}
         fi
       else
         secs=0
       fi
     fi
     if [[ "$sub" == push && " $* " != *" --no-verify "* && -z "${ORCHESTRATE_GIT_NET_TIMEOUT:-}" ]]; then
-      hook=$(git ${dir:+-C "$dir"} rev-parse --git-path hooks/pre-push 2>/dev/null)
-      [[ -z "$hook" || "$hook" == /* ]] || hook="${dir:-.}/$hook"
-      [[ ! -x "$hook" ]] || secs=${ORCHESTRATE_GIT_NET_HOOK_TIMEOUT:-1800}
+      if _orch_git_has_hook pre-push; then secs=${ORCHESTRATE_GIT_NET_HOOK_TIMEOUT:-1800}; fi
     fi
     asecs=${ORCHESTRATE_SSH_AGENT_TIMEOUT:-10} sock="" agent=""
     [[ "$asecs" =~ ^[0-9]+$ ]] || asecs=10
@@ -388,17 +391,25 @@ orch_git_net() {
     # shellcheck disable=SC2094  # one write and one read descriptor on purpose
     exec 3>"$err" 4<"$err" 5>&1
     rm -f "$err"
-    # orch_timeout runs git in the background, where bash gives it no stdin: `commit -F -` reads fd 6.
-    { exec 6<&0; } 2>/dev/null || exec 6</dev/null
+    before="" tip=""
+    if [[ "$sub" == commit ]] && ((secs > 0)); then
+      # `commit -F -` reads the caller's stdin; a closed one becomes /dev/null.
+      { : <&0; } 2>/dev/null || exec </dev/null
+      _orch_timeout_stdin=1
+      before=$(git "${gopts[@]}" rev-parse -q --verify HEAD 2>/dev/null)
+    fi
     # git's stderr goes through tee (live, to stderr and the copy); its stdout straight to fd 5.
     {
-      if ((secs == 0)); then git "$@"
-      elif [[ "$sub" == commit ]]; then orch_timeout "$secs" bash -c 'exec git "$@" <&6 6<&-' _ "$@"
-      else orch_timeout "$secs" git "$@" 6<&-; fi
-    } 2>&1 1>&5 5>&- 3>&- 4>&- | tee /dev/fd/3 >&2
+      if ((secs > 0)); then orch_timeout "$secs" git "$@"; else git "$@"; fi
+    } 2>&1 1>&5 5>&- 3>&- 4>&- | if [[ -n "${_orch_git_quiet:-}" ]]; then cat >&3; else tee /dev/fd/3 >&2; fi
     rc=${PIPESTATUS[0]}
+    _orch_timeout_stdin=""
+    if [[ "$sub" == commit ]] && ((rc == 124 && secs > 0)) && _orch_commit_landed; then
+      echo "orch_git_net: commit-landed: ${tip:0:12} was made; what git ran after it (a post-commit hook) was stopped after ${secs}s. Do not commit again" >&2
+      exit 0
+    fi
     if ((rc == 124 && secs > 0)); then
-      echo "orch_git_net: timed-out after ${secs}s: an ssh agent or credential helper may be waiting for an approval (see failure-triage.md)" >&2
+      [[ -n "${_orch_git_quiet:-}" ]] || echo "orch_git_net: timed-out after ${secs}s: an ssh agent or credential helper may be waiting for an approval (see failure-triage.md)" >&2
       if [[ -n "$sock" ]]; then
         if [[ "$(_orch_agent_state "$sock" "$asecs")" == ok ]]; then
           echo "orch_git_net: approval-pending: the SSH agent answers, so it may be waiting for the owner: approve its prompt (fingerprint or password), then run this again" >&2
@@ -407,9 +418,11 @@ orch_git_net() {
         fi
       fi
     elif ((rc != 0)); then
-      line=$(grep -m1 -iE 'failed to write commit object|terminal prompts disabled|could not read (Username|Password)|Host key verification failed|Permission denied \(|BatchMode|Authentication failed|no tty present' <&4)
-      [[ -z "$line" || "$line" == *"failed to write commit object"* ]] || echo "orch_git_net: prompt-refused: $line" >&2
-      [[ -z "$line" || "$agent" != down ]] || _orch_agent_down_line "git $sub failed"
+      text=$(cat <&4)
+      line=$(grep -m1 -iE 'terminal prompts disabled|could not read (Username|Password)|Host key verification failed|Permission denied \(|BatchMode|Authentication failed|no tty present' <<<"$text")
+      [[ -z "$line" || -n "${_orch_git_quiet:-}" ]] || echo "orch_git_net: prompt-refused: $line" >&2
+      # Only a missing key can be the agent's doing; a host-key or password failure is not.
+      if [[ "$agent" == down ]] && grep -qE 'Permission denied \(|failed to write commit object' <<<"$text"; then _orch_agent_down_line "git $sub failed"; fi
     fi
     exit "$rc"
   )
@@ -426,6 +439,32 @@ _orch_git_split() {
       *) sub=$1; shift; subargs=("$@"); return ;;
     esac
   done
+}
+# _orch_git_has_hook NAME...: whether git will run one of these hooks: an executable file in the hooks
+# directory (core.hooksPath, relative to the worktree's top, else the git directory's) or a hook
+# from git's configuration (hook.<name>.event, git 2.54).
+_orch_git_has_hook() {
+  local h d top
+  d=$(git "${gopts[@]}" config --type=path --get core.hooksPath 2>/dev/null)
+  if [[ -n "$d" && "$d" != /* ]]; then
+    top=$(git "${gopts[@]}" rev-parse --show-toplevel 2>/dev/null)
+    d="${top:-$(git "${gopts[@]}" rev-parse --absolute-git-dir 2>/dev/null)}/$d"
+  elif [[ -z "$d" ]]; then
+    d=$(git "${gopts[@]}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/hooks
+  fi
+  for h in "$@"; do
+    [[ ! -x "$d/$h" ]] || return 0
+    ! git "${gopts[@]}" config --get-regexp '^hook\..*\.event$' "^$h\$" >/dev/null 2>&1 || return 0
+  done
+  return 1
+}
+# _orch_commit_landed: whether HEAD is now a new commit made on (or, amended, in place of) $before; sets tip.
+_orch_commit_landed() {
+  local up
+  tip=$(git "${gopts[@]}" rev-parse -q --verify HEAD 2>/dev/null)
+  [[ -n "$tip" && "$tip" != "$before" ]] || return 1
+  up=$(git "${gopts[@]}" rev-parse -q --verify "$tip^" 2>/dev/null)
+  [[ "$up" == "$before" ]] || [[ -n "$before" && "$up" == "$(git "${gopts[@]}" rev-parse -q --verify "$before^" 2>/dev/null)" ]]
 }
 # _orch_commit_signs: whether this `git commit` signs: the last -S/--gpg-sign/--no-gpg-sign, else commit.gpgSign.
 _orch_commit_signs() {
@@ -757,9 +796,9 @@ orch_review_covers() {
   local d=$1 pr=$2 r=$3 h=$4 base=$5 c ps cn ce after
   [[ "$r" != "$h" ]] || return 0
   [[ -n "$base" ]] || { echo "cannot verify: no base branch"; return 1; }
-  orch_git_net -C "$d" fetch -q origin "+refs/heads/$base:refs/remotes/origin/$base" </dev/null >/dev/null 2>&1 || true
+  orch_git_net_quiet -C "$d" fetch -q origin "+refs/heads/$base:refs/remotes/origin/$base" </dev/null >/dev/null || true
   git -C "$d" cat-file -e "$h^{commit}" 2>/dev/null ||
-    orch_git_net -C "$d" fetch -q origin "refs/pull/$pr/head" </dev/null >/dev/null 2>&1 || true
+    orch_git_net_quiet -C "$d" fetch -q origin "refs/pull/$pr/head" </dev/null >/dev/null || true
   r=$(git -C "$d" rev-parse -q --verify "$r^{commit}" 2>/dev/null) || { echo "cannot verify: ${3:0:9} is not in $d"; return 1; }
   h=$(git -C "$d" rev-parse -q --verify "$h^{commit}" 2>/dev/null) || { echo "cannot verify: ${4:0:9} is not in $d"; return 1; }
   [[ "$r" != "$h" ]] || return 0

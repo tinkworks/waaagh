@@ -237,3 +237,107 @@ subject() { git -C "$CO" log -1 --format=%s; }
   printf 'from stdin\n' | net -C "$CO" commit -q --allow-empty -F -
   [ "$(subject)" = "from stdin" ]
 }
+
+@test "a host-key failure is not blamed on an agent that refuses the connection" {
+  printf '#!/usr/bin/env bash\ncase " $* " in *" -G "*) exit 0 ;; esac\necho "Host key verification failed." >&2\nexit 255\n' >"$T/bin/ssh"
+  SSH_AUTH_SOCK="$S/missing" run net -C "$CO" fetch -q origin
+  [ "$status" -eq 128 ]
+  [[ "$output" == *"prompt-refused: Host key verification failed."* ]]
+  [[ "$output" != *agent-not-answering* ]]
+}
+
+@test "hooks set in git's configuration, or by a relative core.hooksPath, get the hook limit" {
+  sign_with_ssh
+  # limit WANT GIT-ARGS...: the time limit orch_git_net gives the command.
+  limit() {
+    local want=$1
+    shift
+    : >"$T/limited"
+    bash -c 'source "$1/_lib.sh"; shift; orch_timeout() { echo "$1" >>"$T/limited"; shift; "$@"; }
+      T=$1; shift; orch_git_net "$@"' _ "$SCRIPTS" "$T" "$@" >/dev/null 2>&1 || true
+    [ "$(cat "$T/limited")" = "$want" ] || { echo "$*: limit $(cat "$T/limited"), want $want"; return 1; }
+  }
+  git init -q --bare "$T/up.git"
+  mkdir -p "$CO/.hooks" "$CO/sub"
+  limit 90 -C "$CO" commit -q --allow-empty -m none
+  limit 1800 -C "$CO" -c hook.lint.command=true -c hook.lint.event=pre-commit commit -q --allow-empty -m a
+  limit 90 -C "$CO" -c hook.lint.command=true -c hook.lint.event=pre-push commit -q --allow-empty -m b
+  limit 1800 -C "$CO" -c hook.gate.command=true -c hook.gate.event=pre-push push -q "$T/up.git" HEAD:refs/heads/a
+  printf '#!/bin/sh\nexit 0\n' >"$CO/.hooks/post-commit"
+  chmod +x "$CO/.hooks/post-commit"
+  limit 1800 -c core.hooksPath=.hooks -C "$CO/sub" commit -q --allow-empty -m c
+  mkdir -p "$CO/.git/hooks"
+  cp "$CO/.hooks/post-commit" "$CO/.git/hooks/commit-msg"
+  git config --global --unset core.hooksPath
+  limit 1800 -C "$CO/sub" commit -q --allow-empty -m d
+  limit 90 -C "$CO/sub" push -q "$T/up.git" HEAD:refs/heads/b
+}
+
+@test "a commit that landed before its post-commit hook was stopped is reported as landed" {
+  sign_with_ssh
+  mkdir -p "$CO/.hooks"
+  printf '#!/bin/sh\nexec sleep 30\n' >"$CO/.hooks/post-commit"
+  chmod +x "$CO/.hooks/post-commit"
+  git -C "$CO" config core.hooksPath .hooks
+  for args in "" --amend; do
+    # shellcheck disable=SC2086  # an option or nothing
+    ORCHESTRATE_GIT_NET_TIMEOUT=2 run net -C "$CO" commit -q --allow-empty $args -m "landed$args"
+    [ "$status" -eq 0 ]
+    [[ "$output" == "orch_git_net: commit-landed: $(git -C "$CO" rev-parse HEAD | cut -c1-12) was made; "*"Do not commit again" ]]
+    [ "$(subject)" = "landed$args" ]
+  done
+  # Stopped before it was made: not landed.
+  mv "$CO/.hooks/post-commit" "$CO/.hooks/pre-commit"
+  ORCHESTRATE_GIT_NET_TIMEOUT=2 run net -C "$CO" commit -q --allow-empty -m lost
+  [ "$status" -eq 124 ]
+  [[ "$output" == *"timed-out after 2s"* ]]
+  [ "$(subject)" = landed--amend ]
+}
+
+@test "callers that discard git's stderr still show the owner's line, and nothing else" {
+  quiet() { bash -c 'source "$1/_lib.sh"; shift; orch_git_net_quiet "$@"' _ "$SCRIPTS" "$@" </dev/null; }
+  agent a hang
+  export SSH_AUTH_SOCK="$S/a"
+  echo "identityagent none" >"$T/identityagent"
+  run quiet -C "$CO" fetch -q origin
+  [ "$status" -eq 128 ]
+  [ -z "$output" ]
+  rm "$T/identityagent"
+  run quiet -C "$CO" fetch -q origin
+  [ "$status" -eq 124 ]
+  [[ "$output" == "orch_git_net: agent-not-answering: "* && "${#lines[@]}" -eq 1 ]]
+  ORCHESTRATE_GIT_DIR="$CO" run "$SCRIPTS/branch-idle.sh" --head HEAD --base main --repo o/r
+  [[ "$output" == *"orch_git_net: agent-not-answering: "* ]]
+  # The background refresh has no one to tell: its report does, and the next hint. The hint only
+  # wants the worktrees folder to be there.
+  mkdir -p "$CO/.git/worktrees" "$T/stubs"
+  printf '#!/bin/sh\nprintf "keep\\t/x\\tlikely merged x\\n"\n' >"$T/stubs/wt-cleanup.sh"
+  chmod +x "$T/stubs/wt-cleanup.sh"
+  export ORCHESTRATE_SCRIPTS_DIR="$T/stubs"
+  (cd "$CO" && "$SCRIPTS/wt-session-hint.sh" --refresh "$CO")
+  grep -q ' fetch=failed-agent repo-dir=' "$T"/state/wt-reports/*.tsv
+  cd "$CO"
+  run "$SCRIPTS/wt-session-hint.sh"
+  [[ "$output" == *"because the SSH agent did not answer"* ]]
+}
+
+@test "main-sync names a hung agent, not a fetch that timed out" {
+  ((BASH_VERSINFO[0] >= 4)) || skip "main-sync.sh needs bash 4"
+  agent a hang
+  SSH_AUTH_SOCK="$S/a" run "$SCRIPTS/main-sync.sh" --repo-dir "$CO" --branch main
+  [ "$status" -eq 3 ]
+  [[ "$output" == "main-sync: fetch of origin/main failed: agent-not-answering: "*"git fetch was not run. Owner: "* ]]
+  [[ "$output" != *"timed out"* ]]
+}
+
+@test "a trace on descriptor 6, as bashcov's, is left alone" {
+  ((BASH_VERSINFO[0] >= 5)) || skip "bash 3.2 has no BASH_XTRACEFD"
+  sign_with_ssh
+  for op in "ls-remote $CO" "commit -q --allow-empty -m traced"; do
+    # shellcheck disable=SC2086  # words
+    BASH_XTRACEFD=6 bash -c 'source "$1/_lib.sh"; shift; set -x; orch_git_net "$@"' _ "$SCRIPTS" -C "$CO" $op </dev/null 6>"$T/trace" >/dev/null 2>"$T/err"
+    [ "$(grep -c orch_ "$T/err" || true)" = 0 ]
+    grep -q 'orch_timeout 90 git' "$T/trace"
+    grep -q 'exit 0' "$T/trace"
+  done
+}

@@ -115,6 +115,7 @@ not SSH and a commit that is not signed skip it. Report the named line, not "a h
   owner at once: unlock 1Password, or quit and restart it, until `ssh-add -l` answers. Retrying,
   or turning signing off, is not the fix. Exit 124 when the agent hangs (git was not run); git's own
   status when it refuses the connection and git then fails for want of a key.
+  Scripts that discard git's stderr still print this line and the next one (`orch_git_net_quiet`).
 - `orch_git_net: approval-pending: ...` after a time limit: the agent answers, so it is not broken; it
   probably waits for the owner's fingerprint or password. Ask the owner to approve, then run it again.
 
@@ -122,7 +123,9 @@ The check lists public keys and uses no key. 1Password's documentation asks for 
 is used, and says that public keys stay available while it is locked; it does not say in so many
 words what `ssh-add -l` prints then. Any answer, "no identities" and a refusal included, passes.
 
-Signed commits have the same time limit (the hook limit when a commit hook will run). A plain
+Signed commits have the same time limit (the hook limit when a commit hook will run). One that landed
+before its post-commit hook was stopped says `orch_git_net: commit-landed: ...` and exits 0: do not
+commit again. A plain
 `git commit` does not, so where signing is on, commit through the helper:
 `bash -c 'source <scripts>/_lib.sh; orch_git_net "$@"' _ -C <worktree> commit -m <message>`.
 

@@ -93,9 +93,12 @@ E
   expect deny 'echo $(( $S * 2 )); S=5' "$LANE" "[ls-cmd-expansion]"
   # An assignment or loop that may not have run in this shell gives none.
   for c in $'false &&\nS=5' $'true ||\n S=5' $'false |\nS=5' 'S=5 && true & true' 'false && for S in 1 2; do :; done' 'for S in  ; do :; done' \
-    'for S in 1 2; do :; done | cat' 'for S in 1 2; do :; done & true' 'if false; then for S in 1 2; do :; done; fi' 'true | { for S in 1 2; do :; done; }'; do
+    'for S in 1 2; do :; done | cat' 'for S in 1 2; do :; done & true' 'if false; then for S in 1 2; do :; done; fi' 'true | { for S in 1 2; do :; done; }' \
+    'for S in 1 2; do :; done >f 2>&1 | cat' 'for x in $E; do for S in 1 2; do :; done; done' \
+    'for x in $E; do for j in 1 2; do :; done; for S in 1 2; do :; done; done'; do
     expect deny "$c; echo \$(( \$S * 2 ))" "$LANE" "[ls-cmd-expansion]"
   done
+  expect allow 'for f in a b; do echo $f; done >f; for i in 1 2; do for j in 1 2; do echo $(( $i * $j )); done; done'
   # Names bash or zsh give a meaning, or tie to another name.
   for c in PS1 prompt RPS1 PS4 HISTCHARS watch argv status USERNAME BASH_COMMAND OLDPWD REPLY; do
     expect deny "$c=5; echo \$(( \$$c + 1 ))" "$LANE" "[ls-cmd-expansion]"
@@ -171,6 +174,21 @@ E
     for ((n = 0; n < 50; n++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
     ((n < 50)) || { kill -KILL "$pid"; echo "awk $pid outlived the killed hook ($k)"; return 1; }
   done
+  # Nor when it is killed after its limit went by while it was stopped, as on a Mac that slept.
+  : >"$T/pids"
+  PATH="$T/stub:$PATH" WAAAGH_LANE_SAFETY_DEADLINE=2 "$SCRIPTS/lane-safety.sh" <"$T/in" >/dev/null 2>&1 3>&- &
+  k=$!
+  for ((n = 0; n < 200; n++)); do [ ! -s "$T/pids" ] || break; sleep 0.05; done
+  [ -s "$T/pids" ]
+  kill -STOP "$k"
+  sleep 3
+  kill -KILL "$k"
+  pid=$(head -n 1 "$T/pids")
+  for ((n = 0; n < 50; n++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  ((n < 50)) || { kill -KILL "$pid"; echo "awk $pid outlived the hook killed after its limit"; return 1; }
+  # A caller that closed stderr still gets the answer.
+  out=$("$SCRIPTS/lane-safety.sh" <<<"$(payload "rm -rf ~/.ssh" "$LANE")" 2>&-)
+  [[ "$out" == *'"deny"'* ]]
   done_
 }
 

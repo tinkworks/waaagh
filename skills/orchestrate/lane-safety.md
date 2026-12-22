@@ -254,7 +254,7 @@ Anything else in the command, and none of it is plain: it is judged as any other
   with those paired and no bracket, quote or `#` word in it, every shell takes it as arithmetic. A name
   is one letter, with or without digits, or a word of a short list (`CN` in `tokenize`: start, end, now,
   total, count, ...). The command gives it a number before (`S=5`, `S=$(date +%s)`, each a command of its
-  own, or `for S in 1 2`), and only ever a number.
+  own, or `for S in 1 2`) where that surely runs, and only ever a number.
 - `;`, `&`, `|`, newlines, redirections other than a heredoc or `&>`, with `2>&1` as a word of its own,
   `if`, `while`, `until`, `for NAME in`, `{ ...; }`, `[ ]`, `[[ ]]` without `=~`, a comment that starts a
   word: they need no look ahead. A test with a bare `-eq`, `-lt`, ... holds only digits, `$#` and `$?`.

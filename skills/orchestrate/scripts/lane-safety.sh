@@ -2122,13 +2122,24 @@ tokenize() {
     # at a line end, nor in a list or loop another process may run.
     while (match(K, /[&|][ \t\n]*\n/)) K = substr(K, 1, RSTART + RLENGTH - 2) " " substr(K, RSTART + RLENGTH)
     n = split(NMS, a, " ")
-    if (n && K ~ /[^&<>]&([^&]|$)|(done|fi|[}])[ \t]*[|]/) return 0
+    if (n && K ~ /[^&<>]&([^&]|$)|(done|fi|[}])([ \t]*[0-9]?[<>]+&?[ \t]*[^ \t\n;&|<>]+)*[ \t]*[|]/) return 0
     for (k = 1; k <= n; k++) {
       p = substr(a[k], index(a[k], ":") + 1); a[k] = substr(a[k], 1, index(a[k], ":") - 1)
       if (tolower(a[k]) !~ CN) return 0
       o = substr(K, 1, p)
       if (match(o, "[;\n][ \t]*" a[k] "=[0-9]+[ \t]*([;\n]|&&)")) { if (substr(o, 1, RSTART) ~ /[;\n&| \t](if|while|until|for|[{])[ \t\n]/) return 0 }
-      else if (!match(o, "([;\n{]|do|then|else)[ \t]*for " a[k] " in [0-9{][0-9 .{}]*[;\n]") || substr(o, 1, RSTART + 1) ~ /[;\n&| \t](if|while|until|[{])[ \t\n]/) return 0
+      else {
+        if (!match(o, "([;\n{]|do|then|else)[ \t]*for " a[k] " in [0-9{][0-9 .{}]*[;\n]")) return 0
+        # Nor in a loop that may run no time. m: the loops still open, 0 for one over numbers.
+        o = substr(o, 1, RSTART + 1); m = ""
+        if (o ~ /[;\n&| \t](if|while|until|[{])[ \t\n]/) return 0
+        nw = split(o, w, /[;\n&|]+/)
+        for (j = 1; j <= nw; j++) {
+          if (w[j] ~ /^[ \t]*done([ \t]|$)/) m = substr(m, 2)
+          else if (w[j] ~ /(^|[ \t])for[ \t]/) m = (w[j] ~ /for [A-Za-z_][A-Za-z0-9_]* in [0-9{][0-9 .{}]*$/ ? 0 : 1) m
+        }
+        if (index(m, 1)) return 0
+      }
       o = K
       gsub("[$]([{]#?)?" a[k] "[^A-Za-z0-9_]", " ", o)
       gsub("[ \t\n;&|]" a[k] "=[0-9]+[ \t\n;&|]|[ \t\n;&|]for " a[k] " in [0-9 .{}]+[;\n]", " ; ", o)
@@ -5280,6 +5291,8 @@ if ! { wd=$(mktemp -d "${TMPDIR:-/tmp}/lane-safety.XXXXXX" 2>/dev/null) || wd=$(
   exit 0
 fi
 main=$$
+# A caller may have closed stderr, and then the copy of it below would fail.
+{ : 8>&2; } || exec 2>/dev/null
 # This process alone holds the FIFO open for writing (fd 7), so the watchdog reads an end of file once
 # it is gone, however it ended.
 exec 7<>"$wd/f"
@@ -5294,8 +5307,13 @@ worker=$!
   late=0 SECONDS=0
   read -r -t "$deadline" _ <&6 || late=$?
   # bash 3.2 gives a timeout the status of an end of file.
-  if ((late > 128 || SECONDS >= deadline)); then kill -TERM "$main" || true
-  else kill -KILL -- "-$worker" || true; rm -rf "$wd"; fi
+  if ((late > 128 || SECONDS >= deadline)); then
+    kill -TERM "$main" || true
+    # Until the hook ends this process or is gone itself (KILL, a Mac that slept past the limit).
+    read -r _ <&6 || true
+  fi
+  kill -KILL -- "-$worker" || true
+  rm -rf "$wd"
 ) </dev/null >/dev/null 2>&1 & } 2>/dev/null
 wdog=$!
 set +m
@@ -5310,7 +5328,8 @@ stop_worker() {
   # Once only: its number may soon be another process's.
   worker=""
 }
-stop_wdog() { [[ -z "$wdog" ]] || kill "$wdog" 2>/dev/null || true; wdog=""; }
+# KILL: a caller may have it ignore TERM, and then it would signal the worker's old number.
+stop_wdog() { [[ -z "$wdog" ]] || kill -KILL "$wdog" 2>/dev/null || true; wdog=""; }
 trap 'stop_wdog; stop_worker; rm -rf "$wd"' EXIT
 timed_out() {
   trap '' TERM

@@ -19,6 +19,7 @@ pub mod ops;
 pub mod protocol;
 pub mod sample;
 pub mod sched;
+mod script;
 
 #[cfg(test)]
 mod model;

@@ -50,7 +50,8 @@ enum Command {
     },
     /// Remove a waiter or a grant not yet started; a running grant is never killed.
     Cancel(TargetArgs),
-    /// Learned time and peak per key.
+    /// Learned time and peak per key; `forget` removes a wrong one.
+    #[command(args_conflicts_with_subcommands = true)]
     History {
         /// Only this repository's keys (`owner/name`).
         #[arg(long)]
@@ -61,6 +62,8 @@ enum Command {
         /// The daemon's answer as JSON.
         #[arg(long)]
         json: bool,
+        #[command(subcommand)]
+        edit: Option<HistoryEdit>,
     },
     /// Stop the daemon.
     Shutdown {
@@ -70,6 +73,21 @@ enum Command {
     },
     /// Boot out the daemon's launchd agent and delete its plist; with no agent, say so. Exits 0.
     Uninstall,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum HistoryEdit {
+    /// Forget what a key's runs taught, at once: builds of it that wait or run are judged anew.
+    Forget {
+        /// The key's whole name, as `history` prints it before the first tab.
+        key: String,
+        /// Only its runs with a memory peak over this many MB.
+        #[arg(long, value_name = "MB")]
+        over_mb: Option<u64>,
+        /// The daemon's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -124,7 +142,10 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<i32> {
         Command::Status(t) => Ok(one(&paths, &ClientMsg::Status { target: t.target() }, t.json).await),
         Command::Queue { json } => Ok(one(&paths, &ClientMsg::Queue, json).await),
         Command::Cancel(t) => Ok(one(&paths, &ClientMsg::Cancel { target: t.target() }, t.json).await),
-        Command::History { repo, key, json } => Ok(one(&paths, &ClientMsg::History { repo, key }, json).await),
+        Command::History { edit: Some(HistoryEdit::Forget { key, over_mb, json }), .. } => {
+            Ok(one(&paths, &ClientMsg::Forget { key, over_mb }, json).await)
+        }
+        Command::History { repo, key, json, edit: None } => Ok(one(&paths, &ClientMsg::History { repo, key }, json).await),
         Command::Shutdown { when_idle } => Ok(one(&paths, &ClientMsg::Shutdown { when_idle }, false).await),
         Command::Uninstall => Ok(agent::uninstall()),
     }
@@ -189,7 +210,8 @@ async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
             }
             entries.iter().for_each(print_entry);
         }
-        ServerMsg::History { entries } => {
+        ServerMsg::Forgot { runs } => println!("forgot {runs} runs"),
+        ServerMsg::History { entries, .. } => {
             for e in entries {
                 println!("{}\truns {}\tp50 {:.1}s wall, {:.1}s CPU\tpeak {} MB", e.key, e.runs, e.p50_wall_s, e.p50_cpu_s, e.peak_rss_mb);
             }

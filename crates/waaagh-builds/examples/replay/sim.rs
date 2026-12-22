@@ -385,6 +385,11 @@ struct World {
 
 /// Runs `lanes` on `machine` under `policy` until every build ended.
 pub(crate) fn run(lanes: &[Lane], machine: Machine, policy: Policy) -> Outcome {
+    run_after(lanes, machine, policy, History::default())
+}
+
+/// [`run`], with a daemon that starts with `history`.
+pub(crate) fn run_after(lanes: &[Lane], machine: Machine, policy: Policy, history: History) -> Outcome {
     let mut w = World {
         m: machine,
         decider: Decider::new(policy, machine),
@@ -392,6 +397,9 @@ pub(crate) fn run(lanes: &[Lane], machine: Machine, policy: Policy) -> Outcome {
         started: BTreeMap::new(),
         load1: machine.external,
     };
+    if let Decider::Daemon(d) = &mut w.decider {
+        d.history = history;
+    }
     let mut out = Outcome::default();
     // When each lane asks for its next build, and which that is.
     let mut next: Vec<(f64, usize)> = lanes.iter().map(|l| (l.start + l.builds.first().map_or(f64::INFINITY, |b| b.0), 0)).collect();
@@ -656,6 +664,7 @@ impl Daemon {
         } else {
             Some(ALIKE)
         };
+        let peak = self.history.peak(&b.key, if b.jobserver { 4096 } else { 2048 });
         let spec = Spec {
             lane: format!("lane{lane}"),
             key: b.key.name(),
@@ -663,7 +672,8 @@ impl Daemon {
             priority: Priority::Normal,
             cores_min,
             cores_max,
-            peak_mb: self.history.peak_mb(&b.key, if b.jobserver { 4096 } else { 2048 }),
+            peak_mb: peak.mb,
+            learned_peak: peak.learned,
             alone: false,
             resources: Vec::new(),
             serial_key: Some(format!("lane{lane}")),

@@ -287,7 +287,7 @@ let_through() { touch "$T/$1/lockmv.go" "$T/$1/lockbreak.go"; }
     await '[ -e "$T/c/claim.reached" ]'
     p=$(cat "$ORCHESTRATE_SLOT_DIR/gate/.lock/pid")
     # The $(...) subshell: its parent is the wrapper's shell, and its start time is recorded.
-    [ "$(cat "$ORCHESTRATE_SLOT_DIR/gate/.lock/start")" = "$(lstart "$p")" ]
+    [ "$(cat "$ORCHESTRATE_SLOT_DIR/gate/.lock/start")" = "$(lstart "$p")"$'\n'"$(LC_ALL=C TZ=UTC0 lstart "$p")" ]
     w=$(ps -o ppid= -p "$p" | tr -d ' ')
     touch "$T/c/claim.go"
     wait
@@ -380,4 +380,47 @@ paused_try() {
   [ "$status" -eq 1 ]
   [ -f "$pool/.lock/other" ]
   [ ! -e "$pool/slot-1" ]
+}
+
+@test "regression (#867): a live holder is live in any time zone and locale, by its own form or an older copy's" {
+  source "$SCRIPTS/_slots.sh"
+  pool="$ORCHESTRATE_SLOT_DIR/gate"
+  # The holder as this copy writes it (line 2 for older copies, line 4 compared), then as an older one did.
+  slot_try gate 1 "$$" unit
+  [ "$(sed -n 2p "$pool/slot-1/holder")" = "$(lstart "$$")" ]
+  [ "$(sed -n 4p "$pool/slot-1/holder")" = "$(LC_ALL=C TZ=UTC0 lstart "$$")" ]
+  for form in new old; do
+    [ "$form" = new ] || printf '%s\n%s\nunit\n' "$$" "$(TZ=America/Chicago lstart "$$")" >"$pool/slot-1/holder"
+    for tz in UTC Asia/Tokyo Asia/Kathmandu America/St_Johns; do
+      TZ=$tz run slot_try gate 1 "$$" other
+      [ "$status" -eq 1 ] || { echo "$form holder taken under $tz"; false; }
+    done
+    LC_ALL=fr_FR.UTF-8 run slot_try gate 1 "$$" other
+    [ "$status" -eq 1 ]
+  done
+  # The pool lock of a live process is judged the same way, and a reused PID is still told.
+  mkdir "$pool/.lock"
+  TZ=Asia/Tokyo lstart "$$" >"$pool/.lock/start"; echo "$$" >"$pool/.lock/pid"
+  run slot_lock_busy "$pool/.lock"
+  [ "$status" -eq 0 ]
+  printf '%s\nMon Jan 1 00:00:00 2001\n' "$(lstart "$$")" >"$pool/.lock/start"
+  run slot_lock_busy "$pool/.lock"
+  [ "$status" -eq 1 ]
+  printf '%s\n%s\nunit\nMon Jan 1 00:00:00 2001\n' "$$" "$(lstart "$$")" >"$pool/slot-1/holder"
+  run slot_live "$pool/slot-1"
+  [ "$status" -eq 1 ]
+}
+
+@test "start_alike: the same moment in other zones and locales, and nothing else (#867)" {
+  source "$SCRIPTS/_slots.sh"
+  utc="Thu Dec 31 23:52:20 2026"
+  for t in "$utc" "Thu Dec 31 17:52:20 2026" "Fri Jan 1 08:52:20 2027" "Fri Jan 1 05:37:20 2027" "ven. 1 janv. 00:52:20 2027" "to 31.12. 17.52.20 2026" "Thu 31 Dec 05:52:20 PM 2026" "17:52:20"; do
+    start_alike "$t" "$utc" || { echo "not alike: $t"; false; }
+  done
+  for t in "Thu Dec 31 23:52:21 2026" "Thu Dec 31 23:53:20 2026" "Tue Dec 31 23:52:20 2024" gone ""; do
+    run start_alike "$t" "$utc"
+    [ "$status" -eq 1 ] || { echo "alike: $t"; false; }
+  done
+  run start_alike "$utc" "unreadable"
+  [ "$status" -eq 1 ]
 }

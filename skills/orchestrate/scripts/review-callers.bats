@@ -148,15 +148,24 @@ callers() {
   run rl check --findings "$F"
 }
 
-@test "a prose line that ends in a colon introduces the callers after it (#834)" {
+@test "a prose line or a callers label that ends in a colon introduces the callers after it (#834)" {
   local s
   for s in \
     $'`decision.sh send` changed in two ways:\n- It now also refuses an empty answer.\n- `skills/orchestrate/scripts/decision-queue.sh` `ask` (:252): passes the right meaning.' \
-    $'Same as the last review, with these changes:\n- gate-slot.sh: every build it routes now waits on the lock.' \
+    $'Same as the last review, with these changes:\n- cargo-seed.sh:333 baseline: as before.' \
     $'The limit is now in seconds, and these callers pass it:\n\n1. `a.sh:12` -> `wait_for`: seconds, correct' \
     $'The limit is now in seconds, so I grepped for it:\n\n```\n# every caller\na.sh:12: wait_for 30\n```' \
     $'- `boot-slot.sh:116` caller -> changed `device-lock.sh`\n  with a memory-named path:\n  correct' \
-    $'- `f`, two callers:\n  - a.sh:3: ok\n\n**Findings:**\nNone.'; do
+    $'- `f`, two callers:\n  - a.sh:3: ok\n\n**Findings:**\nNone.' \
+    $'Callers checked:\n- `a.sh:3`: ok' \
+    $'Callers I found:\n- `a.sh:3`: ok' \
+    $'Two callers, both fine:\n- `a.sh:3`: ok' \
+    $'All callers pass seconds:\n- `a.sh:3`: ok' \
+    $'**Direct callers:**\n- `a.sh:3`: ok; no other callers' \
+    $'Callers checked:\n- `ask` in `decision-queue.sh`: passes seconds' \
+    $'Callers checked:\n- `a.sh` -> `f`: ok' \
+    $'Callers checked:\n- worker.rs, line 40: ok' \
+    $'Callers checked:\n- bin/tool:40 passes seconds'; do
     callers "$s"
     [ "$status" -eq 0 ] || { printf '%s\n%s\n' "$s" "$output"; false; }
   done
@@ -168,12 +177,27 @@ callers() {
     '`decision.sh send` changed in two ways:' \
     $'`decision.sh send` changed in two ways:\n\n## Findings\n- `a.sh:3`: a bug' \
     $'`decision.sh send` changed in two ways:\n- It now refuses an empty answer.\n- It now waits.' \
+    $'`decision.sh send` changed in two ways:\n- `send` now refuses an empty answer.' \
+    $'`decision.sh send` changed in two ways:\n- `decision.sh send` now refuses an empty answer.' \
+    $'`decision.sh send` changed in two ways:\n- `send` in `decision.sh` now passes the answer on.' \
+    $'`decision.sh send` changed in two ways:\n- `send()` waits.' \
     $'`decision.sh send` changed in two ways:\n\nFindings:\n- `a.sh:3`: a bug' \
     $'`decision.sh send` changed in two ways:\n\n**Findings:**\n- `a.sh:3`: a bug' \
     $'`decision.sh send` changed in two ways:\n\n**Findings**:\n- `a.sh:3`: a bug' \
+    $'`decision.sh send` changed in two ways:\n\nThings I could not verify in this run on macOS:\n- `a.sh:3`: a bug' \
+    $'I searched the whole tree for callers of the function:\nNo caller of `parse` was found.' \
+    $'I searched the whole tree for callers of the function:\nNo caller of `parse` in `a.sh:3` or elsewhere.' \
+    $'I searched the whole tree for callers of the function:\nNone, i.e. it is new.' \
+    $'I searched the whole tree for callers of the function:\n\nNone found.' \
+    $'I searched the whole tree for callers of the function:\n- none (`a.sh:3` is a comment)' \
+    $'I searched the whole tree for callers of the function:\nThere are no other callers; `a.sh:3` is a comment.' \
+    $'`a.sh` findings:\n- `a.sh`: bug' \
+    $'`a.sh` findings:\n- `a.sh:3`: bug' \
+    $'1. Findings:\n   `a.sh:3` is wrong' \
+    $'1. Findings:\n   something is wrong' \
+    $'No callers:\n- `a.sh:3` is a comment' \
     $'What I could not check:\n- `a.sh:3` on Linux' \
     $'Findings checked:\n- `a.sh:3`: fine' \
-    $'I looked for every caller of the changed function here:\n\nNone found.' \
     $'```\n```' \
     $'```\n\n## Findings\n- `a.sh:3`: a bug'; do
     callers "$s"

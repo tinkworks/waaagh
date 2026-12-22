@@ -27,11 +27,15 @@
 //! 10. Every loan is repaid to a live lender by the end of the borrower's grant.
 //! 11. No grant lends within 10 s of being repaid.
 //! 12. Memory (waaagh#852): the host has [`MEM`] MB, of which other programs take some and each
-//!     build its resident set (half its peak in its first phase, then all of it). A waiter memory
-//!     holds, which the end of every running grant would make room for, is passed by at most
-//!     `mem_pass_max` grants to waiters not themselves past that bound. As in the daemon, each `end`
+//!     build its resident set (half its peak in its first phase, then all of it). The first that came
+//!     of the waiters memory holds, which the end of every running grant would make room for, is
+//!     passed by at most `mem_pass_max` grants to waiters not themselves past that bound; by more only
+//!     in a pause between its drains, or by one that it could start beside, with all made since the
+//!     drain began (waaagh#871). As in the daemon, each `end`
 //!     is followed by an admit before the next sample, and the room is the host's as of that sample
 //!     ([`MEM`] less other programs and the floor), not the scheduler's sum.
+//!     With a stream of builds that never ends, one that needs most of the memory starts all the same
+//!     (`a_build_that_needs_most_of_the_memory_starts_whatever_stream_it_meets`).
 //! 13. Liveness, after the actions: with outside load and memory gone, every waiter that could fit
 //!     on the host runs, the held ones included, and the only ones left waiting need more than
 //!     [`MEM`] less the floor; nothing waits behind them.
@@ -284,6 +288,7 @@ fn to_spec(b: &BuildSpec, cores: u32) -> Spec {
         cores_min: b.cores_min.min(cores),
         cores_max: b.cores_max.min(cores),
         peak_mb: b.peak_mb,
+        learned_peak: false,
         alone: b.alone,
         resources: if b.port { vec!["port:5432".into()] } else { Vec::new() },
         serial_key: Some(format!("/w/lane{}/target", b.lane)),
@@ -536,21 +541,57 @@ impl World {
     /// host's, as of that sample: [`MEM`] less what other programs held and the floor, whatever
     /// grants ended since. So an admit between an `end` and the next sample counts too.
     fn passes(&self, to: &GrantId) -> Vec<(GrantId, String)> {
-        let Some(available) = self.state.mem_available_mb() else { return Vec::new() };
-        if self.state.waiters().iter().any(|w| &w.id == to && w.mem_passed >= self.state.cfg.mem_pass_max) {
+        let past = |w: &Waiter| w.mem_passed >= self.state.cfg.mem_pass_max;
+        if self.state.waiters().iter().any(|w| &w.id == to && past(w)) {
             return Vec::new();
         }
+        let (held, free, room) = self.held_by_memory();
+        // Once one is past the bound the host drains for it, and what may start may pass the others.
+        let first = held.iter().copied().filter(|w| past(w)).min_by_key(|w| (w.arrival, &w.id));
+        held.into_iter()
+            .filter(|w| &w.id != to && first.is_none_or(|d| d.id == w.id && !self.may_pass(d, to, room, false)))
+            .map(|w| (w.id.clone(), format!("{free} MB free, {room} once all end, needs {}", w.spec.peak_mb)))
+            .collect()
+    }
+
+    /// The waiters memory holds that the end of every grant would make room for, what is free, and
+    /// what would be then, in MB.
+    fn held_by_memory(&self) -> (Vec<&Waiter>, i128, i128) {
+        let Some(available) = self.state.mem_available_mb() else { return (Vec::new(), 0, 0) };
         let floor = i128::from(self.state.cfg.floor_mem_mb);
         let reserved: u64 = self.state.grants().map(|g| g.spec.peak_mb.saturating_sub(g.rss_mb)).sum();
         let free = i128::from(available) - i128::from(reserved) - floor;
         let room = i128::from(MEM.saturating_sub(self.sampled_external_mem)) - floor;
-        self.state
-            .waiters()
-            .iter()
-            .filter(|w| w.left_at.is_none() && &w.id != to)
-            .filter(|w| free < i128::from(w.spec.peak_mb) && i128::from(w.spec.peak_mb) <= room)
-            .map(|w| (w.id.clone(), format!("{free} MB free, {room} once all end, needs {}", w.spec.peak_mb)))
-            .collect()
+        let held = |w: &&Waiter| w.left_at.is_none() && (free + 1..=room).contains(&i128::from(w.spec.peak_mb));
+        (self.state.waiters().iter().filter(held).collect(), free, room)
+    }
+
+    /// Whether a grant to `to` may pass `w`, though `w` is past the bound: its drain pauses (it is on
+    /// for `mem_drain`, off for as long, on for twice that, ...), or `w` could still start once every
+    /// grant from before this drain has ended. With `most`, on all the cores that what starts may hold.
+    fn may_pass(&self, w: &Waiter, to: &GrantId, room: i128, most: bool) -> bool {
+        let Some(past) = w.past_since else { return false };
+        let since = self.clock.now().saturating_duration_since(past);
+        let turn = |k: u32| self.state.cfg.mem_drain * 2u32.pow(k);
+        // The drain of `turn(k)` begins once those before it and their pauses are over.
+        let begins = |k: u32| (turn(k) * 2).saturating_sub(turn(0) * 2);
+        let k = (0..20).rev().find(|k| begins(*k) <= since).unwrap_or(0);
+        if since >= begins(k) + turn(k) {
+            return true;
+        }
+        let Some(to) = self.state.waiters().iter().find(|o| &o.id == to) else { return false };
+        let made = self.state.grants().filter(|g| g.granted_at >= past + begins(k)).map(|g| {
+            let may = if most { g.spec.cores_max.min(self.state.cfg.cpus) } else { 0 };
+            (g.spec.peak_mb.max(g.rss_mb), g.allot().max(may))
+        });
+        let (mb, cores) = made.fold((0, 0), |(m, c), (mb, n)| (m + mb, c + n));
+        let own = if most { to.spec.cores_max.min(self.state.cfg.cpus) } else { 1 };
+        let shares = |a: &Spec, b: &Spec| a.serial_key == b.serial_key || a.resources.iter().any(|r| b.resources.contains(r));
+        !w.spec.alone
+            && !to.spec.alone
+            && !shares(&w.spec, &to.spec)
+            && i128::from(mb + to.spec.peak_mb + w.spec.peak_mb) <= room
+            && f64::from(cores + own + w.spec.cores_min) + self.state.external() <= f64::from(self.state.cfg.budget())
     }
 
     /// 4: why `g` may not start now, because of a waiter before it.
@@ -583,6 +624,12 @@ impl World {
             }
             let kept = here().any(|o| late(o) && before(o, w) && shares(&o.spec, &w.spec));
             if held || kept || free.is_some_and(|f| f < i128::from(w.spec.peak_mb)) {
+                continue;
+            }
+            // The host drains for another, which `w` would keep out (12).
+            let (by_memory, _, room) = self.held_by_memory();
+            let drain = by_memory.into_iter().filter(|d| d.mem_passed >= s.cfg.mem_pass_max).min_by_key(|d| (d.arrival, &d.id));
+            if drain.is_some_and(|d| d.id != w.id && !self.may_pass(d, &w.id, room, true)) {
                 continue;
             }
             if late(w) {
@@ -852,6 +899,71 @@ impl World {
         }
         self.check(step)
     }
+}
+
+/// 12, for ever: one build that needs up to all the host has, and a stream that never ends of builds
+/// that each last up to 20 minutes, four times the first drain. It starts by the end of the first
+/// drain that is longer than they last. Where it fits whenever one of them ends, no pass counts
+/// against memory: it goes by the order, once it is overdue and the two older ones have gone.
+#[test]
+fn a_build_that_needs_most_of_the_memory_starts_whatever_stream_it_meets() {
+    let stream = gens::tuple((gens::u32_range(1..=1_200), gens::u32_range(500..=12_000), gens::u32_range(1..=60)));
+    property(gens::tuple((stream, gens::u32_range(12_000..=31_808))), |cx, ((secs, mb, every), large): ((u32, u32, u32), u32)| {
+        let mut w = World::new(16, 2);
+        let build = |lane: u32, peak_mb: u32, secs: u32| BuildSpec {
+            test: false,
+            jobserver: false,
+            history: true,
+            alone: false,
+            cores_min: 1,
+            cores_max: 1,
+            lane,
+            port: false,
+            priority: Priority::Normal,
+            peak_mb: u64::from(peak_mb),
+            phases: vec![Phase { secs, par: 1, tokens: false }],
+        };
+        let arrive = |w: &mut World, b: BuildSpec| {
+            let id = w.state.request(to_spec(&b, 16), w.clock.now());
+            w.waiting.insert(id.clone(), b);
+            id
+        };
+        let drain = u32::try_from(w.state.cfg.mem_drain.as_secs()).unwrap_or(u32::MAX);
+        // The drain long enough, all before it with their pauses, and what waits for the bound.
+        let mut long = drain;
+        while long <= secs + 5 {
+            long *= 2;
+        }
+        let overdue = u32::try_from(w.state.cfg.overdue.as_secs()).unwrap_or(u32::MAX);
+        let bound = 2 * (long - drain) + long + 4 * every.max(secs) + 60 + overdue + 2 * secs;
+        let mut big = None;
+        for t in 0..bound + 60 {
+            if t % every == 0 && w.state.waiters().len() < 3 {
+                arrive(&mut w, build(100 + t, mb, secs));
+            }
+            if t == 60 {
+                big = Some(arrive(&mut w, build(1, large, 60)));
+            }
+            if let Err(e) = w.second(t as usize) {
+                prop_assert!(false, "{e}");
+            }
+            if let Some(id) = &big
+                && w.state.grant(id).is_some()
+            {
+                if t > 60 + drain {
+                    cx.collect("after a pause");
+                }
+                if w.held_past_bound > 0 {
+                    cx.collect("past the bound");
+                }
+                return;
+            }
+        }
+        prop_assert!(false, "{large} MB beside a stream of {mb} MB, {secs} s each, every {every} s: not started in {bound} s");
+    })
+    .cover("past the bound", 10.0)
+    .cover("after a pause", 2.0)
+    .check();
 }
 
 #[expect(clippy::too_many_lines, reason = "one arm an action, one label an outcome")]

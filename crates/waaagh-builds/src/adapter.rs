@@ -202,19 +202,17 @@ const KEYED_VALUE_FLAGS: &[&str] =
     &["--bench", "--bin", "--cargo-profile", "--example", "--features", "--package", "--profile", "--target", "--test", "-E", "-F", "-p"];
 
 /// The key's `argv` part: paths and test filters removed (section 4, History), so two runs of the
-/// same command in two worktrees, or with two filters, learn together.
+/// same command in two worktrees, or with two filters, learn together. A shell's or an interpreter's
+/// command keeps its script's file name or its code's hash, so two different ones don't (waaagh#871).
 pub fn key_argv(argv: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
+    let Some(prog) = argv.first().map(|a| base(a)) else { return Vec::new() };
+    let (mut out, done) = crate::script::named(prog, argv).unwrap_or_else(|| (vec![prog.to_owned()], 1));
     let mut seen_sub = false;
     let mut skip_value = false;
     let mut keep_value = false;
-    for (i, a) in argv.iter().enumerate() {
+    for a in argv.iter().skip(done) {
         if a == "--" {
             break;
-        }
-        if i == 0 {
-            out.push(base(a).to_owned());
-            continue;
         }
         if skip_value {
             skip_value = false;

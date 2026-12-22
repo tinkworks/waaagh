@@ -137,13 +137,15 @@ fn with_margin(mb: u64) -> u64 {
     scaled
 }
 
-/// What a key's runs, oldest first, say it needs: their largest peak, unless that is an outlier.
-fn needs_mb(runs: &VecDeque<Run>) -> Option<u64> {
+/// What a key's runs, oldest first, say it needs: their largest peak, or less where that is an outlier,
+/// and then `true`. A run that failed may have stopped before it needed much: it doesn't count as one
+/// that came after.
+fn needs_mb(runs: &VecDeque<Run>) -> Option<(u64, bool)> {
     let (at, top) = runs.iter().map(|r| r.peak_rss_mb).enumerate().max_by_key(|(_, p)| *p)?;
     let next = runs.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, r)| r.peak_rss_mb).fold(OUTLIER_LEAST_MB, u64::max);
-    let after = runs.len().saturating_sub(at).saturating_sub(1);
+    let after = runs.iter().skip(at.saturating_add(1)).filter(|r| r.exit_code == 0).count();
     let outlier = after >= OUTLIER_AFTER && top > next.saturating_mul(OUTLIER_TIMES);
-    Some(if outlier { next.saturating_mul(OUTLIER_CAP) } else { top })
+    Some((if outlier { next.saturating_mul(OUTLIER_CAP) } else { top }, outlier))
 }
 
 /// The lines of `history.jsonl` left once the runs of the key named `name` are forgotten, those over
@@ -208,8 +210,10 @@ impl History {
     /// ([`OUTLIER_TIMES`] and the rest). Without any it is `default_mb`, or for a script what nine of
     /// ten of its shell's last runs stayed within, if that is more.
     pub fn peak(&self, key: &Key, default_mb: u64) -> Peak {
-        if let Some(mb) = self.runs.get(key).and_then(needs_mb) {
-            return Peak { mb: with_margin(mb), learned: true };
+        if let Some((mb, outlier)) = self.runs.get(key).and_then(needs_mb) {
+            // One large run is no reason to reserve less than for a key that never ran.
+            let least = if outlier { default_mb } else { 0 };
+            return Peak { mb: with_margin(mb).max(least), learned: true };
         }
         let others = key.wide().and_then(|k| self.wide.get(&k)).filter(|q| q.len() >= WIDE_RUNS).and_then(|q| {
             let mut mb: Vec<u64> = q.iter().map(|r| r.peak_rss_mb).collect();
@@ -320,6 +324,18 @@ mod tests {
         assert_eq!(need(&[1, 4_096, 1, 1, 1]), 4_916);
         assert_eq!(need(&[500, 60_000, 60_000, 60_000, 60_000]), 72_000);
         assert_eq!(need(&[60_000]), 72_000);
+    }
+
+    /// Failed runs say little of what the key needs, and one large run never makes it less than the default.
+    #[test]
+    fn an_outlier_outlasts_failed_runs_and_never_asks_for_less_than_the_default() {
+        let mut h = peaks(&[20_000]);
+        for mb in [300, 200, 250] {
+            h.record(Run { exit_code: 101, ..run(1.0, 1.0, 2, mb) });
+        }
+        assert_eq!(h.peak(&key(), 4_096).mb, 24_000);
+        assert_eq!(peaks(&[20_000, 300, 200, 250]).peak(&key(), 4_096).mb, 4_096);
+        assert_eq!(peaks(&[300, 200, 250]).peak(&key(), 4_096).mb, 360, "without an outlier, what the runs used");
     }
 
     fn script(argv: &[&str], peak_rss_mb: u64) -> Run {

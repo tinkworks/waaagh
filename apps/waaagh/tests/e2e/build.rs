@@ -336,7 +336,8 @@ fn a_crowded_host_is_said_with_who_crowds_it_and_builds_still_start() {
     std::fs::write(h.path("busy"), "8").expect("busy");
     let a = h.run("a", &["--tool", "generic"], &child("a"));
     h.env_of("a");
-    let q = h.queue_until("the warning", |q| q["warning"].is_string());
+    // The first warning can come before the second look at the processes, and names none yet.
+    let q = h.queue_until("the warning", |q| q["warning"].as_str().is_some_and(|w| w.contains(" processes, ")));
     let w = q["warning"].as_str().unwrap_or_default().to_owned();
     assert!(w.starts_with("other programs crowd this host: ") && w.contains(" processes, "), "{w}");
     std::fs::write(h.path("busy.load"), "15").expect("load");

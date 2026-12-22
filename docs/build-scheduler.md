@@ -477,11 +477,14 @@ build 300 s, test 600 s: settings, replaced by the first run). `w.peak` is the m
 peaks × 1.2, but for an outlier.
 
 **An outlier** (waaagh#871) is the largest peak of a key where it is over 4 times the next largest (taken for 1 GB at least)
-and 3 runs came after it. It then counts for twice the next largest. Until those 3 runs it counts in full, and so it does once a second
-run comes near it: a key that really grew, or that needs 60 GB one time in ten, keeps its peak.
+and 3 runs came after it. It then counts for twice the next largest, and for the default at least. Only runs that ended with exit
+code 0 count as after it. Until those 3 runs it counts in full, and so it does while another of the last 20 runs took a quarter of it
+or more: a key that really grew keeps its peak. One that is rarely large doesn't always. Of runs that need 60 GB one time in ten, at
+random among runs of 3 GB, 36% start with less reserved, against 12% before this rule; one time in twenty, 68% against 36% (200,000
+simulated runs, 2026-12-22).
 
 **A shell's or an interpreter's command** (`bash`, `sh`, `python3`, `node`, `perl`, `ruby` and their like) is keyed by its script's file name
-and next word, or by a hash of its code (`bash -c #85944171f73967e8`), so two scripts don't learn from each other. One without runs of its
+and next word, or by a hash of its code (`bash -c #85944171f73967e8`), so two scripts of different names don't learn from each other. One without runs of its
 own takes the median time of the last 20 runs of its shell with the same options, and for its peak what nine in ten of those stayed within
 (× 1.2, from 5 runs on), if that is over the default. Lines from before count there. The file's fields are
 the same, so an older daemon reads the new lines and a newer one the old.
@@ -1154,8 +1157,10 @@ Chosen in waaagh#871, not by the owner:
   Without pauses a build that runs for hours could stop most others that long; with a limit and no second drain, a
   large build could wait for ever.
 - **An outlier is over 4 times the next largest, after 3 later runs, and then counts for twice that.** More caution (5 runs)
-  keeps a wrong record longer; less makes a build that is rarely large start with too little reserved.
-- **A new script is judged by its shell's other runs** (nine in ten of them), not by the default alone.
+  keeps a wrong record longer; less makes it likelier that a build that is rarely large
+  starts with too little reserved, which this doesn't rule out either.
+- **A new script is judged by its shell's other runs** (nine in ten of them), not by the default alone. With two of the last 20 at
+  40,000 MB it gets the default, 2,048 MB; with three, 48,000.
 - **`forget` is no MCP tool**: like `run`, it is left to the shell.
 
 From before:

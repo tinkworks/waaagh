@@ -206,7 +206,9 @@ const KEYED_VALUE_FLAGS: &[&str] =
 /// command keeps its script's file name or its code's hash, so two different ones don't (waaagh#871).
 pub fn key_argv(argv: &[String]) -> Vec<String> {
     let Some(prog) = argv.first().map(|a| base(a)) else { return Vec::new() };
-    let (mut out, done) = crate::script::named(prog, argv).unwrap_or_else(|| (vec![prog.to_owned()], 1));
+    let script = crate::script::named(prog, argv);
+    let is_script = script.is_some();
+    let (mut out, done) = script.unwrap_or_else(|| (vec![prog.to_owned()], 1));
     let mut seen_sub = false;
     let mut skip_value = false;
     let mut keep_value = false;
@@ -226,6 +228,8 @@ pub fn key_argv(argv: &[String]) -> Vec<String> {
             continue;
         }
         if a.starts_with('-') {
+            // A script's word after an option may be its value, a token say: only one before any stays.
+            seen_sub |= is_script;
             let name = a.split('=').next().unwrap_or(a);
             if ["--target-dir", "--manifest-path", "-C", "--config"].contains(&name) {
                 // A path follows, or is joined with `=`: keep the flag, drop the path.

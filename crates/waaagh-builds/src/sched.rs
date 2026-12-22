@@ -947,7 +947,8 @@ impl State {
         }
         let w = self.waiters.remove(pos);
         // Every waiter memory holds has now been passed once more, whatever its place in the order,
-        // unless this one was itself past the bound: [`admit`] then let nothing else start.
+        // unless this one was itself past the bound: [`admit`] then let only what it
+        // could start beside start.
         if let Some(mem_free) = self.mem_free_mb()
             && w.mem_passed < self.cfg.mem_pass_max
         {

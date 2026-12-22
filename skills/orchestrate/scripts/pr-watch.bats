@@ -304,6 +304,34 @@ S
   [ "$(full_reads 5)" -eq 3 ]
 }
 
+@test "a burst of events costs one read, and the last state is the one reported" {
+  declare -f pr checks status >"$FX/helpers"
+  stream 5 <<'S'
+. "$FX/helpers"
+attached; reads 2
+checks fail; ev check_suite.status.changed; ev check_suite.status.changed; ev review.submitted
+checks pass; ev check_suite.status.changed; exactly 3
+pr 5 closed aaaaaaaa clean true; ev state.changed
+S
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5
+  [ "$status" -eq 0 ]
+  [ "$output" = "o/r#5 checks-done pass
+o/r#5 merged" ]
+  [ ! -e "$FX/extra-reads" ]
+}
+
+@test "an error right after the attach line is told apart: a 401 there is not tried again" {
+  stream 5 <<'S'
+echo "Listening for events." >&2
+echo "HTTP 401: Bad credentials (https://api.github.com/event-subscriptions)" >&2
+exit 1
+S
+  run --separate-stderr "$SCRIPTS/pr-watch.sh" watch --repo o/r --prs 5 --polls 1
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"pr-watch: fallback=poll reason=auth pr=5 exit=1 stderr=HTTP 401: Bad credentials"* ]]
+  [ "$(listens 5)" -eq 1 ]
+}
+
 @test "an error gh recovers from by itself does not mute the events after it" {
   declare -f pr checks status >"$FX/helpers"
   stream 5 <<'S'

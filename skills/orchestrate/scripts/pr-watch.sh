@@ -20,8 +20,8 @@
 #          Each event only wakes the watch: it re-reads the PR (pulls/<n>, the head's check runs
 #          and commit statuses, the review count) and prints what differs from the last reading,
 #          so an event GitHub repeats, or one that changes nothing above, prints nothing. Events
-#          are not replayed, so each attach and reattach of the stream (gh prints two status lines
-#          for one) re-reads it once the same way. A read that fails is tried again until it
+#          are not replayed, so each attach and reattach of the stream re-reads it the same way.
+#          Lines less than a second apart (an attach prints two) share one reading. A read that fails is tried again until it
 #          succeeds, after 5, 10, 20 ... at most 300 s. The reading before the stream starts is
 #          the baseline and prints nothing.
 #          A stream that ends while the PR is open is subscribed again, after the same growing
@@ -418,7 +418,7 @@ left_open() { case "${last%% *}" in merged | closed) return 0 ;; esac; return 1;
 # follow N: PR N's event streams, one after another, until it leaves the open state. Each event, and
 # each attach, re-reads the PR. See the header for when it subscribes again and when it gives up.
 follow() {
-  local n=$1 last="" line next ev="" msg="" why="" gp rc=- bad=0 fails=0 wait t0 now fifo="$work/stream-$1"
+  local n=$1 last="" line due burst=0 ev="" msg="" why="" gp rc=- bad=0 fails=0 wait t0 now fifo="$work/stream-$1"
   reread "$n" || bad=$?
   if left_open; then echo "$repo#$n ${last%% *}"; return 0; fi
   mkfifo "$fifo"
@@ -431,16 +431,22 @@ follow() {
       gh event listen --resource "https://github.com/$repo/pull/$n" --follow --event "$events" \
       --timeout 24h --jq "\"$evtag \" + (.type // \"-\")" >"$fifo" 2>&1 &
     gp=$!
-    while IFS= read -r line; do
+    # A burst of lines (an attach is two, a push several events) costs one reading: read the PR once
+    # the stream was quiet for a second, or 5 s after the burst began.
+    due=no
+    while :; do
+      if [[ "$due" == no ]]; then
+        IFS= read -r line || break
+      elif ((SECONDS - burst >= 5)) || ! IFS= read -r -t 1 line; then
+        due=no
+        reread "$n" || { bad=$?; break; }
+        ! left_open || break
+        continue
+      fi
       [[ -n "$line" ]] || continue
       case "$line" in
         "$evtag "*) ev=${line#"$evtag "} why="" ;;
-        "Listening for events"*)
-          # The first of an attach's two lines. The second says to read now; read either way.
-          msg=$line next="" why=""
-          IFS= read -r -t 2 next || true
-          case "$next" in "$evtag "*) ev=${next#"$evtag "} ;; ?*) msg=$next ;; esac
-          ;;
+        "Listening for events"*) msg=$line why="" ;;   # "Changes made before this point ..." follows
         # After an error that ends the stream, only advice or usage follows: keep the error.
         *) [[ -z "$why" ]] || continue ;;
       esac
@@ -453,8 +459,8 @@ follow() {
         *"rate limit"* | *"HTTP 429"*) msg=$line why=rate-limit; continue ;;
         *) msg=$line ;;
       esac
-      reread "$n" || { bad=$?; break; }
-      ! left_open || break
+      [[ "$due" == yes ]] || burst=$SECONDS
+      due=yes
     done <"$fifo"
     if ((bad)) || left_open; then
       kill "$gp" 2>/dev/null || true

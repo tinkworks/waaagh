@@ -44,7 +44,8 @@ dump_tokens() {
     $1 == "subid" { top = 0; print "s\t" $2; next }
     $1 == "paren" { print "p\t" $2; next }
     $1 == "op" { print "o\t" $2; next }
-    $1 == "bad" || $1 == "baddq" { print "b\t" $2; next }
+    $1 ~ /^bad/ { print "b\t" $2; next }
+    $1 == "mark" || $1 == "cont" { next }
     {
       n = split($2, t, US); if (!n) next
       k++; seen = 0; rw = 0; xf = $4; qf = (NF >= 5 ? $5 : "")

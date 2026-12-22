@@ -139,6 +139,8 @@ def vars:
   if ($text | explode | any(. > 127)) then "skip\tnon-ascii"
   elif ([.. | objects | select(.Type? as $t | compound | index($t))] | length) > 0 then "skip\tcompound"
   elif ([.. | objects | select(.Type? as $t | unsupported | index($t))] | length) > 0 then "skip\tunsupported"
+  # ${ CMD; } and ${| CMD; }: the hook refuses them (#780).
+  elif ([.. | objects | select(.Type? == "CmdSubst" and ((.TempFile // false) or (.ReplyVar // false)))] | length) > 0 then "skip\tunsupported"
   elif ([stmts | select((.Negated // false) or (.Coprocess // false))] | length) > 0 then "skip\tcompound"
   elif ([.. | objects | select(.Hdoc? != null)] | length) > 0 then "skip\theredoc"
   elif ([stmts | select(.Cmd == null)] | length) > 0 then "skip\tunsupported"

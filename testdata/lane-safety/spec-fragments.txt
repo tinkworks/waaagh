@@ -154,7 +154,7 @@ git -C <own checkout> diff -- <files> > <state dir>/stray-<lane>.patch
 git -C <lane worktree> apply
 git -C <own checkout> restore -- <files>
 <state root>/lane-safety-canary/
-@234 xargs rm
+@235 xargs rm
 git config alias.x ...
 X=lit; CMD "$X"
 CMD lit
@@ -163,3 +163,7 @@ shfmt --to-json
 <<E\ F
 E F
 (( ))
+x=$(echo a #)
+case x {
+( )
+${ CMD; }

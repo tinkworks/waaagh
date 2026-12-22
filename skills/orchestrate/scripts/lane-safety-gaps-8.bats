@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# lane-safety-gaps.bats, part 8 of 8 (split for CI shards, #112; every test keeps its name). Helpers: lane-safety-gaps-common.bash.
+# lane-safety-gaps.bats, part 8 of 9 (split for CI shards, #112; every test keeps its name). Helpers: lane-safety-gaps-common.bash.
 
 load lane-safety-gaps-common
 

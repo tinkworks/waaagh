@@ -34,8 +34,10 @@ HOLD or BACKOFF turns the `dispatch=<n>` reason into `host-hold`.
   busy (`HOST_LOAD_LAG_MAX_BUSY`) becomes ADMIT with reason `lag-admit`: the 1-minute load lags
   lanes that just finished (#445). `triage-tick.sh` and `update-pace.sh` pass it; `boot-slot.sh`
   does not. Memory holds are never lifted this way.
-- **Hold** (exit 3): start nothing new, keep running lanes. **Back off** (exit 4, under 4 GB
-  free): start nothing and let running lanes finish before refilling.
+- **Disk** (#812): the volume of the worktree root must have the smaller of 100 GB and 5% free, or
+  no new lane starts; see [Disk floor and build folders](#disk-floor-and-build-folders).
+- **Hold** (exit 3): start nothing new, keep running lanes. **Back off** (exit 4, under 4 GB of
+  memory free, or under half of the disk floor): start nothing and let running lanes finish before refilling.
 - **Device slots:** a third device slot per platform only at 12 GB free or more; the
   `device-slots` row says 2 or 3. Pass it on to `triage-tick.sh --device-slots`.
 - A hold is never just a number. Report the `cause` and `hint` rows in the status: the top
@@ -116,6 +118,37 @@ worktrees (12 GB) took the load from about 120 to 32 within minutes.
   and nothing it starts removes a tree: removal stays `wt-cleanup.sh --apply`, after the owner
   agrees. Measured cost of the hook (median of 50 starts, Linux): about 19 ms on bash 5 and 26 ms
   on bash 3.2 with a fresh report, and 24-28 ms when it starts a refresh.
+
+## Disk floor and build folders
+
+Cargo's `target/` folders outlive their lanes and fill the disk; a lane then learns of it from "No
+space left on device" in the middle of a gate (#812). Two floors stop that earlier:
+
+| Free disk below | Setting (GB, 0 = off) | Default | Effect |
+|---|---|---|---|
+| the floor | `ORCHESTRATE_DISK_FLOOR_GB`, `host-load.sh --min-disk-gb` | the smaller of 100 GB and 5% of the volume | `host-load.sh` says HOLD |
+| the lower floor | `ORCHESTRATE_DISK_BACKOFF_GB`, `--disk-backoff-gb` | half of the floor | `host-load.sh` says BACKOFF; `gate-slot.sh` starts no build (exit 75) |
+
+- **What counts as free** is the Available column of `df -Pk`: what a build can write right now.
+  On macOS that leaves out purgeable space, which Finder counts as free but the system releases in
+  its own time. (On one Mac, 2026-12-21: 155.1 GB available, 173.0 GB with purgeable space, from
+  `volumeAvailableCapacity` and `volumeAvailableCapacityForImportantUsage`, in units of 10^9 bytes.)
+  On Linux it leaves out the blocks reserved for root, which a lane cannot use. A reading that fails
+  holds nothing.
+- **`gate-slot.sh`** checks the volume of its working directory once, before it waits for a slot. It
+  still runs commands it can tell are harmless from their words: `rm`, `git`, `cargo clean`,
+  `cargo fmt`, `gradlew clean`, `shellcheck`, the cleanup scripts (`disk_light` in `_disk.sh` has the
+  list). A script or an `sh -c` string may build, so it is refused. A gate inside one that has
+  started runs, so work under way can finish.
+- **`worktree-gc.sh targets`** lists the build folders of finished lanes, for this repository or with
+  `--all` for every one; `--apply` deletes them. It takes cargo's `target/` and the lane's build dir
+  ([Lane-private build output](#lane-private-build-output)), never a worktree or a source file, so a
+  lane with uncommitted work only has to build again. Its header has the rules, and each `keep` row
+  names the one that kept it. An orchestrator that has no process in its checkout protects it with
+  `--keep DIR` or a line in `<state root>/lane-forbidden`; `ORCHESTRATE_GC_SKIP_REPOS` names the
+  repositories another orchestrator owns.
+- Sizes are `du`'s and an upper bound: blocks that `cargo-seed.sh` cloned are freed with their last
+  copy. `--apply` prints the free space before and after.
 
 ## Exclusive classes
 

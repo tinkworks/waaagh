@@ -57,7 +57,7 @@
 #                  every unresolved thread answered (an issue link or a pushed fix in the last reply);
 #                  stalled PRs have a thread our own account answered after the head commit without
 #                  naming a fix or an issue ("agreed", nothing pushed, #209)
-#       host <ADMIT|HOLD|BACKOFF> cause=<indexing|lanes|other|-> free_gb=<g|unknown> load=<l> limit=<x>
+#       host <ADMIT|HOLD|BACKOFF> cause=<indexing|lanes|other|-> free_gb=<g|unknown> load=<l> limit=<x> disk_gb=<g|unknown>
 #            | host unknown      lane admission on this host (host-load.sh --top 3 --lag-admit; the command is
 #                  ORCHESTRATE_HOST_LOAD, default host-load.sh beside this script)
 #       orphans <n> worktrees=<name>(<n>)[,...]|- [started-by=<name>:<who>[+<who>][,...]] | orphans unknown
@@ -549,8 +549,8 @@ host="host unknown" hl_rc=0
 hl=$("${ORCHESTRATE_HOST_LOAD:-$here/host-load.sh}" --top 3 --lag-admit 2>/dev/null) || hl_rc=$?
 if ((hl_rc == 0 || hl_rc == 3 || hl_rc == 4)); then
   h=$(awk -F'\t' '$1 == "verdict" { v = $2 } $1 == "load" { l = $2; x = $3; sub(/.*limit /, "", x) }
-      $1 == "memory" { g = $2 } $1 == "cause" { c = $2 }
-      END { if (v ~ /^(ADMIT|HOLD|BACKOFF)$/) printf "host %s cause=%s free_gb=%s load=%s limit=%s", v, (c == "" ? "-" : c), (g == "" ? "unknown" : g), (l == "" ? "unknown" : l), (x == "" ? "unknown" : x) }' <<<"$hl")
+      $1 == "memory" { g = $2 } $1 == "cause" { c = $2 } $1 == "disk" { d = $2 }
+      END { if (v ~ /^(ADMIT|HOLD|BACKOFF)$/) printf "host %s cause=%s free_gb=%s load=%s limit=%s disk_gb=%s", v, (c == "" ? "-" : c), (g == "" ? "unknown" : g), (l == "" ? "unknown" : l), (x == "" ? "unknown" : x), (d == "" ? "unknown" : d) }' <<<"$hl")
   [[ -z "$h" ]] || host=$h
 fi
 if [[ "$dispatch" =~ ^[0-9]+$ ]] && ((dispatch > 0)) && [[ -z "$device" || "$free" == yes ]]; then

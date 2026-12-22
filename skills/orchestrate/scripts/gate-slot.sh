@@ -46,7 +46,7 @@
 # (`waaagh build run`, its classes as `class:NAME` resources, the gate environment sourced by the
 # grant's launcher); Gradle, Xcode and fastlane keep heavy-build-slot.sh's slot until their adapters
 # exist. When the daemon is unavailable (69) the slots are taken as without the flag.
-# Exit: CMD's exit code | 75 no slot within --wait | 2 usage
+# Exit: CMD's exit code | 75 no slot within --wait, or the disk is nearly full (_disk.sh, #812) | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -132,6 +132,9 @@ if ((retries > 0)); then
   done
   exit "$rc"
 fi
+
+# shellcheck source=_disk.sh
+source "$here/_disk.sh" && disk_gate "$@"   # no build starts on a nearly full disk (#812)
 
 # The per-repo gate environment, found without any network call. Resolved before routing, so heavy
 # builds (which most need the repo JDK/SDK settings) get it too (#288).

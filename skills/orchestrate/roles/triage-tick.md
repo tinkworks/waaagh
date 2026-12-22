@@ -58,7 +58,9 @@ issue is the one fix lane's claim, and every READY PR keeps merging. `MAIN_RED` 
      route label go to the router first (`{{SCRIPTS}}/../routing.md`, `roles/router.md`); pass
      `--ready-label cloud-ready` so the queue holds only issues a cloud lane can take.
    - `host-hold` (in place of `dispatch=<n>`): the last line, `host HOLD|BACKOFF cause=<c>
-     free_gb=<g> load=<l> limit=<x>`, says this host should start no lane now (`host-load.sh`).
+     free_gb=<g> load=<l> limit=<x> disk_gb=<g>`, says this host should start no lane now (`host-load.sh`).
+     Report `disk_gb` with load and memory. When the disk holds, run `worktree-gc.sh targets --all`
+     and give the owner its total; `--apply` only once they agree.
      Report the `dispatch` queue as waiting on the host, with the cause; for `cause=indexing` the
      owner action from `host-load.sh` (fewer worktrees, Spotlight exclusion). `host unknown` (the
      read failed) holds nothing: dispatch is reported as usual.

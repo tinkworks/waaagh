@@ -105,7 +105,7 @@ snap() { "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main "$@"; }
   [ "$(snap_line cron)" = "cron none" ]
   required_snapshot_lines
   [ "$(snap_line threads)" = "threads unresolved=0 answered=0 resolve-now=- repair=-" ]
-  [[ "$(snap_line host)" == "host ADMIT cause="*" free_gb=32.0 load=0.5 limit=12.00" ]]
+  [[ "$(snap_line host)" == "host ADMIT cause="*" free_gb=32.0 load=0.5 limit=12.00 disk_gb=unknown" ]]
 }
 
 @test "the dispatch queue skips issues in an open PR, in an active lane, or excluded" {
@@ -277,17 +277,17 @@ host_stub() {
 
 @test "host HOLD or BACKOFF with a cause turns dispatch into host-hold; the queue is still listed (#114)" {
   echo "beat=$ORCHESTRATE_NOW deadline=$((ORCHESTRATE_NOW + 60)) pid=0" >"$ST/merge-loop.beat"
-  host_stub 3 "$(printf 'verdict\tHOLD\t1-min load 30.1 >= 12.00 (1.5 x 8 CPUs)\nload\t30.1\t8 CPUs, limit 12.00\nmemory\t20.0\tmin 8, backoff 4\ndevice-slots\t3\ncause\tindexing\tmds_stores 240%%\nhint\tremove worktrees\ntop-cpu\t9\t240\t900\tmds_stores\t-')"
+  host_stub 3 "$(printf 'verdict\tHOLD\t1-min load 30.1 >= 12.00 (1.5 x 8 CPUs)\nload\t30.1\t8 CPUs, limit 12.00\nmemory\t20.0\tmin 8, backoff 4\ndisk\t80.5\tmin 92.9, backoff 46.5\ndevice-slots\t3\ncause\tindexing\tmds_stores 240%%\nhint\tremove worktrees\ntop-cpu\t9\t240\t900\tmds_stores\t-')"
   run snap
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "verdict act host-hold" ]
   [ "$(snap_line dispatch)" = "dispatch 3 next=#6,#8,#9" ]
-  [ "$(snap_line host)" = "host HOLD cause=indexing free_gb=20.0 load=30.1 limit=12.00" ]
+  [ "$(snap_line host)" = "host HOLD cause=indexing free_gb=20.0 load=30.1 limit=12.00 disk_gb=80.5" ]
   [ "$(cat "$FX/host-load.args")" = "--top 3 --lag-admit" ]
   host_stub 4 "$(printf 'verdict\tBACKOFF\tfree memory 2.0 GB < 4 GB\nload\t1.0\t8 CPUs, limit 12.00\nmemory\t2.0\tmin 8, backoff 4\ncause\tlanes\tjava 300%%')"
   run snap
   [ "${lines[0]}" = "verdict act host-hold" ]
-  [ "$(snap_line host)" = "host BACKOFF cause=lanes free_gb=2.0 load=1.0 limit=12.00" ]
+  [ "$(snap_line host)" = "host BACKOFF cause=lanes free_gb=2.0 load=1.0 limit=12.00 disk_gb=unknown" ]
   # nothing to dispatch: a held host adds no reason
   echo '[]' >"$FX/issues.json"
   run snap
@@ -419,7 +419,7 @@ host_stub() {
   SPECTRA_STUB_LOAD1=99 run snap
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "verdict act host-hold" ]
-  [[ "$(snap_line host)" == "host HOLD cause="*" free_gb=32.0 load=99 limit=12.00" ]]
+  [[ "$(snap_line host)" == "host HOLD cause="*" free_gb=32.0 load=99 limit=12.00 disk_gb=unknown" ]]
 }
 
 @test "a host-load failure says host unknown and blocks nothing (#114)" {

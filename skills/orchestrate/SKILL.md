@@ -806,7 +806,9 @@ their wall caps, and lanes re-run them, which makes it worse.
   reconnects to it. Never `./gradlew --stop`; it stops other lanes' builds (`skills/orchestrate/host-load.md`).
 - Run the changed-files prepush check once per slice, not once per commit.
 - **Disk.** Cargo targets of finished lanes are the bulk (a clean took one host from 38 to 71 GB
-  free). Clean ended lanes' targets each tick when free space is low, through scripts in `bin/`.
+  free). `host-load.sh` holds lanes and `gate-slot.sh` refuses builds when the disk is nearly
+  full. `"$SCRIPTS/worktree-gc.sh" targets --all` (dry run) then lists what ended lanes left; run
+  `--apply` only after the owner agrees (host-load.md → Disk floor and build folders).
   In zsh, pass a lane list held in a variable as `${=L}`: a plain `$L` arrives as one argument, and
   that bug stopped every clean for a day.
 - **Old campaign state** goes through `"$SCRIPTS/campaign-gc.sh" --repo OWNER/REPO` (dry run):
@@ -820,9 +822,9 @@ their wall caps, and lanes re-run them, which makes it worse.
   lane's cargo gates through `cargo-seed.sh recover` (host-load.md → Cargo targets seeded from a
   main-branch baseline).
 - **Admission names the cause.** `"$SCRIPTS/host-load.sh"` admits a lane only below 1.5x the CPU
-  count with 8 GB free, and lists the top processes by CPU and RSS with their worktrees. When
-  Spotlight or `fseventsd` leads, shrink the worktree set and raise the owner action. Thresholds,
-  budget and causes: `skills/orchestrate/host-load.md`.
+  count with 8 GB of memory and enough disk free, and lists the top processes by CPU and RSS with
+  their worktrees. When Spotlight or `fseventsd` leads, shrink the worktree set and raise the owner
+  action. Thresholds, budget and causes: `skills/orchestrate/host-load.md`.
 - None of these kill anything. Slots held by dead or reused PIDs are reclaimed; a live holder is
   waited for.
 

@@ -19,7 +19,8 @@
 //!    With a stream of short builds that never ends, a long one starts within `overdue` and the time
 //!    what runs then takes to end (`a_long_build_starts_within_a_bound_whatever_stream_and_load_it_meets`).
 //! 5. A grant is freed in the tick after its connection is closed and its group is empty, not before.
-//! 9. The tokens held (FIFO bytes, implicit tokens, tokens in use) and the pool sum to `B`, and each
+//! 9. The tokens held (FIFO bytes, implicit tokens, tokens in use) and the pool sum to `B`, and to one
+//!    more for each build adopted with the pool empty, until as many came back (`over`). Each
 //!    grant physically holds what the ledger says it does, adopts included: the same adopt again
 //!    takes nothing, and a refused one changes nothing.
 //!    A grant that gives idle cores back keeps one at least; without a FIFO only the count moves.
@@ -50,9 +51,7 @@ use waaagh_core::clock::{Clock, Fake};
 
 use crate::history::Estimate;
 use crate::protocol::{Adopt, GrantId, Kind, Priority};
-use crate::sched::{
-    AdoptRefused, Config, Grant, GrantObservation, Holder, Observation, Spec, State, TokenMove, Waiter, Why, admit, rebalance,
-};
+use crate::sched::{Config, Grant, GrantObservation, Holder, Observation, Spec, State, TokenMove, Waiter, Why, admit, rebalance};
 
 #[derive(Clone, Debug)]
 struct Phase {
@@ -256,6 +255,8 @@ struct World {
     repays: usize,
     alone_granted: usize,
     adopted_again: usize,
+    /// A build was adopted with the pool empty.
+    went_over: bool,
     adopts_refused: usize,
     held_past_bound: usize,
     never_fit: usize,
@@ -337,6 +338,7 @@ impl World {
             repays: 0,
             alone_granted: 0,
             adopted_again: 0,
+            went_over: false,
             adopts_refused: 0,
             held_past_bound: 0,
             never_fit: 0,
@@ -352,7 +354,7 @@ impl World {
         (self.state.pool(), self.state.grants().map(|g| (g.id.clone(), g.allot(), g.cores, g.pgid)).collect())
     }
 
-    /// An adopt: recorded with a fake build holding its cores, or, with no token free, refused.
+    /// An adopt: recorded with a fake build holding its cores: what the pool has, one at least.
     fn adopt(&mut self, b: &BuildSpec, cores: u32, step: usize) -> Result<(), String> {
         // Adopts come right after a restart, before anything is admitted: never beside an alone run.
         if self.state.grants().any(|g| g.spec.alone) {
@@ -369,7 +371,7 @@ impl World {
         spec.resources.clear();
         let before = self.ledger();
         match self.state.adopt(spec, &msg, self.clock.now()) {
-            Ok(a) if !a.again && a.cores == cores.min(before.0) => {
+            Ok(a) if !a.again && a.cores == cores.min(before.0).max(1) => {
                 let fifo = a.cores.saturating_sub(1);
                 self.builds.insert(
                     a.id,
@@ -384,9 +386,9 @@ impl World {
                     },
                 );
                 self.adopts.push((msg, b));
+                self.went_over |= before.0 == 0;
                 Ok(())
             }
-            Err(AdoptRefused::NoTokens(_)) if before.0 == 0 && self.ledger() == before => Ok(()),
             other => Err(format!("step {step}: a fresh adopt of {cores} with a pool of {} answered {other:?}", before.0)),
         }
     }
@@ -485,9 +487,9 @@ impl World {
         let s = &self.state;
         // 9: tokens conserved, physically and in the ledger.
         let ledger: u32 = s.grants().map(crate::sched::Held::allot).sum::<u32>() + s.pool();
-        let b = s.cfg.budget();
-        if ledger != b {
-            return Err(format!("step {step}: pool {} + Σ allot = {ledger}, not {b}", s.pool()));
+        let b = s.cfg.budget() + s.over();
+        if ledger != b || (s.over() > 0 && s.pool() > 0) {
+            return Err(format!("step {step}: pool {} + Σ allot = {ledger}, not {b}, {} over", s.pool(), s.over()));
         }
         for g in s.grants() {
             let Some(b) = self.builds.get(&g.id) else { return Err(format!("step {step}: grant {} has no build", g.id)) };
@@ -936,6 +938,9 @@ fn the_rules_keep_their_invariants() {
         if w.alone_granted > 0 {
             cx.collect("alone granted");
         }
+        if w.went_over {
+            cx.collect("adopted over the budget");
+        }
         if w.adopted_again > 0 {
             cx.collect("adopted again");
         }
@@ -957,6 +962,7 @@ fn the_rules_keep_their_invariants() {
     .cover("alone granted", 1.0)
     .cover("adopted again", 1.0)
     .cover("adopt refused", 1.0)
+    .cover("adopted over the budget", 1.0)
     .cover("held past the bound", 0.5)
     .cover("never fits", 1.0)
     .cover("overdue granted", 0.25)

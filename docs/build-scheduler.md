@@ -261,7 +261,7 @@ claim(g) = g.allot                                   if g.kind is test, g is alo
 E        = max(0, host_busy − Σ g.live)  averaged over 10 s
 free     = B − E − Σ claim(g)
 mem_free = available − Σ max(0, g.peak − g.rss) − floor_mem       (floor_mem: 8 GB, host-load's, at most a quarter of the host's memory; available unknown: no memory check)
-mem_room = available + Σ g.rss + freed − floor_mem                 # mem_free once every grant ended
+mem_room = min(available + Σ g.rss + freed, total) − floor_mem     # mem_free once every grant ended; total: the host's memory, no cap if unknown
 disk_ok(w) = free_disk(volume of w.serial_key) ≥ disk_floor        (section 6)
 
 order waiters by (priority, waited ≥ 5 min first by arrival, est_time(w) ascending, arrival)
@@ -339,6 +339,13 @@ less the floor (a peak from history can), holds nothing up: builds behind it run
 waiting, with the reason, until memory frees or its `--wait` ends. It isn't failed at once, because
 outside memory comes and goes. Once it fits, it is tried first, so a shorter build can't take the
 memory it was drained for.
+
+`mem_room` is an estimate, and it can read high: memory that several processes share is in the RSS of each. The
+host's memory caps it (waaagh#880). Without the cap a build that needs more than the host could look as if the end
+of the running ones made room for it. The scheduler then drained for that one, and a build behind it, which
+does fit, was passed a 4th time and more. What other programs hold isn't capped that way: while the grants' RSS and
+`available` add up to too much, a build that needs what those programs hold can still be drained for, with its
+pauses, and the bound doesn't hold for the ones behind it.
 
 While it drains, a build of any priority still starts if the waiter could start beside it (`State::beside`): the peaks
 of the waiter, of the build and of all that started since the drain began are within `mem_room`, their most cores and the waiter's fewest

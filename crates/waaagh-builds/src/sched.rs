@@ -27,6 +27,8 @@ pub struct Config {
     /// Memory kept free beside the grants (host-load's 8 GB; [`Config::host_memory`] lowers it on a
     /// small host).
     pub floor_mem_mb: u64,
+    /// The host's memory, which no end of builds can give more than; `None` when it could not be read.
+    pub total_mem_mb: Option<u64>,
     /// Disk kept free on a build's volume: the larger of this and [`Config::disk_floor_share`].
     pub disk_floor_bytes: u64,
     /// The share of the volume kept free, in percent.
@@ -87,6 +89,7 @@ impl Config {
             cpus,
             tokens: cpus.saturating_mul(6).saturating_add(2) / 5,
             floor_mem_mb: 8192,
+            total_mem_mb: None,
             disk_floor_bytes: 100_000_000_000,
             disk_floor_share: 5,
             borrow_max_s: 120.0,
@@ -108,9 +111,10 @@ impl Config {
         }
     }
 
-    /// Lowers the memory floor to at most a quarter of the host's memory: 8 GB of 16 leaves too little
-    /// for a build beside the system.
+    /// The host has `total_mb`: no waiter is taken to get more, and the memory floor is at most a
+    /// quarter of it, since 8 GB of 16 leaves too little for a build beside the system.
     pub fn host_memory(&mut self, total_mb: u64) {
+        self.total_mem_mb = Some(total_mb);
         self.floor_mem_mb = self.floor_mem_mb.min(total_mb / 4);
     }
 
@@ -1077,16 +1081,19 @@ impl State {
         self.quiet_since.is_some_and(|q| self.e_samples.front().is_some_and(|(t, _, _)| *t > q))
     }
 
-    /// `mem_room = available + Σ g.rss + freed − floor_mem`: what `mem_free` would be once every
+    /// `mem_room = min(available + Σ g.rss + freed, total) − floor_mem`: what `mem_free` would be once every
     /// grant ended, its reservation and its resident memory back. `freed` is the last sampled RSS of
     /// grants freed since that sample (an `end`, a cancel, a withdrawal): the daemon admits at once
     /// on each, and without it the room would shrink until the next sample shows that memory back
-    /// (waaagh#852). At most the host's memory less the floor and what other programs held at the
-    /// last sample. `None` while available memory is unknown.
+    /// (waaagh#852). It can still read high: a page that several processes share is in the RSS of each,
+    /// and one of a mapped file is in `available` too. The host's memory caps it (waaagh#880): without
+    /// that, a build larger than the host was drained for, and those behind it lost their bound.
+    /// `None` while available memory is unknown.
     fn mem_room_mb(&self) -> Option<i128> {
         let available = self.mem_available_mb?;
         let rss: u64 = self.grants.values().map(|g| g.rss_mb).sum::<u64>().saturating_add(self.freed_rss_mb);
-        Some(i128::from(available) + i128::from(rss) - i128::from(self.cfg.floor_mem_mb))
+        let all = available.saturating_add(rss).min(self.cfg.total_mem_mb.unwrap_or(u64::MAX));
+        Some(i128::from(all) - i128::from(self.cfg.floor_mem_mb))
     }
 
     /// Whether `w` may start while the host drains for `d`: `d` could still start with `w` and every
@@ -1953,6 +1960,52 @@ mod tests {
         }
         assert_eq!(after_bound, Vec::<GrantId>::new(), "builds passed it after the bound; passed {:?}", passed(&s));
         assert!(big_ran, "the held waiter ran");
+    }
+
+    /// waaagh#880, found by the model: a host of 40,000 MB has 9,000 available, and the RSS of the
+    /// processes of `a` adds up to 38,000 (they share pages), so its end seemed to leave 38,808 MB. So the
+    /// host drained for `huge`, which needs 35,000 and can never start, and builds that keep `big` out
+    /// (they take its key) went by the room beside `huge`: `big`, which fits, was passed without a bound.
+    /// `big`'s priority was no help. The 40,000 cap the room, so `huge` holds nothing up.
+    #[test]
+    fn a_build_larger_than_the_host_does_not_take_the_bound_from_one_behind_it() {
+        for priority in [Priority::Normal, Priority::RedMain] {
+            let clock = Fake::default();
+            let mut s = ready(&clock);
+            s.cfg.host_memory(40_000);
+            sample(&mut s, clock.now(), 40_000, &[]);
+            let two = |lane: &str, mb: u64| {
+                let mut w = spec(lane, &format!("k-{lane}"));
+                (w.peak_mb, w.cores_min, w.cores_max) = (mb, 2, 2);
+                w
+            };
+            s.request(two("a", 30_000), clock.now());
+            let a = grant_all(&mut s, clock.now()).pop().expect("a fits");
+            s.start(&a, 4242);
+            let huge = s.request(two("huge", 35_000), clock.now());
+            clock.advance(Duration::from_secs(1));
+            let big = s.request(Spec { priority, ..two("big", 20_000) }, clock.now());
+            let mut passed = 0;
+            // Five minutes, so within the first drain for `big`.
+            for i in 0..100 {
+                clock.advance(Duration::from_secs(3));
+                sample(&mut s, clock.now(), 9_000, &[(&a, 38_000)]);
+                let mut w = small(i, 5.0);
+                w.serial_key = Some("/w/big/target".into());
+                s.request(w, clock.now());
+                for id in grant_all(&mut s, clock.now()) {
+                    passed += 1;
+                    s.end(&id);
+                }
+            }
+            assert_eq!(passed, 3, "builds that passed `big` ({priority:?})");
+            let (_, why) = admit_explained(&s, clock.now());
+            assert!(why[&big].contains("until running builds free it"), "{}", why[&big]);
+            assert!(!s.waiters().iter().any(|w| w.id == huge && w.mem_passed < 3), "`huge` is past the bound too");
+            s.end(&a);
+            sample(&mut s, clock.now(), 40_000, &[]);
+            assert_eq!(admit(&s, clock.now()).first().map(|g| &g.waiter), Some(&big), "`a` ended: it goes first");
+        }
     }
 
     /// waaagh#852, the review's second probe: a waiter that needs more memory than ending every

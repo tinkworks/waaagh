@@ -169,6 +169,31 @@ fn acts() -> Gen<Vec<Act>> {
     gens::vec(act, 0..=60)
 }
 
+/// Builds on a host short of memory: small ones that keep coming, large ones, some that never fit,
+/// other programs that take a share, and adopted builds that may hold more than the host has.
+/// [`acts`] seldom has two waiters past the bound at once (waaagh#880).
+fn memory_acts() -> Gen<Vec<Act>> {
+    let sized = |peak: Gen<u32>| {
+        gens::tuple((build(), gens::u32_range(0..=11), peak)).map(|(b, lane, peak)| BuildSpec {
+            alone: false,
+            port: false,
+            cores_max: b.cores_max.min(b.cores_min.saturating_add(1)),
+            lane,
+            peak_mb: u64::from(peak),
+            ..b
+        })
+    };
+    let act = gens::frequency([
+        (8, sized(gens::u32_range(200..=4_000)).map(Act::Arrive)),
+        (3, sized(gens::u32_range(12_000..=31_808)).map(Act::Arrive)),
+        (1, sized(gens::u32_range(31_809..=50_000)).map(Act::Arrive)),
+        (10, gens::u32_range(1..=30).map(Act::Run)),
+        (1, gens::u32_range(0..=16_000).map(Act::ExternalMem)),
+        (1, gens::tuple((sized(gens::u32_range(10_000..=60_000)), gens::u32_range(1..=4))).map(|(b, c)| Act::Adopt(b, c))),
+    ]);
+    gens::vec(act, 0..=60)
+}
+
 /// A fake build behind one grant: its FIFO's bytes and the tokens its processes hold.
 #[derive(Debug)]
 struct FakeBuild {
@@ -243,6 +268,9 @@ struct World {
     external_mem: u64,
     /// `external_mem` as of the daemon's last sample.
     sampled_external_mem: u64,
+    /// At that sample more was resident than the host has, so it read 0 MB available: what other
+    /// programs hold can't be told from it.
+    overfull: bool,
     /// For each waiter, the grants that passed it while memory held it and draining could make room.
     passed: BTreeMap<GrantId, u32>,
     race: u32,
@@ -263,6 +291,8 @@ struct World {
     went_over: bool,
     adopts_refused: usize,
     held_past_bound: usize,
+    two_past_bound: bool,
+    was_overfull: bool,
     never_fit: usize,
     overdue_granted: usize,
     /// Builds over [`MEM`] less the floor that ran, once the state knew the host's memory.
@@ -303,6 +333,7 @@ fn to_spec(b: &BuildSpec, cores: u32) -> Spec {
 fn config(cores: u32, promise: u32) -> Config {
     let secs = Duration::from_secs;
     let mut cfg = Config::new(cores);
+    cfg.host_memory(MEM);
     match promise {
         0 => Config { tokens: cores, start_gap: secs(2), young: secs(10), ..cfg },
         1 => {
@@ -330,6 +361,7 @@ impl World {
             external: 0,
             external_mem: 0,
             sampled_external_mem: 0,
+            overfull: false,
             passed: BTreeMap::new(),
             race: 0,
             over_read: 0,
@@ -346,6 +378,8 @@ impl World {
             went_over: false,
             adopts_refused: 0,
             held_past_bound: 0,
+            two_past_bound: false,
+            was_overfull: false,
             never_fit: 0,
             overdue_granted: 0,
             grew: 0,
@@ -545,25 +579,28 @@ impl World {
         if self.state.waiters().iter().any(|w| &w.id == to && past(w)) {
             return Vec::new();
         }
-        let (held, free, room) = self.held_by_memory();
+        let (held, free, room, seen) = self.held_by_memory();
         // Once one is past the bound the host drains for it, and what may start may pass the others.
         let first = held.iter().copied().filter(|w| past(w)).min_by_key(|w| (w.arrival, &w.id));
         held.into_iter()
-            .filter(|w| &w.id != to && first.is_none_or(|d| d.id == w.id && !self.may_pass(d, to, room, false)))
+            .filter(|w| i128::from(w.spec.peak_mb) <= room)
+            .filter(|w| &w.id != to && first.is_none_or(|d| d.id == w.id && !self.may_pass(d, to, seen, false)))
             .map(|w| (w.id.clone(), format!("{free} MB free, {room} once all end, needs {}", w.spec.peak_mb)))
             .collect()
     }
 
-    /// The waiters memory holds that the end of every grant would make room for, what is free, and
-    /// what would be then, in MB.
-    fn held_by_memory(&self) -> (Vec<&Waiter>, i128, i128) {
-        let Some(available) = self.state.mem_available_mb() else { return (Vec::new(), 0, 0) };
+    /// The waiters memory holds that, as far as the daemon can tell, the end of every grant would make
+    /// room for; what is free; what would be then; and the most the daemon may take that for, in MB. The
+    /// last two differ only when the sample was over full: then nothing says what other programs hold.
+    fn held_by_memory(&self) -> (Vec<&Waiter>, i128, i128, i128) {
+        let Some(available) = self.state.mem_available_mb() else { return (Vec::new(), 0, 0, 0) };
         let floor = i128::from(self.state.cfg.floor_mem_mb);
         let reserved: u64 = self.state.grants().map(|g| g.spec.peak_mb.saturating_sub(g.rss_mb)).sum();
         let free = i128::from(available) - i128::from(reserved) - floor;
         let room = i128::from(MEM.saturating_sub(self.sampled_external_mem)) - floor;
-        let held = |w: &&Waiter| w.left_at.is_none() && (free + 1..=room).contains(&i128::from(w.spec.peak_mb));
-        (self.state.waiters().iter().filter(held).collect(), free, room)
+        let seen = if self.overfull { i128::from(MEM) - floor } else { room };
+        let held = |w: &&Waiter| w.left_at.is_none() && (free + 1..=seen).contains(&i128::from(w.spec.peak_mb));
+        (self.state.waiters().iter().filter(held).collect(), free, room, seen)
     }
 
     /// Whether a grant to `to` may pass `w`, though `w` is past the bound: its drain pauses (it is on
@@ -627,9 +664,9 @@ impl World {
                 continue;
             }
             // The host drains for another, which `w` would keep out (12).
-            let (by_memory, _, room) = self.held_by_memory();
+            let (by_memory, _, _, seen) = self.held_by_memory();
             let drain = by_memory.into_iter().filter(|d| d.mem_passed >= s.cfg.mem_pass_max).min_by_key(|d| (d.arrival, &d.id));
-            if drain.is_some_and(|d| d.id != w.id && !self.may_pass(d, &w.id, room, true)) {
+            if drain.is_some_and(|d| d.id != w.id && !self.may_pass(d, &w.id, seen, true)) {
                 continue;
             }
             if late(w) {
@@ -640,6 +677,65 @@ impl World {
             }
         }
         None
+    }
+
+    /// Runs the actions, and checks after each.
+    fn play(&mut self, acts: &[Act]) -> Result<(), String> {
+        for (step, act) in acts.iter().enumerate() {
+            match act {
+                Act::Arrive(b) => {
+                    if b.peak_mb > MEM.saturating_sub(self.state.cfg.floor_mem_mb) {
+                        self.never_fit += 1;
+                    }
+                    let id = self.state.request(to_spec(b, self.state.cfg.cpus), self.clock.now());
+                    // The same (lane, key) within a left waiter's grace takes its place back.
+                    self.returns.retain(|(_, r)| r != &id);
+                    self.waiting.insert(id, b.clone());
+                    self.check(step)
+                }
+                Act::Run(secs) => (0..*secs).try_for_each(|_| self.second(step)),
+                Act::Kill(i, secs) => {
+                    let ids: Vec<GrantId> = self.state.grants().map(|g| g.id.clone()).collect();
+                    if let Some(id) = ids.get(*i as usize) {
+                        if let Some(b) = self.builds.get_mut(id) {
+                            b.dying.get_or_insert(*secs);
+                        }
+                        let moves = self.state.disconnect(id, self.clock.now());
+                        self.ended(&moves, step).and_then(|()| self.check(step))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Act::Leave(i, secs) => {
+                    let ids: Vec<GrantId> = self.state.waiters().iter().filter(|x| x.left_at.is_none()).map(|x| x.id.clone()).collect();
+                    if let Some(id) = ids.get(*i as usize) {
+                        self.state.disconnect(id, self.clock.now());
+                        self.returns.push((self.elapsed + Duration::from_secs(u64::from(*secs)), id.clone()));
+                    }
+                    self.check(step)
+                }
+                Act::External(e) => {
+                    self.external = *e;
+                    Ok(())
+                }
+                Act::ExternalMem(m) => {
+                    self.external_mem = u64::from(*m);
+                    Ok(())
+                }
+                Act::Race(r) => {
+                    self.race = *r;
+                    Ok(())
+                }
+                Act::OverRead(n) => {
+                    self.over_read = *n;
+                    Ok(())
+                }
+                Act::Adopt(b, cores) => self.adopt(b, *cores, step).and_then(|()| self.check(step)),
+                Act::AdoptAgain(i) => self.adopt_again(*i, step).and_then(|()| self.check(step)),
+                Act::AdoptOver(i, by_id) => self.adopt_over(*i, *by_id, step).and_then(|()| self.check(step)),
+            }?;
+        }
+        Ok(())
     }
 
     /// 13: with outside load and memory gone and no more arrivals, every waiter that could fit runs;
@@ -826,6 +922,8 @@ impl World {
         }
         self.state.observe(now, &obs);
         self.sampled_external_mem = self.external_mem;
+        self.overfull = resident > MEM;
+        self.was_overfull |= self.overfull;
         // 5: a closed connection with a live group is never freed; an empty one is freed now.
         let should_free: Vec<GrantId> =
             self.state.grants().filter(|g| !g.connected && !g.group_alive && g.pgid.is_some()).map(|g| g.id.clone()).collect();
@@ -885,9 +983,9 @@ impl World {
             self.state.apply_move(&m, got, now);
         }
         self.admit(step)?;
-        if self.state.waiters().iter().any(|w| w.mem_passed >= self.state.cfg.mem_pass_max) {
-            self.held_past_bound += 1;
-        }
+        let past = self.state.waiters().iter().filter(|w| w.mem_passed >= self.state.cfg.mem_pass_max).count();
+        self.held_past_bound += usize::from(past > 0);
+        self.two_past_bound |= past > 1;
         // A build without a jobserver holds its allot whatever it runs: its tokens are all "in use".
         for (id, b) in &mut self.builds {
             if !b.spec.jobserver
@@ -966,68 +1064,13 @@ fn a_build_that_needs_most_of_the_memory_starts_whatever_stream_it_meets() {
     .check();
 }
 
-#[expect(clippy::too_many_lines, reason = "one arm an action, one label an outcome")]
 #[test]
 fn the_rules_keep_their_invariants() {
     let host = gens::tuple((gens::u32_range(0..=7), gens::u32_range(0..=3)));
     property(gens::tuple((host, acts())), |cx, ((host, promise), acts): ((u32, u32), Vec<Act>)| {
         let mut w = World::new(CORES[host as usize], promise);
-        for (step, act) in acts.iter().enumerate() {
-            let r = match act {
-                Act::Arrive(b) => {
-                    if b.peak_mb > MEM.saturating_sub(w.state.cfg.floor_mem_mb) {
-                        w.never_fit += 1;
-                    }
-                    let id = w.state.request(to_spec(b, w.state.cfg.cpus), w.clock.now());
-                    // The same (lane, key) within a left waiter's grace takes its place back.
-                    w.returns.retain(|(_, r)| r != &id);
-                    w.waiting.insert(id, b.clone());
-                    w.check(step)
-                }
-                Act::Run(secs) => (0..*secs).try_for_each(|_| w.second(step)),
-                Act::Kill(i, secs) => {
-                    let ids: Vec<GrantId> = w.state.grants().map(|g| g.id.clone()).collect();
-                    if let Some(id) = ids.get(*i as usize) {
-                        if let Some(b) = w.builds.get_mut(id) {
-                            b.dying.get_or_insert(*secs);
-                        }
-                        let moves = w.state.disconnect(id, w.clock.now());
-                        w.ended(&moves, step).and_then(|()| w.check(step))
-                    } else {
-                        Ok(())
-                    }
-                }
-                Act::Leave(i, secs) => {
-                    let ids: Vec<GrantId> = w.state.waiters().iter().filter(|x| x.left_at.is_none()).map(|x| x.id.clone()).collect();
-                    if let Some(id) = ids.get(*i as usize) {
-                        w.state.disconnect(id, w.clock.now());
-                        w.returns.push((w.elapsed + Duration::from_secs(u64::from(*secs)), id.clone()));
-                    }
-                    w.check(step)
-                }
-                Act::External(e) => {
-                    w.external = *e;
-                    Ok(())
-                }
-                Act::ExternalMem(m) => {
-                    w.external_mem = u64::from(*m);
-                    Ok(())
-                }
-                Act::Race(r) => {
-                    w.race = *r;
-                    Ok(())
-                }
-                Act::OverRead(n) => {
-                    w.over_read = *n;
-                    Ok(())
-                }
-                Act::Adopt(b, cores) => w.adopt(b, *cores, step).and_then(|()| w.check(step)),
-                Act::AdoptAgain(i) => w.adopt_again(*i, step).and_then(|()| w.check(step)),
-                Act::AdoptOver(i, by_id) => w.adopt_over(*i, *by_id, step).and_then(|()| w.check(step)),
-            };
-            if let Err(e) = r {
-                prop_assert!(false, "{e}");
-            }
+        if let Err(e) = w.play(&acts) {
+            prop_assert!(false, "{e}");
         }
         if w.held_past_bound > 0 {
             cx.collect("held past the bound");
@@ -1079,6 +1122,32 @@ fn the_rules_keep_their_invariants() {
     .cover("never fits", 1.0)
     .cover("overdue granted", 0.25)
     .cover("gave back", 1.0)
+    .check();
+}
+
+/// 12 and 13 where memory is what builds wait for. With the scheduler's bound one too high, it fails
+/// after far fewer cases than [`the_rules_keep_their_invariants`]. Neither found waaagh#880's case in
+/// 500,000 fresh ones: [`overfull_end`] is that one.
+#[test]
+fn a_host_short_of_memory_keeps_the_bound_on_passing() {
+    property(gens::tuple((gens::u32_range(0..=3), memory_acts())), |cx, (promise, acts): (u32, Vec<Act>)| {
+        let mut w = World::new(16, promise);
+        if let Err(e) = w.play(&acts).and_then(|()| w.settle()) {
+            prop_assert!(false, "{e}");
+        }
+        if w.held_past_bound > 0 {
+            cx.collect("held past the bound");
+        }
+        if w.two_past_bound {
+            cx.collect("two past the bound");
+        }
+        if w.was_overfull {
+            cx.collect("more resident than the host has");
+        }
+    })
+    .cover("held past the bound", 10.0)
+    .cover("two past the bound", 2.0)
+    .cover("more resident than the host has", 2.0)
     .check();
 }
 
@@ -1166,4 +1235,59 @@ fn a_long_build_starts_within_a_bound_whatever_stream_and_load_it_meets() {
     .cover("no core left", 20.0)
     .cover("grew", 2.0)
     .check();
+}
+
+/// What the model found in waaagh#880, written out. `huge` and then a build of 21,000 MB, which fits, are
+/// each passed up to the bound. In the pause after `huge`'s first drain two adopted builds, which hold more
+/// than the host has, end between two samples, and an alone run waits.
+fn overfull_end(huge: u32, others: u32, secs_a: u32) -> Vec<Act> {
+    let b = |lane: u32, peak: u32, secs: u32| BuildSpec {
+        test: false,
+        jobserver: false,
+        history: true,
+        alone: false,
+        cores_min: 1,
+        cores_max: 1,
+        lane,
+        port: false,
+        priority: Priority::Normal,
+        peak_mb: u64::from(peak),
+        phases: vec![Phase { secs: 1, par: 1, tokens: false }, Phase { secs, par: 1, tokens: false }],
+    };
+    let mut acts = vec![
+        Act::ExternalMem(others),
+        Act::Run(12),
+        Act::Adopt(b(20, 12_000, secs_a), 1),
+        Act::Run(3),
+        Act::Arrive(b(1, huge, 5)),
+        Act::Run(1),
+    ];
+    // Three pass `huge`; the rest pass the other too, whose drain so begins later.
+    for i in 0..7 {
+        if i == 3 {
+            acts.extend([Act::Run(150), Act::Arrive(b(2, 21_000, 5)), Act::Run(1)]);
+        }
+        acts.extend([Act::Arrive(b(3 + i, 200, 2)), Act::Run(8)]);
+    }
+    acts.extend([Act::Run(130), Act::Arrive(BuildSpec { alone: true, ..b(11, 200, 5) }), Act::Adopt(b(21, 40_000, 20), 1), Act::Run(100)]);
+    acts
+}
+
+/// Regression: waaagh#880. If the scheduler takes `huge` for the one to drain for, its pause lets the
+/// alone run pass the other a 4th time. At 35,000 MB `huge` needs more than the host can give, so that
+/// was a fault, and the host's memory now caps the room. At 30,000 with 10,000 held by other programs it
+/// doesn't fit either, but a sample of 0 MB available doesn't tell: there the check allows it.
+#[test]
+fn a_build_no_end_makes_room_for_takes_no_drain_when_the_host_was_overfull() {
+    for (huge, others) in [(35_000, 0), (30_000, 10_000)] {
+        for promise in 0..4 {
+            // The adopted two end in the same second at 361.
+            for secs in 355..=365 {
+                let mut w = World::new(16, promise);
+                let r = w.play(&overfull_end(huge, others, secs)).and_then(|()| w.settle());
+                assert_eq!(r, Ok(()), "huge {huge}, others {others}, promise {promise}, {secs} s");
+                assert!(w.was_overfull && w.two_past_bound, "the case is set up");
+            }
+        }
+    }
 }

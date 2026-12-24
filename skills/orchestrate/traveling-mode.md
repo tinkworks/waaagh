@@ -80,6 +80,13 @@ request and ten workers in three minutes (#904). The order of the labels now kee
   after 3 hours without activity. Between the two steps of its claim: an issue still has
   `cloud-dispatched`, so the same rule finds it and nobody is dispatched meanwhile. For a PR the
   journal keeps a second worker away for an hour; then it is looked at like any other.
+- **Giving up.** Every start is paid for, so a worker that gets nowhere is not started for ever. After
+  3 automatic starts a pass stops and lists the item under `for the owner:` ("gave up ..."): an issue
+  with no merged PR since the first of them, a PR whose check still fails at the same head (its other
+  repairs get 1), a PR whose review posted no status at that head. A merged PR, a push or a posted
+  status starts the count again. The worker's label, added by hand, starts one more at any time.
+- **Triage and the fix lane take turns.** No issue is dispatched while `cloud-triage` or
+  `cloud-triaging` is on it. Left on the `main-red` issue by a dead run, they go after 3 hours.
 - **What is left.** A label added by somebody else, or by a CI tick, in the minute between the start and
   the claim still starts a second session. It finds the label gone and stops.
 
@@ -101,7 +108,7 @@ At most **3** implement workers are in flight in one repository. The one setting
 store's `<owner>__<repo>/workers` file (`#` starts a comment; `0` dispatches nothing; `--workers`
 overrides it for one run). `travel.sh` carries the file between the host and the store. In flight means
 dispatched, claimed or running. `cloud-dispatched` outlives its worker, so an issue whose PR is open
-stops counting 3 hours after its dispatch: PRs that wait for the owner never use up the limit. The
+stops counting 3 hours after its dispatch: PRs that wait for the owner don't use up these 3 (they do count to the 10 below). The
 caps on repairs (4 a pass) and reviews (6 a pass), and the 10 live worker labels in all, are unchanged.
 The `main-red` issue is dispatched before any other.
 

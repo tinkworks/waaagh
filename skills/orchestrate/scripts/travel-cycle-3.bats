@@ -29,6 +29,7 @@ load travel-cycle-common
   [[ "$output" == *" dispatched=5 "* ]]
   [[ "$output" == *"route-request issue #77 supply=26 batch=41"* ]]
   [ "$(calls 'open-blockers.sh')" -eq 10 ]   # no blocker check past --busy
+  forget_starts
   : >"$FX/calls"; export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600))
   run cyc --busy 5 --workers 9 --route-low 26
   [[ "$output" != *"route"* ]]

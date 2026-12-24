@@ -269,3 +269,140 @@ touched() { # N FILE: something just happened on item N
   gh api -X DELETE repos/o/r/issues/41/labels/cloud-dispatch
   [ "$(starts implement "$T/old")" -eq 2 ]
 }
+
+@test "a main that turns red again after its triage starts one triage run, and the fix lane only after it" {
+  setup_burst
+  echo 1 >"$FX/main-rc"; echo 'red abc1234 CI=failure(111)' >"$FX/health"
+  run cyc
+  claim triage 77
+  gh api -X POST repos/o/r/issues/77/labels -f "labels[]=cloud-ready"
+  finish triage 77
+  echo 'red abc1234 CI=failure(222)' >"$FX/health"
+  run cyc
+  [ "$(starts triage) $(starts implement)" = "2 0" ]
+  claim triage 77
+  touched 77 issues
+  run cyc                                   # triage still at work
+  [ "$(starts triage) $(starts implement)" = "2 0" ]
+  finish triage 77
+  run cyc
+  [[ "$output" == *"dispatch #77"* ]]
+  [ "$(starts triage) $(starts implement)" = "2 1" ]
+}
+
+@test "a triage run that died on the main-red issue holds up its fix for --stale-hours only" {
+  setup_burst
+  jq -n '[{number: 77, labels: [{name: "main-red"}, {name: "cloud-ready"}, {name: "cloud-triaging"}]},
+    {number: 78, labels: [{name: "route-request"}, {name: "cloud-triaging"}], updatedAt: "2026-11-20T00:00:00Z"}]' >"$FX/issues.json"
+  touched 77 issues
+  run cyc
+  [ "$(starts implement)" -eq 0 ]
+  later $((4 * 3600))
+  run cyc
+  [[ "$output" == *"stale cloud-triaging on #77"*"dispatch #77"* ]]
+  [ "$(starts implement)" -eq 1 ]
+  [[ "$(labels_of 78)" == *cloud-triaging* ]]   # step 7b's to retry
+}
+
+@test "a main-red issue whose cloud-triage GitHub refused is asked for again, with no comment each time" {
+  setup_burst
+  echo 1 >"$FX/main-rc"; echo 'red abc1234 CI=failure(111)' >"$FX/health"
+  mv "$T/bin/gh" "$T/bin/gh-real"
+  printf '#!/usr/bin/env bash\ncase "$*" in *"labels[]=cloud-triage") [ ! -f "$FX/refuse" ] || exit 1 ;; esac\nexec gh-real "$@"\n' >"$T/bin/gh"; chmod +x "$T/bin/gh"
+  touch "$FX/refuse"
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"cloud-triage could not be added to #77"* ]]
+  run cyc
+  [ "$(starts triage)" -eq 0 ]
+  rm "$FX/refuse"
+  run cyc
+  [ "$(starts triage)" -eq 1 ]
+  run cyc
+  [ "$(starts triage)" -eq 1 ]
+  [ "$(calls 'POST repos/o/r/issues/77/comments')" -eq 0 ]
+  [ "$(calls 'POST repos/o/r/issues -f title=')" -eq 1 ]
+}
+
+@test "a stale cloud-dispatch beside an open Part of PR goes alone: no second worker on that branch" {
+  setup_burst
+  jq -n '[{number: 40, labels: [{name: "cloud-ready"}, {name: "cloud-dispatched"}, {name: "cloud-dispatch"}], updatedAt: "2026-11-20T00:00:00Z"}]' >"$FX/issues.json"
+  pr 50 "" work/40-auto "Part of #40"
+  run cyc
+  [[ "$output" == *"stale cloud-dispatch on #40"* ]]
+  [ "$(labels_of 40)" = "cloud-dispatched cloud-ready" ]
+  [ "$(starts implement)" -eq 0 ]
+}
+
+@test "an issue whose workers end without a PR gets three, then goes to the owner; a merged PR counts anew" {
+  setup_burst
+  ready_issues 40 40
+  for _ in 1 2 3 4 5; do
+    run cyc
+    [[ " $(labels_of 40) " != *" cloud-dispatch "* ]] || claim implement 40
+    touched 40 issues
+    later $((4 * 3600))
+  done
+  [ "$(starts implement)" -eq 3 ]
+  [[ "$output" == *"for the owner:"*"gave up dispatch #40 https://github.com/o/r/issues/40: "* ]]
+  "$SCRIPTS/travel-store.sh" journal --store "$T/store" --repo o/r --actor t --action label-cleared --detail "item=40 label=cloud-dispatched pr=50 merged" >/dev/null
+  run cyc
+  [ "$(starts implement)" -eq 4 ]
+}
+
+@test "a repair that cannot fix a check gets three at one head, then the owner; a new head counts anew" {
+  setup_burst
+  pr 11
+  printf '11\tBLOCK\t%s\tMERGEABLE\t2\tfail:lint\n' "${H40:0:9}" >"$FX/rows"
+  for _ in 1 2 3 4 5; do
+    run cyc
+    [ "$(starts repair)" -eq 3 ] || [[ "$output" != *"gave up"* ]]
+    if [[ "$(labels_of 11)" == *cloud-repair* ]]; then claim repair 11; finish repair 11; fi
+    later 3700
+  done
+  [ "$(starts repair)" -eq 3 ]
+  [[ "$output" == *"for the owner:"*"gave up repair #11 https://github.com/o/r/pull/11: "*"fail:lint"* ]]
+  printf '11\tBLOCK\t%s\tMERGEABLE\t2\tfail:lint\n' "${B40:0:9}" >"$FX/rows"
+  run cyc
+  [ "$(starts repair)" -eq 4 ]
+}
+
+@test "a held or fix-first PR whose one repair at that head changed nothing goes to the owner" {
+  setup_burst
+  pr 11; pr 12
+  printf '11\tSKIP\t%s\tMERGEABLE\t2\thold\tBLOCK fail:lint\n12\tSKIP\t%s\tMERGEABLE\t2\treview:fix-first\tREADY\n' "${H40:0:9}" "${B40:0:9}" >"$FX/rows"
+  printf '11\treview-ship\n' >"$FX/holds"
+  app_status "${B40:0:9}" failure
+  run cyc
+  [ "$(starts repair)" -eq 2 ]
+  for n in 11 12; do claim repair "$n"; finish repair "$n"; done
+  run cyc                                   # just asked: not given up yet
+  [[ "$output" != *"gave up"* ]]
+  later 3700
+  echo busy >"$FX/inflight-11"
+  run cyc
+  [ "$(starts repair)" -eq 2 ]
+  [[ "$output" != *"gave up repair #11"* && "$output" == *"gave up repair #12"* ]]
+  rm "$FX/inflight-11"
+  run cyc
+  [[ "$output" == *"for the owner:"*"gave up repair #11"* ]]
+}
+
+@test "a review whose status never posts gets three at one head, then the owner; a posted status counts anew" {
+  setup_burst
+  pr 10
+  printf '10\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" >"$FX/rows"
+  for _ in 1 2 3 4 5; do
+    run cyc
+    if [[ "$(labels_of 10)" == *cloud-review* ]]; then claim review 10; finish review 10; fi
+    later 3700
+  done
+  [ "$(starts review)" -eq 3 ]
+  [[ "$output" == *"for the owner:"*"gave up review #10 https://github.com/o/r/pull/10: "* ]]
+  # A status came after all, and then an answered thread: that asks for a new review at the same head.
+  jq -n --argjson t "$ORCHESTRATE_NOW" '[{context: "orchestrate/review", state: "success", creator: {login: "waaagh-bot[bot]"}, updated_at: ($t | todate)}]' >"$FX/statuses-${H40:0:9}.json"
+  later 3700
+  printf '10\tREADY\t%s\tMERGEABLE\t3\t-\tanswered:%s\n' "${H40:0:9}" "$(jq -nr --argjson t "$ORCHESTRATE_NOW" '$t | todate')" >"$FX/rows"
+  run cyc
+  [ "$(starts review)" -eq 4 ]
+}

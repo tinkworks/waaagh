@@ -26,6 +26,7 @@ label() { # N LABEL: issue N gets LABEL
   : >"$FX/calls"
   run cyc --workers 0
   [ -z "$(started)" ]
+  forget_starts
   echo many >"$T/store/o__r/workers"; : >"$FX/calls"
   run cyc
   [[ "$output" == *"o__r/workers is not a number, using 3"* ]]

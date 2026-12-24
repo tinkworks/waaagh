@@ -45,7 +45,8 @@ so the orchestrator also has four GitHub event triggers (`routines.sh hook --rol
 
 - `pull_request.labeled` with `cloud-tick`. A routine has no trigger for CI finishing, so each
   repository carries `.github/workflows/ci-tick.yml` (`routines.sh ci-tick`): when a run of one of
-  its pull-request workflows completes, it removes and re-adds `cloud-tick` on that PR. A pass
+  its pull-request workflows completes, it removes and re-adds `cloud-tick` on that PR (never on a fork's, nor for a run that waits for
+  approval: anyone can open one, and each label starts a paid run). A pass
   starts minutes after CI turns a PR READY or red.
 - `pull_request.closed` when merged: main moved.
 - `issues.labeled` on an issue carrying `cloud-ready`: new work to dispatch.
@@ -361,7 +362,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    failing check waits for the host.
 7. **Dispatch.** Add `cloud-dispatch` to `cloud-ready` issues that have no PR, branch, ledger row
    or open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
-   by the owner or the App), up to the campaign's busy-worker target.
+   by an owner, a member or the App), up to the campaign's busy-worker target.
    **Route.** When too few dispatchable `cloud-ready` issues are left, ask worker-triage to route
    a batch of unrouted ones (below).
 8. **Hygiene.** Strip attribution lines from PR bodies the workers opened.
@@ -459,7 +460,7 @@ force-pushes.
 | The App key leaks | The key stays in each repository's Actions secret. No session, prompt or store file ever holds the key or a token |
 | Main red | One `main-red` issue, one fix lane (worker-triage, then a `cloud-ready` fix); merges go on (`forward-fix.md`) |
 | The `cloud-ready` queue drains | The route step: one `route-request` issue, a capped batch for worker-triage, the owner's exclusion honoured |
-| A blocker stated only in a comment | `open-blockers.sh` reads "Blocked by #N" in comments by the owner or the App (`tinkworks-bot[bot]` on tinkworks, else `waaagh-bot[bot]`; #672) |
+| A blocker stated only in a comment | `open-blockers.sh` reads "Blocked by #N" in comments by the App or an author whose `author_association` is OWNER or MEMBER (the App: `tinkworks-bot[bot]` on tinkworks, else `waaagh-bot[bot]`; #672) |
 | Quota spent | `gh-budget.sh` reserves; skip the step |
 | A secret in state or a prompt | The toggle's scan; prompts carry numbers only |
 | Attribution lines or the skip-CI phrase from a worker | The briefs forbid both. The orchestrator strips attribution, and gives a skip-CI head one empty commit with a normal message |

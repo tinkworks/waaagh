@@ -225,8 +225,8 @@ or the environment needs a new one (this is #496's `invariant-changed: yes`).
   a finding with the action or configuration name. "Looks right" on a model is not a review.
 - **W2.** The reviewer re-runs every configuration whose result the PR states, or the `ci` tier
   if it is in `expected.tsv`, and compares states and results with the PR body.
-- **W3.** The reviewer checks that the owner sign-off comment (`Owner decision: model scope`)
-  exists and covers the invariants and environment of this PR. A change to either with no new
+- **W3.** The reviewer checks that the owner sign-off comment (`Owner decision: model scope`,
+  `author_association` OWNER or MEMBER) exists and covers the invariants and environment of this PR. A change to either with no new
   sign-off is a blocking finding.
 - **W4.** The reviewer does not judge whether the invariants are the right ones. It may say
   "this invariant looks weak, for this reason" as a question to the owner, never as a fix it

@@ -125,9 +125,35 @@ ENV=env_0123abc
   [[ "$output" == *"permissions: {}"* ]]
   # Labelling a pull request needs pull-requests: write; issues: write alone is a 403 (every run in waaagh, spectra, krit).
   [[ "$output" == *"      pull-requests: write"* ]]
+  # GitHub's docs ask for Issues or Pull requests write, not both.
+  [[ "$output" != *"issues: write"$'\n'* ]]
   rm "$d"/.github/workflows/{ci,lint,unnamed}.y*ml
   run rt ci-tick --dir "$d"
   [ "$status" -eq 2 ]
+}
+
+@test "ci-tick: a fork's pull request and a run that waits for approval get no label" {
+  f="$SCRIPTS/../templates/ci-tick.yml"
+  cond=$(grep '^    if: ' "$f")
+  [[ "$cond" == *"github.event.workflow_run.head_repository.full_name == github.repository"* ]]
+  [[ "$cond" == *"github.event.workflow_run.conclusion != 'action_required'"* ]]
+  # The step itself, on a commit that is the head of our own PR 1, a fork's PR 2, a deleted fork's PR 3 and a closed PR 4.
+  cat >"$T/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+echo "gh $*" >>"$FX/calls"
+case "$*" in
+  "api repos/o/r/commits/abc/pulls --jq "*)
+    jq -r "$4" <<<'[{"number":1,"state":"open","head":{"repo":{"full_name":"o/r"}}},{"number":2,"state":"open","head":{"repo":{"full_name":"x/r"}}},
+      {"number":3,"state":"open","head":{"repo":null}},{"number":4,"state":"closed","head":{"repo":{"full_name":"o/r"}}}]' ;;
+  "api -X "*) ;;
+  *) exit 9 ;;
+esac
+STUB
+  sed -n '/^        run: |$/,$p' "$f" | sed '1d; s/^          //' >"$T/step.sh"
+  REPO=o/r HEAD_SHA=abc run bash "$T/step.sh"
+  [ "$status" -eq 0 ]
+  [ "$output" = "cloud-tick on #1" ]
+  run ! grep -qE 'issues/[234]/' "$FX/calls"
 }
 
 @test "hook #599: no bare owner/repo scope, no bare event name, no old labels filter, no draft event on repair" {

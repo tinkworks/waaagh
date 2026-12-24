@@ -163,6 +163,16 @@ orch_app_login_into() {
   else printf -v "$1" '%s' 'waaagh-bot[bot]'; fi
 }
 
+# jq: keeps a comment only when the repository's owner or a member of its organization wrote it; on a
+# public repository anyone else can write the same words. `gh ... --json comments` spells the field
+# authorAssociation, REST author_association. A token that can't see a private membership gets
+# another value for a member: the comment then doesn't count.
+# trusted_author($app): by_owner, or the App (orch_app_login_into), whose comments start and end repairs
+# and state blockers.
+# shellcheck disable=SC2034  # read by the scripts that source this file
+ORCH_BY_OWNER_JQ='def by_owner: (.authorAssociation // .author_association // "") as $a | $a == "OWNER" or $a == "MEMBER";
+  def trusted_author($app): by_owner or ((.user.login // "" | ascii_downcase) == ($app | ascii_downcase));'
+
 # orch_state_root -> the root of all durable campaign state: ORCHESTRATE_STATE_DIR, default ~/.claude/orchestrate.
 # The one place that default is spelled (#304).
 orch_state_root() { local _orch_sr; orch_state_root_into _orch_sr; echo "$_orch_sr"; }

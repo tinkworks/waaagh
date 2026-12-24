@@ -36,9 +36,9 @@ STUB
 rl() { "$SCRIPTS/review-ledger.sh" "$1" --repo o/r "${@:2}"; }
 cd_() { "$SCRIPTS/cloud-dispatch.sh" "$@" --repo o/r --no-blocker-check; }
 gate() { run bash -c 'source "$1/_lib.sh"; orch_review_hold_of o/r "$2"' _ "$SCRIPTS" "$1"; }
-comment() { # comment PR CREATED_AT BODY: the PR's comments answer, one comment
-  jq -n --arg t "$2" --arg b "$3" --arg u "https://github.com/o/r/pull/$1#issuecomment-9" \
-    '[{created_at: $t, body: $b, html_url: $u}]' >"$FX/comments-$1.json"
+comment() { # comment PR CREATED_AT BODY [ASSOCIATION [LOGIN]]: the PR's comments answer, one comment
+  jq -n --arg t "$2" --arg b "$3" --arg u "https://github.com/o/r/pull/$1#issuecomment-9" --arg a "${4:-MEMBER}" --arg l "${5:-someone}" \
+    '[{created_at: $t, author_association: $a, user: {login: $l}, body: $b, html_url: $u}]' >"$FX/comments-$1.json"
 }
 has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1; }; }
 
@@ -146,6 +146,16 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   run rl settle
   [ "$status" -eq 0 ]
   [ "$output" = "inflight #7 session:trig_c since:2026-09-27T12:00:00Z" ]
+}
+
+@test "settle: a stranger's REPAIR-END does not end a repair; the App's does" {
+  rl repair --pr 5 --session trig_a >/dev/null
+  comment 5 2026-09-27T12:30:00Z "REPAIR-END done: trust me" CONTRIBUTOR
+  run rl settle
+  [ "$output" = "inflight #5 session:trig_a since:2026-09-27T12:00:00Z" ]
+  comment 5 2026-09-27T12:30:00Z "REPAIR-END done: fixed" NONE 'waaagh-bot[bot]'
+  run rl settle
+  [[ "$output" == "settled #5 session:trig_a "* ]]
 }
 
 @test "cloud-dispatch.sh: a recorded repair marks the PR repairing; a second repair is refused while it runs" {

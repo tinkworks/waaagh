@@ -45,7 +45,7 @@
 #               (where they are, for --fixtures), or "fixtures none" when none are needed.
 #               Refused (exit 5) when fixtures are needed but none travel with the issue.
 #   brief       the per-issue brief: <state dir>/cloud-brief.md if present, else
-#               roles/cloud-session-brief.md, with {{REPO}} {{ISSUE}} {{BASE}} {{GATES}} filled.
+#               roles/cloud-session-brief.md, with {{REPO}} {{ISSUE}} {{BASE}} {{GATES}} {{APP}} filled.
 #               --base defaults to the repository's default branch (main if unreadable); --gates
 #               to the repository's own test, lint and build commands. --fixtures REFS (other
 #               than none) fills {{FIXTURES}} with "commit the fixtures from REFS verbatim" (a
@@ -75,8 +75,10 @@
 #   briefs      the standard briefs kept in the target repository at .claude/briefs/K.md (K:
 #               implement, repair, review, or all, the default). install renders waaagh's template
 #               (<state dir>/briefs/K.md if present, else ../briefs/K.md) with {{REPO}} {{BASE}}
-#               {{GATES}} filled into checkout --dir (default .) and prints "installed <path>" or
-#               "current <path>"; a different existing file is refused (exit 3) without --force.
+#               {{GATES}} {{APP}} (the App's login) filled into checkout --dir (default .) and prints "installed <path>" or
+#               "current <path>"; a different existing file is refused (exit 3) without --force,
+#               unless it is an earlier version nobody edited (../briefs/shipped, same --base and
+#               --gates), which is replaced.
 #               Commit and merge it by PR. check prints "brief K ok vV", "brief K custom" (no
 #               version line; kept), "brief K outdated vV (template vT)" or "brief K missing
 #               <path>", reading --dir, or with --remote the base branch on GitHub. Exit 6 when a
@@ -374,9 +376,25 @@ brief_template() {
   local tpl="$here/../briefs/$1.md"
   [[ -s "$state/briefs/$1.md" ]] && tpl="$state/briefs/$1.md"
   [[ -s "$tpl" ]] || { echo "cloud-dispatch.sh: brief template missing: $tpl" >&2; exit 4; }
-  jq -Rrs --arg repo "$repo" --arg base "$base" --arg gates "$gates" '
+  fill_template "$tpl"
+}
+fill_template() { # fill_template FILE: its text with {{REPO}} {{BASE}} {{GATES}} {{APP}} filled
+  local app=""; orch_app_login_into app "$repo"
+  jq -Rrs --arg repo "$repo" --arg base "$base" --arg gates "$gates" --arg app "$app" '
     gsub("\\{\\{REPO\\}\\}"; $repo) | gsub("\\{\\{BASE\\}\\}"; $base)
-    | gsub("\\{\\{GATES\\}\\}"; $gates)' "$tpl"
+    | gsub("\\{\\{GATES\\}\\}"; $gates) | gsub("\\{\\{APP\\}\\}"; $app)' "$1"
+}
+# unedited K FILE: FILE is an earlier version of brief K as install wrote it (../briefs/shipped),
+# alone or followed by the owner-check paragraph that some copies got by hand.
+unedited() {
+  local got old tpl added
+  got=$(cat "$2") added=$(cat "$here/../briefs/shipped/added-owner-check.md")
+  for tpl in "$here/../briefs/shipped/$1"-v*.md; do
+    [[ -f "$tpl" ]] || continue
+    old=$(fill_template "$tpl")
+    if [[ "$got" == "$old" || "$got" == "$old"$'\n\n'"$added" ]]; then return 0; fi
+  done
+  return 1
 }
 brief_version() { # the V of a first line "<!-- waaagh-brief K vV ...", or nothing
   awk 'NR == 1 && match($0, /waaagh-brief [a-z]+ v[0-9]+/) { s = substr($0, RSTART, RLENGTH); sub(/.* v/, "", s); print s }'
@@ -388,15 +406,17 @@ render_brief() {
   [[ -s "$tpl" ]] || { echo "cloud-dispatch.sh: brief template missing: $tpl" >&2; exit 4; }
   resolve_base
   [[ -n "$gates" ]] || gates="the repository's own test, lint and build commands (README, CI config)"
-  local fix=""
+  local fix="" app=""
+  orch_app_login_into app "$repo"
   if [[ -n "$fixtures" && "$fixtures" != none ]]; then
     fix=" Commit the captured fixtures from $fixtures verbatim; never hand-write, trim or regenerate them."
   fi
   jq -Rrs --arg repo "$repo" --arg n "$issue" --arg base "$base" --arg gates "$gates" --arg fix "$fix" \
-    --arg branch "$branch" --arg note "$note" '
+    --arg branch "$branch" --arg note "$note" --arg app "$app" '
     (if $fix != "" and (test("\\{\\{FIXTURES\\}\\}") | not) then sub("\n*$"; "\n" + ($fix | ltrimstr(" ")) + "\n") else . end)
     | gsub("\\{\\{REPO\\}\\}"; $repo) | gsub("\\{\\{ISSUE\\}\\}"; $n)
     | gsub("\\{\\{BASE\\}\\}"; $base) | gsub("\\{\\{GATES\\}\\}"; $gates)
+    | gsub("\\{\\{APP\\}\\}"; $app)
     | gsub("\\{\\{FIXTURES\\}\\}"; $fix)
     | (if $branch != "" then split("work/" + $n + "-auto") | join($branch) else . end)
     | (if $note != "" then sub("\n*$"; "\nNote from an earlier run: " + $note + "\n") else . end)' "$tpl"
@@ -470,7 +490,7 @@ case "$cmd" in
       if [[ "$sub" == install ]]; then
         f="$dir/$rel"
         if [[ -f "$f" ]] && [[ "$(cat "$f")" == "$want" ]]; then echo "current $f"; continue; fi
-        if [[ -f "$f" && "$force" != yes ]]; then
+        if [[ -f "$f" && "$force" != yes ]] && ! unedited "$k" "$f"; then
           echo "cloud-dispatch.sh: $f exists and differs from the template; --force replaces it" >&2
           exit 3
         fi

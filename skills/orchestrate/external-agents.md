@@ -59,7 +59,8 @@ Every session starts from this template (fill N, the branch and the issue link):
 > - CI is the gate, not your sandbox: your sandbox cannot run the git hooks or view rendered
 >   screenshots and goldens, so do not claim either was checked.
 > - Open the PR with `Closes #N`. Never merge, never force-push.
-> - If a comment on the PR starts `REPAIR-START`, stop pushing: someone else owns the branch.
+> - If a comment on the PR starts `REPAIR-START` and its author is trusted (`author_association` OWNER
+>   or MEMBER, or the repository's App), stop pushing: someone else owns the branch.
 > - When blocked, comment once on the issue saying what blocks you, and stop.
 > - Post your evidence (test output, CI links) on the PR.
 

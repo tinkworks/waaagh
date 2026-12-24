@@ -65,6 +65,12 @@ refuses and lists them. It ticks only that line, and `needs-decision` stays whil
 Then `record`, and `answer` below, list the issues in the line's "blocks" field (and `--blocks`),
 each with the unblock to propose: remove `blocked`, or add the `blocked_by` link the answer implies.
 They change none of them: that waits for the owner's yes.
+Only a comment whose `author_association` is OWNER or MEMBER counts as a decision, for the scripts
+(`issue-close.sh`, `decision.sh steps`) and for a worker (the briefs say how to read the field over
+REST): on a public repository anyone can write the same words. A token that can't see a private
+organization membership gets another value, such as COLLABORATOR, and the decision then doesn't
+count: make the owner's membership public if cloud workers must see it.
+
 The record is what `issue-close.sh --as completed` accepts as the owner's yes under `owner-only`, so
 record only an actual yes-to-close as a closing decision; a "not yet" is recorded too, with the
 condition, and the issue stays open.

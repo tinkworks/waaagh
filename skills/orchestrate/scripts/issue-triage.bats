@@ -162,6 +162,27 @@ id() { check "$@" | sed -n 's/.*Plan id: //p'; }
   check
 }
 
+@test "audit: an Owner decision settles a decision lead only when an OWNER or MEMBER wrote it" {
+  decided() { # author_association
+    jq --arg a "$1" '(.data.repository.issues.nodes[] | select(.number == 5) | .comments) = {totalCount: 1, nodes: [
+      {author: {login: "x"}, authorAssociation: $a, createdAt: "2026-01-09T00:00:00Z", body: "Owner decision (2026-01-09): two."}]}' \
+      "$FIX/api.json" >api.new
+    mv api.new "$FIX/api.json"
+    snap
+    "$PY" -I "$T" audit out >/dev/null
+  }
+  decided NONE
+  grep -qF "decision lead, no 'needs-decision' (1)" out/audit.md
+  decided MEMBER
+  run ! grep -qF "decision lead, no 'needs-decision'" out/audit.md
+  # REST spells the field author_association; the snapshot keeps it.
+  rest_fixtures
+  jq 'map(if .number == 5 then .comments = 1 else . end)' "$FIX/api-rest.json" >r.new && mv r.new "$FIX/api-rest.json"
+  echo '[{"user":{"login":"x"},"author_association":"NONE","created_at":"2026-01-09T00:00:00Z","body":"Owner decision (2026-01-09): two."}]' >"$FIX/comments.json"
+  REFUSE=1 "$PY" -I "$T" snapshot out o/api >/dev/null
+  jq -e '[.issues[] | select(.number == 5) | .last_comments[0].association] == ["NONE"]' out/snapshot.json
+}
+
 @test "snapshot: GraphQL refused (a cloud session) reads over REST, the same snapshot, and audit names what it skipped (#824)" {
   "$PY" -I "$T" snapshot gql o/api o/web >/dev/null
   rest_fixtures

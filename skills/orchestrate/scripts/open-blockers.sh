@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Mechanical blocker check before any lane or cloud dispatch: is an issue blocked by an open issue?
 # Reads GitHub's native "blocked by" dependencies and "Blocked by #N" lines in the issue body and in
-# comments by the repository owner or its GitHub App, and looks up each referenced issue's state.
+# comments by an owner or member of the repository or its GitHub App, and looks up each referenced issue's state.
 # Read-only; every read goes through gh-read.sh.
 #
 # Usage: open-blockers.sh [--repo OWNER/REPO] <issue>...
@@ -11,7 +11,7 @@
 #   body lines containing "blocked by" (any case, "Blocked by: #12, #13" too): each #N, or
 #   https://github.com/OWNER/REPO/issues/N of this repository, after the phrase on that line;
 #   each one's state is looked up (a reference that does not exist is not a blocker)
-#   the same lines in comments by the owner (OWNER of --repo) or the App (#672: ORCHESTRATE_APP_LOGIN,
+#   the same lines in comments whose author_association is OWNER or MEMBER, or by the App (#672: ORCHESTRATE_APP_LOGIN,
 #   default tinkworks-bot[bot] on a tinkworks repository, else waaagh-bot[bot]); a comment
 #   by anyone else is ignored. GET repos/{o}/{r}/issues/{n}/comments, read only when the issue has
 #   comments (its first 100)
@@ -46,7 +46,7 @@ done
 repo=$(orch_repo "$repo")
 
 ghr() { "$here/gh-read.sh" --json -- "$@"; }   # bounded, typed, read-only
-blocker_app=""; orch_app_login_into blocker_app "$repo"   # besides the owner, the one comment author whose blocker lines count
+blocker_app=""; orch_app_login_into blocker_app "$repo"   # besides owners and members, the one comment author whose blocker lines count
 work=$(mktemp -d "${TMPDIR:-/tmp}/open-blockers.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 : >"$work/states"   # cache: "<n> <state>" per issue read in this run
@@ -79,15 +79,14 @@ for n in "${issues[@]}"; do
     | if $r == "" or ($r | ascii_downcase) == ($repo | ascii_downcase) then "#\(.number)" else "\($r)#\(.number)" end' <<<"$deps")
   known=$(jq -r --arg repo "$repo" '.[] | (.repository_url // "" | sub("^.*/repos/"; "")) as $r
     | select($r == "" or ($r | ascii_downcase) == ($repo | ascii_downcase)) | .number' <<<"$deps")
-  # Comments by the owner or the App: a blocker stated there counts like one in the body (#672).
+  # Comments by an owner, a member or the App: a blocker stated there counts like one in the body (#672).
   texts=$(jq -c '[.body // ""]' <<<"$issue")
   if [[ "$(jq -r 'if (.comments | type) == "number" and .comments > 0 then "yes" else "no" end' <<<"$issue")" == yes ]]; then
     if ! comments=$(ghr api "repos/$repo/issues/$n/comments?per_page=100" 2>/dev/null); then
       echo "$n unreadable comments"; any_unreadable=yes; continue
     fi
-    texts=$(jq -c --argjson t "$texts" --arg owner "${repo%%/*}" --arg app "$blocker_app" \
-      '$t + [.[]? | select((.user.login // "" | ascii_downcase) as $a
-        | $a == ($owner | ascii_downcase) or $a == ($app | ascii_downcase)) | .body // ""]' <<<"$comments")
+    texts=$(jq -c --argjson t "$texts" --arg app "$blocker_app" "$ORCH_BY_OWNER_JQ"'
+      $t + [.[]? | select(trusted_author($app)) | .body // ""]' <<<"$comments")
   fi
   # Body and comment references not already answered by the dependency list.
   refs=$(jq -r --arg repo "$repo" --argjson self "$n" '

@@ -447,14 +447,15 @@ case "$cmd" in
     hold_after repaired
     ;;
   settle)
-    src=0 fl=$(inflight "$pr")
+    src=0 app="" fl=$(inflight "$pr")
+    orch_app_login_into app "$repo"
     while IFS=$'\t' read -r p fs ft; do
       [[ -n "$p" ]] || continue
       url="" rc=0
       com=$(orch_read_retry 3 gh api "repos/$repo/issues/$p/comments?per_page=100&since=$ft" </dev/null) || rc=$?
-      ((rc != 0)) || url=$(jq -r --arg t "$ft" '
+      ((rc != 0)) || url=$(jq -r --arg t "$ft" --arg app "$app" "$ORCH_BY_OWNER_JQ"'
         if type != "array" then error("not a list") else
-          [.[] | select((.created_at // "") >= $t)
+          [.[] | select((.created_at // "") >= $t) | select(trusted_author($app))
            | select((.body // "") | test("^\\s*(REPAIR-END|SUPERSEDED-CANDIDATE)")) | (.html_url // "-")]
           | first // "" end' <<<"$com" 2>/dev/null) || rc=1
       if ((rc != 0)); then echo "unknown #$p session:$fs comments unreadable"; src=7; continue; fi

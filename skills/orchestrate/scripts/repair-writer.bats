@@ -73,7 +73,7 @@ calls() { cat "$FX/calls" 2>/dev/null || true; }
   [[ "$(cat "$FX/posted-31")" == "REPAIR-START session trig_r: a repair session now owns branch work/5-auto (issue #5)."* ]]
   has "$FX/posted-31" "<!-- waaagh:repairing pr=31 session=trig_r -->"
   # The marker is on the PR now: the same session again posts nothing.
-  jq -n --rawfile b "$FX/posted-31" '[{body: "unrelated"}], [{body: $b}]' >"$FX/comments-31.json"
+  jq -n --rawfile b "$FX/posted-31" '[{body: "unrelated"}], [{body: $b, author_association: "MEMBER"}]' >"$FX/comments-31.json"
   run rw mark --pr 31 --session trig_r --issue 5
   [ "$status" -eq 0 ]
   [ "$output" = "already marked PR #31 session trig_r" ]
@@ -96,6 +96,26 @@ calls() { cat "$FX/calls" 2>/dev/null || true; }
   run rw mark --pr 32 --session trig_r
   [ "$status" -eq 5 ]
   [[ "$output" == *"rerun repair-writer.sh mark --pr 32 --session trig_r"* ]]
+}
+
+@test "mark: the key in a stranger's comment is not our marker; the owner's or the App's is" {
+  k='<!-- waaagh:repairing pr=31 session=trig_r -->'
+  say() { jq -n --arg b "REPAIR-START $k" --arg a "$1" --arg u "$2" '[{body: $b, author_association: $a, user: {login: $u}}]' >"$FX/comments-31.json"; }
+  for a in NONE CONTRIBUTOR COLLABORATOR; do
+    rm -f "$FX/posted-31"
+    say "$a" stranger
+    run rw mark --pr 31 --session trig_r
+    [ "$output" = "marked PR #31 session trig_r" ]
+    [ -s "$FX/posted-31" ]
+  done
+  rm "$FX/posted-31"
+  say OWNER o
+  run rw mark --pr 31 --session trig_r
+  [ "$output" = "already marked PR #31 session trig_r" ]
+  say NONE 'waaagh-bot[bot]'
+  run rw mark --pr 31 --session trig_r
+  [ "$output" = "already marked PR #31 session trig_r" ]
+  [ ! -e "$FX/posted-31" ]
 }
 
 @test "cloud-dispatch.sh record --kind repair posts the marker; a failed post is exit 10 with the rest kept" {

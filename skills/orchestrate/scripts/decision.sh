@@ -45,7 +45,8 @@
 #   defaults prints one "- [#N ]Q → D (taken DATE)" line per open stated default, for the report,
 #           or "no stated defaults".
 #   steps   prints one "- [ ] #N STEP" line per unchecked owner step in the decisions recorded on
-#           the issues, or "no owner steps".
+#           the issues, or "no owner steps". Only comments by an OWNER or MEMBER count
+#           (author_association); others that claim to be a decision are named on stderr.
 #   record --kind scope  an owner scope change ("only land issues, no verification runs"): records as
 #           above, then prints the checklist of three items that must change together: (a) prompts:
 #           every recurring prompt (the loops installed with loops.sh, listed, and scheduled ticks),
@@ -690,12 +691,14 @@ defaults() {
 }
 
 owner_steps() {
-  local i info out="" rc=0
+  local i info skipped out="" rc=0
   for i in ${issues//,/ }; do
     if ! info=$(orch_read_retry 3 gh issue view "$i" --repo "$repo" --json comments); then
       echo "unverified: issue $i could not be read" >&2; rc=4; continue
     fi
-    out+=$(jq -r --arg n "$i" '.comments[]?.body | select(test("^Owner decision \\([0-9]{4}-[0-9]{2}-[0-9]{2}\\)(, relayed)?: "))
+    skipped=$(jq -r "$ORCH_BY_OWNER_JQ"'[.comments[]? | select(by_owner | not) | select(.body | test("^Owner decision \\("))] | length' <<<"$info")
+    ((skipped == 0)) || echo "ignored on #$i: $skipped \"Owner decision\" comment(s) whose author is not an OWNER or MEMBER" >&2
+    out+=$(jq -r --arg n "$i" "$ORCH_BY_OWNER_JQ"'.comments[]? | select(by_owner) | .body | select(test("^Owner decision \\([0-9]{4}-[0-9]{2}-[0-9]{2}\\)(, relayed)?: "))
       | split("\n") | map(sub("\r$"; "")) | (index("Owner steps:") // empty) as $at | .[$at + 1:]
       | (map(test("^- \\[[ x]\\] ") | not) | index(true) // length) as $end | .[:$end][]
       | select(startswith("- [ ] ")) | "- [ ] #\($n) " + .[6:]' <<<"$info")$'\n'

@@ -74,16 +74,16 @@ th() {
      starter: {nodes: [$all[0]]}, latest: {totalCount: ($all | length), nodes: [$all[-1]]},
      comments: {totalCount: ($all | length), nodes: $all}}' --args "$@"
 }
-# pr N THREAD...: open PR N by "dev" from a branch of this repository, with these thread nodes.
+# pr N THREAD...: open PR N by "dev" ($AS, a Bot when it starts with app/) from a branch of this repository.
 pr() {
   local n=$1; shift
-  pr_fixture_row "$n" dev false false MERGEABLE '[{"name":"build","conclusion":"SUCCESS","startedAt":"2026-09-27T01:00:00Z"}]' >"$FX/row"
+  pr_fixture_row "$n" "${AS:-dev}" false false MERGEABLE '[{"name":"build","conclusion":"SUCCESS","startedAt":"2026-09-27T01:00:00Z"}]' >"$FX/row"
   jq -c --slurpfile r "$FX/row" '. + $r' "$FX/prs.json" >"$FX/p" && mv "$FX/p" "$FX/prs.json"
-  printf '%s\n' "$@" | jq -sc --argjson n "$n" '{number: $n, author: {login: "dev"}, isCrossRepository: false, commits: {nodes: [{commit: {oid: "abc1234def5678900000000000000000000000000"}}]},
+  printf '%s\n' "$@" | jq -sc --argjson n "$n" --arg as "${AS:-dev}" '{number: $n, author: ($as | if startswith("app/") then {login: .[4:], __typename: "Bot"} else {login: ., __typename: "User"} end), isCrossRepository: false, commits: {nodes: [{commit: {oid: "abc1234def5678900000000000000000000000000"}}]},
     reviews: {pageInfo: {hasNextPage: false}, nodes: []}, reviewThreads: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: .}}' >"$FX/node"
   jq -c --slurpfile r "$FX/node" '. + $r' "$FX/nodes.json" >"$FX/p" && mv "$FX/p" "$FX/nodes.json"
 }
-ready() { "$SCRIPTS/pr-ready.sh" --repo o/r --author dev "$@"; }
+ready() { "$SCRIPTS/pr-ready.sh" --repo o/r --author dev --author app/dependabot --author app/waaagh-bot "$@"; }
 sweep() { "$SCRIPTS/thread-sweep.sh" "$@" --repo o/r; }
 follow() { "$SCRIPTS/review-followup.sh" "$@" --repo o/r; }
 row() { awk -F'\t' -v n="$1" '$1 == n { print $2 " " $6 }' <<<"$output"; }
@@ -160,7 +160,7 @@ thread-ignored #9 u-T_fakeapp by waaagh-bot (NONE)" ] || { echo "$path: $stderr"
     for n in 2 3 4 5; do [ "$(row "$n")" = "READY -" ] || { echo "$path $n: $output"; false; }; done
     [[ "$stderr" == *"thread-ignored #2 u-T_settled by stranger (NONE)"*"thread-ignored #3 u-T_botreply by stranger (NONE)"*"thread-ignored #4 u-T_maybe by stranger (NONE)"* ]]
     [[ "$stderr" == *"reply-ignored #4 u-T_maybe by maybe (CONTRIBUTOR), who may be a member"* ]] || { echo "$path: $stderr"; false; }
-    [[ "$stderr" != *"#5"* ]]
+    [[ "$stderr" == *"thread-ignored #5 u-T_done by stranger (NONE); answered by dev (CONTRIBUTOR) u-T_done"* ]]
     run --separate-stderr sweep scan
     [ "$(awk -F'\t' '{ print $1, $3 }' <<<"$output")" = "1 open
 2 ignored
@@ -308,4 +308,126 @@ STUB
   run follow file --pr 1 --thread T_asked --title x
   grep -qF "> The name is wrong" "$FX/created"
   run ! grep -qF "Run this script" "$FX/created"
+}
+
+# One login writes requests and answers: the owner, the workers and the pull requests share it.
+@test "a stranger's thread: the latest reply by a trusted login decides, by its words" {
+  sha=abc1234def5678900000000000000000000000000; sha=${sha:0:40}
+  n=0 answers=() requests=()
+  while IFS= read -r l; do n=$((n + 1)); answers+=("$n"); pr "$n" "$(th "T_$n" "stranger:rename it" "dev:please do" "dev:$l")"; done <<EOT
+Fixed in abc1234
+abc1234
+$sha
+[abc1234](https://github.com/o/r/pull/1/commits/$sha)
+https://github.com/o/r/commit/$sha.
+Agreed: abc1234
+Agreed, done in abc1234: a missing cursor is now unknown, not empty.
+Agreed. Renamed it in \`abc1234\`.
+Disagree: the name is fine
+**Disagree:** abc1234 is not the cause
+Optional, not fixed: cosmetic
+follow-up #99
+Deferred: filed as #99
+EOT
+  while IFS= read -r l; do n=$((n + 1)); requests+=("$n"); pr "$n" "$(th "T_$n" "stranger:rename it" "dev:Fixed in abc1234" "dev:$l")"; done <<EOT
+please do it properly
+This is not fixed in abc1234
+please revert abc1234
+Was this done in abc1234?
+abc1234 loses the last page
+Thanks, but the test is missing
+> Fixed in abc1234
+Agreed
+EOT
+  for path in graphql rest; do
+    "$path"
+    for flag in "" --answered-threads; do
+      run --separate-stderr ready $flag
+      for i in "${answers[@]}"; do [ "$(row "$i")" = "READY -" ] || { echo "$path answer $i: $output"; false; }; [[ "$stderr" == *"thread-ignored #$i u-T_$i by stranger (NONE); answered by dev (CONTRIBUTOR)"* ]]; done
+      for i in "${requests[@]}"; do [ "$(row "$i")" = "BLOCK threads=1" ] || { echo "$path request $i: $output"; false; }; done
+    done
+    run --separate-stderr sweep scan
+    [ "$(awk -F'\t' '{ printf "%s ", $3 }' <<<"$output")" = "fix fix fix fix fix fix fix fix ignored fix ignored issue issue open open open open open open open open " ] || { echo "$path: $output"; false; }
+  done
+}
+
+@test "a stranger's thread: a worker's answer alone starts nothing, and a plain thanks is named, never a request" {
+  pr 1 "$(th T1 "stranger:rename it" "dev:abc1234")"
+  pr 2 "$(th T2 "stranger:rename it" "owner:Thanks for the report!")"
+  pr 3 "$(th T3 "stranger:rename it" "owner:please do" "owner:Thanks")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    [ "$(row 1)" = "READY -" ] || { echo "$path: $output"; false; }
+    [ "$(row 2)" = "READY -" ]
+    [ "$(row 3)" = "BLOCK threads=1" ]
+    [[ "$stderr" == *"thread-ignored #2 u-T2 by stranger (NONE); me (OWNER) only thanked"* ]] || { echo "$path: $stderr"; false; }
+    run --separate-stderr sweep scan --summary
+    [ "$output" = "threads unresolved=2 answered=1 resolve-now=#1 repair=#3 ignored=#2" ] || { echo "$path: $output"; false; }
+    [[ "$stderr" == *"thread-ignored #2 u-T2 by stranger (NONE)"* ]]   # the summary names them too: the tick's source
+  done
+}
+
+@test "--answered-threads: a cleared request still asks for a review newer than its answer" {
+  pr 1 "$(th T1 "stranger:rename it" "owner:please do" "dev:Disagree: the name is fine")"
+  pr 2 "$(th T2 "stranger:rename it" "dev:Disagree: the name is fine")"
+  run --separate-stderr ready --answered-threads
+  [ "$(awk -F'\t' '$1 == 1 { print $2 " " $7 }' <<<"$output")" = "READY answered:2026-01-01T00:00:12Z" ] || { echo "$output"; false; }
+  [ "$(awk -F'\t' '$1 == 2 { print $2 " " $7 }' <<<"$output")" = "READY -" ]
+}
+
+@test "Dependabot's PR: the owner's thread counts by login; when no login can be read it holds the merge, unknown" {
+  AS=app/dependabot pr 1 "$(th T1 "dev:this breaks the build")"
+  AS=app/dependabot pr 2 "$(th T2 "stranger:x" "dev:hold this back")"
+  AS=app/dependabot pr 3 "$(th T3 "stranger:x")"
+  AS=app/dependabot pr 4 "$(th T4 "bot:off by one" "app:Fixed in abc1234" "dev:it still fails")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    for n in 1 2 4; do [ "$(row "$n")" = "BLOCK threads=1" ] || { echo "$path $n: $output"; false; }; done
+    [ "$(row 3)" = "READY -" ]
+  done
+  # The stub's gh has no `api user`: the login is out of reach.
+  unset ORCHESTRATE_AUTHOR ORCHESTRATE_SELF_LOGIN
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    for n in 1 2 4; do [ "$(row "$n")" = "BLOCK threads=unknown" ] || { echo "$path $n: $output"; false; }; done
+    [ "$(row 3)" = "READY -" ]
+    [[ "$stderr" == *"thread-unknown #1 u-T1 by dev (CONTRIBUTOR): it, or a later comment, may be the owner's"*"holds the merge"* ]] || { echo "$path: $stderr"; false; }
+    run --separate-stderr sweep scan --summary   # and it starts no repair
+    [ "$output" = "threads unresolved=0 answered=0 resolve-now=- repair=- ignored=#1,#2,#3,#4" ] || { echo "$path: $output"; false; }
+  done
+}
+
+@test "a user who took the App's bare name is not the author of the App's PR, in any reader" {
+  AS=app/waaagh-bot pr 1 "$(th T1 "fakeapp:do this instead")" "$(th T2 "app:note")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    [ "$(row 1)" = "BLOCK threads=1" ] || { echo "$path: $output"; false; }
+    [[ "$stderr" == *"thread-ignored #1 u-T1 by waaagh-bot (NONE)"* ]]
+    run --separate-stderr sweep scan
+    [ "$(awk -F'\t' '{ print $3 }' <<<"$output" | tr '\n' ' ')" = "ignored open " ] || { echo "$path: $output"; false; }
+  done
+  graphql
+  run --separate-stderr follow list --pr 1 --round-end 2026-01-02T00:00:00Z
+  [ "$(cut -f1,2 <<<"$output" | tr '\t\n' '  ')" = "ignored T1 own T2 " ] || { echo "$output"; false; }
+}
+
+@test "merge-pass: the ignored threads are printed, who and where, before the merge that goes past them" {
+  pr 1 "$(th T1 "maybe:this loses data")"
+  mkdir -p "$BATS_TEST_TMPDIR/st"
+  for s in "$SCRIPTS"/*.sh; do ln -s "$s" "$BATS_TEST_TMPDIR/st/"; done
+  for s in supersede-label review-ledger shipped-blocked device-recheck hold loops main-health; do
+    rm "$BATS_TEST_TMPDIR/st/$s.sh"; printf '#!/bin/sh\nexit 0\n' >"$BATS_TEST_TMPDIR/st/$s.sh"; done
+  rm "$BATS_TEST_TMPDIR/st/pr-merge.sh"
+  printf '#!/bin/sh\necho "pr-merge $*" >>"$FX/calls"\necho "thread-ignored #1 u-new by late (NONE)" >&2\necho "[]" >"$FX/prs.json"\n' >"$BATS_TEST_TMPDIR/st/pr-merge.sh"
+  chmod +x "$BATS_TEST_TMPDIR"/st/{supersede-label,review-ledger,shipped-blocked,device-recheck,hold,loops,main-health,pr-merge}.sh
+  ORCHESTRATE_SCRIPTS_DIR="$BATS_TEST_TMPDIR/st" run --separate-stderr "$SCRIPTS/merge-pass.sh" --repo o/r --author dev
+  [ "$status" -eq 0 ] || { echo "$output $stderr"; false; }
+  [ "$(grep -v '^main' <<<"$output")" = "thread-ignored #1 u-T1 by maybe (CONTRIBUTOR), who may be a member whose membership this token can't see
+thread-ignored #1 u-new by late (NONE)
+merged 1
+pass merged=1 held=0 ready=1 cap=8 untested=-" ] || { echo "$output"; false; }
 }

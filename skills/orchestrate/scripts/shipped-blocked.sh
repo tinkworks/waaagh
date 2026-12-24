@@ -63,7 +63,7 @@ else
   err=$(mktemp)
   trap 'rm -f "$err"' EXIT
   rows=$(orch_run pr-ready.sh --repo "$repo" ${pass[@]+"${pass[@]}"} 2>"$err") || prc=$?
-  grep -E '^(thread|reply)-ignored ' "$err" >&2 || true
+  orch_thread_lines "$err" >&2
   ((prc == 0)) || { echo "shipped-blocked.sh: pr-ready.sh exit $prc; readiness unknown" >&2; exit 3; }
 fi
 

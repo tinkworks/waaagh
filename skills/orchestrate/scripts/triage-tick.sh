@@ -55,6 +55,7 @@
 #       cron <none|age=<h>h expires_in=<h>h>
 #       threads none | threads unknown
 #             | threads unresolved=<n> answered=<n> resolve-now=#a,...|- repair=#b,...|- [stalled=#c,...] [ignored=#d,...]
+#                  (then its thread-ignored, reply-ignored and thread-unknown lines, for the owner)
 #                  review threads on open PRs (thread-sweep.sh scan --summary): resolve-now PRs have
 #                  every unresolved thread answered (an issue link or a pushed fix in the last reply);
 #                  stalled PRs have a thread our own account answered after the head commit without
@@ -634,11 +635,13 @@ if [[ -f "$cronf" ]] && c=$(sed -n 1p "$cronf") && [[ "$c" =~ ^[0-9]+$ ]]; then
 fi
 
 # Review threads on open PRs: all answered means resolve now, not a repair target (#70).
-threads="threads unknown"
+threads="threads unknown" thread_lines=""
 if [[ "$open" == 0 ]]; then
   threads="threads none"
 elif [[ "$open" != unknown ]]; then
-  t=$(orch_run thread-sweep.sh scan --summary --repo "$repo" 2>/dev/null) || true
+  terr=$(mktemp "${TMPDIR:-/tmp}/triage-threads.XXXXXX")
+  t=$(orch_run thread-sweep.sh scan --summary --repo "$repo" 2>"$terr") || true
+  thread_lines=$(orch_thread_lines "$terr"); rm -f "$terr"
   t=$(printf '%s\n' "$t" | sed -n '$p')
   [[ "$t" != "threads unresolved="* ]] || threads=$t
 fi
@@ -704,6 +707,7 @@ echo "dispatch $dispatch next=$next"
 echo "slots $slots"
 echo "cron $cron"
 echo "$threads"
+[[ -z "$thread_lines" ]] || echo "$thread_lines"
 echo "$host"
 [[ -z "$orphans" ]] || echo "$orphans"
 echo "$hosto"

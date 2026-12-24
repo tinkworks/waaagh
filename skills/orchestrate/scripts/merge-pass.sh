@@ -52,6 +52,8 @@
 #   | `refresh <n> <head> only red check: <name> (approval-refresh.sh ...)`
 #   | `main <main-health line>` (main red or unknown: reported, the pass goes on)
 #   | `untested=<k|unknown> since=<sha> ...` (--max-untested: reported, the pass goes on) | `stop outage <line>`,
+#   | `thread-ignored #<n> ...`, `reply-ignored ...`, `thread-unknown ...` (pr-ready.sh: review threads that
+#   don't count, each once and before a merge goes past them: for the owner),
 #   then `pass merged=<n> held=<n> ready=<n> cap=<n> untested=<k|->`.
 # Env: ORCHESTRATE_SCRIPTS_DIR (tests stub the scripts it runs).
 # Exit: 0 the pass ran (even with nothing to merge) | 2 usage (also an invalid serial-groups REGEX)
@@ -165,6 +167,16 @@ fi
 # shipped-blocked.sh, and pr-ready's summary line in $sumfile.
 rowfile=$(mktemp "${TMPDIR:-/tmp}/merge-pass-rows.XXXXXX") sumfile=$(mktemp "${TMPDIR:-/tmp}/merge-pass-sum.XXXXXX")
 trap 'rm -f "$rowfile" "$sumfile"' EXIT
+# said: the lines on review threads that don't count already printed this pass. Nothing else tells the
+# owner that a merge goes past such a thread, so tell_threads prints them before any merge, once each.
+said=""
+tell_threads() { # FILE
+  local l
+  while IFS= read -r l; do
+    [[ -n "$l" && $'\n'"$said"$'\n' != *$'\n'"$l"$'\n'* ]] || continue
+    said+=$'\n'"$l"; echo "$l"
+  done < <(orch_thread_lines "$1")
+}
 rows() {
   PR_READY_EXTRA="${PR_READY_EXTRA:-} $extra" orch_run pr-ready.sh "${ready_args[@]}" >"$rowfile" 2>"$sumfile" || return 1
   awk -F'\t' '$2 == "READY" { print $1, $3 }' "$rowfile" |
@@ -210,6 +222,7 @@ fi
 merged_groups=" "
 done_prs=" "
 if ! list=$(rows); then echo "merge-pass.sh: pr-ready.sh failed; nothing merged" >&2; beat; summary; exit 3; fi
+tell_threads "$sumfile"
 ready=$(grep -c . <<<"$list" || true)
 # Older PRs may be missing from a short page: say so every pass.
 sum=$(tail -n 1 "$sumfile")
@@ -256,7 +269,8 @@ while ((merged < cap)); do
   if ((drc != 0)); then echo "hold $next ${dl:-device-recheck.sh exit $drc}"; held=$((held + 1)); continue; fi
   if [[ "$dry" == yes ]]; then echo "would merge $next"; merged=$((merged + 1)); merged_groups+="$gs"; continue; fi
   out=$(orch_run pr-merge.sh "${merge_args[@]}" --pr "$next" --head "$head" 2>&1) && rc=0 || rc=$?
-  first=$(head -n 1 <<<"$out")
+  first=$(awk '!/^((thread|reply)-(ignored|unknown)|pr-ready: whether) / { print; exit }' <<<"$out")
+  tell_threads <(printf '%s\n' "$out")   # one that came after this pass read the threads
   if ((rc == 0)); then
     echo "merged $next"; merged=$((merged + 1)); merged_groups+="$gs"
     # The owner's main checkout follows the default branch (#446): best effort, never fails the pass.
@@ -272,6 +286,7 @@ while ((merged < cap)); do
       orch_run cancel-stale-runs.sh --repo "$repo" --apply 2>/dev/null | tail -n 1 | sed 's/^/cancel-stale-runs /' || true
     fi
     list=$(rows) || { echo "merge-pass.sh: pr-ready.sh failed after a merge; pass ended" >&2; break; }
+    tell_threads "$sumfile"
     continue
   fi
   echo "hold $next exit=$rc ${first:-}"; held=$((held + 1))

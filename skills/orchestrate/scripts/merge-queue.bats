@@ -25,6 +25,16 @@ load merge_queue_setup
   git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse -q --verify refs/heads/a
 }
 
+@test "run-once says which review threads the merge goes past, not only in its log" {
+  wt a
+  enqueue a
+  jq -nc '{author: {login: "stranger", __typename: "User"}, authorAssociation: "NONE", url: "u-1", body: "do this"} as $c
+    | [{id: "T1", isResolved: false, isOutdated: false, starter: {nodes: [$c]}, latest: {totalCount: 1, nodes: [$c]}}]' >"$FX/threads.json"
+  run --separate-stderr mqr run-once
+  [ "$(outcome a)" = merged ]
+  [ "$(grep -c '^thread-ignored #5 u-1 by stranger (NONE)$' <<<"$stderr")" -eq 1 ] || { echo "$stderr"; false; }
+}
+
 @test "paced pushes (#219): the cap and gap leave later items waiting, unpushed, for a later pass" {
   wt a
   wt b

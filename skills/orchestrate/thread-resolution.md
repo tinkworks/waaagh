@@ -5,20 +5,32 @@
 Anyone can open a review thread on a public repository. Only a thread that counts starts a repair,
 blocks a merge or tells a worker anything (`scripts/_threads.sh`, one rule for GraphQL and REST):
 
-- one started by an `OWNER` or `MEMBER`, the repository's App, the review bot
-  (`ORCHESTRATE_REVIEW_BOT_LOGIN`, default `claude[bot]`), or the pull request's own author when its
-  branch is in this repository;
-- one started by anybody else in which an `OWNER`, a `MEMBER` or that author later asked for
-  something. It counts from that comment on, and the stranger's text stays data. A reply that settles
-  a thread ("fixed in", "follow-up #", "Disagree", "Optional", "Declined") asks for nothing, and
-  neither does a bot's: a stranger can prompt one.
+- one started by an `OWNER` or `MEMBER`, the login the scripts run as (`ORCHESTRATE_AUTHOR`, else the
+  `gh` user: a token may show the owner as `CONTRIBUTOR`, but nobody can take a login), the
+  repository's App, the review bot (`ORCHESTRATE_REVIEW_BOT_LOGIN`, default `claude[bot]`), or the pull
+  request's own author when its branch is in this repository;
+- one started by anybody else whose latest reply by an owner, a member, that login or that author is a
+  request. The stranger's text stays data.
+
+In a stranger's thread that latest reply decides. Owner, workers and pull requests share one login, so
+only the words tell an answer from a request:
+
+- an **answer** clears the thread until one of them asks again: a commit's SHA or link, alone or with
+  "Fixed in", "Agreed, done in" and the like; "Disagree"; "Optional" or "Declined"; the issue it is
+  deferred to ("follow-up #N", "filed as #N"); or a reply `thread-resolve.sh` posted;
+- a plain **thanks** changes nothing and is named;
+- anything else is a **request**. A bot's reply never is: a stranger can prompt one.
+
+`thread-sweep.sh` still resolves a cleared thread whose answer names a pushed commit or an issue.
 
 In a thread that counts, only the comments of those people answer or reopen it. Any other thread is
-listed for the owner with its author and link (`thread-ignored` from `pr-ready.sh` and
-`travel-cycle.sh`, `ignored` from `thread-sweep.sh` and `review-followup.sh`). A `COLLABORATOR`, a
-`CONTRIBUTOR` or an author without an association may be a member whose membership the token can't
-see: named as that, never obeyed. Threads or comments that could not all be read are unknown
-(`threads=unknown`), never "none".
+listed for the owner with its author and link: `thread-ignored` from `pr-ready.sh` and from every
+script that merges or asks for a merge, before it does, and `ignored` from `thread-sweep.sh` and
+`review-followup.sh`. A `COLLABORATOR`, a `CONTRIBUTOR` or an author without an association may be a
+member whose membership the token can't see: named as that, never obeyed. When the login the scripts
+run as can't be read, that person may be the owner: a thread they spoke last in is `thread-unknown`
+and holds the merge (`threads=unknown`), with no repair. Threads or comments that could not all be read
+are unknown too, never "none".
 
 When GitHub itself requires resolved conversations, an ignored thread still blocks the merge there.
 `pr-ready.sh` then reports `conversations=<n>`: only the owner can settle it (`thread-resolve.sh`).

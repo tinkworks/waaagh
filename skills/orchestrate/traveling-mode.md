@@ -394,7 +394,8 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    or open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
    by an owner, a member or the App), up to the campaign's busy-worker target.
    A PR counts when its branch is in this repository (only someone with write access can push one;
-   Dependabot's never counts) or its author is an `OWNER`, a `MEMBER` or the App. Anyone can open
+   Dependabot's never counts) or its author is an `OWNER`, a `MEMBER`,
+   the App or the login the scripts run as (unreadable: a `CONTRIBUTOR`'s counts too, as it may be the owner's). Anyone can open
    one that says "Fixes #N" (#898): any other stops neither dispatch nor worker, and the pass prints
    `pr-ignored open PR #<pr> by <login> (<association>) names #N ...` for the owner.
    **Route.** When too few dispatchable `cloud-ready` issues are left, ask worker-triage to route

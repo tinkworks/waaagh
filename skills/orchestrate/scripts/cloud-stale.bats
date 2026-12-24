@@ -73,6 +73,7 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
 
 # #898: anyone can open a pull request that names the issue.
 @test "stale: only a PR of this repository that counts is the dispatch's work; any other is named (#898)" {
+  export ORCHESTRATE_AUTHOR=me
   cd_ queue add 5 >/dev/null
   record 5 2026-09-27T02:00:00Z; open_issue 5
   stale5="stale #5 dispatches=1/3 since=2026-09-27T02:00:00Z age=10h"
@@ -117,6 +118,22 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   pr_ref 5 open NONE stranger
   run --separate-stderr cd_ stale 5
   [ "$output" = "unknown #5 PR #90" ] || { echo "$output"; false; }
+}
+
+@test "stale: the owner's fork PR is the dispatch's work by its login; with no login to read a possible owner's is unknown (#898)" {
+  cd_ queue add 5 >/dev/null
+  record 5 2026-09-27T02:00:00Z; open_issue 5
+  echo '{"number":90,"head":{"ref":"x","repo":{"full_name":"fork/r"}}}' >"$FX/pull-90.json"
+  pr_ref 5 open CONTRIBUTOR boss
+  ORCHESTRATE_AUTHOR=boss run --separate-stderr cd_ stale 5
+  [ "$status$output$stderr" = 0 ] || { echo "$output $stderr"; false; }
+  unset ORCHESTRATE_AUTHOR   # and the stub's gh has no `api user`
+  run cd_ stale 5
+  [[ "$output" == *"unknown #5 author of PR #90"* ]] || { echo "$status $output"; false; }
+  [[ "$output" != *"stale #5"* ]]
+  pr_ref 5 open NONE stranger
+  run --separate-stderr cd_ stale 5
+  [[ "$output" == "stale #5 "* ]]
 }
 
 @test "stale: a PR on the timeline's second page counts, and a page that can't be read is unknown (#898)" {

@@ -126,4 +126,4 @@ pr-ready reported any; every `superseded-candidate:` / `superseded-conflict:` li
 close one?), `released` and `relabelled` line (the owner may remove the label again); every `shipped-blocked` line; every `refresh` row with the `approval-refresh.sh` result; per unmerged PR one line with the verdict and
 reason (`conflict` → needs the rebase bot; `fail:` → failing check and your classification;
 `threads=` → needs a fix pass or a follow-up issue; `conversations=` → GitHub wants every conversation
-resolved and somebody who doesn't count opened one: the owner settles it); every `thread-ignored` line; `{{BASE}}` health; anything denied.
+resolved and somebody who doesn't count opened one: the owner settles it); every `thread-ignored`, `reply-ignored` and `thread-unknown` line, with who and link, also of merged PRs; `{{BASE}}` health; anything denied.

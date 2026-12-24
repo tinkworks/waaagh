@@ -226,6 +226,12 @@ snap() { "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main "$@"; }
   [ "$status" -eq 0 ]
   [ -z "$output" ] || { echo "$output"; false; }
   [ "$stderr" = "thread-ignored #1 u-1 by stranger (NONE)" ] || { echo "$stderr"; false; }
+  # A merge past it says so first; the hold reason stays the first line of its stdout.
+  run --separate-stderr "$SCRIPTS/pr-merge.sh" --repo o/r --pr 1 --head abcdef0
+  [ "$status" -eq 0 ] || { echo "$output $stderr"; false; }
+  [[ "$stderr" == *"thread-ignored #1 u-1 by stranger (NONE)"* ]] || { echo "$stderr"; false; }
+  [[ "$output" != *thread-ignored* ]]
+  rm -f "$FX/merged"
   jq -c '. + [{"type":"pull_request","parameters":{"required_review_thread_resolution":true}}]' "$FX/rules.json" >"$FX/r" && mv "$FX/r" "$FX/rules.json"
   run --separate-stderr sb
   [ "$output" = "shipped-blocked #1 verdict=BLOCK reason=conversations=1" ] || { echo "$output"; false; }

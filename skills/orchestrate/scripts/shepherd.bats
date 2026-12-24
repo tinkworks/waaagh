@@ -395,3 +395,13 @@ $NOW_ISO	7	engine	-	hive" ]
   pass
   [ "${lines[0]}" = "$(line skip 101 a101aaa ledger:weird)" ]
 }
+
+@test "the review threads pr-ready.sh ignored are passed on to the owner" {
+  pr 101 READY a101aaa
+  sed -i.bak '2a\
+echo "thread-ignored #101 u-1 by stranger (NONE)" >\&2; echo "open=1 ready=1" >\&2
+' "$ST/pr-ready.sh"
+  run --separate-stderr "$SCRIPTS/shepherd.sh" pass --repo o/r --dry-run
+  [ "$status" -eq 0 ]
+  [ "$stderr" = "thread-ignored #101 u-1 by stranger (NONE)" ] || { echo "$stderr"; false; }
+}

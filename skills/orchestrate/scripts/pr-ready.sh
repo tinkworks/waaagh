@@ -472,8 +472,8 @@ if [[ "$threads" == yes ]]; then
   tcounts=$(jq -r --arg bad "$tbad" --arg ans "$answered" "$ORCH_THREAD_JQ"'
     .[] | .own as $own | def answered: $ans == "yes" and $own != "" and .replied and (.lead | is($own) | not) and (.last | is($own));
     [.threads[] | select(.lead != null)] as $counted
-    | [.number, (if (.number as $n | $bad | contains(" \($n) ")) or any(.threads[]; .unread) then "unknown" else ($counted | map(select(answered | not)) | length) end),
-       ([$counted[] | select(answered) | .last.createdAt // "?"] | if length == 0 then "-" elif any(.[]; . == "?" or . == "") then "?" else max end),
+    | [.number, (if (.number as $n | $bad | contains(" \($n) ")) or any(.threads[]; .unread or .unsure) then "unknown" else ($counted | map(select(answered | not)) | length) end),
+       ([($counted[] | select(answered) | .last), (.threads[] | select($ans == "yes" and .answer != null and .asked) | .answer) | .createdAt // "?"] | if length == 0 then "-" elif any(.[]; . == "?" or . == "") then "?" else max end),
        ([.threads[] | select(.lead == null and (.unread | not))] | length)] | @tsv' <<<"$judged_threads")
   for n in $tbad; do tcounts="$n"$'\tunknown\t-\t0\n'"$tcounts"; done
   # Classic protection is read for conversations only when somebody's ignored thread could be in the way.

@@ -81,7 +81,7 @@ trap 'rm -rf "$work"' EXIT
 
 tnode="id isResolved isOutdated starter: comments(first:1){nodes{$ORCH_COMMENT_FIELDS}}
     latest: comments(last:1){totalCount nodes{$ORCH_COMMENT_FIELDS}}"
-fields="number author{login} isCrossRepository
+fields="number author{login __typename} isCrossRepository
   commits(last:100){nodes{commit{oid committedDate parents{totalCount} committer{email}}}}
   reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{$tnode}}"
 # all_threads < PRS -> the same pull request nodes with every page of their review threads.
@@ -161,7 +161,7 @@ unreadable() {
 }
 prs=$(prs_json) || unreadable
 # Which threads count, and from which comment (_threads.sh). Only unresolved, current ones remain.
-prs=$(jq -c 'map({number, commits, own: (if .isCrossRepository then "" else .author.login // "" end), threads: .reviewThreads.nodes})' <<<"$prs" |
+prs=$(jq -c 'map({number, commits, own: (. | if .isCrossRepository then "" else (.author | if . == null then "" elif .__typename == "Bot" then "\(.login)[bot]" else .login end) end), threads: .reviewThreads.nodes})' <<<"$prs" |
   orch_threads "$repo") || unreadable
 ! jq -e 'any(.[].threads[]; .unread)' >/dev/null <<<"$prs" || unreadable
 
@@ -194,14 +194,15 @@ fi
 optional_re='🟡|🟣|\(optional\)|<!--\s*severity:\s*(nit|optional|pre-existing)\s*-->'
 rows=$(jq -r --arg self "$self" --arg re "$optional_re" "$defs"'
   def answer($n; $oids; $h):
-    (.last // {}) as $l
-    | if .lead == null then ["ignored", .by] elif answered | not then ["open", "-"]
+    (.last // .answer // {}) as $l
+    | if .unsure or (.lead == null and .answer == null) then ["ignored", .by] elif .lead != null and (answered | not) then ["open", "-"]
       else ($l.body // "") as $b
       | ([$b | (scan("(?:^|[^\\w&/])#([0-9]+)"), scan("/issues/([0-9]+)")) | .[0]
           | select(. != ($n | tostring))] | first) as $iss
       | ([$b | scan("\\b[0-9a-fA-F]{7,40}\\b") | ascii_downcase | . as $s
           | select(any($oids[]; startswith($s)))] | first) as $sha
       | if $iss then ["issue", "#\($iss)"] elif $sha then ["fix", $sha[0:12]]
+        elif .lead == null then ["ignored", .by]
         elif ((.lead.body // "") | test($re; "i"))
           and ($b | test("^[\\s*_>]*(optional|declined)\\b"; "i")) then ["declined", "optional"]
         elif $self != "" and ($l | login) == ($self | ascii_downcase) and late($h)
@@ -225,9 +226,9 @@ summary_line=$(awk -F'\t' '
   }' <<<"$rows")
 
 if [[ "$cmd" == scan ]]; then
-  if [[ "$summary" == yes ]]; then echo "$summary_line"; exit 0; fi
+  if [[ "$summary" == yes ]]; then orch_threads_ignored "$prs" >&2; echo "$summary_line"; exit 0; fi
   awk 'NF' <<<"$rows"
-  orch_threads_ignored "$prs" | sed -n '/^reply-ignored /p' >&2
+  orch_threads_ignored "$prs" | sed -n -e '/^reply-ignored /p' -e '/^thread-unknown /p' >&2
   echo "$summary_line" >&2
   exit 0
 fi

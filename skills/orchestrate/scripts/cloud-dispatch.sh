@@ -275,7 +275,7 @@ need_issue() { [[ -n "$issue" ]] || { echo "cloud-dispatch.sh: $cmd needs --issu
 # (under --hours), closed, "pr <url>" (an open or merged PR that counts cross-references it), stale, or
 # "unknown <what>". Reads (only past --hours) go through gh-read.sh.
 stale_of() {
-  local n=$1 e iss st tl prs p num own app="" ignored=""
+  local n=$1 e iss st tl prs p num own app="" self="" ignored=""
   e=$(iso_epoch "$2" 2>/dev/null) || { echo "unknown run_at"; return; }
   if ((now - e < hours * 3600)); then echo young; return; fi
   iss=$(orch_read_retry 3 gh api "repos/$repo/issues/$n") || iss=""
@@ -289,17 +289,22 @@ stale_of() {
   prs=$(jq -c --arg repo "$repo" --arg app "$app" "$ORCH_BY_OWNER_JQ$by_whom_jq"'[.[] | select(.event == "cross-referenced") | .source.issue // empty
       | select(.pull_request != null and (.state == "open" or .pull_request.merged_at != null))
       | {number, html_url, counts: (trusted_author($app) and (.repository.full_name // "" | ascii_downcase) == ($repo | ascii_downcase)),
-         here: ((.repository.full_name // "" | ascii_downcase) == ($repo | ascii_downcase)), who: by_whom, maybe: unclear_author}]
+         here: ((.repository.full_name // "" | ascii_downcase) == ($repo | ascii_downcase)), who: by_whom, maybe: unclear_author, login: (if .user.type == "Bot" then "" else .user.login // "" end)}]
       | unique_by(.html_url) | sort_by(.counts | not) | .[]' <<<"$tl" 2>/dev/null) || { echo "unknown timeline"; return; }
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
     if [[ "$(jq -r .counts <<<"$p")" == true ]]; then echo "pr $(jq -r .html_url <<<"$p")"; return; fi
     if [[ "$(jq -r .here <<<"$p")" == true ]]; then
+      [[ -n "$self" ]] || orch_self_into self
+      if [[ -n "$self" ]] && jq -e --arg s "$self" '.login | ascii_downcase == ($s | ascii_downcase)' >/dev/null <<<"$p"; then
+        echo "pr $(jq -r .html_url <<<"$p")"; return; fi
       num=$(jq -r .number <<<"$p")
       own=$(orch_read_retry 3 gh api "repos/$repo/pulls/$num" </dev/null | jq -r --arg repo "$repo" 'if type != "object" or (has("head") | not) then error("not a PR") else . end
         | ((.head.repo.full_name // "" | ascii_downcase) == ($repo | ascii_downcase)) and ((.head.ref // "") | startswith("dependabot/") | not)' 2>/dev/null) ||
         { echo "unknown PR #$num"; return; }
       if [[ "$own" == true ]]; then echo "pr $(jq -r .html_url <<<"$p")"; return; fi
+      # Our login can't be read: this author may be the owner.
+      if [[ -z "$self" && "$(jq -r '.maybe and .login != ""' <<<"$p")" == true ]]; then echo "unknown author of PR #$num"; return; fi
     fi
     ignored+="${ignored:+, }$(jq -r '.who + (if .maybe then ", who may be a member whose membership this token can\u0027t see" else "" end)' <<<"$p")"
   done <<<"$prs"

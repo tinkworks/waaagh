@@ -73,6 +73,22 @@ named() {
   grep -qxF 'gh api -X DELETE repos/o/r/issues/62/labels/cloud-dispatched' "$FX/calls" || { echo "$output"; false; }
 }
 
+@test "the owner's fork PR stops work by its login whatever the token shows; with no login to read a possible owner's does too" {
+  ready_issues 30 33
+  pr 100 "" x "Fixes #30"; closing 100 30; by 100 boss CONTRIBUTOR fork
+  pr 101 "" x "Fixes #31"; closing 101 31; by 101 maybe CONTRIBUTOR fork
+  pr 102 "" x "Fixes #32"; closing 102 32; by 102 stranger NONE fork
+  ORCHESTRATE_AUTHOR=boss run cyc
+  [ "$(calls 'issues/30/labels')" -eq 0 ] || { echo "$output"; false; }
+  [ "$(calls 'issues/31/labels')" -eq 1 ]
+  [[ "$output" != *"by boss"* ]]
+  : >"$FX/calls"; rm -rf "$ORCHESTRATE_STATE_DIR/.author"
+  printf '#!/bin/sh\nexit 1\n' >"$FX/no-user"
+  ORCHESTRATE_AUTHOR='app/x' run cyc --dry-run
+  [[ "$output" == *"pr-ignored open PR #101 by maybe (CONTRIBUTOR) names #31 and stops work on it: its author may be the owner"* ]] || { echo "$output"; false; }
+  [[ "$output" == *"#102 by stranger (NONE) names #32 and does not stop work on it"* ]]
+}
+
 @test "a list of open PRs cut at its limit proves no issue free: no dispatch, no label cleared" {
   dispatched_issue; ready_issues 30 30
   jq -n '[range(1000) | {number: (1000 + .), headRefName: "x", labels: [], updatedAt: "2026-11-21T00:00:00Z", body: "", closingIssuesReferences: [], isDraft: false}]' >"$FX/prs.json"

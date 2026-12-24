@@ -203,7 +203,7 @@ prs_all=yes; (($(jq length <<<"$prs") < 1000)) || { prs_all=no; say "open PRs no
 ready_err=$(mktemp)
 rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --judged --answered-threads "${authors[@]}" 2>"$ready_err") || rows=""
 # Threads that don't count block nothing and start nothing: this line is all that tells the owner.
-grep -E '^((thread|reply)-ignored|pr-ready: whether) ' "$ready_err" || true
+orch_thread_lines "$ready_err"
 rm -f "$ready_err"
 awk -F'\t' '$2 == "BLOCK" && $6 ~ /(^| )conversations=[0-9]/ { print "not mergeable #" $1 ": GitHub wants every conversation resolved, and only the owner can settle the ignored ones (" $6 ")" }' <<<"$rows"
 held=$(orch_run hold.sh prs --repo "$repo" 2>/dev/null || true)

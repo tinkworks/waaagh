@@ -342,18 +342,26 @@ bash_shape() {
   printf '%s' "${out:-?}"
 }
 
+# past_max: true when the log is there and larger than max_bytes. Another hook may move it at any
+# moment, so a log that is gone counts as empty.
+past_max() {
+  local n
+  n=$(wc -c 2>/dev/null <"$log") || n=0
+  ((${n:-0} > max_bytes))
+}
+
 # rotate: move a log past max_bytes to requests.tsv.1, under a mkdir lock: a hook that finds the
 # lock taken appends to the current file and leaves rotating to the holder, which checks the size
 # again, so a second rotation can never move a fresh log over the archived one.
 rotate() {
   local lock=$dir/rotate.lock
-  [[ -f "$log" ]] && (($(wc -c <"$log") > max_bytes)) || return 0
+  past_max 2>/dev/null || return 0
   if ! mkdir "$lock" 2>/dev/null; then
     # A hook killed while holding the lock would stop rotation for good: clear a stale one.
     [[ -z "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]] || rmdir "$lock" 2>/dev/null
     return 0
   fi
-  (($(wc -c <"$log") <= max_bytes)) || mv -f "$log" "$log.1" 2>/dev/null
+  past_max 2>/dev/null && mv -f "$log" "$log.1" 2>/dev/null
   rmdir "$lock" 2>/dev/null
   return 0
 }

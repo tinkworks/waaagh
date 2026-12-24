@@ -276,6 +276,21 @@ EOF
   [ ! -e "${LOG%/*}/rotate.lock" ]
 }
 
+@test "rotation: a log another hook moved before this one took the lock is not rotated again" {
+  mkdir -p "${LOG%/*}" "$BATS_TEST_TMPDIR/bin"
+  awk 'BEGIN { for (i = 0; i < 40000; i++) printf "2025-12-01T00:00:00Z\tBash\tgit log\n" }' >"$LOG"
+  # The other hook: it rotates just before this one gets the lock, and appends just before a move.
+  printf '#!/bin/bash\n[[ "$*" != *rotate.lock ]] || %q -f %q %q\nexec %q "$@"\n' "$(command -v mv)" "$LOG" "$LOG.1" "$(command -v mkdir)" >"$BATS_TEST_TMPDIR/bin/mkdir"
+  printf '#!/bin/bash\necho fresh >>%q\nexec %q "$@"\n' "$LOG" "$(command -v mv)" >"$BATS_TEST_TMPDIR/bin/mv"
+  chmod +x "$BATS_TEST_TMPDIR/bin/mkdir" "$BATS_TEST_TMPDIR/bin/mv"
+  run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" WAAAGH_PERMISSION_LOG=on "$S" hook <<<"$(bash_req "git status")"
+  [ "$(wc -l <"$LOG.1")" -eq 40000 ]
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ "$(wc -l <"$LOG")" -eq 1 ]
+  [ ! -e "${LOG%/*}/rotate.lock" ]
+}
+
 @test "bash 3.2 (/bin/bash on macOS): the hook logs an ISO time and exits 0" {
   [ -x /bin/bash ] || skip "no /bin/bash"
   run env WAAAGH_PERMISSION_LOG=on /bin/bash "$S" hook < <(bash_req "git --git-dir d status # c")

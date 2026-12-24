@@ -4008,10 +4008,11 @@ splice() {
 # no test of find's then keeps a start from being taken. An unknown word that can be an action is
 # refused: any but the first operand, the value of a test (-name "$P"), a path below a variable ($D/src) and a quoted absolute path
 # (quoted_abs). So is an unknown command after -exec (the -exec loop). With -fprint and the like,
-# whose file is not judged (#902), a value is not read for find_links: the scan asks.
+# whose file is not judged (#902), or an unread word inside -exec, a value is not read for
+# find_links: the scan asks.
 act_why="a word the hook cannot read may be an action such as -delete; write it out (a start path as \"\$NAME/\")"
 find_words() {
-  local k t prev="" nop=0 expr=no inx=no lw=() fpr=no
+  local k t prev="" nop=0 expr=no inx=no lw=() fpr=no xun=no
   for ((k = 0; k < n; k++)); do
     t=${a[k]}
     if [[ $inx == yes ]]; then
@@ -4019,8 +4020,12 @@ find_words() {
         read -r -a lw <<<"$lsv"; lit_used=yes
         splice "$k" ${lw[@]+"${lw[@]}"}; t=${a[k]:-}
       fi
-      [[ "$t" != ';' ]] || inx=no
-      [[ "$t" != + || "${prev//$'\021\022'/'{}'}" != '{}' ]] || inx=no
+      # An unread word may end -exec (`P=';'`), so a literal end after it may not be one: a start
+      # in a variable then asks (fpr), and an action or no end at all is refused (xun).
+      [[ "$prev" == -exec* || "$prev" == -ok* ]] || ! unread "$k" || xun=yes fpr=yes
+      [[ "$t" != ';' ]] || inx=no xun=no
+      [[ "$t" != + || "${prev//$'\021\022'/'{}'}" != '{}' ]] || inx=no xun=no
+      if [[ $xun == yes && "$t" =~ ^-(exec|execdir|ok|okdir|delete|rm|fprint0?|fprintf|fls)$ ]]; then glob_refuse ls-cmd-expansion "find $t" "$act_why"; fi
       prev=$t; continue
     fi
     if unread "$k"; then
@@ -4056,6 +4061,7 @@ find_words() {
     esac
     prev=$t
   done
+  [[ $inx == no || $xun == no ]] || glob_refuse ls-cmd-expansion "find -exec" "$act_why"
   [[ $fpr == no ]] || fvals=()
 }
 # quoted_abs WORD: WORD starts with / and is quoted_one: a path, whatever its variables hold.

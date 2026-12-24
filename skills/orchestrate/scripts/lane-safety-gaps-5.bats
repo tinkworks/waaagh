@@ -415,3 +415,27 @@ escapes() {
   expect ask 'find sub $D/x -exec touch {} +' "$LANE"
   done_
 }
+
+@test "find: an -exec end in a variable is no end the hook may skip (#897 fourth review)" {
+  escapes
+  local c
+  for c in "P=';'; find \"\$X\" -exec grep -q b {} \"\$P\" ../main -exec truncate -s 0 {} +" \
+    "P=';'; find \"\$X\" -exec dd if=a.txt of={} \$P ../main" "P=';'; find \"\$X\" -exec true \"\$P\" ../main -exec touch {} +" \
+    "P=';'; find \"\$X\" -exec true \$P ../main -exec cp a.txt {} \\;" "P=';'; find \"\$X\" -exec true \$P hm/ -exec truncate -s 0 {} +" \
+    "P='{}'; find \"\$X\" -exec true \$P + ../main -exec touch {} +" "P=+; find \"\$X\" -exec true {} \$P ../main -exec touch {} +" \
+    'find "$X" -exec truncate -s 0 {} ${P:-;} ../main' "true && P=';'; find \"\$X\" -exec true \$P ../main -exec touch {} +" \
+    "P=';'; find sub -exec true \$P ../main -delete" "P=';'; find \"\$X\" -exec true \$P ../main -delete -name \\;"; do
+    expect deny "X=sub; $c" "$LANE" "[ls-cmd-expansion]"
+  done
+  # A literal end after the variable may be a test's value, so an action before it reaches the paths
+  # in between: the start in a variable asks.
+  for c in "P=';'; find \"\$X\" -exec touch {} \\; -exec true \$P ../main -name \\;" \
+    "P=';'; find \"\$X\" -exec truncate -s 0 {} + -exec true \"\$P\" ../main -name \\;" \
+    'find "$X" -exec touch {} \; -exec grep -l "$P" {} +'; do
+    expect ask "X=sub; $c" "$LANE"
+  done
+  for c in 'find sub -exec cp {} "$D" \;' 'find sub -exec grep -l "$P" {} + -exec touch {} +' 'X=sub; find "$X" -exec touch {} +'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}

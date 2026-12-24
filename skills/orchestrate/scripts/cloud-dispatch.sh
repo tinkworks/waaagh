@@ -41,7 +41,8 @@
 #               needs fixtures with --require, the label needs-fixtures, or when its body or a
 #               comment mentions fixtures, captured output or a local evidence path. Then the body
 #               or a comment must carry a <details> block, or an open or merged PR whose title
-#               names fixtures must cross-reference the issue. Prints one line "fixtures <url>..."
+#               names fixtures must cross-reference the issue. Only what an OWNER or MEMBER wrote
+#               counts (and a merged PR by anyone): the worker commits it verbatim. Prints one line "fixtures <url>..."
 #               (where they are, for --fixtures), or "fixtures none" when none are needed.
 #               Refused (exit 5) when fixtures are needed but none travel with the issue.
 #   brief       the per-issue brief: <state dir>/cloud-brief.md if present, else
@@ -288,12 +289,16 @@ stale_of() {
 # check_fixtures: the device-to-cloud handoff check. Prints the fixture URLs (space-separated) or
 # "none"; exits 5 (needed, missing) or 7 (unreadable). Reads go through gh-read.sh.
 check_fixtures() {
-  local iss com tl needs refs localpath
+  local iss com tl needs refs localpath ignored
   unreadable() { echo "cloud-dispatch.sh: #$issue: $1 could not be read; do not dispatch it" >&2; exit 7; }
   iss=$(orch_read_retry 3 gh api "repos/$repo/issues/$issue") || unreadable "the issue"
   jq -e 'type == "object" and has("body")' >/dev/null 2>&1 <<<"$iss" || unreadable "the issue"
   com=$(orch_read_retry 3 gh api "repos/$repo/issues/$issue/comments?per_page=100") || unreadable "its comments"
   jq -e 'type == "array"' >/dev/null 2>&1 <<<"$com" || unreadable "its comments"
+  # A worker commits what a fixture says, and on a public repository anyone can post one (a review bot's
+  # comments hold <details> blocks too): only an owner's or a member's comments, body and open PR count.
+  ignored=$(jq -rs "$ORCH_BY_OWNER_JQ"'[.[0], .[1][] | select(by_owner | not) | select((.body // "") | test("<details"; "i")) | .html_url] | join(" ")' <<<"$iss"$'\n'"$com")
+  com=$(jq -c "$ORCH_BY_OWNER_JQ"'map(select(by_owner))' <<<"$com")
   # The issue and its comments travel as files, not arguments: one argument is capped at 128 KiB (#121).
   needs=$(jq -rn --slurpfile i <(printf '%s\n' "$iss") --slurpfile c <(printf '%s\n' "$com") --arg req "$require" '
     def mentions: test("fixture|captured|\\.claude/orchestrate/|evidence-"; "i");
@@ -302,14 +307,14 @@ check_fixtures() {
        or ((($i.body // "") + " " + ([$c[].body // ""] | join(" "))) | mentions)
     then "yes" else "no" end')
   if [[ "$needs" == no ]]; then echo none; return 0; fi
-  refs=$(jq -rn --slurpfile i <(printf '%s\n' "$iss") --slurpfile c <(printf '%s\n' "$com") '
+  refs=$(jq -rn --slurpfile i <(printf '%s\n' "$iss") --slurpfile c <(printf '%s\n' "$com") "$ORCH_BY_OWNER_JQ"'
     $i[0] as $i | $c[0] as $c |
-    [(if ($i.body // "") | test("<details"; "i") then $i.html_url else empty end),
+    [($i | select(by_owner) | select((.body // "") | test("<details"; "i")) | .html_url),
      ($c[] | select((.body // "") | test("<details"; "i")) | .html_url)] | join(" ")')
   if [[ -z "$refs" ]]; then
     tl=$(orch_read_retry 3 gh api "repos/$repo/issues/$issue/timeline?per_page=100") || unreadable "its timeline"
-    refs=$(jq -r '[.[]? | select(.event == "cross-referenced") | .source.issue // empty
-      | select(.pull_request != null and (.state == "open" or .pull_request.merged_at != null))
+    refs=$(jq -r "$ORCH_BY_OWNER_JQ"'[.[]? | select(.event == "cross-referenced") | .source.issue // empty
+      | select(.pull_request != null and ((.state == "open" and by_owner) or .pull_request.merged_at != null))
       | select((.title // "") | test("fixture"; "i")) | .html_url] | unique | join(" ")' <<<"$tl" 2>/dev/null) ||
       unreadable "its timeline"
   fi
@@ -319,8 +324,8 @@ check_fixtures() {
       [($i.body // ""), ($c[].body // "")] | join("\n")
       | [scan("(?:~|/Users/[^/ ]+|/home/[^/ ]+)/[^ `)\n]*")] | first // ""')
     echo "cloud-dispatch.sh: #$issue needs captured fixtures but none travel with it: no <details>" \
-      "block in the body or a comment, no linked fixtures PR${localpath:+ (only a local path: $localpath)}." \
-      "Route it back to the lane that captured them." >&2
+      "block by an OWNER or MEMBER in the body or a comment, no linked fixtures PR${localpath:+ (only a local path: $localpath)}." \
+      "${ignored:+Ignored, by other authors: $ignored . }Route it back to the lane that captured them." >&2
     exit 5
   fi
   echo "$refs"

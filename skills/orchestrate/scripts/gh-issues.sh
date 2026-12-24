@@ -17,7 +17,7 @@
 #               or ">2026-01-01T00:00:00Z". REST: GET /search/issues (at most 1000 results).
 # --fields: comma-separated `gh --json` names (default number,title). Mapped over REST: number,
 # title, body, labels ({name,color,description}), updatedAt, createdAt, state, url, author,
-# assignees ({login}), milestone ({title} or null), comments ({author,body,createdAt}; one extra read per issue), mergedAt,
+# assignees ({login}), milestone ({title} or null), comments ({author,authorAssociation,body,createdAt}; one extra read per issue), mergedAt,
 # headRefName, isDraft, closingIssuesReferences ({number}). Anything else is null over REST.
 # closingIssuesReferences over REST: prs-open parses the PR body for GitHub's closing keywords
 # (close[sd], fix(e[sd]), resolve[sd], optional colon, then #N); issues linked by hand in the
@@ -151,7 +151,7 @@ case "$cmd" in
         c=$(ghr api "repos/$repo/issues/$n/comments?per_page=100") || exit
         printf '%s\n' "$c" >"$work/c.page"
         jq -c --arg n "$n" --slurpfile c "$work/c.page" \
-          '.[$n] = [$c[0][] | {author: {login: .user.login}, body, createdAt: .created_at}]' "$work/comments" >"$work/c.new"
+          '.[$n] = [$c[0][] | {author: {login: .user.login}, authorAssociation: .author_association, body, createdAt: .created_at}]' "$work/comments" >"$work/c.new"
         mv "$work/c.new" "$work/comments"
       done
       rows=$(jq -c --slurpfile c "$work/comments" 'map(.comments = $c[0][.number | tostring])' <<<"$rows")

@@ -26,7 +26,8 @@
 # Results: an issue comment line "Device verification: PASS|FAIL on <platform> ... at <SHA>"
 # (roles/verify-batch.md), or the marker device-recheck.sh posts on linked issues
 # ("<!-- waaagh:device-recheck verdict=pass|fail head=<SHA> -->", platform-less: it covers an issue
-# with at most one platform). A result counts only when posted after the latest fix merged and its
+# with at most one platform). A result counts only by an author whose author_association is OWNER or
+# MEMBER (stderr says how many others an issue has), when posted after the latest fix merged and its
 # SHA is on the default branch: `git merge-base --is-ancestor` in --checkout (default .) against
 # REF (default origin/HEAD, else HEAD) when that checkout has the commit, else the REST compare of
 # the SHA with --branch (default: the repository's default branch).
@@ -109,7 +110,11 @@ for n in $(jq -r '.[].n' "$tmp/cands"); do
     ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$c"; then
     echo "$n" >>"$tmp/unread"; continue
   fi
-  printf '%s' "$c" >"$tmp/c"
+  # On a public repository anyone can post a result line.
+  jq -c "$ORCH_BY_OWNER_JQ"'map(select(by_owner))' <<<"$c" >"$tmp/c"
+  ignored=$(jq -r "$ORCH_BY_OWNER_JQ"'[.[] | select(by_owner | not) | select((.body // "")
+    | test("^[\\s>*_-]*device (verification|evidence)[*_]*\\s*:\\s*[*_]*\\s*(pass|fail)\\b|<!-- waaagh:device-recheck verdict="; "i"))] | length' <<<"$c")
+  ((ignored == 0)) || echo "verify-on-main.sh: ignored on #$n: $ignored device result(s) whose author is not an OWNER or MEMBER" >&2
   jq -c --slurpfile c "$tmp/c" --arg n "$n" '
     def epoch: sub("\\.[0-9]+"; "") | fromdateiso8601;
     def verdict_re: "^[\\s>*_-]*device (?:verification|evidence)[*_]*\\s*:\\s*[*_]*\\s*(?<v>pass|fail)\\b(?<rest>.*)$";

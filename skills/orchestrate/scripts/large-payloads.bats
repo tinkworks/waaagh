@@ -27,7 +27,7 @@ big() { # big FILE: the fixture really is over the 128 KiB single-argument cap
 @test "cloud-dispatch.sh fixtures: an issue with 150 long comments" {
   jq -n '{number: 7, html_url: "https://github.com/o/r/issues/7", body: "Parse the captured dump.", labels: []}' >"$FX/issue.json"
   jq -n --arg p "$(pad 1000)" '[range(150) | {id: ., body: $p, html_url: "https://github.com/o/r/issues/7#issuecomment-\(.)"}]
-    + [{id: 999, body: "<details><summary>fixture</summary>dump</details>", html_url: "https://github.com/o/r/issues/7#issuecomment-999"}]' \
+    + [{id: 999, author_association: "MEMBER", body: "<details><summary>fixture</summary>dump</details>", html_url: "https://github.com/o/r/issues/7#issuecomment-999"}]' \
     >"$FX/comments.json"
   big "$FX/comments.json"
   gh_route "api repos/o/r/issues/7/comments*" comments.json

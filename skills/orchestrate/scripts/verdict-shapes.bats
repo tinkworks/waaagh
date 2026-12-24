@@ -25,10 +25,10 @@ STUB
   git init -q "$BATS_TEST_TMPDIR/repo"
 }
 
-# bucket_for BODY: the sweep bucket of a fixed issue whose only comment is BODY
+# bucket_for BODY [ASSOCIATION]: the sweep bucket of a fixed issue whose only comment is BODY
 bucket_for() {
-  jq -n --arg b "$1" '[{number: 1, title: "t", labels: [{name: "needs-local:android-emulator"}],
-    comments: [{body: $b, createdAt: "2026-09-27T10:00:00Z"}]}]' >"$FX/issues.json"
+  jq -n --arg b "$1" --arg a "${2:-MEMBER}" '[{number: 1, title: "t", labels: [{name: "needs-local:android-emulator"}],
+    comments: [{body: $b, authorAssociation: $a, createdAt: "2026-09-27T10:00:00Z"}]}]' >"$FX/issues.json"
   run "$SCRIPTS/issue-candidates.sh" sweep --repo o/r --checkout "$BATS_TEST_TMPDIR/repo"
   [ "$status" -eq 0 ]
   printf '%s\n' "$output" | awk -F'\t' '$2 == 1 {print $1}'
@@ -40,6 +40,15 @@ bucket_for() {
   [ "$(bucket_for '**Device verification: PASS** on android')" = A ]
   [ "$(bucket_for '_Device verification_: pass on android')" = A ]
   [ "$(bucket_for '> **Device evidence:**   PASS on android')" = A ]
+}
+
+@test "a verdict or a loose device note by anyone but an OWNER or MEMBER is no evidence" {
+  for who in NONE CONTRIBUTOR COLLABORATOR; do
+    [ "$(bucket_for 'Device verification: PASS on android' "$who")" = B ]
+    [ "$(bucket_for 'Device verification: FAIL on android' "$who")" = B ]
+    [ "$(bucket_for 'Verified on the Pixel emulator' "$who")" = B ]
+  done
+  [ "$(bucket_for 'Verified on the Pixel emulator')" = D ]
 }
 
 @test "FAIL verdicts in plain and bold/italic shapes all keep the issue open" {

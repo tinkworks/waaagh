@@ -27,7 +27,8 @@
 #          keyword in its body), or a commit in the window on REF (default origin/HEAD, else HEAD,
 #          in the git checkout --checkout, default .) whose message closes it. A device verdict is
 #          an issue comment line "Device verification: PASS|FAIL on <platform> ..." (see
-#          roles/verify-batch.md). An issue needs every platform its needs-local:<type> labels name
+#          roles/verify-batch.md) by an OWNER or MEMBER of the repository; what anyone else writes
+#          about a device is no evidence. An issue needs every platform its needs-local:<type> labels name
 #          (android-emulator -> android, ios-simulator -> ios, macos-xcode -> macos, else <type>).
 #          TSV: bucket  issue  platforms  fix_refs  device  reason  title, sorted by bucket, then
 #          platforms (so B rows group into one verify batch per platform), then issue. At most
@@ -168,7 +169,7 @@ case "$cmd" in
       fi
     fi
     printf '%s' "$issues" >"$tmp/issues"; printf '%s' "$prs" >"$tmp/prs"; printf '%s' "$commits" >"$tmp/commits"
-    all=$(jq -rn --slurpfile issues "$tmp/issues" --slurpfile prs "$tmp/prs" --slurpfile commits "$tmp/commits" '
+    all=$(jq -rn --slurpfile issues "$tmp/issues" --slurpfile prs "$tmp/prs" --slurpfile commits "$tmp/commits" "$ORCH_BY_OWNER_JQ"'
       $issues[0] as $issues | $prs[0] as $prs | $commits[0] as $commits
       | def closes: [scan("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s*:?\\s+#(\\d+)") | .[0] | tonumber];
       def mentions: [scan("#(\\d+)\\b") | .[0] | tonumber];
@@ -182,7 +183,7 @@ case "$cmd" in
           closes: ([(.closingIssuesReferences // [])[].number] + ((.body // "") | closes)),
           mentions: (((.title // "") + "\n" + (.body // "")) | mentions)}]
        + [$commits[] | {ref: .sha, t: (.date | tonumber), closes: (.msg | closes), mentions: (.msg | mentions)}]) as $refs
-      | [$issues[] | .number as $n
+      | [$issues[] | .comments |= [.[]? | select(by_owner)] | .number as $n
          | ([.labels[]?.name | select(startswith("needs-local:")) | ltrimstr("needs-local:") | platform] | unique) as $need
          | [$refs[] | select(any(.closes[]; . == $n))] as $fix
          | [$refs[] | select((any(.closes[]; . == $n) | not) and any(.mentions[]; . == $n))] as $weak

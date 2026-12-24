@@ -214,12 +214,32 @@ labels() { jq -r '[.labels[].name] | join(",")' "$FX/pr.json"; }
 }
 
 @test "claim-check evidence: finds the newest matching comment, honouring --since" {
-  printf '[{"body":"verified on Duo: pass","html_url":"u1","created_at":"2026-11-06T00:00:00Z"},{"body":"no","html_url":"u2","created_at":"2026-11-07T00:00:00Z"}]\n[{"body":"verified on Duo: pass again","html_url":"u3","created_at":"2026-11-07T05:00:00Z"}]\n' >"$FX/comments.json"
+  printf '[{"author_association":"OWNER","body":"verified on Duo: pass","html_url":"u1","created_at":"2026-11-06T00:00:00Z"},{"body":"no","html_url":"u2","created_at":"2026-11-07T00:00:00Z"}]\n[{"author_association":"MEMBER","body":"verified on Duo: pass again","html_url":"u3","created_at":"2026-11-07T05:00:00Z"}]\n' >"$FX/comments.json"
   run "$SCRIPTS/claim-check.sh" evidence --repo o/r --pr 7 --match "verified on Duo"
   [ "$status" -eq 0 ]
   [ "$output" = "confirmed: PR 7 has the evidence comment u3 (2026-11-07T05:00:00Z)" ]
   run "$SCRIPTS/claim-check.sh" evidence --repo o/r --issue 7 --match "verified on Duo" --since 2026-11-08T00:00:00Z
   [ "$status" -eq 3 ] && [ "$output" = 'refuted: no comment on issue 7 contains "verified on Duo" since 2026-11-08T00:00:00Z' ]
+}
+
+@test "claim-check evidence: a stranger's comment refutes, an unclear author's leaves it unverified, a member's still confirms" {
+  by() { # ASSOCIATION...: one matching comment each, u1 u2 ... in time order
+    jq -n '[$ARGS.positional | to_entries[] | {author_association: (.value | if . == "-" then null else . end), user: {login: "x"},
+      body: "verified on Duo", html_url: "u\(.key + 1)", created_at: "2026-11-0\(.key + 1)T00:00:00Z"}]' --args "$@" >"$FX/comments.json"
+    run "$SCRIPTS/claim-check.sh" evidence --repo o/r --pr 7 --match "verified on Duo"
+  }
+  by NONE CONTRIBUTOR
+  [ "$status" -eq 3 ]
+  [ "$output" = 'refuted: no OWNER or MEMBER comment on PR 7 contains "verified on Duo", only u2 by x (CONTRIBUTOR)' ]
+  by COLLABORATOR NONE
+  [ "$status" -eq 4 ]
+  [ "$output" = "unverified: PR 7 has u1 by x (COLLABORATOR), who may not be a member" ]
+  by -
+  [ "$status" -eq 4 ]
+  [ "$output" = "unverified: PR 7 has u1 by x (no association), who may not be a member" ]
+  by MEMBER NONE
+  [ "$status" -eq 0 ]
+  [ "$output" = "confirmed: PR 7 has the evidence comment u1 (2026-11-01T00:00:00Z)" ]
 }
 
 @test "claim-check device-clear: 'no device check needed' is refuted for a device-regression fix" {

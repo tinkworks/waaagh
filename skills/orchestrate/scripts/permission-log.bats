@@ -328,7 +328,7 @@ EOF
 
 @test "suggest: an MCP tool named for reading, by its full name; never one named for a change, nor a built-in tool" {
   mkdir -p "${LOG%/*}"
-  for s in mcp__srv__list_things mcp__srv__get-thing mcp__srv__get_and_delete mcp__srv__send_message mcp__list__frob mcp__srv__updates Read; do
+  for s in mcp__srv__list_things mcp__srv__get-thing mcp__srv__get_and_delete mcp__srv__send_message mcp__srv__search_and_replace mcp__srv__view_exec mcp__srv__read_clipboard mcp__list__frob mcp__srv__updates Read; do
     printf '2025-12-13T00:00:00Z\t%s\t%s\n' "$s" "$s"
   done >"$LOG"
   run "$S" suggest

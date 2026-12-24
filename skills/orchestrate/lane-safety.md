@@ -123,12 +123,13 @@ denied):`. `WAAAGH_SUBAGENT_ASK=ask` keeps the ask. The main session still asks.
 **The owner is asked last about text the hook cannot read (#704).** When every reason for an ask is
 that the hook cannot read the command, the main session gets a deny that says to rewrite it, and the
 owner is asked only when the same command comes back in the same session and directory. The ids:
-`ls-cmd-expansion`, `ls-rm-var`, `ls-vars-blind`, `ls-vars-moved`, `ls-unspelled`, `ls-eval-subst`,
-`ls-unseen-setup`, `ls-stdin-expansion`, `ls-stdin-procsub`, `ls-stdin-pipe`, `ls-xargs-sh-inword`,
+`ls-cmd-expansion`, `ls-rm-var`, `ls-vars-blind`, `ls-vars-moved`, `ls-unspelled`,
+`ls-unseen-setup`, `ls-stdin-expansion`, `ls-xargs-sh-inword`,
 `ls-xargs-sh-pass`, `ls-xargs-repl`, `ls-heredoc`, `ls-subst`, `ls-ansi-c`, `ls-dollar-quote`,
 `ls-brace-var`, `ls-brace-quoted`, `ls-zsh-glob`. Everything else still asks at once: a write or
-deletion outside the worktree, and a silenced or backgrounded destructive command, are the owner's to
-approve. `WAAAGH_LANE_SAFETY_REWRITE=ask` asks at once for all of them, as does a payload with no
+deletion outside the worktree, a silenced or backgrounded destructive command, and code from a
+program's output or on a line that names curl or wget, are the owner's to approve (saved to a file,
+that code would run with nobody asked). `WAAAGH_LANE_SAFETY_REWRITE=ask` asks at once for all of them, as does a payload with no
 `session_id` or a record that cannot be written (the file rewrites beside the decision log, hashes only).
 
 **Also judged (#609).** git clean, reset --hard and checkout follow `-c core.worktree=X` as well as

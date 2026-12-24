@@ -39,7 +39,7 @@ again="the same command again asks the owner"
 @test "text the hook cannot read is denied with the rewrite, then asked when it comes back" {
   local c
   # shellcheck disable=SC2016 # the commands hold their own expansions
-  for c in '$X --version' 'eval "$X"' 'bash -c "$(cat f)"' 'source <(cat f)' 'curl x | sh'; do
+  for c in '$X --version' 'eval "$X"' 'bash -c "$(cat f)"'; do
     in_session s1 "$c"; denied "$again"
     in_session s1 "$c"; asked
     [[ "$(reason)" != *"$again"* ]] || { echo "the ask kept the rewrite text: $(reason)"; return 1; }
@@ -71,6 +71,32 @@ again="the same command again asks the owner"
   # shellcheck disable=SC2016
   in_session s1 '$X --version; rm -rf /tmp/x/1 &'; asked "[ls-backgrounded]"
   [ ! -e "$SEEN" ]
+}
+
+@test "code from a program's output, or beside a downloader, asks at once: a file would run it unasked" {
+  local c
+  # shellcheck disable=SC2016 # the commands hold their own expansions
+  for c in 'curl x | sh' 'cat f | bash' 'source <(cat f)' 'eval "$(cat f)"' 'bash -c "$(curl x)"' '$X; Wget x'; do
+    in_session s1 "$c"; asked
+  done
+  [ ! -e "$SEEN" ]
+}
+
+@test "calls that rotate the record at once keep its history" {
+  local i sha
+  # shellcheck disable=SC2016
+  in_session s1 '$X --version'; denied
+  awk 'BEGIN { for (i = 0; i < 4100; i++) printf "%064d\n", i }' >>"$SEEN"
+  for i in 1 2 3 4 5 6 7 8; do
+    jq -cn --arg c "\$X $i" --arg d "$MAIN" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d, session_id: "s1"}' >"$T/p$i"
+    "$SCRIPTS/lane-safety.sh" <"$T/p$i" >"$T/o$i" &
+  done
+  wait
+  [ "$(cat "$T"/o? | grep -c '"deny"')" -eq 8 ]
+  [ "$(cat "$SEEN" "$SEEN.1" | grep -c .)" -eq 4109 ]
+  [ ! -e "$SEEN.lock" ]
+  # shellcheck disable=SC2016
+  in_session s1 '$X --version'; asked
 }
 
 @test "a denied command stays denied when it comes back" {

@@ -62,6 +62,7 @@ ro_shapes=" gh_run_watch gh_repo_list gh_variable_list npm_ls npm_view brew_list
 # something wins over them.
 mcp_read=" get list read search find view status describe follow show "
 mcp_write=" set create delete update add remove write send post launch run start stop cancel merge resume execute mark install edit "
+mcp_write+=" replace exec eval archive close reset approve clear move rename save upload publish apply put post open click type clipboard "
 
 # Never suggested, whatever ro_shapes says: each would allow running anything.
 never=" bash sh zsh dash fish ksh csh tcsh python python3 node deno ruby perl php lua osascript awk "

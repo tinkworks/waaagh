@@ -313,12 +313,15 @@ rule_ids() {
 # rewritable IDS: every id of the comma list IDS is a refusal of text the hook cannot read, so the
 # session can settle it by writing the command another way (#704). Never a rule about what the
 # command does where the hook can read it (a write or deletion outside, a silenced or backgrounded
-# destructive command): those are the owner's to approve.
-rewrite_ids=" ls-cmd-expansion ls-rm-var ls-vars-blind ls-vars-moved ls-unspelled ls-eval-subst ls-unseen-setup "
-rewrite_ids+=" ls-stdin-expansion ls-stdin-procsub ls-stdin-pipe ls-xargs-sh-inword ls-xargs-sh-pass ls-xargs-repl "
+# destructive command), nor code that comes from a program's output (a pipe into sh, source <(...),
+# eval "$(CMD)") or a line that names a downloader: saved to a file, the same code would run with
+# nobody asked, so a refusal must not steer there. Those are the owner's to approve.
+rewrite_ids=" ls-cmd-expansion ls-rm-var ls-vars-blind ls-vars-moved ls-unspelled ls-unseen-setup "
+rewrite_ids+=" ls-stdin-expansion ls-xargs-sh-inword ls-xargs-sh-pass ls-xargs-repl "
 rewrite_ids+=" ls-heredoc ls-subst ls-ansi-c ls-dollar-quote ls-brace-var ls-brace-quoted ls-zsh-glob "
 rewritable() {
   local i list
+  [[ "$cmd" != *[Cc][Uu][Rr][Ll]* && "$cmd" != *[Ww][Gg][Ee][Tt]* ]] || return 1
   IFS=, read -r -a list <<<"$1"
   ((${#list[@]})) || return 1
   for i in "${list[@]}"; do [[ "$rewrite_ids" == *" $i "* ]] || return 1; done
@@ -341,7 +344,14 @@ rewrite_first() {
   (
     umask 077
     mkdir -p "$dir" || exit 1
-    if [[ -f "$f" ]] && (($(wc -c <"$f") >= 262144)); then mv -f "$f" "$f.1" || exit 1; fi
+    # One rotation at a time, the size read again under the lock: two at once would move the fresh
+    # file over the old one. A lock left by a killed hook is cleared after a minute.
+    if [[ -f "$f" ]] && (($(wc -c <"$f") >= 262144)); then
+      if mkdir "$f.lock"; then
+        if (($(wc -c <"$f") >= 262144)); then mv -f "$f" "$f.1"; fi
+        rmdir "$f.lock"
+      elif [[ -n "$(find "$f.lock" -maxdepth 0 -mmin +1)" ]]; then rmdir "$f.lock" || true; fi
+    fi
     printf '%s\n' "$sha" >>"$f"
   ) 2>/dev/null || return 1
   grep -Fqxs -e "$sha" "$f" "$f.1"

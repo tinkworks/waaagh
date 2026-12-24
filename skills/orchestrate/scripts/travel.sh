@@ -22,7 +22,7 @@
 #   --store  a checkout of the state store (kaeawc/orchestrate-state)
 #   --files  space-separated names in the state dir that travel (default: the ledgers waaagh's
 #            scripts read: reviews.tsv holds holds.log decisions.md campaign.json
-#            cloud-sessions.tsv check-domains failure-signatures.tsv learnings)
+#            cloud-sessions.tsv check-domains failure-signatures.tsv learnings workers)
 # The host's state dir is <ORCHESTRATE_STATE_DIR or ~/.claude/orchestrate>/<owner>__<repo>.
 # Repository variables and rulesets need admin, so gh runs as the owner (WAAAGH_GH_SHIM=off).
 # Exit: 0 done (or the dry run printed) | 3 refused (a loop, a device, a cloud lease, a secret) or
@@ -38,7 +38,7 @@ export WAAAGH_GH_SHIM=off
 op=${1:-}
 case "$op" in enter | exit | status) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
 repos=() store="" app=${WAAAGH_APP_ID:-} runner_var="" apply=no
-files="reviews.tsv holds holds.log decisions.md campaign.json cloud-sessions.tsv check-domains failure-signatures.tsv learnings"
+files="reviews.tsv holds holds.log decisions.md campaign.json cloud-sessions.tsv check-domains failure-signatures.tsv learnings workers"
 while (($#)); do
   case "$1" in
     --repo) repos+=("${2:-}"); shift 2 ;;

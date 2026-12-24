@@ -24,8 +24,8 @@ Caps to plan around:
 
 - The minimum cron interval is 1 hour.
 - At most 100 scheduled runs per hour per account.
-- At most 30 fires per hour per routine. The owner accepted this cap (#264), so a burst of
-  labels beyond 30 in an hour waits for the next pass.
+- At most 30 fires per hour per routine. The owner accepted this cap (#264). An event beyond it is
+  dropped, not kept: the label stays on, and the stale rule (step 3) frees it 3 hours later.
 - Runs stop when the account's usage is spent.
 
 ## Sessions
@@ -33,15 +33,15 @@ Caps to plan around:
 | Routine | Trigger | Model | Does |
 |---|---|---|---|
 | orchestrator | GitHub events (below), and hourly cron | Haiku | the cycle below; never writes code and makes no judgment calls: it runs `travel-cycle.sh` and stops |
-| worker-implement | issue labelled `cloud-dispatch` | Opus | swaps the label for `cloud-dispatched`, then follows the repository's `.claude/briefs/implement.md`; has the App broker run a post-merge workflow it touches on its branch (`app-broker.sh dispatch`, #659) |
-| worker-repair | PR labelled `cloud-repair` | Opus | `.claude/briefs/repair.md`; removes the label when it ends |
-| worker-review | PR labelled `cloud-review` | Sonnet, and never the model that wrote the PR | reviews the labelled head; records the verdict (below); removes the label |
-| worker-triage | issue labelled `cloud-triage` | Sonnet | on the `main-red` issue: reads the red default-branch runs it names; has the App broker re-run a flake once (`app-broker.sh rerun`), marks a clear small fix `cloud-ready`, or leaves it for the owner; comments the diagnosis. On the `route-request` issue: routes the listed batch (below, "Routing while traveling"). Removes the label |
+| worker-implement | issue labelled `cloud-dispatch` | Opus | claims the issue (`travel-claim.sh`, "One start per label"), then follows the repository's `.claude/briefs/implement.md`; has the App broker run a post-merge workflow it touches on its branch (`app-broker.sh dispatch`, #659) |
+| worker-repair | PR labelled `cloud-repair` | Opus | claims the PR, then `.claude/briefs/repair.md`; takes its mark off when it ends |
+| worker-review | PR labelled `cloud-review` | Sonnet, and never the model that wrote the PR | claims the PR; reviews its head; records the verdict (below); takes its mark off |
+| worker-triage | issue labelled `cloud-triage` | Sonnet | on the `main-red` issue: reads the red default-branch runs it names; has the App broker re-run a flake once (`app-broker.sh rerun`), marks a clear small fix `cloud-ready`, or leaves it for the owner; comments the diagnosis. On the `route-request` issue: routes the listed batch (below, "Routing while traveling"). Claims the issue first and takes its mark off last |
 
 ### Events, not a short schedule
 
 A routine's schedule cannot be shorter than an hour (the API answers `cron interval too short`),
-so the orchestrator also has four GitHub event triggers (`routines.sh hook --role orchestrator`):
+so the orchestrator also has three GitHub event triggers (`routines.sh hook --role orchestrator`):
 
 - `pull_request.labeled` with `cloud-tick`. A routine has no trigger for CI finishing, so each
   repository carries `.github/workflows/ci-tick.yml` (`routines.sh ci-tick`): when a run of one of
@@ -49,13 +49,64 @@ so the orchestrator also has four GitHub event triggers (`routines.sh hook --rol
   approval: anyone can open one, and each label starts a paid run). A pass
   starts minutes after CI turns a PR READY or red.
 - `pull_request.closed` when merged: main moved.
-- `issues.labeled` on an issue carrying `cloud-ready`: new work to dispatch.
 - `pull_request_review.submitted`: new threads.
 
+No issue event starts it (#904): the hourly pass finds routed issues.
+
 Any pass may start at any time: one that finds the lease held ends `skipped=lease-held`, and the
-hourly run catches what an event missed. A label filter matches the issue's or PR's labels, not
-only the one just added, so a later label on a ticked PR also starts a pass; with Haiku a pass
-that finds nothing to do costs little. The 30-fires-an-hour cap per routine bounds a burst.
+hourly run catches what an event missed.
+
+### One start per label
+
+Every start is a paid session. A trigger's label filter matches all the labels the issue or PR carries
+when any label is added, not only the one just added, and taking a label off starts nothing. So on
+2026-12-24 one pass on one repository started some 14 orchestrator runs, two triage runs for one
+request and ten workers in three minutes (#904). The order of the labels now keeps it to one start:
+
+| Label that starts a worker | Added | The worker's mark, in no filter |
+|---|---|---|
+| `cloud-dispatch` | after `cloud-dispatched`, in its own call | `cloud-dispatched`, on from before the dispatch until the PR merges |
+| `cloud-triage` | after the issue exists, in its own call | `cloud-triaging` |
+| `cloud-repair` | after `cloud-tick` is taken off | `cloud-repairing` |
+| `cloud-review` | after `cloud-tick` is taken off | `cloud-reviewing` |
+
+- **Claim.** A worker's first act is `travel-claim.sh take`: it takes its label off, then puts its mark
+  on. GitHub takes a label off once, and answers 404 to the second worker, which stops. From then on
+  no label starts another worker there. `travel-claim.sh done` takes the mark off as its last act.
+- **A PR has one worker at a time.** No review starts while a repair's label or mark is on, and no
+  repair during a review: with both labels on, each would start the other's worker again.
+- **A tick is used up.** A pass takes `cloud-tick` off every PR it sees it on.
+- **A worker that dies.** With its mark on, or with its label never taken: the stale rule frees the item
+  after 3 hours without activity. Between the two steps of its claim: an issue still has
+  `cloud-dispatched`, so the same rule finds it and nobody is dispatched meanwhile. For a PR the
+  journal keeps a second worker away for an hour; then it is looked at like any other.
+- **What is left.** A label added by somebody else, or by a CI tick, in the minute between the start and
+  the claim still starts a second session. It finds the label gone and stops.
+
+What starts no run any more, and how long the work waits:
+
+| Event | Before | Now |
+|---|---|---|
+| An issue gets `cloud-ready`: routed by triage, by hand, or the fix of a red main | a pass at once | the next pass: a merge, a finished CI run or a review anywhere in the repository, at most an hour |
+| Any label on a PR that still had `cloud-tick` | a pass, by accident | the next pass, at most an hour |
+| A PR that becomes ready while its repair's mark is on | a review at once | the first pass after the repair ends, at most an hour later |
+| A PR that turns red or gets threads while its review runs | a repair at once | the first pass after the review ends, at most an hour later |
+| New red runs on main while triage works on the `main-red` issue | a second triage run beside the first | the first pass after it ends, at most an hour later |
+| A ready issue beyond the workers in flight | dispatched at once, up to 10 | when a PR merges (that starts a pass), or 3 hours after a dispatch whose PR is still open |
+| A routing run that dies | 6 hours | 6 hours; its issues 72 hours if it died between the two steps of its claim |
+
+### Workers in flight
+
+At most **3** implement workers are in flight in one repository. The one setting is a number in the
+store's `<owner>__<repo>/workers` file (`#` starts a comment; `0` dispatches nothing; `--workers`
+overrides it for one run). `travel.sh` carries the file between the host and the store. In flight means
+dispatched, claimed or running. `cloud-dispatched` outlives its worker, so an issue whose PR is open
+stops counting 3 hours after its dispatch: PRs that wait for the owner never use up the limit. The
+caps on repairs (4 a pass) and reviews (6 a pass), and the 10 live worker labels in all, are unchanged.
+The `main-red` issue is dispatched before any other.
+
+`travel-cycle.sh run --dry-run` ends with a `workers:` line: how many this pass and the next could start,
+with the issues that the routing it would ask for could add.
 
 Every routine:
 
@@ -121,7 +172,7 @@ GitHub stays the source of truth for every fact it can hold. The store caches th
 keeps only what GitHub cannot:
 
 - dispatched: the `cloud-dispatch` or `cloud-dispatched` label;
-- repair in flight: the `cloud-repair` label;
+- repair in flight: the `cloud-repair` or `cloud-repairing` label;
 - review verdict: a commit status;
 - held: a label or the holds file;
 - the ledgers' history, pacing and owner decisions: the store only.
@@ -351,13 +402,12 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
 
 1. **Lease.** Exit unless `MODE=traveling` and the lease can be taken.
 2. **Main health.** Run `main-health.sh` and report it (`main=<state>`); it holds no merge. On red,
-   file one `main-red` issue naming the red runs, labelled `cloud-triage` (worker-triage diagnoses
+   file one `main-red` issue naming the red runs, then label it `cloud-triage` (worker-triage diagnoses
    it), or comment on the open one and re-add the label, once per set of red runs (journal
    `main-red`).
 3. **Settle.** Run `review-ledger.sh settle` and mirror new statuses into the ledger. A worker
-   label older than 3 hours with no PR activity is a stalled run: remove the label, journal it,
-   and route the issue again next hour, once. `cloud-dispatched` (worker-implement's swap for
-   `cloud-dispatch`) is settled by the issue's `work/<N>-auto` PR: while it is open the label
+   label or mark older than 3 hours with no activity is a stalled run: remove it, journal it,
+   and dispatch the issue again. `cloud-dispatched` (on the issue since its dispatch) is settled by the issue's `work/<N>-auto` PR: while it is open the label
    stays; once one merged after the issue's latest dispatch (the journal's `label` row, else the
    label's timeline event) the label is removed and journaled (`label-cleared`), so a "Part of
    #N" PR that leaves the issue open makes it a dispatch candidate again, `cloud-ready` kept. A
@@ -394,9 +444,11 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    A PR with a repair in flight (`review-ledger.sh inflight`) gets no second one. A Dependabot
    PR is never pushed to: on a conflict the pass comments `@dependabot rebase`, once per head; a
    failing check waits for the host.
-7. **Dispatch.** Add `cloud-dispatch` to `cloud-ready` issues that have no PR that counts, branch, ledger row
-   or open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
-   by an owner, a member or the App), up to the campaign's busy-worker target.
+7. **Dispatch.** Add `cloud-dispatched`, then `cloud-dispatch`, to `cloud-ready` issues that have no `hold` label,
+   no other engine on them (`hive: in progress`, `hive-ready`, an active `lanes.tsv` row, a dispatch of the
+   last day in `cloud-sessions.tsv`), no PR that counts and no open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
+   by an owner, a member or the App), up to the
+   workers in flight (above).
    A PR counts when its branch is in this repository (only someone with write access can push one;
    Dependabot's never counts) or its author is an `OWNER`, a `MEMBER`,
    the App or the login the scripts run as (unreadable: a `CONTRIBUTOR`'s counts too, as it may be the owner's). Anyone can open
@@ -419,19 +471,19 @@ unrouted backlog (#672). The orchestrator notices; worker-triage, where judgment
   a need.
 - **Request.** It lists the oldest unrouted open issues, at most `--route-cap` (10): no route label
   (`cloud-ready`, `needs-local:*`, `hive-ready`), no skip label (`issue-route.sh`'s defaults), not
-  excluded by the owner, not `main-red`, not claimed (assigned, a worker label, `hold`, or named by
-  an open PR), and opened by the owner, the App or `github-actions[bot]`: a stranger's issue on a
+  excluded by the owner, not `main-red`, not claimed (assigned, a worker label, `hold`, another engine
+  as in step 7, or named by an open PR), and opened by the owner, the App or `github-actions[bot]`: a stranger's issue on a
   public repository waits for the host. An issue in a request of the last `--route-again-hours`
   (72) is left out too, so issues triage leaves unrouted cannot fill every batch. One open `route-request` issue carries the batch: filed
-  with `cloud-triage` the first time, then a comment with the next batch and `cloud-triage` again.
+  the first time and then labelled `cloud-triage`, after that a comment with the next batch and `cloud-triage` again.
   No new request within `--route-hours` (6) of the last (journal `route-request`). If
-  `cloud-triage` is still on it after that, the run failed: the pass takes the label off and adds
-  it again, with the failed batch after any issue not asked for yet. A request GitHub refused is not journaled, so the next pass tries
+  `cloud-triage` or `cloud-triaging` is still on it after that, the run failed: the pass takes it off and
+  adds `cloud-triage` again, with the failed batch after any issue not asked for yet. A request GitHub refused is not journaled, so the next pass tries
   again. Nothing unrouted: no request.
 - **Routing.** worker-triage routes each listed issue with `issue-route.sh set` by the router's
   rules: `cloud-ready` for code-only work, `needs-local:<type>` with the local-work comment
   otherwise; done or needs-decision issues stay unrouted. It comments the outcome on the request
-  issue and removes `cloud-triage`. A new `cloud-ready` label starts an orchestrator pass.
+  issue and takes its mark off. The next pass dispatches what it routed.
 - **The owner's exclusion.** An issue labelled `route:parked`, or carrying any label listed in the
   state directory's `route-exclude` file (one label per line, `#` comments; in the store,
   `<owner>__<repo>/route-exclude`), is never routed: the request leaves it out, worker-triage
@@ -491,7 +543,8 @@ force-pushes.
 | Failure | Guard |
 |---|---|
 | Two writers (the host and the cloud, or two runs) | The lease, fast-forward-only pushes, and exit refusing an unexpired cloud lease |
-| A stray event starts a worker | The worker checks its label first and exits |
+| A stray event starts a worker | The worker checks its label first, then claims it: only one gets it, the others stop |
+| The system's own labels start runs | The order of the labels ("One start per label"); `travel-bursts.bats` replays them against the triggers |
 | A worker hangs and still shows as running | The label-age sweep in step 3; route again once |
 | Duplicate dispatch | The orchestrator checks the label, ledger, PR and branch; the worker checks the PR and branch again |
 | A stale verdict | The status is bound to its SHA, and merging reads the status at the head |

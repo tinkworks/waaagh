@@ -16,7 +16,7 @@ load travel-cycle-common
   echo '[{"number": 72, "merged_at": null}]' >"$FX/closed-62.json"   # closed unmerged: no PR left
   pr 71 "" work/61-auto
   export ORCHESTRATE_NOW=1795222800   # 2026-11-21T01:00:00Z
-  run cyc
+  run cyc --workers 4
   [ "$status" -eq 0 ]
   grep -qxF 'gh api -X DELETE repos/o/r/issues/60/labels/cloud-dispatched' "$FX/calls"
   [[ "$output" == *"cloud-dispatched on #60: PR #70 merged, removed"* ]]
@@ -158,7 +158,8 @@ load travel-cycle-common
   [ "$status" -eq 0 ]
   [[ "$output" == *"route-request issue #77 supply=0 batch=40,41,42,43,44,45,46,47,48,49"* ]]
   grep -q '^gh api -X POST repos/o/r/issues -f title=Route unrouted issues (traveling mode) -f body=' "$FX/calls"
-  grep -q ' -f labels\[\]=route-request -f labels\[\]=cloud-triage --jq .number$' "$FX/calls"
+  grep -q ' -f labels\[\]=route-request --jq .number$' "$FX/calls"
+  grep -qxF 'gh api -X POST repos/o/r/issues/77/labels -f labels[]=cloud-triage' "$FX/calls"
   grep -q 'at most 10: 40,41,42,43,44,45,46,47,48,49$' "$FX/calls"
   [[ "$output" == *"pass merged=0 reviews=0 repairs=0 dispatched=3 main=green" ]]   # the summary is unchanged
   git -C "$T/store" pull -q --ff-only

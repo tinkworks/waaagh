@@ -102,8 +102,7 @@ for n in "${issues[@]}"; do
     if ! comments=$(ghr api "repos/$repo/issues/$n/comments?per_page=100" 2>/dev/null); then
       echo "$n unreadable comments"; any_unreadable=yes; continue
     fi
-    texts=$(jq -c --argjson t "$texts" --arg app "$blocker_app" "$ORCH_BY_OWNER_JQ"'
-      $t + [.[]? | select(trusted_author($app)) | .body // ""]' <<<"$comments")
+    texts=$(jq -c --argjson t "$texts" --arg app "$blocker_app" "$ORCH_BY_OWNER_JQ"'$t + [.[]? | select(trusted_author($app)) | .body // ""]' <<<"$comments")
   fi
   # Body and comment references not already answered by the dependency list.
   refs=$(refs_in "$n" <<<"$texts")

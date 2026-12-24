@@ -1,5 +1,29 @@
 {
   "env": {
-    "ORCHESTRATE_REVIEW_POST": "comment"
+    "ORCHESTRATE_REVIEW_POST": "comment",
+    "WAAAGH_PERMISSION_LOG": "on"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(gh run watch *)",
+      "Bash(gh repo list *)",
+      "Bash(gh variable list *)",
+      "Bash(shasum -a 256 *)",
+      "Bash(sysctl -n vm.loadavg)",
+      "Bash(shellcheck *)",
+      "Bash(actionlint)",
+      "Bash(typos)",
+      "mcp__hive__hive_follow",
+      "mcp__hive__hive_workers",
+      "mcp__hive__hive_read_session",
+      "mcp__hive__hive_list_snapshots",
+      "mcp__hive__hive_search_docs",
+      "mcp__hive__hive_find_sessions",
+      "mcp__hive__hive_read_doc",
+      "mcp__ccd_pr__get_status",
+      "mcp__ccd_session_mgmt__list_sessions",
+      "mcp__ccd_session_mgmt__list_events",
+      "mcp__ccd_session_mgmt__search_session_transcripts"
+    ]
   }
 }

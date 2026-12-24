@@ -25,16 +25,18 @@
 #   their tool name only. Without jq it logs nothing. It always exits 0 and prints nothing, so
 #   Claude Code asks the owner as before. The log rotates to requests.tsv.1 past 1 MB, under a
 #   mkdir lock so two hooks cannot rotate twice; a lock older than a minute is cleared.
-# report: requests counted, then count TAB ro|- TAB tool TAB shape, most frequent first; a compound
-#   Bash request counts once per part. `ro` marks Bash shapes in this script's read-only list.
-# suggest: count TAB rule (Bash(<shape>:*)) for the read-only shapes seen, most frequent first.
-#   Advice only: it writes no settings; add what you want to permissions.allow yourself. Never an
-#   interpreter, shell, task runner, env, xargs, sudo or gh api, whatever the list says. Non-Bash
-#   tools are left out: a Read rule would read any path. A Bash rule matches any arguments, so
-#   Bash(cat:*) reads any file you can. Programs that read but have a flag that runs a command or
-#   writes a file (rg --pre, jj --config, kubectl --kubeconfig, cargo tree --config, tree -o,
-#   file -C) are not on the read-only list; git diff, log and show are, with a warning on the rule
-#   line that it also permits --output=FILE.
+# report: requests counted, then count TAB auto|ro|- TAB tool TAB shape, most frequent first; a
+#   compound Bash request counts once per part. `auto` marks shapes Claude Code allows by itself
+#   (read in 2.1.329): what asked was another part, a redirection, or a hook, whose ask no allow rule
+#   can stop (lane-safety.sh's decision log names those), so a rule for the shape changes nothing.
+#   `ro` marks the other read-only shapes: Bash ones on this script's list, and MCP tools whose name
+#   has a word like get, list, read or search.
+# suggest: count TAB rule for the `ro` shapes seen, most frequent first: Bash(<shape>:*), or the MCP
+#   tool's name. Advice only: it writes no settings; add what you want to permissions.allow yourself.
+#   Never an interpreter, shell, task runner, env, xargs, sudo or gh api, whatever the list says.
+#   Built-in tools are left out: a Read rule would read any path. Programs that read but have a flag
+#   that runs a command or writes a file (rg --pre, jj --config, kubectl --kubeconfig, cargo tree
+#   --config, tree -o, file -C, actionlint -shellcheck, typos -w) are not on the read-only list.
 # Env: WAAAGH_PERMISSION_LOG=on (the hook's opt-in), ORCHESTRATE_STATE_DIR, ORCHESTRATE_NOW (clock, tests).
 # Exit: 0; the hook always 0; 2 a usage error.
 # shellcheck disable=SC2034 # the subs_* and ghsubs_* lists are read by name (${!v}) in subs_of and gh_group
@@ -46,15 +48,20 @@ dir=${ORCHESTRATE_STATE_DIR:-${HOME:-/nonexistent}/.claude/orchestrate}/permissi
 log=$dir/requests.tsv
 max_bytes=1048576
 
-# Read-only shapes: a whole program, or "program subcommand".
-ro_shapes=" ls pwd cat head tail wc grep which stat du df diff cmp date whoami uname basename dirname realpath readlink "
-ro_shapes+=" git_status git_log git_diff git_show git_rev-parse git_ls-files git_blame git_describe git_merge-base git_cat-file git_shortlog "
-ro_shapes+=" gh_pr_view gh_pr_list gh_pr_diff gh_pr_checks gh_pr_status gh_issue_view gh_issue_list gh_issue_status gh_run_view gh_run_list "
-ro_shapes+=" gh_repo_view gh_release_view gh_release_list gh_search_issues gh_search_prs gh_search_repos gh_search_code gh_search_commits "
-ro_shapes+=" npm_ls npm_view docker_ps docker_images docker_logs docker_inspect brew_list brew_info "
+# Shapes Claude Code allows by itself, with the flags it knows only read.
+auto_shapes=" ls pwd cat head tail wc grep which stat du df diff cmp date whoami uname basename dirname realpath readlink "
+auto_shapes+=" git_status git_log git_diff git_show git_rev-parse git_ls-files git_blame git_describe git_merge-base git_cat-file git_shortlog "
+auto_shapes+=" gh_pr_view gh_pr_list gh_pr_diff gh_pr_checks gh_pr_status gh_issue_view gh_issue_list gh_issue_status gh_run_view gh_run_list "
+auto_shapes+=" gh_repo_view gh_release_view gh_release_list gh_search_issues gh_search_prs gh_search_repos gh_search_code gh_search_commits "
+auto_shapes+=" gh_label_list gh_workflow_list gh_workflow_view gh_auth_status docker_ps docker_images docker_logs docker_inspect "
 
-# Read-only shapes whose rule also permits writing a file; suggest says so on the rule's line.
-output_shapes=" git_diff git_log git_show git_blame git_shortlog "
+# Read-only shapes it asks about: a whole program, or "program subcommand".
+ro_shapes=" gh_run_watch gh_repo_list gh_variable_list npm_ls npm_view brew_list brew_info "
+
+# Words in an MCP tool's name (its last part, split at _ and -) that say it reads; a word that says it changes
+# something wins over them.
+mcp_read=" get list read search find view status describe follow show "
+mcp_write=" set create delete update add remove write send post launch run start stop cancel merge resume execute mark install edit "
 
 # Never suggested, whatever ro_shapes says: each would allow running anything.
 never=" bash sh zsh dash fish ksh csh tcsh python python3 node deno ruby perl php lua osascript awk "
@@ -353,9 +360,20 @@ ranked() {
     END { for (k in c) print c[k] "\t" k }' "${files[@]}" | LC_ALL=C sort -t $'\t' -k1,1nr -k3,3 -k2,2
 }
 
-# is_ro TOOL SHAPE / is_never SHAPE
+# is_ro TOOL SHAPE / is_auto TOOL SHAPE / is_never SHAPE
 key() { local k=${1// /_}; printf '%s' "$k"; }
-is_ro() { [[ "$1" == Bash && "$ro_shapes" == *" $(key "$2") "* ]]; }
+is_ro() {
+  local w read=no
+  if [[ "$1" == Bash ]]; then [[ "$ro_shapes" == *" $(key "$2") "* ]]; return; fi
+  [[ "$1" == mcp__*__* ]] || return 1
+  w=${1##*__} w=${w//[_-]/ }
+  for w in $w; do
+    [[ "$mcp_write" != *" $w "* ]] || return 1
+    [[ "$mcp_read" != *" $w "* ]] || read=yes
+  done
+  [[ $read == yes ]]
+}
+is_auto() { [[ "$1" == Bash && "$auto_shapes" == *" $(key "$2") "* ]]; }
 is_never() {
   local prog=${1%% *} k
   k=$(key "$1")
@@ -377,6 +395,7 @@ report() {
     ((top == 0 || rows <= top)) || break
     mark=-
     is_ro "$tool" "$shape" && mark=ro
+    is_auto "$tool" "$shape" && mark=auto
     printf '%s\t%s\t%s\t%s\n' "$count" "$mark" "$tool" "$shape"
   done < <(ranked)
 }
@@ -385,14 +404,14 @@ suggest() {
   (($# == 0)) || { echo "permission-log.sh: suggest takes no arguments" >&2; usage; }
   local count tool shape
   echo "# Advice only: nothing was written. Add the rules you want to permissions.allow yourself."
-  echo "# A rule matches any arguments: Bash(cat:*) reads any file you can."
+  echo "# A Bash rule matches any arguments. Shapes Claude Code already allows are left out (report marks them auto)."
   while IFS=$'\t' read -r count tool shape; do
     is_ro "$tool" "$shape" || continue
     is_never "$shape" && continue
-    if [[ "$output_shapes" == *" $(key "$shape") "* ]]; then
-      printf '%s\tBash(%s:*)\t# also permits --output=FILE, which writes a file\n' "$count" "$shape"
+    if [[ "$tool" != Bash ]]; then
+      printf '%s\t%s\t# read-only by its name alone: check what the tool does\n' "$count" "$shape"
     elif [[ "$shape" == "gh "* ]]; then
-      printf '%s\tBash(%s:*)\t# also permits --web, which opens a browser, and -R for any repository\n' "$count" "$shape"
+      printf '%s\tBash(%s:*)\t# also permits -R for any repository\n' "$count" "$shape"
     else
       printf '%s\tBash(%s:*)\n' "$count" "$shape"
     fi

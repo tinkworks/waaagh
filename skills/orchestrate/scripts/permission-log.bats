@@ -276,21 +276,23 @@ EOF
   [ -z "$output" ]
 }
 
-@test "report ranks shapes by count, counts each part of a compound, and marks the read-only ones" {
+@test "report ranks shapes by count, counts each part of a compound, and marks auto-allowed and read-only ones" {
   mkdir -p "${LOG%/*}"
   {
     printf '2025-12-13T00:00:00Z\tBash\tgit status\n%.0s' 1 2 3
     printf '2025-12-13T00:00:00Z\tBash\tpython3 ; ls\n'
     printf '2025-12-13T00:00:00Z\tBash\tls\n'
+    printf '2025-12-13T00:00:00Z\tBash\tgh run watch\n'
     printf '2025-12-13T00:00:00Z\tBash\tgit push\n'
     printf '2025-12-13T00:00:00Z\tWebFetch\tWebFetch\n'
   } >"$LOG"
   run "$S" report
   [ "$status" -eq 0 ]
-  expected="requests=7 log=$LOG
-3	ro	Bash	git status
-2	ro	Bash	ls
+  expected="requests=8 log=$LOG
+3	auto	Bash	git status
+2	auto	Bash	ls
 1	-	WebFetch	WebFetch
+1	ro	Bash	gh run watch
 1	-	Bash	git push
 1	-	Bash	python3"
   [ "$output" = "$expected" ]
@@ -300,39 +302,38 @@ EOF
 
 @test "suggest: read-only shapes only, as advice; never an interpreter, shell, runner, env, xargs, sudo or gh api" {
   mkdir -p "${LOG%/*}"
-  for s in "git status" "ls" "ls" "gh pr view" "gh api" "bash" "python3" "node" "env" "xargs" "sudo" "make" "npx" "git push" "rm" "sh"; do
+  for s in "gh run watch" "gh run watch" "gh repo list" "npm ls" "gh api" bash python3 node env xargs sudo make npx "git push" rm sh; do
     printf '2025-12-13T00:00:00Z\tBash\t%s\n' "$s"
   done >"$LOG"
   printf '2025-12-13T00:00:00Z\tRead\tRead\n' >>"$LOG"
   run "$S" suggest
   [ "$status" -eq 0 ]
   [[ "$output" == *"Advice only: nothing was written"* ]]
-  [[ "$output" == *$'2\tBash(ls:*)'* ]]
-  [[ "$output" == *$'1\tBash(git status:*)'* ]]
-  [[ "$output" == *$'1\tBash(gh pr view:*)'* ]]
-  for bad in "gh api" bash python3 node env xargs sudo make npx "git push" rm sh Read; do
-    if [[ "$output" == *"($bad"* || "$output" == *"Read"* ]]; then echo "suggested: $bad"; false; fi
-  done
+  [ "$(grep -v '^#' <<<"$output")" = $'2\tBash(gh run watch:*)\t# also permits -R for any repository
+1\tBash(gh repo list:*)\t# also permits -R for any repository
+1\tBash(npm ls:*)' ]
   [ ! -e "$HOME/.claude/settings.json" ]
 }
 
-@test "suggest: never a shape whose read-only use has a flag that runs a command or writes a file; git diff, log and show warn" {
+@test "suggest: never a shape Claude Code allows by itself, nor one with a flag that runs a command or writes a file" {
   mkdir -p "${LOG%/*}"
-  for s in rg tree file "jj status" "jj log" "jj diff" "jj show" "kubectl get" "kubectl describe" "kubectl logs" "cargo tree" \
-    "git diff" "git log" "git show" "git blame" "git shortlog" "git status" "gh pr view"; do
+  for s in ls cat "git status" "git diff" "git log" "gh pr view" "gh search code" "gh label list" "docker ps" \
+    rg tree file "jj status" "jj log" "kubectl get" "kubectl logs" "cargo tree"; do
     printf '2025-12-13T00:00:00Z\tBash\t%s\n' "$s"
   done >"$LOG"
   run "$S" suggest
   [ "$status" -eq 0 ]
-  for bad in rg tree file jj kubectl "cargo tree"; do
-    if [[ "$output" == *"($bad"* ]]; then echo "suggested: $bad"; false; fi
-  done
-  for s in diff log show blame shortlog; do
-    [[ "$output" == *$'1\tBash(git '"$s"$':*)\t# also permits --output=FILE, which writes a file'* ]]
-  done
-  [[ "$output" == *$'1\tBash(git status:*)\n'* || "$output" == *$'1\tBash(git status:*)' ]]
-  [[ "$output" != *"git status:*)"$'\t'* ]]
-  [[ "$output" == *$'1\tBash(gh pr view:*)\t# also permits --web, which opens a browser, and -R for any repository'* ]]
+  [ "$(wc -l <<<"$output")" -eq 2 ]
+}
+
+@test "suggest: an MCP tool named for reading, by its full name; never one named for a change, nor a built-in tool" {
+  mkdir -p "${LOG%/*}"
+  for s in mcp__srv__list_things mcp__srv__get-thing mcp__srv__get_and_delete mcp__srv__send_message mcp__list__frob mcp__srv__updates Read; do
+    printf '2025-12-13T00:00:00Z\t%s\t%s\n' "$s" "$s"
+  done >"$LOG"
+  run "$S" suggest
+  [ "$status" -eq 0 ]
+  [ "$(grep -v '^#' <<<"$output" | cut -f1,2)" = $'1\tmcp__srv__get-thing\n1\tmcp__srv__list_things' ]
 }
 
 @test "no log yet: report and suggest say so with no rows" {

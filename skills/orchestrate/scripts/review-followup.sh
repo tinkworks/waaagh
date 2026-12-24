@@ -18,9 +18,11 @@
 #         ends when the earliest review by an OWNER, a MEMBER, the App or the review bot, other than
 #         the PR author, was submitted; --round-end overrides that time. A thread by anybody else is
 #         class `ignored`, with its author and link and no summary: nothing to fix, file or answer,
-#         only to show the owner. One in which an owner or a member asked for something counts from
+#         only to show the owner. Class `unclear` is one whose latest trusted reply begins like an
+#         answer but is not an exact one: who and link are that reply's, and a person has to look.
+#         One in which an owner or a member asked for something counts from
 #         that comment on (_threads.sh). Last line on stderr:
-#         "pr=<n> unresolved=<n> first=<n> later=<n> own=<n> optional=<n> round-end=<iso|none> [ignored=<n>]".
+#         "pr=<n> unresolved=<n> first=<n> later=<n> own=<n> optional=<n> round-end=<iso|none> [ignored=<n>] [unclear=<n>]".
 #   file  settle ONE thread as a follow-up: open a new issue (--title) or add the finding to an
 #         open issue with the same root cause (--append M), reply "follow-up #M" on the thread and
 #         resolve it (thread-resolve.sh), then put the issue in the cloud dispatch queue
@@ -93,6 +95,8 @@ read_thread() {
     { echo "review-followup: the comments of thread $thread could not all be read" >&2; exit 4; }
   jq -e '.[0].threads[0].lead' >/dev/null <<<"$t" ||
     { echo "refused: thread $thread is by $(jq -r '.[0].threads[0].by' <<<"$t"), and nobody who counts asked for anything in it; it is the owner's to settle (thread-resolve.sh)"; exit 3; }
+  ! jq -e '.[0].threads[0].doubt' >/dev/null <<<"$t" ||
+    { echo "refused: the latest reply in thread $thread, $(jq -r '.[0].threads[0].last.url // "-"' <<<"$t"), begins like an answer but is not an exact one (_threads.sh); a person has to look"; exit 3; }
 }
 
 case "$cmd" in
@@ -145,21 +149,21 @@ case "$cmd" in
       awk -F'\t' '$3 == "fixing" || $3 == "repairing" { f = 1 } END { exit !f }'; then
       after_fix=yes
     fi
-    orch_threads_ignored "$judged" | sed -n -e '/^reply-ignored /p' -e '/^thread-unknown /p' >&2
+    orch_threads_ignored "$judged" | sed -E '/^thread-(ignored|unclear) /d' >&2   # those are rows
     jq -r --arg end "$round_end" --arg pr "$pr" --arg re "$optional_re" --arg fixed "$after_fix" "$ORCH_THREAD_JQ"'
       .[0] | .me as $me
       | [.threads[] | .lead as $c
-         | (if $c == null then "ignored" elif ($me != "" and ($c | human($me))) then "own" elif $end == "" or $c.createdAt <= $end then "first"
+         | (if $c == null then "ignored" elif .doubt then "unclear" elif ($me != "" and ($c | human($me))) then "own" elif $end == "" or $c.createdAt <= $end then "first"
             else "later" end) as $k
          | {class: (if ($k == "later" or ($k == "first" and $fixed == "yes")) and (($c.body // "") | test($re; "i"))
                     then "optional" else $k end),
-            id, at: "\(.path):\(.line // .originalLine // "-")", who: (if $c == null then .by else $c.author.login // "-" end),
-            url: (if $c == null then .at else $c.url // "-" end),
+            id, at: "\(.path):\(.line // .originalLine // "-")", who: (if $c == null then .by elif .doubt then (.last | by_whom) else $c.author.login // "-" end),
+            url: (if $c == null then .at elif .doubt then .last.url // "-" else $c.url // "-" end),
             sum: ($c.body // "" | gsub("<[^>]*>|!\\[[^]]*\\]\\([^)]*\\)|\\*\\*"; "") | split("\n")
                   | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")) | (first // "-") | gsub("\t"; " ") | .[0:120])}]
-      | (map(select(.class == "ignored")) | length) as $ign
+      | (map(select(.class == "ignored")) | length) as $ign | (map(select(.class == "unclear")) | length) as $unc
       | (.[] | [.class, .id, .at, .who, .url, .sum] | @tsv),
-        ("pr=\($pr) unresolved=\(length - $ign) first=\(map(select(.class == "first")) | length) later=\(map(select(.class == "later")) | length) own=\(map(select(.class == "own")) | length) optional=\(map(select(.class == "optional")) | length) round-end=\(if $end == "" then "none" else $end end)\(if $ign > 0 then " ignored=\($ign)" else "" end)"
+        ("pr=\($pr) unresolved=\(length - $ign - $unc) first=\(map(select(.class == "first")) | length) later=\(map(select(.class == "later")) | length) own=\(map(select(.class == "own")) | length) optional=\(map(select(.class == "optional")) | length) round-end=\(if $end == "" then "none" else $end end)\(if $ign > 0 then " ignored=\($ign)" else "" end)\(if $unc > 0 then " unclear=\($unc)" else "" end)"
          | "SUMMARY\t" + .)' <<<"$judged" | awk -F'\t' '$1 == "SUMMARY" { print $2 > "/dev/stderr"; next } { print }'
     ;;
 

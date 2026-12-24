@@ -141,7 +141,7 @@ JSON
   [ "$status" -eq 0 ]
   [ "$output" = "resolved PRRT_x pr=7" ]
   [ "$(cat "$FX/writes")" = $'reply\nresolve' ]
-  [[ "$(jq -r '.[0]' "$FX/replies.json")" == "follow-up #5"*"<!-- waaagh:reply thread=PRRT_x key="* ]]
+  [[ "$(jq -r '.[0]' "$FX/replies.json")" == "follow-up #5"*"<!-- waaagh:reply thread=PRRT_x key="*$'\n<!-- waaagh:answer -->' ]]   # the last line: _threads.sh
   run tr_ --thread PRRT_x --pr 7 --reply "follow-up #5"
   [ "$status" -eq 0 ]
   [ "$output" = "unchanged PRRT_x pr=7" ]

@@ -70,7 +70,8 @@
    your report): for one you agree with, push the fix in this pass,
    then reply on the thread with the commit SHA and resolve it (a cloud session cannot resolve:
    it replies, and the local `thread-sweep.sh resolve` resolves it). For one you disagree with,
-   reply starting "Disagree:" with the reason. "Agreed", "proposed fix" or "deferred" with no
+   reply starting "Disagree:" with the reason. A reply that is more than the SHA ends with the
+   line `<!-- waaagh:answer -->`, which says it is an answer and no request. "Agreed", "proposed fix" or "deferred" with no
    pushed commit is not an answer: it blocks the merge loop until a repair is sent (#209). Defer
    only a minor or cosmetic finding, with the issue you filed for it in the reply; one that can
    crash, hang or corrupt state is fixed now. Before your report, list the PR's unresolved

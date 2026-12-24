@@ -48,7 +48,7 @@ named() {
   for i in 4 5 6 7 8 9 10; do
     [ "$(calls "issues/$((30 + i))/labels")" -eq 0 ] || { echo "${COUNTS[$((i - 4))]}: $output"; false; }
   done
-  [ "$(grep -c '^pr-ignored' <<<"$output")" -eq 4 ]
+  [ "$(sed '/^for the owner:$/,$d' <<<"$output" | grep -c '^pr-ignored')" -eq 4 ]
 }
 
 @test "stale label: a stranger's PR naming the issue does not keep it; one that counts does" {
@@ -87,6 +87,7 @@ named() {
   ORCHESTRATE_AUTHOR='app/x' run cyc --dry-run
   [[ "$output" == *"pr-ignored open PR #101 by maybe (CONTRIBUTOR) names #31 and stops work on it: its author may be the owner"* ]] || { echo "$output"; false; }
   [[ "$output" == *"#102 by stranger (NONE) names #32 and does not stop work on it"* ]]
+  [[ "$output" == *$'\nfor the owner:\n'*"pr-ignored open PR #102 https://github.com/o/r/pull/102 by stranger (NONE) names #32"*$'\npass merged='* ]] || { echo "$output"; false; }
 }
 
 @test "a list of open PRs cut at its limit proves no issue free: no dispatch, no label cleared" {
@@ -111,6 +112,29 @@ named() {
   grep -qxF 'gh api -X POST repos/o/r/issues/90/labels -f labels[]=cloud-repair' "$FX/calls"
   [ "$(calls 'issues/91/labels')" -eq 0 ]
   [ "$(calls 'issues/92/labels -f labels[]=cloud-repair')" -eq 0 ]
+}
+
+@test "a pass ends with what only the owner can look at: each once with its link, holds first, capped; an unclear reply starts no repair" {
+  printf '90\tBLOCK\t%s\tMERGEABLE\t3\tthreads=unclear\n' "${H40:0:9}" >"$FX/rows"
+  stub pr-ready.sh 'cat "$FX/rows"; for i in $(seq "$(cat "$FX/k")"); do echo "thread-ignored #92 https://x/$i by stranger (NONE)" >&2; done
+    echo "thread-ignored #92 https://x/1 by stranger (NONE)" >&2
+    echo "thread-unclear #90 https://y by stranger (NONE): dev (OWNER) replied https://y2, which begins like an answer" >&2'
+  pr 90
+  echo 2 >"$FX/k"
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\nfor the owner:\nthread-unclear #90 https://y by stranger (NONE): dev (OWNER) replied https://y2, which begins like an answer
+thread-ignored #92 https://x/1 by stranger (NONE)\nthread-ignored #92 https://x/2 by stranger (NONE)\npass merged='* ]] || { echo "$output"; false; }
+  [ "$(calls 'issues/90/labels')" -eq 0 ]
+  echo 25 >"$FX/k"
+  run cyc
+  [ "$(sed -n '/^for the owner:$/,$p' <<<"$output" | grep -c .)" -eq 23 ] || { echo "$output"; false; }
+  [[ "$output" == *$'\nfor the owner:\nthread-unclear #90 '*$'\nthread-ignored #92 https://x/19 by stranger (NONE)\nand 6 more\npass merged='* ]] || { echo "$output"; false; }
+  # Nothing to say: no such part. And the routine is told to copy it.
+  echo 'exit 0' >"$FX/k"; stub pr-ready.sh 'cat "$FX/rows"'
+  run cyc
+  [[ "$output" != *"for the owner:"* ]]
+  grep -qF 'from its line "for the owner:" on' "$SCRIPTS/../templates/routines/orchestrator.txt"
 }
 
 # --- the readers of open PRs, against a gh that answers `gh pr list` (no association there) and REST

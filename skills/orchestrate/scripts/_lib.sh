@@ -200,8 +200,10 @@ orch_self_into() {
 }
 
 # orch_thread_lines [FILE]: what pr-ready.sh and thread-sweep.sh say (on stderr) about review threads that
-# don't count. A script that merges, or asks for a merge, passes them on before it does.
-orch_thread_lines() { grep -E '^((thread|reply)-(ignored|unknown)|pr-ready: whether) ' ${1+"$1"} || true; }
+# don't count, or that a reply in one holds open. A script that merges, or asks for a merge, passes them on
+# before it does.
+ORCH_THREAD_LINE='^((thread|reply)-(ignored|unknown|unclear|request)|pr-ready: whether) '
+orch_thread_lines() { grep -E "$ORCH_THREAD_LINE" ${1+"$1"} || true; }
 
 # Whose open pull request stops work on the issue it names (#898): anyone can open one that says
 # "Fixes #N". It counts when its branch is in this repository (only someone with write access can push

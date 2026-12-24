@@ -12,6 +12,9 @@
 #            of people who count: a stranger's comment neither reopens nor answers a thread.
 #            answer: ignored  a thread by somebody who doesn't count: nothing to do but tell the
 #                           owner; ref is who started it, "login (ASSOCIATION)"
+#                  | unclear  a stranger's thread whose latest trusted reply begins like an answer but is
+#                           not an exact one (_threads.sh): no repair, no resolve, a person has to look;
+#                           ref is who replied, url the reply
 #                  | issue  the last reply links an issue (`#N` or an issues/N URL; not the PR itself)
 #                  | fix    the last reply names a commit of the PR (a 7-40 hex sha or a commit URL)
 #                  | declined  an optional finding answered without a fix (#257): the starter's
@@ -27,16 +30,16 @@
 #                           when such a reply exists (a failed read leaves the thread open)
 #                  | open   no reply yet, the thread's starter spoke last, or the reply names neither
 #            Last line, on stderr (with --summary, the only line, on stdout):
-#              threads unresolved=<n> answered=<n> resolve-now=#a,#b|- repair=#c|- [stalled=#d,...] [ignored=#e,...]
+#              threads unresolved=<n> answered=<n> resolve-now=#a,#b|- repair=#c|- [stalled=#d,...] [ignored=#e,...] [unclear=#f,...]
 #            resolve-now: every unresolved thread on the PR is answered, so resolving them is all it
 #            needs (not a repair target). repair: at least one thread is open or stalled. stalled
 #            (only when there is one): PRs with a stalled thread, which no session is still working
 #            on: send a repair, do not wait. ignored (only when there is one): PRs with an ignored
-#            thread, which unresolved= does not count. "reply-ignored #<pr> ..." lines before it (stderr) name
+#            thread, which unresolved= does not count; unclear, likewise, those with an unclear one. "reply-ignored #<pr> ..." lines before it (stderr) name
 #            comments, in threads that count, by people who may be members.
 #   resolve  resolve each answered thread on PR N with thread-resolve.sh (no new reply: the answer
-#            is already on the thread); open, stalled and ignored threads are left alone. Prints
-#            thread-resolve.sh's lines, then "pr=<n> resolved=<n> open=<n> failed=<n> [ignored=<n>]".
+#            is already on the thread); open, stalled, unclear and ignored threads are left alone. Prints
+#            thread-resolve.sh's lines, then "pr=<n> resolved=<n> open=<n> failed=<n> [ignored=<n>] [unclear=<n>]".
 # GraphQL first; where GitHub refuses it (Claude Code cloud sessions) the same scan runs over REST
 # (orch_gh_api / orch_gh_refused in _lib.sh, ORCHESTRATE_GH_API=auto|rest|graphql): the open PRs
 # from gh-rest-pr.sh list, each PR's threads from gh-rest-pr.sh thread-nodes (ccr/review_threads,
@@ -195,7 +198,8 @@ optional_re='🟡|🟣|\(optional\)|<!--\s*severity:\s*(nit|optional|pre-existin
 rows=$(jq -r --arg self "$self" --arg re "$optional_re" "$defs"'
   def answer($n; $oids; $h):
     (.last // .answer // {}) as $l
-    | if .unsure or (.lead == null and .answer == null) then ["ignored", .by] elif .lead != null and (answered | not) then ["open", "-"]
+    | if .unsure or (.lead == null and .answer == null) then ["ignored", .by] elif .doubt then ["unclear", (.last | by_whom)]
+      elif .lead != null and (.strange or (answered | not)) then ["open", "-"]
       else ($l.body // "") as $b
       | ([$b | (scan("(?:^|[^\\w&/])#([0-9]+)"), scan("/issues/([0-9]+)")) | .[0]
           | select(. != ($n | tostring))] | first) as $iss
@@ -210,10 +214,11 @@ rows=$(jq -r --arg self "$self" --arg re "$optional_re" "$defs"'
         else ["open", "-"] end
       end;
   .[] | .number as $n | [(.commits.nodes // [])[] | .commit.oid] as $oids | head as $h
-  | .threads[] | [$n, .id] + answer($n; $oids; $h) + [.lead.url // .at] | @tsv' <<<"$prs")
+  | .threads[] | [$n, .id] + answer($n; $oids; $h) + [if .doubt then .last.url // .at else .lead.url // .at end] | @tsv' <<<"$prs")
 
 summary_line=$(awk -F'\t' '
   $3 == "ignored" { if (!($1 in ig)) { ig[$1] = 1; il = il (il == "" ? "" : ",") "#" $1 }; next }
+  $3 == "unclear" { if (!($1 in uc)) { uc[$1] = 1; ul = ul (ul == "" ? "" : ",") "#" $1 }; next }
   NF >= 5 { u++; if (!($1 in seen)) { seen[$1] = 1; order[++k] = $1 }
             if ($3 == "open" || $3 == "stalled") open[$1]++; else a++
             if ($3 == "stalled" && !($1 in st)) { st[$1] = 1; sl = sl (sl == "" ? "" : ",") "#" $1 } }
@@ -222,22 +227,23 @@ summary_line=$(awk -F'\t' '
     for (i = 1; i <= k; i++) { p = order[i]
       if (open[p] > 0) rep = rep (rep == "" ? "" : ",") "#" p
       else now = now (now == "" ? "" : ",") "#" p }
-    printf "threads unresolved=%d answered=%d resolve-now=%s repair=%s%s%s\n", u, a, (now == "" ? "-" : now), (rep == "" ? "-" : rep), (sl == "" ? "" : " stalled=" sl), (il == "" ? "" : " ignored=" il)
+    printf "threads unresolved=%d answered=%d resolve-now=%s repair=%s%s%s%s\n", u, a, (now == "" ? "-" : now), (rep == "" ? "-" : rep), (sl == "" ? "" : " stalled=" sl), (il == "" ? "" : " ignored=" il), (ul == "" ? "" : " unclear=" ul)
   }' <<<"$rows")
 
 if [[ "$cmd" == scan ]]; then
   if [[ "$summary" == yes ]]; then orch_threads_ignored "$prs" >&2; echo "$summary_line"; exit 0; fi
   awk 'NF' <<<"$rows"
-  orch_threads_ignored "$prs" | sed -n -e '/^reply-ignored /p' -e '/^thread-unknown /p' >&2
+  orch_threads_ignored "$prs" | sed -E '/^thread-(ignored|unclear) /d' >&2   # those are rows
   echo "$summary_line" >&2
   exit 0
 fi
 
 # ---- resolve -----------------------------------------------------------------------------------
-resolved=0 open=0 failed=0 ignored=0 rc=0
+resolved=0 open=0 failed=0 ignored=0 unclear=0 rc=0
 while IFS=$'\t' read -r n id answer _ref _url; do
   [[ -n "$id" ]] || continue
   if [[ "$answer" == ignored ]]; then ignored=$((ignored + 1)); continue; fi
+  if [[ "$answer" == unclear ]]; then unclear=$((unclear + 1)); continue; fi
   if [[ "$answer" == open || "$answer" == stalled ]]; then open=$((open + 1)); continue; fi
   args=(--repo "$repo" --pr "$pr" --thread "$id")
   [[ "$dry" == no ]] || args+=(--dry-run)
@@ -249,5 +255,5 @@ while IFS=$'\t' read -r n id answer _ref _url; do
     *) failed=$((failed + 1)); ((rc == 9)) || rc=5 ;;
   esac
 done <<<"$rows"
-echo "pr=$pr resolved=$resolved open=$open failed=$failed$( ((ignored == 0)) || echo " ignored=$ignored")"
+echo "pr=$pr resolved=$resolved open=$open failed=$failed$( ((ignored == 0)) || echo " ignored=$ignored")$( ((unclear == 0)) || echo " unclear=$unclear")"
 exit "$rc"

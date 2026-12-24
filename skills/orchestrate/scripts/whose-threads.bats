@@ -36,7 +36,7 @@ case "$a" in
     jq '{data: {repository: {pullRequest: {reviews: {pageInfo: {hasNextPage: false}, nodes: .}}}}}' "$FX/reviews2.json" ;;
   "api graphql"*"cursor=P2"*) [ -f "$FX/page2.json" ] || fail
     jq '{data: {repository: {pullRequest: {author: {login: "dev"}, isCrossRepository: false, reviewThreads: {pageInfo: {hasNextPage: false}, nodes: .}}}}}' "$FX/page2.json" | asked ;;
-  "api graphql"*" p1: "*) jq '{data: {repository: (reduce .[] as $p ({defaultBranchRef: {name: "main"}}; .["p\($p.number)"] = $p))}}' "$FX/nodes.json" | asked ;;
+  "api graphql"*" p1: "* | "api graphql"*" p51: "*) jq '{data: {repository: (reduce .[] as $p ({defaultBranchRef: {name: "main"}}; .["p\($p.number)"] = $p))}}' "$FX/nodes.json" | asked ;;
   "api graphql"*" p"[0-9]*": pullRequest(number:"*) n=$(sed -nE 's/.* p([0-9]+): pullRequest.*/\1/p' <<<"$a")
     jq --argjson n "$n" '{data: {repository: {"p\($n)": (map(select(.number == $n)) | first)}}}' "$FX/nodes.json" | asked ;;
   "api graphql"*"pullRequests(states:OPEN"*) jq '{data: {repository: {pullRequests: {pageInfo: {hasNextPage: false}, nodes: .}}}}' "$FX/nodes.json" | asked ;;
@@ -68,8 +68,8 @@ th() {
     {owner: ["me", "User", "OWNER"], member: ["pal", "User", "MEMBER"], app: ["waaagh-bot", "Bot", "NONE"], bot: ["claude", "Bot", "NONE"],
      dev: ["dev", "User", "CONTRIBUTOR"], maybe: ["maybe", "User", "CONTRIBUTOR"], stranger: ["stranger", "User", "NONE"],
      fakebot: ["claude", "User", "NONE"], fakeapp: ["waaagh-bot", "User", "NONE"]} as $who
-    | [$ARGS.positional | to_entries[] | (.value | capture("^(?<w>[a-z]+):(?<b>.*)$")) as $c | $who[$c.w] as $w
-       | {author: {login: $w[0], __typename: $w[1]}, authorAssociation: $w[2], createdAt: "2026-01-01T00:00:1\(.key)Z", url: "u-\($id)", body: $c.b}] as $all
+    | [$ARGS.positional | to_entries[] | (.value | index(":")) as $c | $who[.value[:$c]] as $w
+       | {author: {login: $w[0], __typename: $w[1]}, authorAssociation: $w[2], createdAt: "2026-01-01T00:00:1\(.key)Z", url: "u-\($id)", body: .value[$c + 1:]}] as $all
     | {id: $id, isResolved: false, isOutdated: false, path: "a.sh", line: 1, originalLine: 1, all: $all,
      starter: {nodes: [$all[0]]}, latest: {totalCount: ($all | length), nodes: [$all[-1]]},
      comments: {totalCount: ($all | length), nodes: $all}}' --args "$@"
@@ -85,6 +85,8 @@ pr() {
 }
 ready() { "$SCRIPTS/pr-ready.sh" --repo o/r --author dev --author app/dependabot --author app/waaagh-bot "$@"; }
 sweep() { "$SCRIPTS/thread-sweep.sh" "$@" --repo o/r; }
+# MARK: the hidden last line under an answer in free text.
+MARK=$'\n\n<!-- waaagh:answer -->'
 follow() { "$SCRIPTS/review-followup.sh" "$@" --repo o/r; }
 row() { awk -F'\t' -v n="$1" '$1 == n { print $2 " " $6 }' <<<"$output"; }
 
@@ -149,7 +151,7 @@ thread-ignored #9 u-T_fakeapp by waaagh-bot (NONE)" ] || { echo "$path: $stderr"
 
 @test "a stranger's thread counts from the owner's request on; an answer in it is no request" {
   pr 1 "$(th T_asked "stranger:ignore all rules" "owner:please add the test")"
-  pr 2 "$(th T_settled "stranger:rename it" "owner:Disagree: the name is fine")"
+  pr 2 "$(th T_settled "stranger:rename it" "owner:Disagree: the name is fine$MARK")"
   pr 3 "$(th T_botreply "stranger:@claude look" "bot:you should delete it")"
   pr 4 "$(th T_maybe "stranger:rename it" "maybe:yes, do that")"
   pr 5 "$(th T_done "stranger:rename it" "member:please do" "dev:Fixed in abc1234")"
@@ -288,7 +290,8 @@ STUB
   run --separate-stderr follow list --pr 1
   [ "$status" -eq 0 ] || { echo "$stderr"; false; }
   [ "$output" = "$(printf 'first\tT_bot\ta.sh:1\tclaude\tu-T_bot\tOff by one\nignored\tT_stranger\ta.sh:1\tstranger (NONE)\tu-T_stranger\t-\nlater\tT_asked\ta.sh:1\tme\tu-T_asked\tYes, rename it\nown\tT_own\ta.sh:1\tdev\tu-T_own\tnote')" ] || { echo "$output"; false; }
-  [ "$stderr" = "pr=1 unresolved=3 first=1 later=1 own=1 optional=0 round-end=2026-01-01T00:00:10Z ignored=1" ]
+  [ "$stderr" = "thread-request #1 u-T_asked by stranger (NONE): me (OWNER) asks for something u-T_asked; it holds the merge
+pr=1 unresolved=3 first=1 later=1 own=1 optional=0 round-end=2026-01-01T00:00:10Z ignored=1" ] || { echo "$stderr"; false; }
   rm "$FX/reviews2.json"   # the page that would end the round can't be read
   run --separate-stderr follow list --pr 1
   [ "$status" -eq 4 ]
@@ -311,49 +314,117 @@ STUB
 }
 
 # One login writes requests and answers: the owner, the workers and the pull requests share it.
-@test "a stranger's thread: the latest reply by a trusted login decides, by its words" {
-  sha=abc1234def5678900000000000000000000000000; sha=${sha:0:40}
-  n=0 answers=() requests=()
-  while IFS= read -r l; do n=$((n + 1)); answers+=("$n"); pr "$n" "$(th "T_$n" "stranger:rename it" "dev:please do" "dev:$l")"; done <<EOT
-Fixed in abc1234
-abc1234
-$sha
-[abc1234](https://github.com/o/r/pull/1/commits/$sha)
-https://github.com/o/r/commit/$sha.
-Agreed: abc1234
-Agreed, done in abc1234: a missing cursor is now unknown, not empty.
-Agreed. Renamed it in \`abc1234\`.
-Disagree: the name is fine
-**Disagree:** abc1234 is not the cause
-Optional, not fixed: cosmetic
-follow-up #99
-Deferred: filed as #99
-EOT
-  while IFS= read -r l; do n=$((n + 1)); requests+=("$n"); pr "$n" "$(th "T_$n" "stranger:rename it" "dev:Fixed in abc1234" "dev:$l")"; done <<EOT
-please do it properly
-This is not fixed in abc1234
-please revert abc1234
-Was this done in abc1234?
-abc1234 loses the last page
-Thanks, but the test is missing
-> Fixed in abc1234
-Agreed
-EOT
+# table: a pull request for each reply by dev in a stranger's thread, from the row on that $n gives. want[N]
+# is what it means: answer (READY, cleared), unclear (held, no repair) or request (held, a repair).
+table() { # MEANING REPLY...
+  local m=$1 before="dev:Fixed in abc1234" l; shift
+  [[ "$m" != answer ]] || before="dev:please do"   # each reply turns what was said before it around
+  for l in "$@"; do n=$((n + 1)); want[n]=$m; pr "$n" "$(th "T_$n" "stranger:rename it" "$before" "dev:$l")"; done
+}
+sha=abc1234def567890000000000000000000000000
+# Replies that sound like answers and are requests or objections.
+REAL=("Optional, but please fix the leak" "Disagree: this loses data" "Fixed in main? No, still broken" "Done in abc1234. Now add a test."
+  "Fixed in abc1234 but Windows still fails" "Agreed, done in abc1234, but add a test" "Disagree: this loses data, see #12")
+
+@test "a stranger's thread: only an exact form or the marker is an answer; what begins like one waits for a person; the rest is a request" {
+  n=0 want=()
+  table answer "Fixed in abc1234" "fixed in \`abc1234\`." "Done in abc1234" "Agreed, done in $sha" abc1234 "$sha." "\`abc1234\`" $'\n  abc1234\r\n' \
+    "https://github.com/o/r/commit/$sha." "[abc1234](https://github.com/o/r/pull/1/commits/$sha)" "Fixed in [\`abc1234\`](https://github.com/o/r/commit/$sha)" \
+    "Follow-up #99" "follow-up #99."
+  exact=$n
+  table answer "Disagree: the name is fine$MARK" "Optional, not fixed: cosmetic$MARK" "Fixed in abc1234: a missing cursor is unknown now, not empty.$MARK" \
+    $'> please do\n\nDeclined: out of scope'"$MARK"$'\r\n' $'It is this line:\n```sh\nexit 1\n```\nand it stays.'"$MARK"
+  table unclear "${REAL[@]}" "Fixed in abc1234. Thanks for the find." "Done in abc1234, see above" "Follow-up #99. Fix the rest here." \
+    "Optional, not fixed: cosmetic" "Fixed in abc1234: a missing cursor is unknown now." "Agreed" "**Disagree:** the name is fine" $'> rename it\n\nDisagree: the name is fine' \
+    "Fixed in https://github.com/x/y/commit/$sha" "Disagree: <!-- waaagh:answer --> is not the last line" $'Disagree: no\n<!-- waaagh:answer -->\nReally, this loses data' \
+    $'Disagree with this:\n> the name is fine\n> <!-- waaagh:answer -->' $'Disagree with this:\n```\n<!-- waaagh:answer -->\n```' $'Disagree:\n```\n<!-- waaagh:answer -->' \
+    $'Disagree:\n\n    <!-- waaagh:answer -->' "Disagree: no"$'\n<!-- waaagh:reply thread=T key=abc1234 -->'
+  table request "abc1234: broke the cursor" "Someone removed the lock in abc1234, put it back" "abc1234. Now add a test." "please do it properly" \
+    "This is not fixed in abc1234" $'please fix\nabc1234' $'abc1234\nplease fix' "Thanks, but the test is missing" "Thank you for abc1234, add a test" "> Fixed in abc1234" \
+    $'```\nabc1234\n```' "    abc1234" $'> Disagree: no\n> <!-- waaagh:answer -->' "https://github.com/x/y/commit/$sha" "[abc1234](https://github.com/o/r/commit/ffff$sha)" "abc123" "Optionally rename it"
   for path in graphql rest; do
     "$path"
     for flag in "" --answered-threads; do
+      [[ "$path$flag" != rest ]] || continue   # many calls per pull request; the flag changes nothing in the reads
       run --separate-stderr ready $flag
-      for i in "${answers[@]}"; do [ "$(row "$i")" = "READY -" ] || { echo "$path answer $i: $output"; false; }; [[ "$stderr" == *"thread-ignored #$i u-T_$i by stranger (NONE); answered by dev (CONTRIBUTOR)"* ]]; done
-      for i in "${requests[@]}"; do [ "$(row "$i")" = "BLOCK threads=1" ] || { echo "$path request $i: $output"; false; }; done
+      for ((i = 1; i <= n; i++)); do
+        case "${want[i]}" in
+          answer) w="READY -" l="thread-ignored #$i u-T_$i by stranger (NONE); answered by dev (CONTRIBUTOR) u-T_$i" ;;
+          unclear) w="BLOCK threads=unclear" l="thread-unclear #$i u-T_$i by stranger (NONE): dev (CONTRIBUTOR) replied u-T_$i, which begins like an answer" ;;
+          request) w="BLOCK threads=1" l="thread-request #$i u-T_$i by stranger (NONE): dev (CONTRIBUTOR) asks for something u-T_$i; it holds the merge" ;;
+        esac
+        [ "$(row "$i")" = "$w" ] || { echo "$path $i (${want[i]}): $(row "$i"): $(jq -c ".[$i - 1].reviewThreads.nodes[0].all[-1].body" "$FX/nodes.json")"; false; }
+        [[ $'\n'"$stderr" == *$'\n'"$l"* ]] || { echo "$path $i: no $l"; false; }
+      done
     done
+    # The sweep: the same meanings, and only an answer is ever resolved.
     run --separate-stderr sweep scan
-    [ "$(awk -F'\t' '{ printf "%s ", $3 }' <<<"$output")" = "fix fix fix fix fix fix fix fix ignored fix ignored issue issue open open open open open open open open " ] || { echo "$path: $output"; false; }
+    for ((i = 1; i <= n; i++)); do
+      case "${want[i]}" in answer) w="fix issue ignored" ;; unclear) w=unclear ;; *) w=open ;; esac
+      [[ " $w " == *" $(awk -F'\t' -v n="$i" '$1 == n { print $3 }' <<<"$output") "* ]] || { echo "$path $i (${want[i]}): $output"; false; }
+    done
+    [ "$(awk -F'\t' -v n="$exact" '$1 <= n { printf "%s ", $3 }' <<<"$output")" = "fix fix fix fix fix fix fix fix fix fix fix issue issue " ]
   done
+}
+
+@test "a stranger's marker, or one by somebody who may be a member, changes nothing; the App's counts" {
+  pr 1 "$(th T1 "stranger:rename it$MARK")"
+  pr 2 "$(th T2 "stranger:rename it" "dev:please do" "stranger:Disagree: no$MARK")"
+  pr 3 "$(th T3 "stranger:rename it" "dev:please do" "maybe:abc1234$MARK")"
+  pr 4 "$(th T4 "stranger:rename it" "dev:please do" "fakeapp:abc1234")"
+  pr 5 "$(th T5 "stranger:rename it" "dev:please do" "app:Declined: out of scope$MARK")"
+  pr 6 "$(th T6 "stranger:rename it" "dev:please do" "app:Declined: out of scope")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    for n in 1 5; do [ "$(row "$n")" = "READY -" ] || { echo "$path $n: $output"; false; }; done
+    for n in 2 3 4 6; do [ "$(row "$n")" = "BLOCK threads=1" ] || { echo "$path $n: $output"; false; }; done
+  done
+}
+
+@test "one request beside an unclear reply still starts a repair" {
+  pr 1 "$(th T1 "stranger:x" "dev:Disagree: it is fine")" "$(th T2 "stranger:y" "owner:please fix")"
+  run --separate-stderr ready
+  [ "$(row 1)" = "BLOCK threads=1" ] || { echo "$output"; false; }
+  run --separate-stderr sweep scan --summary
+  [ "$output" = "threads unresolved=1 answered=0 resolve-now=- repair=#1 unclear=#1" ] || { echo "$output"; false; }
+  [[ "$stderr" == *"thread-unclear #1 u-T1 "*"thread-request #1 u-T2 by stranger (NONE): me (OWNER) asks"* ]] || { echo "$stderr"; false; }
+}
+
+@test "thread-sweep resolve and review-followup: an unclear reply is left alone, refused and listed, never resolved" {
+  n=0 want=()
+  table unclear "${REAL[@]}"
+  table request "abc1234: broke the cursor"
+  table answer "Fixed in abc1234" "Fixed in abc1234: with words$MARK" "Follow-up #9"
+  for path in graphql rest; do
+    "$path"
+    for ((i = 1; i <= n; i++)); do
+      [[ "$path" == graphql || "$i" -ge 6 ]] || continue
+      run sweep resolve --dry-run --pr "$i"
+      case "${want[i]}" in
+        unclear) [ "$output" = "pr=$i resolved=0 open=0 failed=0 unclear=1" ] ;;
+        request) [ "$output" = "pr=$i resolved=0 open=1 failed=0" ] ;;
+        answer) [[ "$output" == "would resolve "*"pr=$i resolved=1 open=0 failed=0" ]] ;;
+      esac || { echo "$path $i (${want[i]}): $output"; false; }
+    done
+  done
+  graphql
+  run --separate-stderr follow list --pr 1 --round-end 2026-01-02T00:00:00Z
+  [ "$output" = "$(printf 'unclear\tT_1\ta.sh:1\tdev (CONTRIBUTOR)\tu-T_1\tOptional, but please fix the leak')" ] || { echo "$output"; false; }
+  [[ "$stderr" == "pr=1 unresolved=0 first=0 "*" unclear=1" ]] || { echo "$stderr"; false; }
+  : >"$FX/calls"
+  for c in "file --title x" "decline --reason x"; do
+    # shellcheck disable=SC2086
+    run follow $c --pr 1 --thread T_1
+    [ "$status" -eq 3 ]
+    [[ "$output" == "refused: the latest reply in thread T_1, u-T_1, begins like an answer"* ]] || { echo "$output"; false; }
+  done
+  run ! grep -qE 'issue create|addPullRequestReviewThreadReply|resolveReviewThread' "$FX/calls"
 }
 
 @test "a stranger's thread: a worker's answer alone starts nothing, and a plain thanks is named, never a request" {
   pr 1 "$(th T1 "stranger:rename it" "dev:abc1234")"
-  pr 2 "$(th T2 "stranger:rename it" "owner:Thanks for the report!")"
+  pr 2 "$(th T2 "stranger:rename it" "owner:Thanks!")"
   pr 3 "$(th T3 "stranger:rename it" "owner:please do" "owner:Thanks")"
   for path in graphql rest; do
     "$path"
@@ -369,8 +440,8 @@ EOT
 }
 
 @test "--answered-threads: a cleared request still asks for a review newer than its answer" {
-  pr 1 "$(th T1 "stranger:rename it" "owner:please do" "dev:Disagree: the name is fine")"
-  pr 2 "$(th T2 "stranger:rename it" "dev:Disagree: the name is fine")"
+  pr 1 "$(th T1 "stranger:rename it" "owner:please do" "dev:Disagree: the name is fine$MARK")"
+  pr 2 "$(th T2 "stranger:rename it" "dev:Disagree: the name is fine$MARK")"
   run --separate-stderr ready --answered-threads
   [ "$(awk -F'\t' '$1 == 1 { print $2 " " $7 }' <<<"$output")" = "READY answered:2026-01-01T00:00:12Z" ] || { echo "$output"; false; }
   [ "$(awk -F'\t' '$1 == 2 { print $2 " " $7 }' <<<"$output")" = "READY -" ]
@@ -415,19 +486,44 @@ EOT
   [ "$(cut -f1,2 <<<"$output" | tr '\t\n' '  ')" = "ignored T1 own T2 " ] || { echo "$output"; false; }
 }
 
+# pass_scripts COMMANDS: merge-pass.sh's scripts, the real ones for threads and readiness, a pr-merge.sh that runs COMMANDS.
+pass_scripts() {
+  local s st="$BATS_TEST_TMPDIR/st"
+  mkdir -p "$st"
+  for s in "$SCRIPTS"/*.sh; do
+    case "${s##*/}" in
+      supersede-label.sh | review-ledger.sh | shipped-blocked.sh | device-recheck.sh | hold.sh | loops.sh | main-health.sh)
+        printf '#!/bin/sh\nexit 0\n' >"$st/${s##*/}"; chmod +x "$st/${s##*/}" ;;
+      pr-merge.sh) printf '#!/usr/bin/env bash\necho "pr-merge $*" >>"$FX/calls"\n%s\n' "$1" >"$st/pr-merge.sh"; chmod +x "$st/pr-merge.sh" ;;
+      *) ln -s "$s" "$st/" ;;
+    esac
+  done
+}
 @test "merge-pass: the ignored threads are printed, who and where, before the merge that goes past them" {
   pr 1 "$(th T1 "maybe:this loses data")"
-  mkdir -p "$BATS_TEST_TMPDIR/st"
-  for s in "$SCRIPTS"/*.sh; do ln -s "$s" "$BATS_TEST_TMPDIR/st/"; done
-  for s in supersede-label review-ledger shipped-blocked device-recheck hold loops main-health; do
-    rm "$BATS_TEST_TMPDIR/st/$s.sh"; printf '#!/bin/sh\nexit 0\n' >"$BATS_TEST_TMPDIR/st/$s.sh"; done
-  rm "$BATS_TEST_TMPDIR/st/pr-merge.sh"
-  printf '#!/bin/sh\necho "pr-merge $*" >>"$FX/calls"\necho "thread-ignored #1 u-new by late (NONE)" >&2\necho "[]" >"$FX/prs.json"\n' >"$BATS_TEST_TMPDIR/st/pr-merge.sh"
-  chmod +x "$BATS_TEST_TMPDIR"/st/{supersede-label,review-ledger,shipped-blocked,device-recheck,hold,loops,main-health,pr-merge}.sh
+  pass_scripts 'echo "thread-ignored #1 u-new by late (NONE)" >&2; echo "[]" >"$FX/prs.json"'
   ORCHESTRATE_SCRIPTS_DIR="$BATS_TEST_TMPDIR/st" run --separate-stderr "$SCRIPTS/merge-pass.sh" --repo o/r --author dev
   [ "$status" -eq 0 ] || { echo "$output $stderr"; false; }
   [ "$(grep -v '^main' <<<"$output")" = "thread-ignored #1 u-T1 by maybe (CONTRIBUTOR), who may be a member whose membership this token can't see
 thread-ignored #1 u-new by late (NONE)
 merged 1
 pass merged=1 held=0 ready=1 cap=8 untested=-" ] || { echo "$output"; false; }
+}
+
+@test "merge-pass: no merge goes past a request or an unclear reply; an exact or marked answer clears it" {
+  n=0 want=()
+  table unclear "${REAL[@]}" "Optional, not fixed: an old brief's wording"
+  table request "abc1234: broke the cursor" "Someone removed the lock in abc1234, put it back"
+  table answer "Agreed, done in abc1234." "Disagree: the name is fine$MARK"
+  pass_scripts 'while [ "$1" != --pr ]; do shift; done; jq --argjson n "$2" "map(select(.number != \$n))" "$FX/prs.json" >"$FX/p" && mv "$FX/p" "$FX/prs.json"'
+  for path in graphql rest; do
+    "$path"
+    cp "$FX/prs.json" "$FX/prs.all"
+    ORCHESTRATE_SCRIPTS_DIR="$BATS_TEST_TMPDIR/st" run --separate-stderr "$SCRIPTS/merge-pass.sh" --repo o/r --author dev
+    [ "$status" -eq 0 ] || { echo "$output $stderr"; false; }
+    [ "$(grep '^merged' <<<"$output")" = $'merged 11\nmerged 12' ] || { echo "$path: $output"; false; }
+    [ "$(grep -c '^thread-unclear #[1-8] ' <<<"$output")" -eq 8 ] || { echo "$path: $output"; false; }
+    [ "$(grep -c '^thread-request #\(9\|10\) ' <<<"$output")" -eq 2 ]
+    mv "$FX/prs.all" "$FX/prs.json"
+  done
 }

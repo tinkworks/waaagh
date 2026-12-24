@@ -21,6 +21,8 @@
 #   BLOCK  detail gives EVERY reason, space separated: conflict | fail:<checks>
 #          | missing-required:<checks> | few-checks=<n> | pending:<checks> | mergeable=<state>
 #          | threads=<n> | threads=unknown (a page of review threads was unreadable)
+#          | threads=unclear (only threads whose latest reply begins like an answer but is not an exact
+#            one, _threads.sh: no repair, a person has to look; the thread-unclear lines name them)
 #          | conversations=<n> (GitHub requires every conversation resolved before a merge, and n threads
 #            by people who don't count are open: only the owner can settle those)
 #          | policy=unknown (required checks could not be read)
@@ -36,7 +38,8 @@
 #          review bot or the PR's own author, or in which an owner, a member or that author asked for
 #          something (_threads.sh). Every other open thread is a line on stderr, "thread-ignored #<pr>
 #          <url> by <login> (<association>)", and "reply-ignored ..." names a comment in a counted
-#          thread by somebody who may be a member; both come before the summary line.
+#          thread by somebody who may be a member; "thread-request ..." and "thread-unclear ..." name a
+#          reply that holds a stranger's thread open. All come before the summary line.
 #   SKIP   draft | fork | hold | review:<verdict> | label:<label> | branch, then
 #          " ready-but-skipped" when the PR would otherwise be READY (checks, review threads and
 #          policy are judged for it too)
@@ -469,10 +472,12 @@ if [[ "$threads" == yes ]]; then
   # Per PR: how many threads count and block, the newest answer (--answered-threads: a thread started by
   # someone else than the PR's author whose last counted comment is that author's reply; "-" none, "?"
   # one without a time), which travel-cycle.sh compares with the App's status, and how many don't count.
+  # Only unclear ones left: "unclear", no number, so nobody starts a repair for them.
   tcounts=$(jq -r --arg bad "$tbad" --arg ans "$answered" "$ORCH_THREAD_JQ"'
-    .[] | .own as $own | def answered: $ans == "yes" and $own != "" and .replied and (.lead | is($own) | not) and (.last | is($own));
+    .[] | .own as $own | def answered: $ans == "yes" and $own != "" and (.strange | not) and .replied and (.lead | is($own) | not) and (.last | is($own));
     [.threads[] | select(.lead != null)] as $counted
-    | [.number, (if (.number as $n | $bad | contains(" \($n) ")) or any(.threads[]; .unread or .unsure) then "unknown" else ($counted | map(select(answered | not)) | length) end),
+    | [.number, (if (.number as $n | $bad | contains(" \($n) ")) or any(.threads[]; .unread or .unsure) then "unknown"
+        else ($counted | map(select((answered or .doubt) | not)) | length) as $k | if $k == 0 and any($counted[]; .doubt) then "unclear" else $k end end),
        ([($counted[] | select(answered) | .last), (.threads[] | select($ans == "yes" and .answer != null and .asked) | .answer) | .createdAt // "?"] | if length == 0 then "-" elif any(.[]; . == "?" or . == "") then "?" else max end),
        ([.threads[] | select(.lead == null and (.unread | not))] | length)] | @tsv' <<<"$judged_threads")
   for n in $tbad; do tcounts="$n"$'\tunknown\t-\t0\n'"$tcounts"; done

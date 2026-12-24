@@ -34,7 +34,7 @@ circle (nit) and purple circle (pre-existing), the word "(optional)", or a
   `Optional, not fixed: <reason>` and resolves the thread. It refuses a thread with no optional
   marker: a real defect is fixed (in the one round) or filed (`review-followup.sh file`).
 - A cloud repair session cannot resolve (`thread-resolution.md`): it replies
-  `Optional, not fixed: <reason>`. `thread-sweep.sh` counts that reply on an optional thread as
+  `Optional, not fixed: <reason>` with the last line `<!-- waaagh:answer -->`. `thread-sweep.sh` counts that reply on an optional thread as
   answered (`declined`), so the PR is `resolve-now` and the orchestrator resolves it.
 - A regression the PR itself introduces is never optional, whatever its marker
   (`regression-gates.md`).

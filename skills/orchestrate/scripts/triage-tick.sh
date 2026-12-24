@@ -54,8 +54,9 @@
 #       slots <type>=<busy>/<n>,... | slots none
 #       cron <none|age=<h>h expires_in=<h>h>
 #       threads none | threads unknown
-#             | threads unresolved=<n> answered=<n> resolve-now=#a,...|- repair=#b,...|- [stalled=#c,...] [ignored=#d,...]
-#                  (then its thread-ignored, reply-ignored and thread-unknown lines, for the owner)
+#             | threads unresolved=<n> answered=<n> resolve-now=#a,...|- repair=#b,...|- [stalled=#c,...] [ignored=#d,...] [unclear=#e,...]
+#                  (then its thread-ignored, thread-unclear, thread-request, thread-unknown and reply-ignored
+#                  lines, for the owner)
 #                  review threads on open PRs (thread-sweep.sh scan --summary): resolve-now PRs have
 #                  every unresolved thread answered (an issue link or a pushed fix in the last reply);
 #                  stalled PRs have a thread our own account answered after the head commit without

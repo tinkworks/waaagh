@@ -235,6 +235,7 @@ STUB
   [ "$output" = "resolved 71010 pr=71" ]
   [ "$(cat "$FX/writes")" = "$(printf 'rest-reply 71010\nrest-resolve 71010')" ]
   grep -q 'waaagh:reply thread=71010' "$FX/rest-replies"
+  grep -qF -- '<!-- waaagh:answer -->' "$FX/rest-replies"
   grep -q '^api repos/o/r/pulls/comments/71010' "$FX/rest-calls"   # no --pr: the comment names it
   grep -qF "thread=71010"$'\t'"reply=Tracked in #300." "$ORCHESTRATE_STATE_DIR/o__r/thread-actions.log"
   run tr_ --thread 71010 --pr 71 --reply "Tracked in #300."

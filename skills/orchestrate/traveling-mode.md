@@ -107,6 +107,9 @@ How the lease works:
   pass stops without acting (`skipped=store-unwritable`).
 - A pass commits its journal rows locally and pushes them with the release. If another repository
   pushed meanwhile, those unpushed commits are rebased first; pushed history never changes.
+- What only the owner can look at (threads and PRs by people who don't count, unclear replies) comes
+  just before the summary line, under `for the owner:`, one line each with its link, those that hold a
+  merge first, at most 20 and then `and <n> more`. The routine ends its report with that part.
 - The summary line ends in `store=…` when a write was lost, such as `store=lease-not-released`.
 - A run renews the lease before any step that might outlast it, and releases it (`holder=none`)
   as its last push.
@@ -375,7 +378,8 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
      or stale verdict hides the failure, and a review never sees it READY. The verdicts
      `rethink` and `fixing`, the `hold` label and any hold the owner set are never repaired;
    - a PR whose only blocker is unresolved review threads that count (`threads=<n>`;
-     `thread-resolution.md`; any other is a `thread-ignored` line), with no review-ship hold: the repair worker
+     `thread-resolution.md`; any other is a `thread-ignored` line; `threads=unclear`, a reply that is
+     no exact answer, starts no repair and waits for the owner), with no review-ship hold: the repair worker
      answers each thread with a change or a reason, and does not resolve it. Readiness here counts a thread started by someone else (a reviewer, a bot) whose last
      comment that counts is a reply from the PR's author as answered (`pr-ready.sh --answered-threads`); a
      thread the author's account started never counts, whoever replies. The PR goes READY and to

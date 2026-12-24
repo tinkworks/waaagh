@@ -52,8 +52,8 @@
 #   | `refresh <n> <head> only red check: <name> (approval-refresh.sh ...)`
 #   | `main <main-health line>` (main red or unknown: reported, the pass goes on)
 #   | `untested=<k|unknown> since=<sha> ...` (--max-untested: reported, the pass goes on) | `stop outage <line>`,
-#   | `thread-ignored #<n> ...`, `reply-ignored ...`, `thread-unknown ...` (pr-ready.sh: review threads that
-#   don't count, each once and before a merge goes past them: for the owner),
+#   | `thread-ignored #<n> ...`, `reply-ignored ...`, `thread-unknown ...`, `thread-unclear ...`,
+#   `thread-request ...` (pr-ready.sh: review threads by people who don't count, each once and before a merge goes past them: for the owner),
 #   then `pass merged=<n> held=<n> ready=<n> cap=<n> untested=<k|->`.
 # Env: ORCHESTRATE_SCRIPTS_DIR (tests stub the scripts it runs).
 # Exit: 0 the pass ran (even with nothing to merge) | 2 usage (also an invalid serial-groups REGEX)
@@ -269,7 +269,7 @@ while ((merged < cap)); do
   if ((drc != 0)); then echo "hold $next ${dl:-device-recheck.sh exit $drc}"; held=$((held + 1)); continue; fi
   if [[ "$dry" == yes ]]; then echo "would merge $next"; merged=$((merged + 1)); merged_groups+="$gs"; continue; fi
   out=$(orch_run pr-merge.sh "${merge_args[@]}" --pr "$next" --head "$head" 2>&1) && rc=0 || rc=$?
-  first=$(awk '!/^((thread|reply)-(ignored|unknown)|pr-ready: whether) / { print; exit }' <<<"$out")
+  first=$(awk -v re="$ORCH_THREAD_LINE" '$0 !~ re { print; exit }' <<<"$out")
   tell_threads <(printf '%s\n' "$out")   # one that came after this pass read the threads
   if ((rc == 0)); then
     echo "merged $next"; merged=$((merged + 1)); merged_groups+="$gs"

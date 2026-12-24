@@ -7,13 +7,19 @@
 # nobody can take a login) and the pull request's own author when its branch is in this repository.
 # - A thread started by one of them, the repository's App or the configured review bot
 #   (orch_review_bot_into) counts from its first comment.
-# - In a thread started by anybody else, the latest reply by a trusted person decides:
-#   a request   the thread counts, from the first request after the last answer;
-#   an answer   the thread is cleared until somebody trusted asks again (the App can answer too): "Fixed
-#               in", a commit's SHA or link, "Disagree", "Optional", "Declined", an issue it is deferred
-#               to, or a reply thread-resolve.sh posted (`kind` below). Owner and workers share a
-#               login, so only the words tell the two apart: what is no answer is a request;
-#   thanks      only named: it changes nothing.
+# - In a thread started by anybody else, the latest reply by a trusted person decides (`kind` below). Owner
+#   and workers share a login and free text can't be told apart by its words, so nothing is guessed:
+#   answer      the thread is cleared until somebody trusted asks again. The whole reply is a commit's SHA
+#               (bare, in backticks, or a link to a commit of this repository), "Fixed in <sha>", "Done in
+#               <sha>", "Agreed, done in <sha>" or "Follow-up #N", with nothing after it but a full stop;
+#               or its last line is the hidden marker <!-- waaagh:answer -->, which the briefs and
+#               thread-resolve.sh write under every answer in free text. The App can answer too;
+#   no-op       only "thanks" or "thank you": named, and the reply before it decides;
+#   unclear     begins like an answer ("Disagree", "Optional", "Declined", "Fixed", "Done", "Agreed",
+#               "Follow-up") and is none: an old brief's answer without the marker, or an objection. It
+#               holds the merge and starts no repair: a person has to look;
+#   request     anything else: the thread counts, from the first request after the last answer.
+#   Quotes and code blocks are never read as an answer, a marker or its beginning.
 #   Without one it is ignored. Ignored and cleared threads are named with their author and link.
 # Someone who may be a member this token can't see (unclear_author in _lib.sh) is not obeyed, never
 # dropped: named. When the login the scripts run as can't be read, that person may be the owner: unless
@@ -35,27 +41,22 @@ ORCH_THREAD_JQ="$ORCH_BY_OWNER_JQ"'
   def human($who): is($who) and (($who | bare) != $who or (.author.__typename // .user.type // "") != "Bot");
   def trusted($t): by_owner or human($t.own) or human($t.self);
   def counts($t): trusted($t) or is($t.app) or is($t.bot);
-  # kind: what a reply is, by its own words (quotes left out, links read as what they point to).
-  def kind:
-    "\\b(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\\b" as $sha
-    | "\\b(please|pls|revert|undo|not|never|\\w+n.t|should|must|needs? to|can you|could you|was|were|is this|why|still|instead)\\b" as $ask
-    | (.body // "") as $raw
-    | ($raw | ascii_downcase | gsub("(?m)^\\s*>.*$"; "") | gsub("<!--[^>]*-->"; "")
-       | gsub("https?://\\S*/commits?/(?<s>[0-9a-f]{7,40})\\S*"; " \(.s) ")
-       | gsub("https?://\\S*/issues/(?<n>[0-9]+)\\S*"; " #\(.n) ") | gsub("https?://\\S+"; " ")
-       | gsub("[`*_\\[\\]()]"; " ") | gsub("[\\p{So}\\p{Sk}\\x{FE0F}\\x{200D}]"; "") | gsub("^\\s+|\\s+$"; "")) as $b
-    # Its sentences that ask nothing: up to a SHA they name, then without a "but".
-    | [$b | splits("[.;!\\n]+") | select([splits($sha)] | (.[0] | test($ask) | not)
-        and (.[1:] | all(.[]; test("\\b(but|still|again|however|yet)\\b") | not)))] as $says
-    | if $raw | contains("<!-- waaagh:reply ") then "answer"
-      elif $b | test("^(disagree|optional|declined|fixed in|follow-up #)") then "answer"
-      elif $b | test("^(@\\S+\\s+)?((ok|okay|great|nice|ah|oh|many),?\\s+)?(thanks|thank you|thx|cheers)(\\s+(a lot|so much|very much|again|all))?(,?\\s+@\\S+)?(\\s+for [^,.;:?!\\n]{0,80})?[\\s.!]*$")
-        and (test("\\b(please|pls|but|and|should|fix)\\b") | not) then "thanks"
-      elif $b | test("\\?|\\b(please|pls|revert|undo)\\b") then "request"
-      elif $b | test("^((agreed|done|yes|ok|okay|fixed)\\b)?[\\s:,.\u2013\u2014-]*((in|by|as|with|see|commit)\\s+)*\($sha)([\\s.]*\($sha))?[\\s.]*$") then "answer"
-      elif any($says[]; test("\\b(fixed|done|addressed|changed|resolved|handled|updated|added|removed|implemented|renamed|applied|corrected|pushed|landed|reverted|covered|moved|dropped)\\b.{0,80}\($sha)")
-          or test("\\b(deferred|deferring|filed|tracked|tracking|follow-?up)\\b.{0,80}#[0-9]+")) then "answer"
-      elif ($b | test("^(agreed|done|fixed|addressed|implemented)\\b.{0,80}\($sha)|^\($sha)\\s*[:,\u2013\u2014-]"; "s")) and ($b | test($ask) | not) then "answer"
+  # own_lines: whether the last line is the marker, and the lines outside quotes and code blocks.
+  def own_lines: reduce ((.body // "") | gsub("\r"; "") | split("\n") | .[]) as $l ({fence: "", mark: false, own: []};
+    if .fence != "" then .fence as $f
+      | (if $l | test("\\A {0,3}\($f)\($f[0:1])*[ \t]*\\z") then .fence = "" else . end) | .mark = false
+    elif $l | test("\\A {0,3}(```+[^`]*|~~~+.*)\\z") then .fence = ($l | capture("\\A *(?<f>`+|~+)").f) | .mark = false
+    elif $l | test("\\A( {4}| {0,3}\t| {0,3}>)") then .mark = (.mark and ($l | test("\\A[ \t]*\\z")))
+    elif $l | test("\\A[ \t]*\\z") then .
+    else .mark = ($l | test("\\A<!-- waaagh:answer -->[ \t]*\\z")) | .own += [$l] end);
+  # kind($repo): what a trusted reply in a thread started by somebody who does not count means.
+  def kind($repo): own_lines as $o
+    | "[0-9a-f]{7,40}" as $h | "https://github\\.com/\($repo | split(".") | join("\\."))/(?:commit|pull/[0-9]+/commits)/" as $url
+    | "(?:\($h)|`\($h)`|\($url)\($h)|\\[(?<q>`?)(?<s>\($h))\\k<q>\\]\\(\($url)\\k<s>[0-9a-f]{0,33}\\))" as $sha
+    | ((.body // "") | gsub("\r"; "") | sub("\\A([ \t]*\n)+"; "") | sub("[ \t\n]+\\z"; "")) as $all
+    | if $o.mark or ($all | test("\\A {0,3}(?:(?:(?:agreed, done|fixed|done) in )?\($sha)|follow-up #[0-9]+)\\.?\\z"; "i")) then "answer"
+      elif $all | test("\\A(?:thanks|thank you)[ .!,]*\\z"; "i") then "noop"
+      elif ($o.own | join("\n")) | test("\\A[\\s*_#]*(?:disagree|optional|declined|fixed|done|agreed|follow[- ]?up)(?![a-z0-9])"; "i") then "unclear"
       else "request" end;
   def by_whom: "\(if login == "" then "unknown" else (.author.login // .user.login) end) (\((.authorAssociation // .author_association // "") | if . == "" then "no association" else . end))";
   def total: .latest.totalCount // .comments.totalCount;
@@ -80,8 +81,10 @@ ORCH_THREAD_JQ="$ORCH_BY_OWNER_JQ"'
 #   replied  whether last is a later comment than lead
 #   by, at   the thread's author, "login (ASSOCIATION)", and the link to its first comment
 #   unclear  [{by, at}]: the comments that don't count, by authors who may be members
-#   answer   the answer that cleared a stranger's thread, else null; asked: whether a request came before it
+#   answer   the answer that cleared a stranger's thread, else null; asked: whether it had been open before
 #   thanks   the thanks that is the latest reply by somebody trusted in a stranger's thread, else null
+#   strange  true when somebody who doesn't count started it; doubt: when its latest reply that decides is
+#            unclear (above), so that it holds the merge and starts no repair
 #   unsure   true when somebody who may be the owner spoke last and the thread would not block otherwise
 #   unread   true when its comments could not all be read: the thread is then neither there nor not there
 # Comments the nodes lack are read here (GraphQL, every page). Exit 1 when the input is not such an array.
@@ -118,21 +121,21 @@ orch_threads() {
     ! jq -n -e "$ORCH_THREAD_JQ"' any(inputs | .. | objects | select(has("authorAssociation")); (by_owner or .author.__typename == "Bot") | not)' \
       "$_orch_d/in" "$_orch_d/got" >/dev/null || orch_self_into _orch_self
     # Read whole only when the last page read says so.
-    jq -c --arg self "$_orch_self" --arg app "$_orch_app" --arg bot "$_orch_bot" --slurpfile got "$_orch_d/got" "$ORCH_THREAD_JQ"'
+    jq -c --arg repo "$1" --arg self "$_orch_self" --arg app "$_orch_app" --arg bot "$_orch_bot" --slurpfile got "$_orch_d/got" "$ORCH_THREAD_JQ"'
       (reduce $got[] as $g ({}; .[$g.id] = {nodes: ((.[$g.id].nodes // []) + $g.nodes), next: $g.next})) as $got
       | map(who_counts($app; $bot; $self) as $t | .threads |= map(select(current)
         | (if enough($t) then held else $got[.id // ""] | if . == null or .next != "" or .nodes == [] then null else .nodes end end) as $c
-        | if $c == null then . + {unread: true, lead: null, last: null, replied: false, answer: null, asked: false, thanks: null, unsure: false, by: "unknown (unread)", at: "-", unclear: []}
+        | if $c == null then . + {unread: true, lead: null, last: null, replied: false, answer: null, asked: false, thanks: null, strange: false, doubt: false, unsure: false, by: "unknown (unread)", at: "-", unclear: []}
           else (if $c[0] | counts($t) then {lead: 0, last: ([range(0; $c | length) as $i | select($c[$i] | counts($t)) | $i][-1])}
               else [range(1; $c | length) as $i | $c[$i]
-                | (if trusted($t) then kind elif is($t.app) and kind == "answer" then "answer" else empty end) | {i: $i, k: .}] as $r
+                | (if trusted($t) then kind($repo) elif is($t.app) and kind($repo) == "answer" then "answer" else empty end) | {i: $i, k: .}] as $r
               | ([$r[] | select(.k == "answer") | .i] | max // 0) as $a
-              | [$r[] | select(.k == "request" and .i > $a) | .i] as $q
-              | {lead: $q[0], last: $q[-1], answer: (if $q == [] and $a > 0 then $a else null end),
-                 asked: any($r[]; .k == "request"), thanks: ($r[-1] | if .k == "thanks" then .i else null end)} end) as $j
+              | [$r[] | select((.k == "request" or .k == "unclear") and .i > $a)] as $q
+              | {lead: $q[0].i, last: $q[-1].i, strange: true, doubt: ($q[-1].k == "unclear"), answer: (if $q == [] and $a > 0 then $a else null end),
+                 asked: any($r[]; .k == "request" or .k == "unclear"), thanks: ($r[-1] | if .k == "noop" then .i else null end)} end) as $j
           | (def at: if . == null then null else $c[.] end;
             . + {unread: false, lead: ($j.lead | at), last: ($j.last | at), replied: ($j.last != $j.lead),
-              answer: ($j.answer | at), asked: ($j.asked // false), thanks: ($j.thanks | at),
+              answer: ($j.answer | at), asked: ($j.asked // false), strange: ($j.strange // false), doubt: ($j.doubt // false), thanks: ($j.thanks | at),
               unsure: ($self == "" and ($j.lead == null or $j.last != $j.lead)
                 and any(range(($j.last // $j.answer // -1) + 1; $c | length) as $i | $c[$i];
                   unclear_author and (counts($t) | not) and login != "" and (.author.__typename // "") != "Bot")),
@@ -144,14 +147,19 @@ orch_threads() {
 }
 
 # orch_threads_ignored JUDGED: what orch_threads' answer leaves to the owner, a line each: the threads
-# that don't count (and who answered or only thanked there), those that may be the owner's, and in the
-# others the comments of people who may be members.
+# that don't count (and who answered or only thanked there), those that may be the owner's, those a trusted
+# reply holds open (thread-request, thread-unclear), and in the threads that count the comments of people
+# who may be members.
 orch_threads_ignored() {
   jq -r "$ORCH_THREAD_JQ"'def maybe: if test("\\((COLLABORATOR|CONTRIBUTOR|no association)\\)$") then ", who may be a member whose membership this token can\u0027t see" else "" end;
     .[] | .number as $n | .threads[] | select(.unread | not)
     | (if .unsure then "thread-unknown #\($n) \(.at) by \(.by): it, or a later comment, may be the owner\u0027s, whose login could not be read (set ORCHESTRATE_AUTHOR); it holds the merge"
        elif .lead == null then "thread-ignored #\($n) \(.at) by \(.by)\(.by | maybe)"
          + (.answer | if . then "; answered by \(by_whom) \(.url // "-")" else "" end)
+         + (.thanks | if . then "; \(by_whom) only thanked \(.url // "-")" else "" end)
+       elif .strange then "thread-\(if .doubt then "unclear" else "request" end) #\($n) \(.at) by \(.by): \(.last | by_whom) "
+         + (if .doubt then "replied \(.last.url // "-"), which begins like an answer but is not an exact one; it holds the merge, starts no repair, and a person has to look"
+            else "asks for something \(.last.url // "-"); it holds the merge" end)
          + (.thanks | if . then "; \(by_whom) only thanked \(.url // "-")" else "" end)
        else empty end),
       (.unclear[] | "reply-ignored #\($n) \(.at) by \(.by)\(.by | maybe)")' <<<"$1"

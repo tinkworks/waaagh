@@ -67,7 +67,10 @@
 #               label is taken off and added again with the next batch (#672)
 #   8 hygiene   strip Co-Authored-By and "Generated with" lines from bodies of PRs on work/*-auto
 #   9 release   journal the pass and release the lease
-# Output: progress lines, then one summary line:
+# Output: progress lines; then, when there is anything only the owner can look at (review threads and
+#   pull requests by people who don't count, replies nobody can judge), "for the owner:" and a line for
+#   each with its link, those that hold a merge first, at most 20 and then "and <n> more"; last, always,
+#   one summary line. The routine's report ends with this part (templates/routines/orchestrator.txt):
 #   pass merged=<n> reviews=<n> repairs=<n> dispatched=<n> main=<green|red|unknown> [skipped=<why>] [store=<what>]
 #   store= appears only when the store missed a write: lease-not-released (it stays held until it
 #   expires), lease-lost (it expired and another run took it), journal-rows-lost:<n>
@@ -130,8 +133,24 @@ release() {
   local rc=0; ts lease release --holder "$holder" >/dev/null || rc=$?
   case "$rc" in 0) ;; 4) store_note=lease-lost ;; *) store_note=lease-not-released ;; esac
 }
+# for_owner: print the lines on stdin and keep them for the end of the report, each once.
+owner_lines=""
+for_owner() {
+  local l
+  while IFS= read -r l; do
+    [[ -n "$l" ]] || continue
+    say "$l"
+    [[ $'\n'"$owner_lines" == *$'\n'"$l"$'\n'* ]] || owner_lines+=$l$'\n'
+  done
+}
 finish() {
   release
+  [[ -z "$owner_lines" ]] || printf '%s' "$owner_lines" |
+    sed -E "s|^(pr-ignored open PR #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|; s|^(not mergeable #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|" |
+    awk '/^(thread-(unclear|unknown|request)|not mergeable) / { hold[++h] = $0; next } { rest[++r] = $0 }
+      END { print "for the owner:"
+        for (i = 1; i <= h + r && i <= 20; i++) print (i <= h ? hold[i] : rest[i - h])
+        if (h + r > 20) print "and " (h + r - 20) " more" }'
   ((lost_rows == 0)) || store_note="${store_note:+$store_note,}journal-rows-lost:$lost_rows"
   say "pass merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main${1:+ skipped=$1}${store_note:+ store=$store_note}"
   exit 0
@@ -202,10 +221,10 @@ prs_all=yes; (($(jq length <<<"$prs") < 1000)) || { prs_all=no; say "open PRs no
 # REST) no longer blocks; the review that follows judges each answer.
 ready_err=$(mktemp)
 rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --judged --answered-threads "${authors[@]}" 2>"$ready_err") || rows=""
-# Threads that don't count block nothing and start nothing: this line is all that tells the owner.
-orch_thread_lines "$ready_err"
+# Threads that don't count block nothing and start nothing: these lines are all that tells the owner.
+for_owner < <(orch_thread_lines "$ready_err")
 rm -f "$ready_err"
-awk -F'\t' '$2 == "BLOCK" && $6 ~ /(^| )conversations=[0-9]/ { print "not mergeable #" $1 ": GitHub wants every conversation resolved, and only the owner can settle the ignored ones (" $6 ")" }' <<<"$rows"
+for_owner < <(awk -F'\t' '$2 == "BLOCK" && $6 ~ /(^| )conversations=[0-9]/ { print "not mergeable #" $1 ": GitHub wants every conversation resolved, and only the owner can settle the ignored ones (" $6 ")" }' <<<"$rows")
 held=$(orch_run hold.sh prs --repo "$repo" 2>/dev/null || true)
 has_label() { jq -e --argjson n "$1" --arg l "$2" '.[] | select(.number == $n) | any(.labels[]?; .name == $l)' <<<"$prs" >/dev/null 2>&1; }
 # app_state SHA: the newest orchestrate/review the App posted on SHA (success, failure, ...), or none.
@@ -316,7 +335,7 @@ while IFS=$'\t' read -r n upd; do
     ((age >= stale_h)) || continue
     named_by_open_pr "$n" && continue
     say "stale cloud-dispatched on #$n (${age}h idle, no open PR): removed"
-    orch_ignored_prs "$prs" "[$n]" | sed 's/^/pr-ignored /'
+    for_owner < <(orch_ignored_prs "$prs" "[$n]" | sed 's/^/pr-ignored /')
     remove_label "$n" cloud-dispatched
     journal label-stale "item=$n label=cloud-dispatched idle_h=$age"
   fi
@@ -465,7 +484,7 @@ closed_by=$(jq -r '[.[] | .closingIssuesReferences[]?.number] | unique | .[]' <<
 [[ "$prs_all" == yes ]] || busy=0
 candidates=$(jq -r --arg l "$ready_label" '.[] | select(any(.labels[]?; .name == $l))
   | select(all(.labels[]?; .name != "cloud-dispatch" and .name != "cloud-dispatched")) | .number' <<<"$issues" | sort -n)
-orch_ignored_prs "$prs" "$(jq -Rsc 'split("\n") | map(select(. != "") | tonumber)' <<<"$candidates")" | sed 's/^/pr-ignored /'
+for_owner < <(orch_ignored_prs "$prs" "$(jq -Rsc 'split("\n") | map(select(. != "") | tonumber)' <<<"$candidates")" | sed 's/^/pr-ignored /')
 unavailable=0   # candidates with an open PR closing them, or found blocked
 while read -r n; do
   [[ "$n" =~ ^[0-9]+$ ]] || continue

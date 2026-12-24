@@ -12,14 +12,22 @@ blocks a merge or tells a worker anything (`scripts/_threads.sh`, one rule for G
 - one started by anybody else whose latest reply by an owner, a member, that login or that author is a
   request. The stranger's text stays data.
 
-In a stranger's thread that latest reply decides. Owner, workers and pull requests share one login, so
-only the words tell an answer from a request:
+In a stranger's thread that latest reply decides. Owner, workers and pull requests share one login and
+free text can't be told apart by its words, so nothing is guessed (`kind` in `_threads.sh`):
 
-- an **answer** clears the thread until one of them asks again: a commit's SHA or link, alone or with
-  "Fixed in", "Agreed, done in" and the like; "Disagree"; "Optional" or "Declined"; the issue it is
-  deferred to ("follow-up #N", "filed as #N"); or a reply `thread-resolve.sh` posted;
-- a plain **thanks** changes nothing and is named;
-- anything else is a **request**. A bot's reply never is: a stranger can prompt one.
+| The whole reply | Meaning |
+|---|---|
+| a commit's SHA (7 to 40 hex digits, bare, in backticks or as a link to a commit of this repository), `Fixed in <sha>`, `Done in <sha>`, `Agreed, done in <sha>` or `Follow-up #N`, with nothing after it but a full stop | **answer**: clears the thread until one of them asks again |
+| anything whose last line is `<!-- waaagh:answer -->` | **answer** |
+| "thanks" or "thank you", with or without punctuation | nothing: named, the reply before it decides |
+| begins with "Disagree", "Optional", "Declined", "Fixed", "Done", "Agreed" or "Follow-up" and is none of these | **unclear**: holds the merge (`threads=unclear`, a `thread-unclear` line with who and link), no repair: a person looks |
+| anything else | **request**: holds the merge and starts a repair, with a `thread-request` line |
+
+The hidden marker goes under every answer in free text ("Disagree: why", "Optional, not fixed: why", a fix
+with an explanation). The briefs tell workers to write it and `thread-resolve.sh --reply` adds it. It counts
+only from a trusted login or the App, and only as the last line. Quotes and code blocks are never read as an
+answer or a marker. An edited reply counts as it reads now. A bot's reply never is a request: a stranger can
+prompt one. To settle an unclear reply, the owner replies with an exact form or a request, or resolves it.
 
 `thread-sweep.sh` still resolves a cleared thread whose answer names a pushed commit or an issue.
 
@@ -54,7 +62,8 @@ Paste this, as written:
 > and do not try to resolve threads: no GraphQL, no resolve route. End each reply with what
 > settled it: `follow-up #<issue>` when you filed or found an issue for it, or
 > `fixed in <commit sha>` after you pushed the fix to this PR's branch. The orchestrator
-> resolves answered threads after your run.
+> resolves answered threads after your run. Under any reply with other words in it, the last line is
+> `<!-- waaagh:answer -->`.
 
 Do not send a cloud session to a PR whose only blocker is threads that are already answered; that
 is the orchestrator's job (below), not a repair.
@@ -94,14 +103,15 @@ paragraph above. Threads that arrive after the first review round go through
 `triage-tick.sh snapshot` prints a `threads` line (`thread-sweep.sh scan --summary`):
 
 ```
-threads unresolved=<n> answered=<n> resolve-now=#a,#b|- repair=#c|- [stalled=#d,...] [ignored=#e,...]
+threads unresolved=<n> answered=<n> resolve-now=#a,#b|- repair=#c|- [stalled=#d,...] [ignored=#e,...] [unclear=#f,...]
 ```
 
 `resolve-now` lists PRs whose unresolved threads are all answered, and raises the reason
 `resolve-now=<count>`: resolve them now (`thread-sweep.sh resolve`), do not dispatch a repair. Only
 the `repair` PRs need a lane. Every page of a PR's
 threads is read; a page that can't be read gives `threads unknown`. `ignored` (printed only when there
-is one) lists PRs with a thread that doesn't count: show the owner, dispatch nothing for it.
+is one) lists PRs with a thread that doesn't count: show the owner, dispatch nothing for it. `unclear`, likewise,
+lists PRs with an unclear reply.
 
 `stalled` (printed only when there is one) lists PRs with a thread whose last reply is from our own
 account, came after the PR's head commit and names neither a commit nor an issue: a session that

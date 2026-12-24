@@ -15,7 +15,8 @@
 #   --pr      refuse unless the thread belongs to this pull request (with a numeric id it also
 #             saves the read that finds the PR)
 #   --reply   posted once as a thread reply before resolving; it carries a hidden marker keyed by
-#             its text, so a rerun never posts the same reply twice
+#             its text, so a rerun never posts the same reply twice, and as its last line the one
+#             that says it is an answer (<!-- waaagh:answer -->, _threads.sh)
 # Prints one line: `resolved <id> pr=<n>`, `unchanged <id> pr=<n>` (already resolved, reply
 # already there), or `would resolve <id> pr=<n> [reply]` with --dry-run.
 # Exit: 0 ok | 2 usage | 3 refused (not a review thread, or not on --pr) | 4 the thread could not
@@ -44,6 +45,7 @@ done
 repo=$(orch_repo "$repo")
 state=$(orch_state_dir "$repo")
 marker=""
+answer_mark="<!-- waaagh:answer -->"   # the last line of an answer in free text (_threads.sh)
 if [[ -n "$reply" ]]; then
   marker="<!-- waaagh:reply thread=$thread key=$(printf '%s' "$reply" | git hash-object --stdin | cut -c1-12) -->"
 fi
@@ -126,7 +128,8 @@ rc=0
 if [[ "$has_reply" == no ]]; then
   add_reply "$reply
 
-$marker" || rc=5
+$marker
+$answer_mark" || rc=5
 fi
 if [[ "$resolved" != true ]] && ((rc == 0)); then resolve || rc=5; fi
 

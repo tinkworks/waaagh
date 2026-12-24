@@ -77,7 +77,8 @@ Your prompt gives: the PR numbers and their worktrees, and the feedback policy (
    means someone else is writing — stop on that PR.
 7. **Reply** in one short comment per PR saying what changed, and one line for each class-(c)
    item worth a reason. Do not resolve threads you did not address. End each thread reply with
-   `fixed in <sha>` (pushed), `follow-up #N`, or `Optional, not fixed: <reason>`; then `{{SCRIPTS}}/thread-sweep.sh resolve --repo
+   `fixed in <sha>` (pushed), `follow-up #N`, or `Optional, not fixed: <reason>`; under a reply with any
+   other words than the first two, the last line is `<!-- waaagh:answer -->`; then `{{SCRIPTS}}/thread-sweep.sh resolve --repo
    {{REPO}} --pr <n>` resolves the answered threads (`{{SCRIPTS}}/../thread-resolution.md`).
 
 ## Report (under 450 words)

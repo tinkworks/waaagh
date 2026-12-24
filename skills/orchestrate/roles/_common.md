@@ -27,6 +27,10 @@
    holding a list: the shell may be zsh, where `$var` does not word-split, and the command will
    run in the wrong checkout. Run multi-step shell as `bash -c '...'` or a bash script, never as a
    zsh one-liner, and quote every list expansion (#442). Never edit a running shell script in place; write it beside and `mv`.
+   The safety hooks refuse what they cannot read, and each refusal costs a turn. Write no
+   `cd <dir> && ...` before git or a write (after a `cd` to a path built from a variable the
+   working directory is unknown: use absolute paths), keep no command in a variable
+   (`G="git -C x"; $G log`), and spell out every `git worktree add` path (#701).
    Work only in the checkout or worktree your prompt names. `{{FORBIDDEN}}` is the orchestrator's
    own checkout: you may start there, but never edit, check out, pull, commit, stash or build in it;
    your first write is in your own worktree (the lane-safety hook refuses the rest, #218). Never touch another lane's worktree,

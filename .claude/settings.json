@@ -1,5 +1,26 @@
 {
   "env": {
     "ORCHESTRATE_REVIEW_POST": "comment"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(actionlint)",
+      "Bash(shellcheck *)",
+      "Bash(sysctl -n hw.memsize)",
+      "Bash(sysctl -n hw.ncpu)",
+      "Bash(sysctl -n vm.loadavg)",
+      "Bash(typos)",
+      "Bash(xcrun simctl list *)",
+      "mcp__ccd_pr__get_status",
+      "mcp__ccd_session_mgmt__list_events",
+      "mcp__ccd_session_mgmt__list_sessions",
+      "mcp__ccd_session_mgmt__search_session_transcripts",
+      "mcp__hive__hive_follow",
+      "mcp__hive__hive_list_snapshots",
+      "mcp__hive__hive_read_session",
+      "mcp__hive__hive_search_docs",
+      "mcp__hive__hive_wait_for",
+      "mcp__hive__hive_workers"
+    ]
   }
 }

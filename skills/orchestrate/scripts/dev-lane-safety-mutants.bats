@@ -158,3 +158,21 @@ EOF
   [ "$status" -eq 0 ]
   [ "$(printf '%s\n' "$output" | cut -f3 | tr '\n' ,)" = "drop," ]
 }
+
+@test "the default gate's copy holds every path its suites read outside scripts/" {
+  # lane-safety-gaps-9.bats read dev/pre-push.sh, which the copy lacked: the unmutated gate failed
+  # and every nightly shard exited 2, while the suites passed in the repository itself.
+  local mirror p s seen=0
+  mirror=$(sed -n 's/^mirror=(\(.*\))$/\1/p' "$MUT")
+  [ -n "$mirror" ]
+  for p in $mirror; do [ -e "$ROOT/$p" ]; done
+  for s in "$SCRIPTS"/lane-safety{,-gaps,-litvar,-quiet}{,-[0-9]*}.bats "$SCRIPTS"/lane-safety{,-gaps}-common.bash; do
+    [ -f "$s" ] || continue
+    while IFS= read -r p; do
+      seen=$((seen + 1))
+      [[ " $mirror " == *" $p "* ]] || { echo "${s##*/} reads $p, which the gate's copy lacks: add it to mirror in $MUT"; false; }
+    done < <(grep -oE '\$(SCRIPTS/\.\./\.\./\.\.|ROOT)/[A-Za-z0-9_.-]+' "$s" | sed 's|.*/||' | sort -u)
+  done
+  # The pattern still finds what it is for ($ROOT/hooks, $SCRIPTS/../../../dev and others).
+  [ "$seen" -ge 4 ]
+}

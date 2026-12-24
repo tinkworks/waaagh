@@ -28,7 +28,7 @@
 #                mutated copy; exit 0 means it passed (the mutant survived). Default: the
 #                deterministic contract suites (lane-safety, -gaps, -litvar, -quiet .bats, and the numbered parts
 #                a suite was split into for CI shards, #112) in a copy
-#                of skills/, hooks/ and README.md, with bats --abort. Switch to the corpus replay
+#                of skills/, hooks/, dev/ and README.md (mirror below), with bats --abort. Switch to the corpus replay
 #                (dev/lane-safety-corpus.sh, #639) with --gate once it exists.
 #   --target F   the script to mutate (default skills/orchestrate/scripts/lane-safety.sh); a target
 #                other than the default needs --gate
@@ -155,8 +155,10 @@ if [[ $list == yes ]]; then
   exit 0
 fi
 
-# The gate. The default mirrors skills/, hooks/ and README.md so the suites find the mutant where
-# they look for lane-safety.sh; a custom gate gets the mutant in a directory of its own.
+# The gate. The default mirrors the top-level paths the suites read (mirror), so they find the mutant
+# where they look for lane-safety.sh; a custom gate gets the mutant in a directory of its own.
+# dev-lane-safety-mutants.bats checks that no suite reads a path mirror lacks.
+mirror=(skills hooks dev README.md)
 # A suite split into parts for CI's shards (lane-safety-gaps-2.bats ...) is still one suite here: a
 # mutant that only a test in a part kills would otherwise survive.
 default_suites=()
@@ -167,7 +169,7 @@ done
 if [[ -z "$gate" ]]; then
   command -v bats >/dev/null 2>&1 || die "bats not found (the default gate runs the lane-safety suites)"
   mkdir -p "$work/tree"
-  cp -R "$root/skills" "$root/hooks" "$root/README.md" "$work/tree/"
+  for f in "${mirror[@]}"; do cp -R "$root/$f" "$work/tree/"; done
   mut=$work/tree/skills/orchestrate/scripts/lane-safety.sh
   jflag=()
   if ((jobs > 1)) && command -v parallel >/dev/null 2>&1; then jflag=(-j "$jobs"); fi

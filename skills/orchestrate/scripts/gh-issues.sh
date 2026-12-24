@@ -19,7 +19,10 @@
 # title, body, labels ({name,color,description}), updatedAt, createdAt, state, url, author,
 # assignees ({login}), milestone ({title} or null), comments ({author,authorAssociation,body,createdAt}; one extra read per
 # issue: its first 100, so a caller that needs them all reads an issue with 100 again), mergedAt,
-# headRefName, isDraft, closingIssuesReferences ({number}). Anything else is null over REST.
+# headRefName, isDraft, isCrossRepository, closingIssuesReferences ({number}). Anything else is null over REST.
+# prs-open also takes two names gh has not: counts (whether this open PR stops work on an issue it
+# names, #898) and who (its author and association when it doesn't). See orch_pr_counts in _lib.sh;
+# exit 7 when an association could not be read.
 # closingIssuesReferences over REST: prs-open parses the PR body for GitHub's closing keywords
 # (close[sd], fix(e[sd]), resolve[sd], optional colon, then #N); issues linked by hand in the
 # sidebar, or from another repository, are not seen. prs-merged gives [] (callers already scan
@@ -65,6 +68,11 @@ while (($#)); do
     *) echo "gh-issues.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+judge=no gh_fields=$fields
+if [[ "$cmd" == prs-open && ",$fields," == *,counts,* ]]; then
+  judge=yes
+  gh_fields=$(jq -rn --arg f "$fields" '$f | split(",") - ["counts", "who"] + ["number", "author", "headRefName", "isCrossRepository"] | unique | join(",")')
+fi
 [[ "$limit" =~ ^[1-9][0-9]*$ ]] || { echo "gh-issues.sh: --limit must be a positive number" >&2; exit 2; }
 api=$(orch_gh_api gh-issues.sh) || exit 2
 repo=$(orch_repo "$repo")
@@ -81,6 +89,14 @@ at_limit() {
     echo "gh-issues.sh: warning: $cmd returned --limit $limit items; the list may be incomplete (raise --limit)" >&2
 }
 
+# judged FILE: print FILE's PRs with counts and who, cut to --fields.
+project() { jq -c --arg f "$fields" '($f | split(",")) as $k | map(. as $r | reduce $k[] as $x ({}; .[$x] = $r[$x]))'; }
+judged() {
+  local out
+  out=$(orch_pr_counts "$repo" <"$1") || { echo "gh-issues.sh: who opened the forks' pull requests could not be read" >&2; exit 7; }
+  project <<<"$out"
+}
+
 # --- GraphQL first (gh issue list / gh pr list) ---------------------------------------------------
 if [[ "$api" == graphql ]]; then
   case "$cmd" in
@@ -88,14 +104,18 @@ if [[ "$api" == graphql ]]; then
       args=(issue list --repo "$repo" --state open --limit "$limit" --json "$fields")
       [[ -z "$label" ]] || args+=(--label "$label")
       [[ -z "$since" ]] || args+=(--search "updated:>=$since sort:updated-desc") ;;
-    prs-open) args=(pr list --repo "$repo" --state open --limit "$limit" --json "$fields") ;;
+    prs-open) args=(pr list --repo "$repo" --state open --limit "$limit" --json "$gh_fields") ;;
     prs-merged)
       args=(pr list --repo "$repo" --state merged --limit "$limit" --json "$fields")
       [[ -z "$merged" ]] || args+=(--search "merged:$merged") ;;
   esac
   rc=0
   ghr "${args[@]}" >"$work/out" 2>"$work/err" || rc=$?
-  if ((rc == 0)); then cat "$work/out"; at_limit "$work/out"; exit 0; fi
+  if ((rc == 0)); then
+    if [[ "$judge" == yes ]]; then judged "$work/out"; else cat "$work/out"; fi
+    at_limit "$work/out"
+    exit 0
+  fi
   if ! orch_gh_refused "$rc" "$(cat "$work/err")"; then
     cat "$work/err" >&2
     exit "$rc"
@@ -161,6 +181,7 @@ case "$cmd" in
     keep_prs=true
     items=$(pages "repos/$repo/pulls?state=open" '.')
     rows=$(jq -c "map($common + {headRefName: .head.ref, isDraft: .draft, mergedAt: .merged_at,
+      isCrossRepository: ((.head.repo.full_name // null) != (.base.repo.full_name // null)), authorAssociation: (.author_association // \"\"),
       closingIssuesReferences: ((.body // \"\") | $closes)})" <<<"$items") ;;
   prs-merged)
     keep_prs=true
@@ -170,6 +191,9 @@ case "$cmd" in
     items=$(pages "search/issues?q=$(uri "$q")&sort=updated&order=desc" '.items')
     rows=$(jq -c "map($common + {mergedAt: .pull_request.merged_at, closingIssuesReferences: []})" <<<"$items") ;;
 esac
-jq -c --arg f "$fields" '($f | split(",")) as $k | map(. as $r | reduce $k[] as $x ({}; .[$x] = $r[$x]))' <<<"$rows" >"$work/out"
+if [[ "$judge" == yes ]]; then
+  printf '%s\n' "$rows" >"$work/rows"
+  judged "$work/rows" >"$work/out"
+else project <<<"$rows" >"$work/out"; fi
 cat "$work/out"
 at_limit "$work/out"

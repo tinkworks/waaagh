@@ -177,21 +177,30 @@ rp() { "$SCRIPTS/gh-rest-pr.sh" "$@" --repo o/r; }
   [ "$status" -eq 2 ]
 }
 
-@test "gh-rest-pr threads reads every shape it knows and fails closed on the rest" {
+@test "gh-rest-pr thread-nodes reads every shape it knows and fails closed on the rest" {
   mkdir -p "$BATS_TEST_TMPDIR/tbin"
   cat >"$BATS_TEST_TMPDIR/tbin/gh" <<'STUB'
 #!/usr/bin/env bash
-cat "$FX/threads-body"
+case "$*" in
+  *ccr/review_threads) cat "$FX/threads-body" ;;
+  *"/comments?"*) echo '[{"id":1,"user":{"login":"me"}},{"id":2,"user":{"login":"me"}},{"id":3,"user":{"login":"me"}}]' ;;
+  *"/commits?"*) echo '[]' ;;
+  *) echo '{"number":1,"user":{"login":"me"},"head":{"repo":{"full_name":"o/r"}},"base":{"ref":"main"}}' ;;
+esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/tbin/gh"
-  t() { printf '%s' "$1" >"$FX/threads-body"; PATH="$BATS_TEST_TMPDIR/tbin:$PATH" "$SCRIPTS/gh-rest-pr.sh" threads --repo o/r --pr 1 2>/dev/null; }
+  t() { # BODY, a thread's "c" being its first comment: the unresolved, current threads
+    printf '%s' "${1//\"c\":/\"comment_id\":}" >"$FX/threads-body"
+    PATH="$BATS_TEST_TMPDIR/tbin:$PATH" "$SCRIPTS/gh-rest-pr.sh" thread-nodes --repo o/r --pr 1 2>/dev/null >"$FX/t-out" || return
+    jq '[.reviewThreads.nodes[] | select((.isResolved or .isOutdated) | not)] | length' "$FX/t-out"
+  }
   [ "$(t '[]')" = 0 ]
-  [ "$(t '[{"isResolved":false,"isOutdated":false},{"isResolved":true,"isOutdated":false},{"isResolved":false,"isOutdated":true}]')" = 1 ]
-  [ "$(t '[{"resolved":false,"outdated":false},{"resolved":false}]')" = 2 ]
-  [ "$(t '[{"is_resolved":false,"is_outdated":true}]')" = 0 ]
-  [ "$(t '{"threads":[{"isResolved":false}]}')" = 1 ]
-  [ "$(t '{"review_threads":{"nodes":[{"resolved":false},{"resolved":true}]}}')" = 1 ]
-  [ "$(t '[{"isResolved":false}][{"isResolved":false},{"isResolved":true}]')" = 2 ]   # --paginate pages
+  [ "$(t '[{"c":1,"isResolved":false,"isOutdated":false},{"c":2,"isResolved":true,"isOutdated":false},{"c":3,"isResolved":false,"isOutdated":true}]')" = 1 ]
+  [ "$(t '[{"c":1,"resolved":false,"outdated":false},{"c":2,"resolved":false}]')" = 2 ]
+  [ "$(t '[{"c":1,"is_resolved":false,"is_outdated":true}]')" = 0 ]
+  [ "$(t '{"threads":[{"c":1,"isResolved":false}]}')" = 1 ]
+  [ "$(t '{"review_threads":{"nodes":[{"c":1,"resolved":false},{"c":2,"resolved":true}]}}')" = 1 ]
+  [ "$(t '[{"c":1,"isResolved":false}][{"c":2,"isResolved":false},{"c":3,"isResolved":true}]')" = 2 ]   # --paginate pages
   run t '[{"id":1}]'
   [ "$status" -eq 3 ]
   run t '{"message":"ok"}'
@@ -263,6 +272,7 @@ STUB
 }
 
 @test "rest: --answered-threads reads thread-nodes and agrees with GraphQL on who answered" {
+  export THREAD_MEMBERS="reviewer someone"
   for n in 1 2 3; do pr_row "$n" me false false MERGEABLE "$OKC"; done | jq -s . >"$FX/prs.json"
   th() { # STARTER LAST TOTAL
     jq -nc --arg s "$1" --arg l "$2" --argjson t "$3" '{id: "T", isResolved: false, isOutdated: false,

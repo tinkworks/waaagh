@@ -22,10 +22,13 @@ case "$1 $2" in
     [ -f "$FX/read-fails" ] && { echo "HTTP 404: Not Found" >&2; exit 1; }
     q=$(arg query "$@")
     case "$q" in
+      *"nodes(ids:"*) thread_nodes "$q" "$FX/prs.json" ;;
       *addPullRequestReviewThreadReply*) echo "reply" >>"$FX/writes"; echo '{"data":{}}' ;;
       *resolveReviewThread*) echo "resolve $(arg t "$@")" >>"$FX/writes"; touch "$FX/resolved-$(arg t "$@")"; echo '{"data":{}}' ;;
-      *pullRequests\(*) jq '{data: {repository: {pullRequests: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: .}}}}' "$FX/prs.json" ;;
-      *pullRequest\(number*) jq --argjson n "$(arg pr "$@")" '{data: {repository: {pullRequest: (map(select(.number == $n)) | first)}}}' "$FX/prs.json" ;;
+      *pullRequests\(*) jq '{data: {repository: {pullRequests: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: .}}}}' "$FX/prs.json" | thread_fill ;;
+      *"reviewThreads(first:100,after:"*) [ -f "$FX/page2-73.json" ] || { echo "HTTP 502" >&2; exit 1; }
+        jq '{data: {repository: {pullRequest: {reviewThreads: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: .}}}}}' "$FX/page2-73.json" | thread_fill ;;
+      *pullRequest\(number*) jq --argjson n "$(arg pr "$@")" '{data: {repository: {pullRequest: (map(select(.number == $n)) | first)}}}' "$FX/prs.json" | thread_fill ;;
       *node*)
         id=$(arg id "$@")
         jq --arg id "$id" --argjson r "$([ -f "$FX/resolved-$id" ] && echo true || echo false)" '
@@ -57,7 +60,8 @@ th() {
 }
 # PR 70: every thread answered (an issue link, a pushed fix), plus resolved and outdated ones.
 # PR 71: nothing usable (no reply, a sha not on the PR, the reviewer spoke last, its own number,
-# an HTML entity). PR 72: no threads. PR 73: answered, but more than 100 threads.
+# an HTML entity). PR 72: no threads. PR 73: answered on its first
+# page of threads, and one without an answer on its second ($FX/page2-73.json).
 write_prs() {
   local done old
   done=$(th PRRT_done bot me "follow-up #9" | jq -c '.isResolved = true')
@@ -72,17 +76,18 @@ write_prs() {
     --argjson i "$(th PRRT_ent claude me 'it&#39;s fine')" \
     --argjson j "$(th PRRT_big claude me 'follow-up #102')" '
     def pr($n; $oids; $t; $more): {number: $n, commits: {nodes: [$oids[] | {commit: {oid: .}}]},
-      reviewThreads: {pageInfo: {hasNextPage: $more}, nodes: $t}};
+      reviewThreads: {pageInfo: {hasNextPage: $more, endCursor: (if $more then "C1" else null end)}, nodes: $t}};
     [pr(70; ["abc1234def5678900000000000000000000000000"]; [$a, $b, $c, $d]; false),
      pr(71; ["fedcba9876543210000000000000000000000000"]; [$e, $f, $g, $h, $i]; false),
      pr(72; []; []; false),
      pr(73; []; [$j]; true)]' >"$FX/prs.json"
+  jq -s . <<<"$(th PRRT_p2 claude)" >"$FX/page2-73.json"
 }
 
 @test "scan: an issue link or a commit of the PR in the last reply answers a thread" {
   run tse scan
   [ "$status" -eq 0 ]
-  [ "${#lines[@]}" -eq 8 ]
+  [ "${#lines[@]}" -eq 9 ]
   [ "${lines[0]}" = "$(printf '70\tPRRT_iss\tissue\t#101\tu-PRRT_iss')" ]
   [ "${lines[1]}" = "$(printf '70\tPRRT_fix\tfix\tabc1234\tu-PRRT_fix')" ]
   [ "${lines[2]}" = "$(printf '71\tPRRT_none\topen\t-\tu-PRRT_none')" ]
@@ -91,14 +96,15 @@ write_prs() {
   [[ "${lines[5]}" == 71$'\t'PRRT_self$'\t'open* ]]
   [[ "${lines[6]}" == 71$'\t'PRRT_ent$'\t'open* ]]
   [ "${lines[7]}" = "$(printf '73\tPRRT_big\tissue\t#102\tu-PRRT_big')" ]
-  [ "$(cat "$FX/err")" = "threads unresolved=8 answered=3 resolve-now=#70 repair=#71,#73" ]
+  [ "${lines[8]}" = "$(printf '73\tPRRT_p2\topen\t-\tu-PRRT_p2')" ]
+  [ "$(cat "$FX/err")" = "threads unresolved=9 answered=3 resolve-now=#70 repair=#71,#73" ]
   [ ! -s "$FX/writes" ]
 }
 
 @test "scan --summary prints only the summary; --pr reads one PR" {
   run ts scan --summary
   [ "$status" -eq 0 ]
-  [ "$output" = "threads unresolved=8 answered=3 resolve-now=#70 repair=#71,#73" ]
+  [ "$output" = "threads unresolved=9 answered=3 resolve-now=#70 repair=#71,#73" ]
   run ts scan --summary --pr 72
   [ "$output" = "threads unresolved=0 answered=0 resolve-now=- repair=-" ]
   grep -q 'pullRequest(number' "$FX/calls"
@@ -109,6 +115,15 @@ write_prs() {
   run ts scan --summary
   [ "$status" -eq 4 ]
   [ "${lines[${#lines[@]}-1]}" = "threads unknown" ]
+}
+
+@test "a later page of threads that can't be read is exit 4 and threads unknown" {
+  rm "$FX/page2-73.json"
+  run ts scan --summary
+  [ "$status" -eq 4 ]
+  [ "${lines[${#lines[@]}-1]}" = "threads unknown" ]
+  run ts scan --summary --pr 70   # another PR is still read
+  [ "$status" -eq 0 ]
 }
 
 @test "resolve: answered threads are resolved without a new reply; open ones are left alone" {
@@ -144,7 +159,7 @@ write_prs() {
   run "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main
   [ "$status" -eq 0 ]
   [[ "${lines[0]}" == "verdict act "*"resolve-now=1"* ]]
-  [ "$(snap_line threads)" = "threads unresolved=8 answered=3 resolve-now=#70 repair=#71,#73" ]
+  [ "$(snap_line threads)" = "threads unresolved=9 answered=3 resolve-now=#70 repair=#71,#73" ]
   echo '[]' >"$FX/prs.json"
   run "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main
   [ "$(snap_line threads)" = "threads none" ]

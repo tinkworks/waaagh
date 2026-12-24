@@ -12,11 +12,13 @@
 #                rather than nothing; give --pr only for PRs known to be open (triage-tick.sh
 #                snapshot passes its open, non-draft PRs whose latest verdict is ship)
 #   PR-READY-ARGS  passed to pr-ready.sh (e.g. --author LOGIN --ignore-check NAME), after --repo;
-#                its stderr summary is dropped (its diagnostics file still records read problems)
+#                its stderr summary is dropped (its diagnostics file still records read problems), and
+#                its lines on review threads that don't count and block nothing are passed on (stderr)
 # Output, one line per such PR, oldest first:
 #   shipped-blocked #<pr> verdict=<BLOCK|WAIT|BEHIND|SKIP|unlisted> reason=<detail>
 #   <detail> is the row's detail with its space-separated reasons joined by commas, e.g.
-#   reason=threads=1 or reason=conflict,fail:build ("-" when the row gives none). A ship verdict
+#   reason=threads=1, reason=conversations=1 (a stranger's thread, where GitHub wants every one
+#   resolved) or reason=conflict,fail:build ("-" when the row gives none). A ship verdict
 #   pinned to a head the PR's head does not extend by GitHub update-branch merges alone is not at
 #   head (pr-ready.sh shows it SKIP review:stale) and is left out, as is a ship recorded without
 #   --head. Drafts are left out: triage-tick.sh snapshot names them
@@ -58,7 +60,10 @@ if [[ -n "$rows_file" ]]; then
   else echo "shipped-blocked.sh: --rows $rows_file is not readable" >&2; exit 3; fi
 else
   prc=0
-  rows=$(orch_run pr-ready.sh --repo "$repo" ${pass[@]+"${pass[@]}"} 2>/dev/null) || prc=$?
+  err=$(mktemp)
+  trap 'rm -f "$err"' EXIT
+  rows=$(orch_run pr-ready.sh --repo "$repo" ${pass[@]+"${pass[@]}"} 2>"$err") || prc=$?
+  orch_thread_lines "$err" >&2
   ((prc == 0)) || { echo "shipped-blocked.sh: pr-ready.sh exit $prc; readiness unknown" >&2; exit 3; }
 fi
 

@@ -162,7 +162,7 @@ bi() { run "$SCRIPTS/branch-idle.sh" --repo o/r "$@"; }
   gh_routes <<'R'
 case "$a" in
   "api graphql"*"pullRequest(number"*)
-    jq '{data: {repository: {pullRequest: .[0]}}}' "$FX/prs.json"; exit 0 ;;
+    jq '{data: {repository: {pullRequest: .[0]}}}' "$FX/prs.json" | thread_fill; exit 0 ;;
 esac
 R
   ORCHESTRATE_SELF_LOGIN=me run "$SCRIPTS/thread-sweep.sh" scan --pr 80 --repo o/r
@@ -179,12 +179,13 @@ R
   gh_routes <<'R'
 case "$a" in
   "api --paginate repos/o/r/pulls/5/ccr/review_threads"*) echo '[{"isResolved":false,"root_comment_id":11}]'; exit 0 ;;
-  "api --paginate repos/o/r/pulls/5/comments"*)
-    echo '[{"id":11,"user":{"login":"claude[bot]"},"body":"finding","html_url":"u11","created_at":"2026-11-05T08:00:00Z"},
-           {"id":12,"in_reply_to_id":11,"user":{"login":"me"},"body":"agreed","created_at":"2026-11-05T10:00:00Z"}]'; exit 0 ;;
-  "api --paginate repos/o/r/pulls/5/commits"*)
+  "api repos/o/r/pulls/5/comments"*)
+    echo '[{"id":11,"user":{"login":"claude[bot]","type":"Bot"},"author_association":"NONE","body":"finding","html_url":"u11","created_at":"2026-11-05T08:00:00Z"},
+           {"id":12,"in_reply_to_id":11,"user":{"login":"me","type":"User"},"author_association":"OWNER","body":"agreed","created_at":"2026-11-05T10:00:00Z"}]'; exit 0 ;;
+  "api repos/o/r/pulls/5/commits"*)
     echo '[{"sha":"abc1234","parents":[{"sha":"p"}],"commit":{"committer":{"date":"2026-11-05T09:00:00Z","email":"me@example.com"}}},
            {"sha":"bbb1234","parents":[{"sha":"p"},{"sha":"q"}],"commit":{"committer":{"date":"2026-11-05T11:00:00Z","email":"noreply@github.com"}}}]'; exit 0 ;;
+  "api repos/o/r/pulls/5"*) echo '{"number":5,"user":{"login":"me","type":"User"},"head":{"ref":"b","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}'; exit 0 ;;
 esac
 R
   ORCHESTRATE_SELF_LOGIN=me run "$SCRIPTS/thread-sweep.sh" scan --pr 5 --repo o/r

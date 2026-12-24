@@ -18,6 +18,7 @@ case "$*" in
   *"repos/o/r/issues/"*"/timeline"*)
     a="$*"; n=${a#*repos/o/r/issues/}; n=${n%%/*}
     if [ -f "$FX/tl-$n.json" ]; then cat "$FX/tl-$n.json"; else echo '[]'; fi ;;
+  *"repos/o/r/pulls/90"*) [ -f "$FX/pull-90.json" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }; cat "$FX/pull-90.json" ;;
   *"repos/o/r/issues/"*)
     a="$*"; n=${a#*repos/o/r/issues/}; n=${n%% *}
     [ -f "$FX/issue-$n.json" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }
@@ -39,8 +40,9 @@ STUB
 }
 cd_() { "$SCRIPTS/cloud-dispatch.sh" "$@" --repo o/r --no-blocker-check; }
 open_issue() { echo "{\"number\":$1,\"state\":\"${2:-open}\"}" >"$FX/issue-$1.json"; }
-pr_ref() { # issue N gets a cross-reference from a PR: open | merged | closed
-  jq -n --arg s "$2" '[{event: "cross-referenced", source: {issue: {html_url: "https://github.com/o/r/pull/90",
+pr_ref() { # N STATE [ASSOCIATION] [LOGIN] [REPO]: issue N gets a cross-reference from a PR: open | merged | closed
+  jq -n --arg s "$2" --arg a "${3:-OWNER}" --arg u "${4:-me}" --arg r "${5:-o/r}" '[{event: "cross-referenced", source: {issue: {html_url: "https://github.com/\($r)/pull/90",
+    number: 90, repository: {full_name: $r}, author_association: $a, user: {login: $u, type: (if $u | endswith("[bot]") then "Bot" else "User" end)},
     state: (if $s == "open" then "open" else "closed" end),
     pull_request: {merged_at: (if $s == "merged" then "2026-09-27T09:00:00Z" else null end)}}}}]' >"$FX/tl-$1.json"
 }
@@ -67,6 +69,85 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   [ "$output" = "stale #8 dispatches=1/3 since=2026-09-27T09:00:00Z age=3h" ]
   ORCHESTRATE_DISPATCH_STALE_HOURS=12 run cd_ stale 5
   [ "$output" = "" ]
+}
+
+# #898: anyone can open a pull request that names the issue.
+@test "stale: only a PR of this repository that counts is the dispatch's work; any other is named (#898)" {
+  export ORCHESTRATE_AUTHOR=me
+  cd_ queue add 5 >/dev/null
+  record 5 2026-09-27T02:00:00Z; open_issue 5
+  stale5="stale #5 dispatches=1/3 since=2026-09-27T02:00:00Z age=10h"
+  head_repo() { echo "{\"number\":90,\"head\":{\"ref\":\"${2:-work/5-auto}\",\"repo\":{\"full_name\":\"$1\"}}}" >"$FX/pull-90.json"; }
+  head_repo stranger/r   # a fork, whatever its branch is called
+  for st in open merged; do
+    for who in "OWNER me" "MEMBER pal" "NONE waaagh-bot[bot]"; do
+      pr_ref 5 "$st" ${who}
+      run --separate-stderr cd_ stale 5
+      [ "$status$output$stderr" = 0 ] || { echo "$st $who: $output $stderr"; false; }
+    done
+    pr_ref 5 "$st" NONE stranger
+    run --separate-stderr cd_ stale 5
+    [ "$output" = "$stale5" ]
+    [[ "$stderr" == *"#5: a pull request that doesn't count as its work names it: https://github.com/o/r/pull/90 by stranger (NONE)" ]] || { echo "$stderr"; false; }
+    pr_ref 5 "$st" CONTRIBUTOR maybe
+    run --separate-stderr cd_ stale 5
+    [ "$output" = "$stale5" ]
+    [[ "$stderr" == *"by maybe (CONTRIBUTOR), who may be a member"* ]] || { echo "$stderr"; false; }
+  done
+  # A user who took the App's name is not the App, and a PR of another repository is nobody's work here.
+  pr_ref 5 open NONE waaagh-bot
+  run --separate-stderr cd_ stale 5
+  [ "$output" = "$stale5" ]
+  pr_ref 5 open OWNER me other/repo
+  run --separate-stderr cd_ stale 5
+  [ "$output" = "$stale5" ]
+  [[ "$stderr" == *"https://github.com/other/repo/pull/90 by me (OWNER)"* ]]
+  # A worker's PR counts whatever the token shows for its author: its branch is in this repository.
+  head_repo o/r
+  for a in CONTRIBUTOR COLLABORATOR NONE; do
+    pr_ref 5 open "$a" me
+    run --separate-stderr cd_ stale 5
+    [ "$status$output$stderr" = 0 ] || { echo "$a: $output $stderr"; false; }
+  done
+  head_repo o/r dependabot/npm/x   # its body quotes other projects
+  pr_ref 5 open NONE "dependabot[bot]"
+  run --separate-stderr cd_ stale 5
+  [ "$output" = "$stale5" ]
+  # Whose branch it is can't be read: unknown, never stale.
+  rm "$FX/pull-90.json"
+  pr_ref 5 open NONE stranger
+  run --separate-stderr cd_ stale 5
+  [ "$output" = "unknown #5 PR #90" ] || { echo "$output"; false; }
+}
+
+@test "stale: the owner's fork PR is the dispatch's work by its login; with no login to read a possible owner's is unknown (#898)" {
+  cd_ queue add 5 >/dev/null
+  record 5 2026-09-27T02:00:00Z; open_issue 5
+  echo '{"number":90,"head":{"ref":"x","repo":{"full_name":"fork/r"}}}' >"$FX/pull-90.json"
+  pr_ref 5 open CONTRIBUTOR boss
+  ORCHESTRATE_AUTHOR=boss run --separate-stderr cd_ stale 5
+  [ "$status$output$stderr" = 0 ] || { echo "$output $stderr"; false; }
+  unset ORCHESTRATE_AUTHOR   # and the stub's gh has no `api user`
+  run cd_ stale 5
+  [[ "$output" == *"unknown #5 author of PR #90"* ]] || { echo "$status $output"; false; }
+  [[ "$output" != *"stale #5"* ]]
+  pr_ref 5 open NONE stranger
+  run --separate-stderr cd_ stale 5
+  [[ "$output" == "stale #5 "* ]]
+}
+
+@test "stale: a PR on the timeline's second page counts, and a page that can't be read is unknown (#898)" {
+  cd_ queue add 5 >/dev/null
+  record 5 2026-09-27T02:00:00Z; open_issue 5
+  pr_ref 5 open
+  mv "$FX/tl-5.json" "$FX/tl2.json"
+  jq -n '[range(100) | {event: "labeled"}]' >"$FX/tl-5.json"
+  sed -i.bak 's|^case "$\*" in$|case "$*" in *"/timeline?per_page=100\&page=2"*) [ -f "$FX/tl2.json" ] \|\| { echo "HTTP 502" >\&2; exit 1; }; cat "$FX/tl2.json"; exit 0 ;; esac; &|' "$BATS_TEST_TMPDIR/bin/gh"
+  run --separate-stderr cd_ stale 5
+  [ "$status$output" = 0 ] || { echo "$output"; false; }
+  rm "$FX/tl2.json"
+  run --separate-stderr cd_ stale 5
+  [ "$output" = "unknown #5 timeline" ] || { echo "$output"; false; }
 }
 
 @test "an unreadable issue or timeline is unknown (exit 7), never stale" {

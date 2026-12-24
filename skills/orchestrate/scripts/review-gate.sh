@@ -95,7 +95,7 @@ case "$priority" in high | normal) ;; *) usage ;; esac
 # state files (review-queue/claude.tsv, the outage flag); the login, trigger and check run name
 # are overridable defaults.
 bid=claude
-blogin=${ORCHESTRATE_REVIEW_BOT_LOGIN:-claude[bot]}
+orch_review_bot_into blogin
 blogin=${blogin%\[bot\]}
 trigger=${ORCHESTRATE_REVIEW_TRIGGER-@claude review}
 check_name=${ORCHESTRATE_REVIEW_CHECK-Claude Code Review}

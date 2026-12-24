@@ -183,6 +183,72 @@ ORCH_BY_OWNER_JQ='def by_owner: (.authorAssociation // .author_association // ""
   def decides: by_owner or (.user.login == "waaagh-bot[bot]" and .user.type == "Bot"
     and (.created_at // "9") < "2026-12-14" and (.updated_at // "9") < "2026-12-14");'
 
+# orch_review_bot_into VAR: VAR = the login of the configured review bot, whose reviews (review-gate.sh)
+# and review threads (_threads.sh) count: ORCHESTRATE_REVIEW_BOT_LOGIN, default claude[bot].
+orch_review_bot_into() { printf -v "$1" '%s' "${ORCHESTRATE_REVIEW_BOT_LOGIN:-claude[bot]}"; }
+
+# orch_self_into VAR: VAR = the login the scripts run as (ORCHESTRATE_SELF_LOGIN as in thread-sweep.sh,
+# else orch_author: ORCHESTRATE_AUTHOR, else the gh user), which is the owner's: a token may show the owner as CONTRIBUTOR, but nobody can take a login.
+# Empty when it can't be read or is an App's: then a COLLABORATOR or CONTRIBUTOR may be the owner, and
+# what they wrote is neither obeyed nor passed over (orch_threads: the merge is held).
+orch_self_into() {
+  local _orch_me
+  _orch_me=${ORCHESTRATE_SELF_LOGIN:-}
+  case "$_orch_me" in "" | *"[bot]") _orch_me=$(orch_author 2>/dev/null </dev/null) || _orch_me="" ;; esac
+  case "$_orch_me" in app/* | *"[bot]") _orch_me="" ;; esac
+  printf -v "$1" '%s' "$_orch_me"
+}
+
+# orch_thread_lines [FILE]: what pr-ready.sh and thread-sweep.sh say (on stderr) about review threads that
+# don't count, or that a reply in one holds open. A script that merges, or asks for a merge, passes them on
+# before it does.
+ORCH_THREAD_LINE='^((thread|reply)-(ignored|unknown|unclear|request)|pr-ready: whether) '
+orch_thread_lines() { grep -E "$ORCH_THREAD_LINE" ${1+"$1"} || true; }
+
+# Whose open pull request stops work on the issue it names (#898): anyone can open one that says
+# "Fixes #N". It counts when its branch is in this repository (only someone with write access can push
+# one; a cloud worker's PR is there, whatever association the token shows for its author), or when an
+# OWNER, a MEMBER, the App or the login the scripts run as (orch_self_into) opened it. A fork's branch name proves nothing. Dependabot's branches are
+# in the repository too, but their text quotes other projects: they never count.
+# orch_pr_counts OWNER/REPO: a JSON array of open PRs on stdin (gh's names: number, author, headRefName,
+# isCrossRepository, and authorAssociation when known) -> the same array, each with `counts` and, when it
+# doesn't count, `who` ("login (ASSOCIATION)"; "" for Dependabot, which nobody needs to look at). When
+# that login can't be read, a COLLABORATOR's or CONTRIBUTOR's may be the owner's: it counts, with a `who`.
+# `gh pr list` has no association, so it is read over REST when a fork's PR needs one. Exit 1 when that
+# read fails or is incomplete.
+orch_pr_counts() {
+  local _orch_prs _orch_as='[]' _orch_app _orch_self=""
+  _orch_prs=$(cat)
+  orch_app_login_into _orch_app "$1"
+  if jq -e 'any(.[]; .isCrossRepository == true and (has("authorAssociation") | not))' >/dev/null <<<"$_orch_prs"; then
+    _orch_as=$(orch_pages "repos/$1/pulls?state=open&per_page=100") || return 1
+  fi
+  ! jq -e 'any(.[]; .isCrossRepository == true)' >/dev/null <<<"$_orch_prs" || orch_self_into _orch_self
+  jq -c --arg app "$_orch_app" --arg self "$_orch_self" --slurpfile as <(printf '%s\n' "$_orch_as") "$ORCH_BY_OWNER_JQ"'
+    def bare: ascii_downcase | sub("^app/"; "") | sub("\\[bot\\]$"; "");
+    ($as[0] | map({key: (.number | tostring), value: .author_association}) | from_entries) as $as
+    | map((.author.login // "") as $l | (.isCrossRepository == true) as $fork
+      | ($fork | not) as $own | ($own and ((.headRefName // "") | startswith("dependabot/"))) as $bump
+      | . as $pr | {authorAssociation: (.authorAssociation // $as[.number | tostring] // "")}
+      | (($own and ($bump | not)) or by_owner or ($self != "" and ($l | ascii_downcase) == ($self | ascii_downcase))
+          or (($l | test("^app/|\\[bot\\]$")) and ($l | bare) == ($app | bare))) as $counts
+      | ($self == "" and ($counts | not) and ($bump | not) and unclear_author and $l != "" and ($l | test("^app/|\\[bot\\]$") | not)) as $unsure
+      | $pr + {counts: ($counts or $unsure), who: (if $counts or $bump then "" else
+          "\(if $l == "" then "unknown" else $l end) (\(if .authorAssociation == "" then "no association" else .authorAssociation end))" end)})' <<<"$_orch_prs"
+}
+# orch_ignored_prs PRS ISSUES: a line for each PR of PRS (orch_pr_counts) that doesn't count, or counts
+# only because its author may be the owner, and names one
+# of ISSUES (a JSON array of numbers) in a closing reference, its title or its body.
+orch_ignored_prs() {
+  jq -r --slurpfile i <(printf '%s\n' "$2") '.[] | select((.who // "") != "")
+    | ([.closingIssuesReferences[]?.number, ((.title // "") + "\n" + (.body // "") | scan("(?:^|[^0-9A-Za-z_&])#([0-9]+)") | .[0] | tonumber)]
+       | unique | map(select(. as $n | $i[0] | index([$n])))) as $n
+    | select($n != [])
+    | "open PR #\(.number) by \(.who) names \($n | map("#\(.)") | join(", ")) and "
+      + if .counts then "stops work on it: its author may be the owner, whose login could not be read (set ORCHESTRATE_AUTHOR)"
+        else "does not stop work on it" + (if .who | test("\\((COLLABORATOR|CONTRIBUTOR|no association)\\)$") then "; its author may be a member whose membership this token can\u0027t see" else "" end) end' <<<"$1"
+}
+
 # orch_pages PATH -> every page of a REST list as one JSON array. PATH must hold ?per_page=100. Read page
 # by page: --paginate can stop after the first page in a cloud session. Exit 1 when a page can't be read
 # or is no list (nothing printed); 5 when page ORCHESTRATE_COMMENT_PAGES (default 20) is still full: what

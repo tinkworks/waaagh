@@ -224,7 +224,9 @@ gh_stub_args() {
 # gh_stub_header [fast]: with `fast`, the shebang is stub_shebang's (the stub must then run on bash 3.2).
 gh_stub_header() {
   if [[ "${1:-}" == fast ]]; then stub_shebang; else echo '#!/usr/bin/env bash'; fi
-  declare -f gh_stub_args
+  # In the stub, not exported to it: a script that starts gh through sh loses exported functions
+  # where sh is dash (pr-ready.sh's REST readers).
+  declare -f gh_stub_args thread_fill thread_nodes
 }
 # stub_shebang: the shebang for a stub a suite calls hundreds of times (#112): /bin/bash where it
 # exists, which on macOS is the system bash 3.2 and starts in about a quarter of the time of a
@@ -314,3 +316,31 @@ register_lane() {
   mkdir -p "$ORCHESTRATE_STATE_DIR/o__r"
   printf '%s\twork/1-x\t1\tsrc/\tlane-agent\tactive\n' "$1" >>"$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"
 }
+
+# Review threads in a GraphQL stub (_threads.sh judges their authors). thread_fill, a filter a stub
+# pipes its answer through, gives each comment and review the author fields GitHub sends when the
+# fixture leaves them out: "claude" is the review bot (type Bot, no association), "me" the OWNER, a
+# login named in $THREAD_MEMBERS (space-separated) a MEMBER, anybody else a stranger (NONE). A thread
+# without comments is one the owner started. thread_nodes QUERY FILE...: the answer to orch_threads'
+# nodes(ids:[...]) query, all comments of the threads in the JSON FILEs (`all` when a fixture has it,
+# else its first comment, fillers by "someone", and its last). Exported: a stub's bash inherits them.
+thread_fill() {
+  jq -c --arg members "${THREAD_MEMBERS:-}" 'def named: .author.login as $l
+      | {authorAssociation: (if $l == "me" then "OWNER" elif ($members | split(" ") | index($l)) then "MEMBER" else "NONE" end)} + .
+      | .author = ({__typename: (if $l == "claude" then "Bot" else "User" end)} + .author);
+    walk(if type != "object" then .
+      elif has("isResolved") and has("isOutdated") and (has("starter") or has("comments") | not)
+      then {id: "PRRT_fill", starter: {nodes: [{author: {login: "me", __typename: "User"}, authorAssociation: "OWNER", url: "u"}]}} + .
+        | {latest: {totalCount: 1, nodes: .starter.nodes}} + .
+      elif has("author") and (.author | type) == "object" and .author.login != null and (has("number") or has("reviewThreads") | not) then named
+      elif has("isResolved") and has("comments") and (.comments | type) == "object" then .comments = {totalCount: (.comments.nodes | length)} + .comments
+      else . end)'
+}
+thread_nodes() {
+  local q=$1; shift
+  jq -cs --arg q "$q" '[.. | objects | select(has("isResolved") and has("id")) | . as $t | select($q | contains("\"\($t.id)\""))]
+    | unique_by(.id) | {data: {nodes: map({id, comments: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: (.all //
+        ((.latest.totalCount // 1) as $n | .starter.nodes + [range(1; $n - 1) | {author: {login: "someone"}, url: "u", body: "a reply"}]
+          + (if $n > 1 then .latest.nodes else [] end)))}})}}' "$@" | thread_fill
+}
+export -f thread_fill thread_nodes

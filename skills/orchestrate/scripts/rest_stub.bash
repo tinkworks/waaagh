@@ -59,16 +59,33 @@ REST='def rest: {number, title: (.title // ""), body: (.body // ""),
 # its replies follow it (fillers by "someone" between the first comment and the latest).
 # shellcheck disable=SC2016
 THREADS='def roots($n): to_entries | map(.value + {_root: (($n * 100 + .key + 1) * 10)});
+  def by: {user: {login: (.author.login + (if .author.__typename == "Bot" then "[bot]" else "" end)), type: (.author.__typename // "User")},
+      author_association: (.authorAssociation // ""), html_url: (.url // "u"), body: (.body // "the finding")};
   def comments: ._root as $r | (.latest.totalCount // 1) as $t
-    | ([{id: $r, in_reply_to_id: null, user: {login: .starter.nodes[0].author.login}, html_url: .starter.nodes[0].url,
-         body: (if $t == 1 then .latest.nodes[0].body else "the finding" end)}]
-       + [range(1; $t - 1) | {id: ($r + .), in_reply_to_id: $r, user: {login: "someone"}, body: "a reply"}]
-       + (if $t > 1 then [{id: ($r + $t - 1), in_reply_to_id: $r, user: {login: .latest.nodes[0].author.login},
-           body: .latest.nodes[0].body}] else [] end))
+    | (.all // (.starter.nodes + [range(1; $t - 1) | {author: {login: "someone"}, authorAssociation: "NONE", body: "a reply"}]
+        + (if $t > 1 then .latest.nodes else [] end)))
+    | to_entries | map((.value | by) + {id: ($r + .key), in_reply_to_id: (if .key == 0 then null else $r end)})
     | to_entries | map(.value + {created_at: "2026-01-01T00:00:\(.key + 10)Z"}) | .[];'
-pr_node() { # N -> the GraphQL stub's pull request node for PR N (commits and review threads)
+all_threads() { # N -> PR N's review threads, every page the GraphQL stub has; nothing when it fails
+  local q='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){' page conn out="" c
+  q+=" p$1: pullRequest(number:$1){reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{isResolved isOutdated}}}}}"
+  page=$("$real" api graphql -F owner=o -F name=r -f query="$q" 2>/dev/null) || return 1
+  conn=$(jq -c --arg k "p$1" '.data.repository[$k].reviewThreads // empty' <<<"$page" 2>/dev/null) || return 1
+  while :; do
+    [ -n "$conn" ] || return 1
+    out+=$(jq -c '.nodes' <<<"$conn")$'\n'
+    [ "$(jq -r '.pageInfo.hasNextPage' <<<"$conn")" = true ] || break
+    c=$(jq -r '.pageInfo.endCursor // empty' <<<"$conn"); [ -n "$c" ] || return 1
+    page=$("$real" api graphql -F owner=o -F name=r -F pr="$1" -f cursor="$c" -f query='query($owner:String!,$name:String!,$pr:Int!,$cursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{isResolved isOutdated}}}}}' 2>/dev/null) || return 1
+    conn=$(jq -c '.data.repository.pullRequest.reviewThreads // empty' <<<"$page" 2>/dev/null) || return 1
+  done
+  jq -sc add <<<"$out"
+}
+# page_of: the page= and per_page= slice of the JSON list on stdin, as GitHub serves it.
+page_of() { jq -c --argjson page "$(p=$(param page); echo "${p:-1}")" --argjson per "$(p=$(param per_page); echo "${p:-30}")" '.[($page - 1) * $per:$page * $per]'; }
+pr_node() { # N -> the GraphQL stub's pull request node for PR N (commits)
   local q='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){'
-  q+=" p$1: pullRequest(number:$1){commits(last:100){nodes{commit{oid}}} reviewThreads(first:100){nodes{id isResolved isOutdated}}}}}"
+  q+=" p$1: pullRequest(number:$1){commits(last:100){nodes{commit{oid}}}}}}"
   "$real" api graphql -F owner=o -F name=r -f query="$q" 2>/dev/null | jq -ce --arg k "p$1" '.data.repository[$k] // empty'
 }
 rest_replies() { cat "$FX/rest-replies" 2>/dev/null || true; }
@@ -95,20 +112,7 @@ case "$a" in
     cat "$FX/comments-$n.json" 2>/dev/null || echo '[]' ;;
   "api repos/o/r/pulls/"*/ccr/review_threads)
     n=${a#api repos/o/r/pulls/}; n=${n%%/*}
-    q='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){'
-    q+=" p$n: pullRequest(number:$n){reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{isResolved isOutdated}}}}}"
-    page=$("$real" api graphql -F owner=o -F name=r -f query="$q" 2>/dev/null) || nf
-    conn=$(jq -c --arg k "p$n" '.data.repository[$k].reviewThreads // empty' <<<"$page" 2>/dev/null) || nf
-    [ -n "$conn" ] || nf
-    out=""
-    while :; do
-      out+=$(jq -c '.nodes' <<<"$conn")$'\n'
-      [ "$(jq -r '.pageInfo.hasNextPage' <<<"$conn")" = true ] || break
-      c=$(jq -r '.pageInfo.endCursor // empty' <<<"$conn"); [ -n "$c" ] || nf
-      page=$("$real" api graphql -F owner=o -F name=r -F pr="$n" -f cursor="$c" -f query='query($owner:String!,$name:String!,$pr:Int!,$cursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{isResolved isOutdated}}}}}' 2>/dev/null) || nf
-      conn=$(jq -c '.data.repository.pullRequest.reviewThreads // empty' <<<"$page" 2>/dev/null) || nf
-      [ -n "$conn" ] || nf
-    done
+    out=$(all_threads "$n") || nf
     if printf '%s' "$out" | jq -se 'add | any(.[]; has("latest"))' >/dev/null 2>&1; then
       # Full thread nodes (thread-sweep fixtures): one page, each thread tied to its first comment.
       printf '%s' "$out" | jq -sc --argjson n "$n" --arg shape "$(cat "$FX/thread-shape" 2>/dev/null)" \
@@ -126,15 +130,15 @@ case "$a" in
     fi ;;
   "api repos/o/r/pulls/"*/comments\?*)
     n=${a#api repos/o/r/pulls/}; n=${n%%/*}
-    pr_node "$n" | jq -c --argjson n "$n" --slurpfile rp <(rest_replies) "$THREADS"'
-      [(.reviewThreads.nodes // []) | roots($n)[] | comments] + [$rp[] | select(._pr == $n) | del(._pr)]' ;;
+    all_threads "$n" | jq -c --argjson n "$n" --slurpfile rp <(rest_replies) "$THREADS"'
+      [roots($n)[] | comments] + [$rp[] | select(._pr == $n) | del(._pr)]' | page_of ;;
   "api repos/o/r/pulls/"*/commits*)
     n=${a#api repos/o/r/pulls/}; n=${n%%/*}
-    pr_node "$n" | jq -c '[(.commits.nodes // [])[] | {sha: .commit.oid}]' ;;
+    pr_node "$n" | jq -c '[(.commits.nodes // [])[] | {sha: .commit.oid}]' | page_of ;;
   "api repos/o/r/pulls/comments/"*)
     c=${a#api repos/o/r/pulls/comments/}; n=$((c / 1000))
-    pr_node "$n" | jq -ce --argjson n "$n" --argjson c "$c" "$THREADS"'
-      [(.reviewThreads.nodes // []) | roots($n)[] | comments | select(.id == $c)] | first
+    all_threads "$n" | jq -ce --argjson n "$n" --argjson c "$c" "$THREADS"'
+      [roots($n)[] | comments | select(.id == $c)] | first
       | select(. != null) | . + {pull_request_url: "https://api.github.com/repos/o/r/pulls/\($n)"}' 2>/dev/null || nf ;;
   "api -X POST repos/o/r/pulls/"*/ccr/comments/*/resolve)
     c=${a%/resolve}; c=${c##*/}
@@ -146,7 +150,7 @@ case "$a" in
     for x in "$@"; do case "$x" in body=*) b=${x#body=} ;; esac; done
     echo "rest-reply $c" >>"$FX/writes"
     jq -nc --arg b "$b" --argjson n "$n" --argjson c "$c" \
-      '{_pr: $n, id: ($c + 9), in_reply_to_id: $c, user: {login: "me"}, body: $b, created_at: "2026-01-01T00:00:59Z"}' >>"$FX/rest-replies"
+      '{_pr: $n, id: ($c + 9), in_reply_to_id: $c, user: {login: "me", type: "User"}, author_association: "OWNER", body: $b, created_at: "2026-01-01T00:00:59Z"}' >>"$FX/rest-replies"
     echo '{}' ;;
   "api repos/o/r/pulls/"*/files*)
     n=${a#api repos/o/r/pulls/}; n=${n%%/*}

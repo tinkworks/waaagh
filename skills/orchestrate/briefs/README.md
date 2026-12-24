@@ -32,6 +32,11 @@ a shipped version followed by it counts as unedited too.
 The check reads a committed manifest instead of diffing against the merge base, so it needs no git
 history: CI's shallow checkout has none to compare against.
 
+## Reading a list
+
+A brief never uses `gh api --paginate`: in a cloud session it can stop after page one. Each brief reads
+page by page and prints INCOMPLETE when a page can't be read, which is unknown, never "nothing there".
+
 ## Size
 
 A brief here never travels in the dispatch payload: `payload --brief-ref K` sends the one-line

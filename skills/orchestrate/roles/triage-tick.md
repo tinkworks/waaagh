@@ -116,6 +116,10 @@ issue is the one fix lane's claim, and every READY PR keeps merging. `MAIN_RED` 
      thread answered (an issue link or a pushed fix in the last reply). They are not repair
      targets: for each, `"{{SCRIPTS}}/thread-sweep.sh" resolve --repo {{REPO}} --pr <n>` (exit 5
      or 9: rerun once). Only `repair=` PRs need a lane. See `{{SCRIPTS}}/../thread-resolution.md`.
+   - An `unclear=` on the `threads` line, a `thread-unclear` line or `threads=unclear` is a reply under
+     our login that may be an answer or an objection: show the owner its link, send no repair.
+   - An `ignored=` on the `threads` line and every `pr-ignored` line is a stranger's thread or PR: name
+     them for the owner. They start no lane and stop none (#898).
    - `stalled=<n>`: the `threads` line's `stalled=` PRs have a thread our own account answered
      after the head commit without naming a commit or an issue (agreed, nothing pushed). The
      session that wrote it has ended: dispatch a repair for each now, do not wait for it (#209).

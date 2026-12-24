@@ -23,7 +23,7 @@ case "$*" in
     sep=","
     for n in $(printf '%s\n' "$q" | grep -oE 'p[0-9]+:' | tr -d 'p:'); do
       t=$(cat "$FX/threads-$n" 2>/dev/null || echo 0)
-      nodes=$(jq -cn --argjson t "$t" '[range($t) | {isResolved:false,isOutdated:false}]')
+      nodes=$(jq -cn --argjson t "$t" '[range($t) | {isResolved:false,isOutdated:false}]' | thread_fill)
       printf '%s"p%s":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":%s}}' "$sep" "$n" "$nodes"
       sep=,
     done

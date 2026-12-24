@@ -113,7 +113,7 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
    `pr-merge.sh … --admin --except-check <check>… --evidence "<check>: <flake entry or classifier
    verdict>"` (one `--except-check` per classified check, plus {{IGNORE_CHECKS}}) only when EVERY
    failed check is a classified known flake or infrastructure failure and the row has no other
-   block reason (no `pending:`, `threads=`, `policy=`, `conflict`, `mergeable=` or
+   block reason (no `pending:`, `threads=`, `conversations=`, `policy=`, `conflict`, `mergeable=` or
    `missing-required:`). `pr-merge.sh` re-reads readiness and refuses (exit 6) if anything but
    those checks blocks. One unclassified
    failure means no merge. In `conservative` mode never pass `--admin`; just report the failures.
@@ -125,4 +125,5 @@ Merged (number, merge SHA, admin + evidence if used); holds released this pass a
 pr-ready reported any; every `superseded-candidate:` / `superseded-conflict:` line (for the owner:
 close one?), `released` and `relabelled` line (the owner may remove the label again); every `shipped-blocked` line; every `refresh` row with the `approval-refresh.sh` result; per unmerged PR one line with the verdict and
 reason (`conflict` → needs the rebase bot; `fail:` → failing check and your classification;
-`threads=` → needs a fix pass or a follow-up issue); `{{BASE}}` health; anything denied.
+`threads=` → needs a fix pass or a follow-up issue; `conversations=` → GitHub wants every conversation
+resolved and somebody who doesn't count opened one: the owner settles it); `threads=unclear` → a person has to look at the reply it names; every `thread-ignored`, `thread-unclear`, `thread-request`, `reply-ignored` and `thread-unknown` line, with who and link, also of merged PRs; `{{BASE}}` health; anything denied.

@@ -166,8 +166,10 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   run cd_ fixtures --issue 7
   [ "$status" -eq 5 ]
   merged_as 32 abc1234 "Fixtures for #7 (#32)" main "fixtures/a b.txt" README.md fixtures/c.txt
-  run cd_ fixtures --issue 7
+  run --separate-stderr cd_ fixtures --issue 7
   [ "$status" -eq 0 ]
+  # The fixtures come from somebody who is not an owner or a member: said, with the PR and its author.
+  [ "$stderr" = "cloud-dispatch.sh: #7: fixtures taken from a merged PR whose author is not an OWNER or MEMBER, at its merge commit: https://github.com/o/r/pull/32 by pal (CONTRIBUTOR)" ] || { echo "$stderr"; false; }
   [ "$output" = "fixtures https://github.com/o/r/blob/abc1234/fixtures/a%20b.txt https://github.com/o/r/blob/abc1234/fixtures/c.txt" ]
   rm "$FX/commit-abc1234.json"
   run cd_ fixtures --issue 7

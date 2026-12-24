@@ -12,7 +12,8 @@
 #   check  reads the active rows of lanes.tsv and every open PR (its closing issues, a title or
 #          body phrase "closes/fixes/resolves/part of #N", and its changed files) and prints "ok" or
 #          one "conflict: ..." line per overlap. Any other "#N" in a title or body is only a warning
-#          on stderr (#530). A path ending in "/" covers everything under it.
+#          on stderr (#530), and so is a PR that doesn't count (a stranger's: orch_pr_counts in
+#          _lib.sh, #898) and names the issue. A path ending in "/" covers everything under it.
 #   add    the same check, then appends the lane as `active` (under a lock, so two launches cannot
 #          both pass). Refused when the check finds a conflict.
 #          Lane branches are named work/<first issue>-<slug>; add notes any other name on stderr
@@ -197,12 +198,18 @@ conflicts() {
   local prs rc=0 n f
   if [[ "$api" != rest ]]; then
     prs=$(orch_gql_read 4 --json gh pr list --repo "$repo" --state open --limit 200 \
-      --json number,title,body,closingIssuesReferences,files) || rc=$?
+      --json number,title,body,closingIssuesReferences,files,author,headRefName,isCrossRepository) || rc=$?
     if ((rc == 2)); then api=rest
     elif ((rc != 0)); then echo "unreadable"; return; fi
   fi
   if [[ "$api" == rest ]]; then
     prs=$(orch_rest_pr list --repo "$repo" --limit 200 --tries 3) || { echo "unreadable"; return; }
+  fi
+  # A stranger's open PR claims no issue and no file (#898): a warning, not a conflict.
+  prs=$(orch_pr_counts "$repo" <<<"$prs") || { echo "unreadable"; return; }
+  orch_ignored_prs "$prs" "$(jq -cn --arg i "$issues" '$i | split(",") | map(gsub("[^0-9]"; "") | select(. != "") | tonumber)')" | sed 's/^/warning: /'
+  prs=$(jq -c 'map(select(.counts != false))' <<<"$prs")
+  if [[ "$api" == rest ]]; then
     if [[ -n "$files" ]]; then
       for n in $(jq -r '.[].number' <<<"$prs"); do
         f=$(orch_rest_pr files --repo "$repo" --pr "$n" --tries 3) || { echo "unreadable"; return; }

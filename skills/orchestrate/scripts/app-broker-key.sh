@@ -66,14 +66,14 @@ if [[ -z "$app_id" ]]; then
     { echo "app-broker-key.sh: cannot read the ID of ${app%\[bot\]} (a private App?): give --app-id" >&2; exit 3; }
 fi
 
-# put NAME REPO: set one secret from this function's stdin. Of gh's output only an HTTP status is
-# kept, in `why`; debug output is off. GH_BUDGET_ACTIVE sends it straight to gh, not through the pacer.
+# put NAME REPO: set one secret from this function's stdin. gh's output is reduced to an HTTP status
+# and its exit code before anything keeps it, and its debug output is off. GH_BUDGET_ACTIVE sends the
+# call straight to gh, not through the pacer.
 put() {
-  local out rc=0
-  out=$(env -u GH_DEBUG -u DEBUG GH_BUDGET_ACTIVE=1 gh secret set "$1" --env "$BROKER_ENV" -R "$2" 2>&1) || rc=$?
-  ((rc != 0)) || return 0
-  why="gh exit $rc"
-  [[ ! "$out" =~ HTTP\ [0-9][0-9][0-9] ]] || why=${BASH_REMATCH[0]}
+  why=$({ env -u GH_DEBUG -u DEBUG GH_BUDGET_ACTIVE=1 gh secret set "$1" --env "$BROKER_ENV" -R "$2" 2>&1 >/dev/null || echo "gh exit $?"; } |
+    grep -oE 'HTTP [0-9]{3}|^gh exit [0-9]+$') || true
+  [[ "$why" == *"gh exit "* ]] || return 0
+  why=${why//$'\n'/, }
   return 1
 }
 

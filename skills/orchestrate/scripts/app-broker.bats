@@ -598,4 +598,11 @@ move: a workflow on any branch can still read the key: delete the organization s
     doctor
     [[ "$output" == *"environment: app-broker: exists; its branch policy is unknown (unreadable)"* && "$output" != *"allows only branch"* ]]
   done
+  # An answer in a form this script does not know is unknown too.
+  echo '{"branch_policies": [{"name": "main"}]}' >"$FX/t/policies"
+  doctor
+  [[ "$output" == *"environment: app-broker: exists; its branch policy is unknown"* && "$output" != *"allows only branch"* ]]
+  echo '{"environments": [{"name": "app-broker", "deployment_branch_policy": {}}]}' >"$FX/t/environments"
+  doctor
+  [[ "$output" == *"environment: app-broker: exists; its branch policy is unknown"* && "$output" != *"allows only branch"* ]]
 }

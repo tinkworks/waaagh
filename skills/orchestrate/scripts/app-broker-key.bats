@@ -40,12 +40,15 @@ esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   PEM="$BATS_TEST_TMPDIR/made up.pem"
+  # The system's python3 first: a pyenv shim is a bash script that fails under bashcov's nounset.
+  PY=/usr/bin/python3; [ -x "$PY" ] || PY=python3
   # Built here, so no scanner takes this file for a key.
   kind="PRIVATE KEY"
   printf -- '-----BEGIN RSA %s-----\nMADEUPTEXTnotakey0123456789\n-----END RSA %s-----\n' "$kind" "$kind" >"$PEM"
 }
-# In a terminal: stdin is a pseudo-terminal, stdout and stderr stay as they are.
-tty() { python3 -c 'import os, subprocess, sys; m, s = os.openpty(); sys.exit(subprocess.run(sys.argv[1:], stdin=s).returncode)' "$@"; }
+# In a terminal: stdin is a pseudo-terminal, every other descriptor stays as it is (bashcov's trace
+# has one: closed, the trace would land in the output).
+tty() { "$PY" -c 'import os, subprocess, sys; m, s = os.openpty(); sys.exit(subprocess.run(sys.argv[1:], stdin=s, close_fds=False).returncode)' "$@"; }
 key() { run tty "$SCRIPTS/app-broker-key.sh" --pem "$PEM" "$@"; }
 writes() { grep -c '^secret ' "$FX/calls" || true; }
 # The made-up key is in no output, no argument and no file but the pem and what gh got on stdin.
@@ -81,6 +84,7 @@ secret set GH_APP_PRIVATE_KEY --env app-broker -R tinkworks/a" ]
   # Traced, too: the key is never in a variable or an argument.
   run tty bash -x "$SCRIPTS/app-broker-key.sh" --pem "$PEM" --app-id 7 --apply tinkworks/a
   [ "$status" -eq 0 ]
+  no_leak
   [ "$(cat "$FX/stdin.GH_APP_ID.a")" = 7 ]
 }
 
@@ -104,7 +108,7 @@ secret set GH_APP_PRIVATE_KEY --env app-broker -R tinkworks/a" ]
   touch "$FX/b-fails"
   key --apply tinkworks/a tinkworks/b
   [ "$status" -eq 1 ]
-  [[ "$output" == *"tinkworks/b: failed: GH_APP_ID (HTTP 422); the key was not sent"* && "$output" == *"set: 1 of 2 (tinkworks/a)"* ]]
+  [[ "$output" == *"tinkworks/b: failed: GH_APP_ID (HTTP 422, gh exit 1); the key was not sent"* && "$output" == *"set: 1 of 2 (tinkworks/a)"* ]]
   [ ! -e "$FX/stdin.GH_APP_PRIVATE_KEY.b" ]
   no_leak
   rm "$FX/b-fails"

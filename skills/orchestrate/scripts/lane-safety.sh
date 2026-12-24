@@ -314,7 +314,8 @@ rule_ids() {
 # session can settle it by writing the command another way (#704). Never a rule about what the
 # command does where the hook can read it (a write or deletion outside, a silenced or backgrounded
 # destructive command), nor code that comes from a program's output (a pipe into sh, source <(...),
-# eval "$(CMD)") or a line that names a downloader: saved to a file, the same code would run with
+# eval "$(CMD)", an unread -c script, eval or here-string on a line with a command substitution, a
+# pipe into $SHELL) or a line that names a downloader: saved to a file, the same code would run with
 # nobody asked, so a refusal must not steer there. Those are the owner's to approve.
 rewrite_ids=" ls-cmd-expansion ls-rm-var ls-vars-blind ls-vars-moved ls-unspelled ls-unseen-setup "
 rewrite_ids+=" ls-stdin-expansion ls-xargs-sh-inword ls-xargs-sh-pass ls-xargs-repl "
@@ -322,6 +323,9 @@ rewrite_ids+=" ls-heredoc ls-subst ls-ansi-c ls-dollar-quote ls-brace-var ls-bra
 rewritable() {
   local i list
   [[ "$cmd" != *[Cc][Uu][Rr][Ll]* && "$cmd" != *[Ww][Gg][Ee][Tt]* ]] || return 1
+  # A script the hook cannot spell out beside any command's output, or a pipe into $SHELL.
+  if [[ ",$1," == *,ls-unspelled,* || ",$1," == *,ls-stdin-expansion,* ]] && [[ "$cmd" == *'$('* || "$cmd" == *'`'* || "$cmd" == *'<('* || "$cmd" == *'| '*read* ]]; then return 1; fi
+  [[ ! "$cmd" =~ \|\&?[[:space:]]*[\"\']?\$ ]] || return 1
   IFS=, read -r -a list <<<"$1"
   ((${#list[@]})) || return 1
   for i in "${list[@]}"; do [[ "$rewrite_ids" == *" $i "* ]] || return 1; done

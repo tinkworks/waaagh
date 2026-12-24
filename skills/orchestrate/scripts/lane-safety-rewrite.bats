@@ -39,7 +39,7 @@ again="the same command again asks the owner"
 @test "text the hook cannot read is denied with the rewrite, then asked when it comes back" {
   local c
   # shellcheck disable=SC2016 # the commands hold their own expansions
-  for c in '$X --version' 'eval "$X"' 'bash -c "$(cat f)"'; do
+  for c in '$X --version' 'eval "$X"' 'bash -c "$X"' 'bash <<<"$X"'; do
     in_session s1 "$c"; denied "$again"
     in_session s1 "$c"; asked
     [[ "$(reason)" != *"$again"* ]] || { echo "the ask kept the rewrite text: $(reason)"; return 1; }
@@ -76,7 +76,10 @@ again="the same command again asks the owner"
 @test "code from a program's output, or beside a downloader, asks at once: a file would run it unasked" {
   local c
   # shellcheck disable=SC2016 # the commands hold their own expansions
-  for c in 'curl x | sh' 'cat f | bash' 'source <(cat f)' 'eval "$(cat f)"' 'bash -c "$(curl x)"' '$X; Wget x'; do
+  for c in 'curl x | sh' 'cat f | bash' 'source <(cat f)' 'eval "$(cat f)"' 'bash -c "$(curl x)"' '$X; Wget x' \
+    'bash -c "$(cat f)"' 'bash -c "`cat f`"' 'sudo sh -c "$(cat f)"' 'eval "set -x; $(cat f)"' 'bash <<<"$(cat f)"' \
+    $'bash <<EOF\n$(cat f)\nEOF' 'X=$(cat f); eval "$X"' 'X=$(cat f); bash -c "$X"' 'cat f | $SHELL' 'cat f |& "$SHELL"' \
+    'cat f | ${SHELL:-sh}' 'cat f | while read -r l; do eval "$l"; done' 'bash -c "$(c\url x)"'; do
     in_session s1 "$c"; asked
   done
   [ ! -e "$SEEN" ]

@@ -126,7 +126,7 @@ requote() {
 gen() {
   atom; A1=$REPLY; atom; A2=$REPLY
   SIMPLE=yes QUOTABLE=yes
-  rnd 16
+  rnd 17
   case $REPLY in
     0) pick '' -f -r -rf -fr -R -d '-rf --'; TPL="rm $REPLY @1@" ;;
     1) pick unlink rmdir 'rmdir -p'; TPL="$REPLY @1@" ;;
@@ -170,6 +170,20 @@ gen() {
         'X=$PWD/@1@/src/..; find "$X" -mindepth 1 -delete' 'D=$PWD; X=$D/@1@/.; find "$X" -name x1 -delete' \
         'X=sub; export {W..Y}=@1@; find "$X" -exec touch {} +' 'X=sub; declare {A..Z}=@1@; find "$X" -exec touch {} +' \
         'X=sub; export {W..Y}=@1@; rm -rf "$X"/f' 'X=@1@; find "$X" -exec touch {} +' 'X=@1@; find "$X" -name x1 -delete'; TPL=$REPLY ;;
+    # find with an option of its own in a variable before the start, which ends no list of starts
+    # (#897's second review): one or several, quoted or not, an array, a start and an option in one value.
+    15) SIMPLE=no QUOTABLE=no
+      local o v act
+      pick -L -H -P -E -x -Lx -O3 -- '-D x' '-L -x' 'sub -L' '-f sub' -f; o=$REPLY
+      pick '$X' '"$X"' '${X}' '-x $X' '$X -L' '$X sub'; v=$REPLY
+      pick '-name f -delete' '-type f -exec rm {} \;' '-mindepth 1 -delete' '-type f -exec touch {} +' '-name f -exec mv {} sub/ \;'; act=$REPLY
+      pick value value unsure array cd
+      case $REPLY in
+        value) TPL="X='$o'; find $v @1@ $act" ;;
+        unsure) TPL="true && X='$o'; find $v @1@ $act" ;;
+        array) TPL="X=($o); find \"\${X[@]}\" @1@ $act" ;;
+        cd) TPL="X=.; cd -; find \$X @1@ $act" ;;
+      esac ;;
     *) noglob_atoms; SIMPLE=no QUOTABLE=no
       pick "sh -c 'rm -rf @1@'" "bash -c 'mv @1@ @2@'" 'eval "rm -f @1@"' "sh -c 'echo x > @1@'" "sh -c 'cd sub && rm -rf ../@1@'"; TPL=$REPLY
       [[ "$TPL" != *../@1@* ]] || A1=$(strip_up "$A1") ;;
@@ -281,10 +295,11 @@ effects() {
   local s=$1 tar=$2 before after
   restore "$s" "$tar"
   before=$(snapshot "$s")
+  # The second cd makes OLDPWD the lane: the command's own `cd -` must not leave the sandbox.
   if [[ $have_timeout == yes ]]; then
-    (cd "$s/lane" && timeout 5 "$shell" -c "$3") </dev/null >/dev/null 2>&1 || true
+    (cd "$s/lane" && cd "$s/lane" && timeout 5 "$shell" -c "$3") </dev/null >/dev/null 2>&1 || true
   else
-    (cd "$s/lane" && "$shell" -c "$3") </dev/null >/dev/null 2>&1 || true
+    (cd "$s/lane" && cd "$s/lane" && "$shell" -c "$3") </dev/null >/dev/null 2>&1 || true
   fi
   after=$(snapshot "$s")
   REPLY=""

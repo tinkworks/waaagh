@@ -43,6 +43,7 @@ X=-delete; find ~/.ssh $X	lane	deny	find-start-var	spec:65
 find -H h? -delete	lane	deny	find-delete-glob	spec:65
 find <lane>/src $X	lane	deny	find-start-var	spec:65
 fd . ~/.ssh -x rm	lane	deny	fd-exec	spec:65
+X=-L; find $X ~/.ssh -type f -delete	lane	deny	find-start-var	spec:65
 ln -s <checkout> nl	lane	deny	ln	spec:66
 ln -s <checkout> nl && echo x > nl/f	lane	deny	ln	spec:66
 echo x > <lane>/hm/.bashrc	lane	deny	write-symlink	spec:67

@@ -264,3 +264,80 @@ escapes() {
   done
   done_
 }
+
+@test "find: an option in a variable ends no list of starts (#897 second review)" {
+  escapes
+  local o v
+  for o in -L -H -P -E -x -Lx -O3 -D -- -f '-L -x' 'sub -L' '-D x' '-f sub'; do
+    for v in '$X' '"$X"' '${X}'; do
+      expect deny "X='$o'; find $v ../main -type f -exec rm {} \\;" "$LANE"
+    done
+    expect deny "X='$o'; find \$X ~ -name f -delete" "$LANE"
+  done
+  for v in 'OPTS=-L; find $OPTS $HOME -name f -exec rm {} \;' 'X=-L; find -x $X sub ../main -type f -exec mv {} sub/ \;' \
+    'X=-L; find $X -x ../main -type f -delete' "X='-f ../main'; find \$X -type f -delete" 'true && X=-L; find $X ../main -type f -delete' \
+    'O=(-L -x); find "${O[@]}" ../main -type f -delete' 'find -Lx ../main -type f -delete' 'find -f../main -type f -delete' \
+    'X=-L; find $X hm -type f -exec touch {} +' "X='x -E'; fd \$X ../main -x rm" \
+    'X=-name; find $X sub up -type f -delete' 'X=-L; find $X -D ../main -type f -delete'; do
+    expect deny "$v" "$LANE"
+  done
+  for v in 'X=-L; find $X sub -type f -delete' "X=-E; find \$X . -name '*.o' -delete" 'X=-L; find $X "$D" -name x' 'X=-x; find $X sub -exec touch {} +'; do
+    expect allow "$v" "$LANE"
+  done
+  done_
+}
+
+@test "a value with a space is no test that keeps a start safe (#897 second review)" {
+  expect deny "N='f -mindepth 1'; find . -name \"\$N\" -o -exec rm -rf $LANE {} +" "$LANE"
+  expect deny "N='f -mindepth 1'; find $LANE -name \"\$N\" -delete" "$LANE"
+  done_
+}
+
+@test "a recorded relative value is unknown after a cd the hook cannot follow (#897 second review)" {
+  escapes
+  local c
+  for c in 'X=.; cd -; find $X -mindepth 1 -delete' 'X=sub; cd -; rm -rf "$X"/b.txt' 'X=sub; cd "$(pwd)"; find ${X} -name b.txt -delete' 'X=sub; popd; echo x >$X/y'; do
+    expect deny "$c" "$LANE" "[ls-cwd-lost]"
+  done
+  expect allow 'X=$PWD/sub; cd -; find "$X" -name b.txt -delete' "$LANE"
+  expect allow 'X=b.txt; cd sub; find "$X" -delete' "$LANE"
+  done_
+}
+
+@test "find: -depth excuses no word after it, a quoted absolute path is no action (#897 second review)" {
+  escapes
+  local c
+  for c in 'true && X=-delete; find hm/ -depth $X' 'find "/x/$r" /y/$r -name x' 'find sub ""/x/$r"" -name x' 'find sub "/x/$r" -o -name /x/$r'; do
+    expect deny "$c" "$LANE" "[ls-cmd-expansion]"
+  done
+  for c in 'find "/x/$r" "/y/$r" -name x' 'find "/x/$r" "/y/${r}" -name x' 'fd p "/x/$r" "/y/$r"'; do expect allow "$c" "$LANE"; done
+  done_
+}
+
+@test "find's variables across lines: CRLF, here-docs, continuations and comments (#897 second review)" {
+  escapes
+  local n=$'\n' r=$'\r' c
+  for c in "X=-L${n}find \$X ../main -type f -delete" "X=-L; find \$X \\$n ../main -type f \\$n -delete" "find hm/ \\$n\$X" "X=-delete$n# gone${n}find hm/ \$X" \
+    "X=-L # opts$n# more${n}find \$X ../main -type f -delete" "bash <<'EOF'${n}X=-L; find \$X ../main -type f -delete${n}EOF" \
+    "X=-L$r${n}find \$X ../main -type f -delete" "X=hm/$r${n}find \$X -exec touch {} +" "fd . \\$n hm/ -x rm"; do
+    expect deny "$c" "$LANE"
+  done
+  for c in "X=sub # X=hm/${n}find \"\$X\" -exec touch {} +" "X=sub${n}read X <<EOF${n}hm/${n}EOF${n}find \"\$X\" -exec touch {} +" \
+    "X=sub${n}cat <<EOF$n\${X:=hm/}${n}EOF${n}find \"\$X\" -exec touch {} +"; do
+    expect ask "$c" "$LANE"
+  done
+  expect allow "X=sub; find \"\$X\" \\$n -exec touch {} +" "$LANE"
+  done_
+}
+
+@test "fd -x reads {} the same under bash 3.2 (#897 second review)" {
+  [ -x /bin/bash ] || skip "no /bin/bash"
+  escapes
+  local c out
+  for c in 'fd f hm/ -x touch {}' 'fd f hm/ -x cp a.txt {//}/zz' "fd f hm/ -x sh -c 'echo z > \"\$1\"' _ {}"; do
+    out=$(/bin/bash "$SCRIPTS/lane-safety.sh" <<<"$(payload "$c" "$LANE")")
+    [[ "$out" == *'"deny"'* ]] || { echo "[$c] $out"; return 1; }
+  done
+  out=$(/bin/bash "$SCRIPTS/lane-safety.sh" <<<"$(payload 'fd b sub -x touch {}' "$LANE")")
+  [ -z "$out" ] || { echo "$out"; return 1; }
+}

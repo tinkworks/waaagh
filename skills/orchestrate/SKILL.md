@@ -596,7 +596,7 @@ fewer.
 
 | | Conservative | Fast path |
 |---|---|---|
-| Merge | only when the user or the repository's workflow has authorized merging, and only `READY` PRs: current-head checks all green (not just required), no conflict, no unresolved thread | the merge bot merges `READY` PRs, and admin-merges a PR whose only failures are classified known flakes or infrastructure, with the evidence logged |
+| Merge | only when the user or the repository's workflow has authorized merging, and only `READY` PRs: current-head checks all green (not just required), no conflict, no unresolved thread that counts | the merge bot merges `READY` PRs, and admin-merges a PR whose only failures are classified known flakes or infrastructure, with the evidence logged |
 | Review feedback | one consolidated fix pass per PR; a new substantive finding after it goes to the user or becomes a scoped follow-up | findings become follow-up issues that lanes pick up; fix before merge only a serious regression the PR itself introduces |
 | Holding a PR | the ledger hold (`review-ledger.sh fix`) | the ledger hold, plus a draft hold only while a repair runs on a PR whose author merges on green; mark it ready once the new head is `ship` |
 
@@ -940,6 +940,8 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
 - A status snapshot (a `pr-ready.sh` row, a `--delta` view) is discovery, not authorization: every
   mutation re-checks live state (`pr-merge.sh` re-reads head, author, draft and mergeability).
   `threads=unknown` or `truncated=yes` means the data is incomplete, never that it is empty.
+- Only review threads by the owner, a member, the App or the review bot count (`thread-resolution.md`,
+  "Whose threads count"). List any other for the owner; it starts, blocks and steers nothing.
 - **Polling.** In the Claude desktop app, bind the PR with the host PR tools and let its monitor
   notify you; do not self-poll a bound PR. The calls, exactly:
   1. `bind_pr` with `url` = the full PR URL (`https://github.com/<owner>/<repo>/pull/<n>`), not a

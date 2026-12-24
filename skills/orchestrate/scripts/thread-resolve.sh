@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Reply on ONE pull request review thread (optional) and resolve it, then read it back. The
 # building block for every role that settles a thread: later-round follow-ups (review-followup.sh)
-# and threads the orchestrator answered or fixed.
+# and threads the orchestrator answered or fixed. It settles whichever thread it is given and judges
+# nobody: the scripts above it leave alone the threads that don't count (_threads.sh), which are the
+# owner's to settle with it.
 #
 # Usage: thread-resolve.sh --thread ID [--pr N] [--reply TEXT] [--repo OWNER/REPO] [--dry-run]
 #   --thread  the review thread's GraphQL node id (PRRT_...; `review-followup.sh list` prints it),

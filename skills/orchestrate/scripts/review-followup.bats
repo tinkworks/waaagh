@@ -21,7 +21,7 @@ thread_view() {
     --slurpfile rep "$FX/replies.json" '{data: {node: {__typename: "PullRequestReviewThread", isResolved: $r,
       path: "src/a.sh", line: 12, originalLine: 12, pullRequest: {number: ($pr | tonumber), title: "Add a"},
       comments: {nodes: ([{author: {login: "claude"}, url: "https://github.com/o/r/pull/7#discussion_r1",
-        body: "P2: the loop drops the last page\nsecond line"}] + [$rep[0][] | {body: .}])}}}}'
+        body: "P2: the loop drops the last page\nsecond line"}] + [$rep[0][] | {author: {login: "me"}, body: .}])}}}}' | thread_fill
 }
 issue_view() {
   jq -n --arg s "$(cat "$FX/istate")" --rawfile l "$FX/labels" --slurpfile c "$FX/icomments.json" \
@@ -38,7 +38,7 @@ case "$1 $2" in
       *resolveReviewThread*) echo "resolve" >>"$FX/writes"; touch "$FX/resolved"; echo '{"data":{}}' ;;
       *reviewThreads*)
         [ "${THREADS_FAIL:-0}" = 1 ] && { echo "HTTP 404: Not Found" >&2; exit 1; }
-        if [ -n "$(arg cursor "$@")" ]; then cat "$FX/threads2.json"; else cat "$FX/threads.json"; fi ;;
+        if [ -n "$(arg cursor "$@")" ]; then cat "$FX/threads2.json"; else cat "$FX/threads.json"; fi | thread_fill ;;
       *node*)
         if [ "$(arg id "$@")" = NOTATHREAD ]; then echo '{"data":{"node":{"__typename":"Issue"}}}'; else thread_view; fi ;;
       *) echo "unexpected query" >&2; exit 9 ;;

@@ -21,6 +21,8 @@
 #   BLOCK  detail gives EVERY reason, space separated: conflict | fail:<checks>
 #          | missing-required:<checks> | few-checks=<n> | pending:<checks> | mergeable=<state>
 #          | threads=<n> | threads=unknown (a page of review threads was unreadable)
+#          | conversations=<n> (GitHub requires every conversation resolved before a merge, and n threads
+#            by people who don't count are open: only the owner can settle those)
 #          | policy=unknown (required checks could not be read)
 #          | checks=unknown (REST path: the PR's checks or mergeable state could not be read)
 #          | base-merged:#M | base-closed:#M | base-gone, then "base=<branch> retarget: gh pr edit
@@ -30,6 +32,11 @@
 #            default; the default branch is read only when no fetched data names it) | stacked-base=unknown (that read failed)
 #          Review threads and policy are checked for BLOCK rows too, so a row whose only blocker
 #          is a failed check really has no other: the admin path depends on that.
+#          Only threads that count are in threads=<n>: those by an OWNER, a MEMBER, the App, the
+#          review bot or the PR's own author, or in which an owner, a member or that author asked for
+#          something (_threads.sh). Every other open thread is a line on stderr, "thread-ignored #<pr>
+#          <url> by <login> (<association>)", and "reply-ignored ..." names a comment in a counted
+#          thread by somebody who may be a member; both come before the summary line.
 #   SKIP   draft | fork | hold | review:<verdict> | label:<label> | branch, then
 #          " ready-but-skipped" when the PR would otherwise be READY (checks, review threads and
 #          policy are judged for it too)
@@ -38,12 +45,11 @@
 #          review threads are judged only for an otherwise READY one); `-` for every other row.
 #          Without it the output keeps six columns, so consumers that read six are unchanged.
 #   --answered-threads (traveling mode only): an unresolved thread started by someone else whose
-#          last comment is a reply from the PR's own author account counts as answered and does not
+#          last comment by somebody who counts is a reply from the PR's own author account counts as answered and does not
 #          block (a thread the author started never does, whoever replies); the review that follows
 #          judges whether each answer is adequate. It also prints column 7 (`-` as with --judged),
 #          with the token `answered:<time of the newest answering reply>` (`?` when unknown) on a
-#          row with an answered thread. Over REST the threads are read with gh-rest-pr.sh
-#          thread-nodes instead of threads.
+#          row with an answered thread.
 # Selection is by author and base, never by branch name: a lane that names its branches
 # differently is still judged. Exclusions are explicit and visible as SKIP rows: --hold PR, every
 # PR in the campaign's hold file (<state dir>/holds, kept by hold.sh: its holds need no --hold),
@@ -91,13 +97,15 @@
 # (<state root>/gh-no-graphql, orch_gh_api in _lib.sh): later passes start over REST. REST reads: the open list in pages of 100, then only for candidates (author
 # and base match, not draft or fork, hold/label skips included) pulls/<n> for mergeable, the head's
 # check-runs and status, actions/runs for workflow names when a check names an Actions run, and
-# ccr/review_threads for each READY or BLOCK PR, PR_READY_REST_JOBS (default 4) PRs at a time. Draft and fork rows are not read: they show
+# gh-rest-pr.sh thread-nodes for each READY or BLOCK PR, PR_READY_REST_JOBS (default 4) PRs at a time. Draft and fork rows are not read: they show
 # mergeable UNKNOWN and 0 passed. Verdicts are otherwise the same as over GraphQL.
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_threads.sh
+source "$here/_threads.sh"
 orch_gh_priority normal
 
 repo="" base="" hold_label="hold" head_match="" min_pass=1 threads=yes delta=no only_pr="" advisory=no judged=no answered=no
@@ -173,7 +181,9 @@ note() { # record a read problem in a diagnostics file; the verdicts carry only 
 # a ruleset's strict_required_status_checks_policy, or classic protection's
 # required_status_checks.strict. That classic endpoint needs admin rights and may answer 404:
 # unknown counts as not strict, so BEHIND is then reported as READY and GitHub has the last word.
-policy=known required='[]' strict=no
+# "Require conversation resolution" (a ruleset's required_review_thread_resolution, or classic
+# protection's required_conversation_resolution, readable by admins only) is read the same way.
+policy=known required='[]' strict=no conv=no protected=no
 ghr() { "$here/gh-read.sh" --json -- "$@"; }   # bounded, typed, read-only
 # One jq per read (#112): the required checks, a tab, then whether the read says strict.
 if out=$(ghr api "repos/$repo/rules/branches/$base" 2>>"$diag") &&
@@ -181,9 +191,13 @@ if out=$(ghr api "repos/$repo/rules/branches/$base" 2>>"$diag") &&
               | .parameters.required_status_checks[].context] | tojson) + "\t"
               + (try any(.[]; .type == "required_status_checks"
                   and .parameters.strict_required_status_checks_policy == true) catch false | tostring)
+              + "\t" + (try any(.[]; .type == "pull_request"
+                  and .parameters.required_review_thread_resolution == true) catch false | tostring)
               else error("not an array") end' <<<"$out" 2>/dev/null); then
   required=${r%%$'\t'*}
-  [[ "${r#*$'\t'}" != true ]] || strict=yes
+  r=${r#*$'\t'}
+  [[ "${r%%$'\t'*}" != true ]] || strict=yes
+  [[ "${r#*$'\t'}" != true ]] || conv=yes
 else
   policy=unknown; note "rulesets read failed for $base: ${out:0:500}"
 fi
@@ -193,6 +207,7 @@ if out=$(ghr api "repos/$repo/branches/$base" 2>>"$diag") &&
                  | unique | tojson) + "\t" + (.protected == true | tostring)
               else error("no protected field") end' <<<"$out" 2>/dev/null); then
   required=${r%%$'\t'*}
+  [[ "${r#*$'\t'}" != true ]] || protected=yes
   if [[ "$strict" == no && "${r#*$'\t'}" == true ]] &&
     out=$(ghr api "repos/$repo/branches/$base/protection/required_status_checks" 2>/dev/null) &&
     [[ "$(jq -r 'type == "object" and .strict == true' <<<"$out" 2>/dev/null)" == true ]]; then
@@ -272,7 +287,7 @@ rest_each() {
 unread=""
 if [[ "$api" == rest ]]; then
   restdir="$diag_dir/.rest-$$"; mkdir -p "$restdir"
-  trap 'rm -rf "$restdir"' EXIT
+  trap 'rm -rf "$restdir" "${tfile:-}" "${tfile:-}.in"' EXIT
   cands=()
   while IFS= read -r n; do [[ -z "$n" ]] || cands+=("$n"); done < <(jq -r --argjson authors "$authors_json" \
     --arg base "$base" --arg only_pr "$only_pr" '.[] | select($only_pr == "" or (.number | tostring) == $only_pr)
@@ -379,104 +394,94 @@ if [[ -n "$unread" ]]; then
 fi
 
 # Unresolved, current review threads per READY or BLOCK PR, in batched GraphQL calls; a PR with
-# more than one page is followed page by page through its cursor. Prints "number<TAB>count", where
-# count is "unknown" when any page of that PR could not be read.
-# --answered-threads: the PR author per number, and the thread fields and jq filters that count only
-# threads not answered by that author: started by someone else (never the author's own thread,
-# whoever replies), and the last comment a reply from the PR's author account. answered_at is the
-# newest such reply ("-" when none, "?" when one has no time), which travel-cycle.sh compares with
-# the App's review status.
-pauthors='{}' tnodes='isResolved isOutdated'
-if [[ "$answered" == yes ]]; then
-  pauthors=$(jq -c 'map({key: (.number | tostring), value: (.author.login // "")}) | from_entries' <<<"$prs")
-  tnodes+=' starter: comments(first:1){nodes{author{login}}} latest: comments(last:1){totalCount nodes{author{login} createdAt}}'
-fi
-# shellcheck disable=SC2016  # jq variables, not shell expansions
-open_threads='def who: (. // "") | sub("^app/"; "") | sub("\\[bot\\]$"; "") | ascii_downcase;
-  def answered($n): ($pa[$n] // "" | who) as $me | $ans and $me != ""
-    and ((.latest.totalCount // 0) >= 2)
-    and (((.starter.nodes // [])[0].author.login | who) as $s | $s != "" and $s != $me)
-    and ((.latest.nodes // [])[-1].author.login | who) == $me;
-  def current: map(select((.isResolved | not) and (.isOutdated | not)));
-  def open_threads($n): current | map(select(answered($n) | not)) | length;
-  def answered_at($n): [current[] | select(answered($n)) | ((.latest.nodes // [])[-1].createdAt // "?")]
-    | if length == 0 then "-" elif any(.[]; . == "?" or . == "") then "?" else max end;'
-thread_counts() {
-  local q n
+# more than one page is followed page by page through its cursor. $tfile collects one JSON line per
+# page, {number, threads}; a PR with a page that could not be read is in $tbad. orch_threads
+# (_threads.sh) then says which threads count, the same for GraphQL and REST.
+tnodes="id isResolved isOutdated starter: comments(first:1){nodes{${ORCH_COMMENT_FIELDS% body}}} latest: comments(last:1){totalCount nodes{${ORCH_COMMENT_FIELDS% body}}}"
+tfile="" tbad=" "
+thread_pages() { # NUMBERS...: the first page of each PR's threads, then the pages after it
+  local q n out next
+  # shellcheck disable=SC2016  # GraphQL variables, not shell expansions
   q='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){ defaultBranchRef{name}'
   for n in "$@"; do
     q+=" p$n: pullRequest(number:$n){reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{$tnodes}}}"
   done
   q+='}}'
-  # shellcheck disable=SC2016  # GraphQL variables, not shell expansions
-  { ghr api graphql -F owner="${repo%%/*}" -F name="${repo##*/}" -f query="$q" 2>>"$diag" || echo '{}'; } |
-    jq -r --argjson pa "$pauthors" --argjson ans "$([[ "$answered" == yes ]] && echo true || echo false)" --args "$open_threads"'
-      (.data.repository // {}) as $r
-      | (["DEFAULT", ($r.defaultBranchRef.name // ""), ""] | @tsv),
-        ($ARGS.positional[] as $n | ($r["p" + $n] // null) as $pr
-      | if $pr == null or $pr.reviewThreads == null then [$n, "unknown", "-", ""]
-        else [$n, ($pr.reviewThreads.nodes | open_threads($n)), ($pr.reviewThreads.nodes | answered_at($n)),
-              (if $pr.reviewThreads.pageInfo.hasNextPage then ($pr.reviewThreads.pageInfo.endCursor // "?") else "" end)]
-        end | @tsv)' "$@" 2>/dev/null || printf '%s\tunknown\t-\t\n' "$@"
+  out=$(ghr api graphql -F owner="${repo%%/*}" -F name="${repo##*/}" -f query="$q" 2>>"$diag" </dev/null) || out='{}'
+  n=$(jq -r '.data.repository.defaultBranchRef.name // ""' <<<"$out" 2>/dev/null) || n=""
+  [[ -z "$n" ]] || default=$n
+  while IFS=$'\t' read -r n next; do
+    case "$next" in
+      bad) note "PR $n: review threads not returned"; tbad+="$n " ;;
+      -) ;;
+      *) more_threads "$n" "${next#+}" ;;
+    esac
+  done < <(jq -r --args '(.data.repository // {}) as $r | $ARGS.positional[] as $n | $r["p" + $n].reviewThreads
+      | [$n, (if (.nodes | type) != "array" then "bad" elif .pageInfo.hasNextPage then "+" + (.pageInfo.endCursor // "?") else "-" end)] | @tsv' \
+    "$@" <<<"$out" 2>/dev/null || printf '%s\tbad\n' "$@")
+  jq -c --args '(.data.repository // {}) as $r | $ARGS.positional[] as $n
+    | {number: ($n | tonumber), threads: ($r["p" + $n].reviewThreads.nodes // empty)}' "$@" <<<"$out" >>"$tfile" 2>/dev/null || tbad+="$* "
 }
-
-# more_threads N COUNT ANSWERED CURSOR: add the unresolved threads on the pages after CURSOR; prints
-# "count<TAB>answered_at" (the newest of every page's).
-more_threads() {
-  local n=$1 count=$2 at=$3 cursor=$4 page pat rest
+more_threads() { # N CURSOR: the pages after CURSOR
+  local n=$1 cursor=$2 page last=""
   while [[ -n "$cursor" ]]; do
-    [[ "$cursor" != "?" ]] || { note "PR $n: thread page without a cursor"; printf 'unknown\t-\n'; return; }
+    [[ "$cursor" != "?" && "$cursor" != "$last" ]] || { note "PR $n: thread page without a cursor"; tbad+="$n "; return; }
+    last=$cursor
     # shellcheck disable=SC2016  # GraphQL variables, not shell expansions
     page=$(ghr api graphql -F owner="${repo%%/*}" -F name="${repo##*/}" -F pr="$n" -f cursor="$cursor" -f query='
       query($owner:String!,$name:String!,$pr:Int!,$cursor:String!){repository(owner:$owner,name:$name){
         pullRequest(number:$pr){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor}
-        nodes{'"$tnodes"'}}}}}' 2>>"$diag" |
-      jq -r --arg n "$n" --argjson pa "$pauthors" --argjson ans "$([[ "$answered" == yes ]] && echo true || echo false)" "$open_threads"'.data.repository.pullRequest.reviewThreads
-        | [(.nodes | open_threads($n)), (.nodes | answered_at($n)),
-           (if .pageInfo.hasNextPage then (.pageInfo.endCursor // "?") else "" end)] | @tsv' 2>/dev/null) ||
-      { note "PR $n: review thread page after $cursor unreadable"; printf 'unknown\t-\n'; return; }
-    [[ -n "$page" ]] || { note "PR $n: empty review thread page"; printf 'unknown\t-\n'; return; }
-    count=$((count + ${page%%$'\t'*}))
-    rest=${page#*$'\t'}; pat=${rest%%$'\t'*}; cursor=${rest#*$'\t'}
-    if [[ "$at" == "?" || "$pat" == "?" ]]; then at="?"
-    elif [[ "$at" == - || ("$pat" != - && "$pat" > "$at") ]]; then at=$pat; fi
+        nodes{'"$tnodes"'}}}}}' 2>>"$diag" </dev/null |
+      jq -ce --argjson n "$n" '.data.repository.pullRequest.reviewThreads | select((.nodes | type) == "array")
+        | {number: $n, threads: .nodes, next: (if .pageInfo.hasNextPage then .pageInfo.endCursor // "?" else "" end)}' 2>/dev/null) ||
+      { note "PR $n: review thread page after $cursor unreadable"; tbad+="$n "; return; }
+    printf '%s\n' "$page" >>"$tfile"
+    cursor=$(jq -r .next <<<"$page")
   done
-  printf '%s\t%s\n' "$count" "$at"
 }
 
 # Bash 3.2 compatible (macOS): no associative arrays or mapfile.
-tcounts=""
+tcounts="" ignored=""
 if [[ "$threads" == yes ]]; then
   ready_nums=()
   while IFS= read -r n; do ready_nums+=("$n"); done < <(awk -F'\t' '$2 == "READY" || $2 == "BEHIND" || $2 == "BLOCK" || $7 == "READY" { print $1 }' <<<"$rows")
+  tfile="$diag_dir/.threads-$$"
+  [[ "$api" == rest ]] || trap 'rm -f "$tfile" "$tfile.in"' EXIT
+  : >"$tfile"
   if [[ "$api" == rest ]]; then
-    tsub=threads; [[ "$answered" == no ]] || tsub=thread-nodes
-    rest_each "$tsub" ${ready_nums[@]+"${ready_nums[@]}"}
+    rest_each thread-nodes ${ready_nums[@]+"${ready_nums[@]}"}
     for n in ${ready_nums[@]+"${ready_nums[@]}"}; do
-      count=$(cat "$restdir/$tsub-$n.out" 2>/dev/null) at=-
-      if [[ "$tsub" == thread-nodes && ! -f "$restdir/$tsub-$n.bad" ]]; then
-        count=$(jq -r --arg n "$n" --argjson pa "$pauthors" --argjson ans true "$open_threads"'.reviewThreads.nodes
-          | "\(open_threads($n))\t\(answered_at($n))"' <<<"$count" 2>/dev/null) || count=""
-        at=${count#*$'\t'}; count=${count%%$'\t'*}
+      if [[ -f "$restdir/thread-nodes-$n.bad" ]] ||
+        ! jq -ce '{number, threads: (.reviewThreads.nodes | arrays)}' "$restdir/thread-nodes-$n.out" >>"$tfile" 2>/dev/null; then
+        note "PR $n: review threads unreadable over REST: $(awk 'NR<=3' "$restdir/thread-nodes-$n.err" 2>/dev/null)"; tbad+="$n "
       fi
-      if [[ -f "$restdir/$tsub-$n.bad" || ! "$count" =~ ^[0-9]+$ ]]; then
-        note "PR $n: review threads unreadable over REST: $(awk 'NR<=3' "$restdir/$tsub-$n.err" 2>/dev/null)"; count=unknown
-      fi
-      tcounts+="$n"$'\t'"$count"$'\t'"$at"$'\n'
     done
-    ready_nums=()
+  else
+    for ((i = 0; i < ${#ready_nums[@]}; i += 50)); do thread_pages "${ready_nums[@]:i:50}"; done
   fi
-  for ((i = 0; i < ${#ready_nums[@]}; i += 50)); do
-    while IFS=$'\t' read -r n count at cursor; do
-      [[ -n "$n" ]] || continue
-      if [[ "$n" == DEFAULT ]]; then [[ -z "$count" ]] || default=$count; continue; fi
-      if [[ "$count" == unknown ]]; then note "PR $n: review threads not returned"
-      elif [[ -n "$cursor" ]]; then
-        count=$(more_threads "$n" "$count" "$at" "$cursor"); at=${count#*$'\t'}; count=${count%%$'\t'*}
-      fi
-      tcounts+="$n"$'\t'"$count"$'\t'"${at:--}"$'\n'
-    done < <(thread_counts "${ready_nums[@]:i:50}")
-  done
+  # own: the PR's author, whose branch is in this repository (forks are SKIP rows, never judged here).
+  jq -sc --slurpfile prs <(printf '%s\n' "$prs") '
+    ($prs[0] | map({key: (.number | tostring), value: (if .isCrossRepository then "" else .author.login // "" end)}) | from_entries) as $own
+    | group_by(.number) | map({number: .[0].number, own: ($own[.[0].number | tostring] // ""), threads: (map(.threads) | add)})' "$tfile" >"$tfile.in"
+  judged_threads=$(orch_threads "$repo" <"$tfile.in") || { judged_threads='[]'; tbad+="${ready_nums[*]-} "; note "review threads could not be judged"; }
+  rm -f "$tfile" "$tfile.in"
+  ignored=$(orch_threads_ignored "$judged_threads")
+  # Per PR: how many threads count and block, the newest answer (--answered-threads: a thread started by
+  # someone else than the PR's author whose last counted comment is that author's reply; "-" none, "?"
+  # one without a time), which travel-cycle.sh compares with the App's status, and how many don't count.
+  tcounts=$(jq -r --arg bad "$tbad" --arg ans "$answered" "$ORCH_THREAD_JQ"'
+    .[] | .own as $own | def answered: $ans == "yes" and $own != "" and .replied and (.lead | is($own) | not) and (.last | is($own));
+    [.threads[] | select(.lead != null)] as $counted
+    | [.number, (if (.number as $n | $bad | contains(" \($n) ")) or any(.threads[]; .unread) then "unknown" else ($counted | map(select(answered | not)) | length) end),
+       ([$counted[] | select(answered) | .last.createdAt // "?"] | if length == 0 then "-" elif any(.[]; . == "?" or . == "") then "?" else max end),
+       ([.threads[] | select(.lead == null and (.unread | not))] | length)] | @tsv' <<<"$judged_threads")
+  for n in $tbad; do tcounts="$n"$'\tunknown\t-\t0\n'"$tcounts"; done
+  # Classic protection is read for conversations only when somebody's ignored thread could be in the way.
+  if [[ "$conv" == no && "$protected" == yes && "$ignored" == *thread-ignored* ]]; then
+    if out=$(ghr api "repos/$repo/branches/$base/protection" 2>/dev/null); then
+      [[ "$(jq -r '.required_conversation_resolution.enabled == true' <<<"$out" 2>/dev/null)" != true ]] || conv=yes
+    else ignored+=$'\n'"pr-ready: whether $base requires resolved conversations could not be read; if it does, GitHub refuses a merge past the ignored threads"; fi
+  fi
 fi
 
 # A stacked base (--base other than the default branch, #410): when its own PR already merged or
@@ -510,17 +515,18 @@ fi
 
 open=0 ready=0 behind=0 skipped_ready=0 skipped_by=""
 out=""
-# Each row gains its review-thread count (column 8, "unknown" when not read) and its newest answer
-# (column 9, "-" when none) in one awk pass, so the loop below starts no process per PR. Neither is
+# Each row gains its review-thread count (column 8, "unknown" when not read), its newest answer
+# (column 9, "-" when none) and its count of ignored threads (column 10) in one awk pass, so the loop below starts no process per PR. Neither is
 # ever empty: read collapses adjacent tabs, which would shift column 9 into 8. No rows stays empty.
-rows=$(awk -F'\t' -v OFS='\t' 'FNR == NR { if ($1 != "" && !($1 in c)) { c[$1] = $2; a[$1] = ($3 == "" ? "-" : $3) }; next }
-  NF { print $0, (c[$1] == "" ? "unknown" : c[$1]), (a[$1] == "" ? "-" : a[$1]) }' <(printf '%s\n' "$tcounts") <(printf '%s\n' "$rows"))
-while IFS=$'\t' read -r num verdict head mergeable passed detail inner tcount tans; do
+rows=$(awk -F'\t' -v OFS='\t' 'FNR == NR { if ($1 != "" && !($1 in c)) { c[$1] = $2; a[$1] = ($3 == "" ? "-" : $3); g[$1] = $4 + 0 }; next }
+  NF { print $0, (c[$1] == "" ? "unknown" : c[$1]), (a[$1] == "" ? "-" : a[$1]), g[$1] + 0 }' <(printf '%s\n' "$tcounts") <(printf '%s\n' "$rows"))
+while IFS=$'\t' read -r num verdict head mergeable passed detail inner tcount tans tign; do
   [[ -n "$num" ]] || continue
   open=$((open + 1))
   if [[ "$inner" == READY ]]; then   # excluded, but would be READY: same thread and policy rules
     n=0
     [[ "$threads" == no ]] || n=$tcount
+    [[ "$conv" == no || "$tign" == 0 ]] || n=conversations
     if [[ "$policy" == known && "${n:-unknown}" == 0 && -z "$stacked" ]]; then
       detail+=" ready-but-skipped"
       skipped_ready=$((skipped_ready + 1))
@@ -540,6 +546,7 @@ while IFS=$'\t' read -r num verdict head mergeable passed detail inner tcount ta
     if [[ "$threads" == yes && "$was_wait" == no ]]; then
       n=${tcount:-unknown}
       [[ "$n" == 0 ]] || extra+=" threads=$n"
+      [[ "$conv" == no || "$tign" == 0 ]] || extra+=" conversations=$tign"
     fi
     if [[ -n "$extra" ]]; then
       if [[ "$verdict" == READY ]]; then detail=${extra# }; else detail+=$extra; fi
@@ -593,4 +600,5 @@ fi
 [[ "$policy" == known ]] || summary+=" policy=unknown"
 [[ "$api" != rest ]] || summary+=" api=rest"
 if [[ -s "$diag" ]]; then summary+=" diagnostics=$diag"; else rm -f "$diag"; fi
+[[ -z "$ignored" ]] || printf '%s\n' "$ignored" >&2
 echo "$summary" >&2

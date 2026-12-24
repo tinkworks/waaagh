@@ -19,7 +19,8 @@
 #   --issues   a JSON array in the shape of `gh issue list --json number,title,labels,milestone`
 #              (milestone: {title} or null) instead of reading the open issues from GitHub
 #   --prs      a JSON array in the shape of `gh pr list --json number,title,body,closingIssuesReferences`
-#              instead of reading the open PRs from GitHub
+#              instead of reading the open PRs from GitHub. Read from GitHub, a PR holds its issue only when it
+#              counts (orch_pr_counts in _lib.sh: ours, not a stranger's); any other is named on stderr
 #   --order    the owner's milestone order (comma-separated titles); default the lines of
 #              <state dir>/milestone-order (`#` comments and blank lines skipped). With an order,
 #              the current milestone is the first one that still has an open issue, and every
@@ -129,12 +130,16 @@ elif ! "$here/gh-issues.sh" issues --repo "$repo" --fields number,title,labels,m
 fi
 if [[ -n "$prs_file" ]]; then
   cp "$prs_file" "$work/prs.json"
-elif ! "$here/gh-issues.sh" prs-open --repo "$repo" --fields number,title,body,closingIssuesReferences --limit 300 >"$work/prs.json"; then
+elif ! "$here/gh-issues.sh" prs-open --repo "$repo" --fields number,title,body,closingIssuesReferences,counts,who --limit 300 >"$work/prs.json"; then
   echo "engine-route.sh: the open PRs could not be read" >&2; exit 5
 fi
 for f in issues prs; do
   jq -e 'type == "array"' "$work/$f.json" >/dev/null 2>&1 || { echo "engine-route.sh: the $f list is not a JSON array" >&2; exit 5; }
 done
+
+# A stranger's open PR holds no issue (#898): dropped here, and named when it names an open issue.
+orch_ignored_prs "$(cat "$work/prs.json")" "$(jq -c '[.[].number]' "$work/issues.json")" | sed 's/^/engine-route.sh: /' >&2
+jq -c 'map(select(.counts != false))' "$work/prs.json" >"$work/prs.new" && mv "$work/prs.new" "$work/prs.json"
 
 # list_file FILE: its lines with `#` comments, blank lines and surrounding blanks dropped.
 list_file() { [[ ! -f "$1" ]] || sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$1" | grep -v -e '^$' -e '^#' || true; }

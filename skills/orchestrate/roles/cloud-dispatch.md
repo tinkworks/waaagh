@@ -179,7 +179,8 @@ leaves its issue in the ledger with nothing to show for it, and both the queue a
 
 - `cloud-dispatch.sh stale` lists every live dispatch older than `--hours` (default
   `ORCHESTRATE_DISPATCH_STALE_HOURS`, 6, from its `run_at`) whose issue is still open and that no
-  open or merged PR cross-references: `stale #N dispatches=K/CAP since=<run_at> age=<h>h`, or
+  open or merged PR that counts (in this repository, by an owner, a member or the App or from a branch
+  of it; any other is named on stderr, #898) cross-references: `stale #N dispatches=K/CAP since=<run_at> age=<h>h`, or
   `capped #N ...` once it was dispatched `--cap` times (default `ORCHESTRATE_DISPATCH_CAP`, 3).
   The triage tick runs it for its suspects and prints the `dispatch-stale` line.
 - For a stale issue, read its comments first (a blocked session leaves one), then

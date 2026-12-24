@@ -44,12 +44,12 @@
 #               names fixtures must cross-reference the issue. Only what an OWNER or MEMBER wrote
 #               counts, in this repository: the worker commits it verbatim. A merged PR of this
 #               repository by anyone else counts by its merge commit: when the commit names the
-#               issue and holds fixture files, their URLs at that commit are given. What is ignored
-#               is named on stderr. Prints one line "fixtures <url>..." (where they are, for
-#               --fixtures), or "fixtures none" when none are needed.
+#               issue and holds fixture files, their URLs at that commit are given, and the PR and
+#               its author are named on stderr. So is what is ignored. Prints one line
+#               "fixtures <url>..." (where they are, for --fixtures), or "fixtures none" when none are needed.
 #               Refused (exit 5) when fixtures are needed but none travel with the issue.
 #   brief       the per-issue brief: <state dir>/cloud-brief.md if present, else
-#               roles/cloud-session-brief.md, with {{REPO}} {{ISSUE}} {{BASE}} {{GATES}} {{APP}} filled.
+#               roles/cloud-session-brief.md, with {{REPO}} {{ISSUE}} {{BASE}} {{GATES}} {{APP}} {{REVIEW_BOT}} filled.
 #               --base defaults to the repository's default branch (main if unreadable); --gates
 #               to the repository's own test, lint and build commands. --fixtures REFS (other
 #               than none) fills {{FIXTURES}} with "commit the fixtures from REFS verbatim" (a
@@ -79,7 +79,7 @@
 #   briefs      the standard briefs kept in the target repository at .claude/briefs/K.md (K:
 #               implement, repair, review, or all, the default). install renders waaagh's template
 #               (<state dir>/briefs/K.md if present, else ../briefs/K.md) with {{REPO}} {{BASE}}
-#               {{GATES}} {{APP}} (the App's login) filled into checkout --dir (default .) and prints "installed <path>" or
+#               {{GATES}} {{APP}} (the App's login) {{REVIEW_BOT}} filled into checkout --dir (default .) and prints "installed <path>" or
 #               "current <path>"; a different existing file is refused (exit 3) without --force,
 #               unless it is an earlier version nobody edited (../briefs/shipped, same --base and
 #               --gates), which is replaced.
@@ -107,8 +107,10 @@
 #   stale       live dispatches (recorded, not expired; only issues N when given) that never
 #               produced a PR (#259): dispatched more than --hours H ago (default
 #               ORCHESTRATE_DISPATCH_STALE_HOURS, 6; from run_at), the issue still open, and no open
-#               or merged PR cross-references it (the issue and its timeline, REST through
-#               gh-read.sh: two reads per dispatch past H). Prints one line per such issue,
+#               or merged PR that counts cross-references it: one in this repository by an OWNER, a
+#               MEMBER or the App, or from a branch of this repository. Any other is named on stderr
+#               (the issue and every page of its timeline, REST through gh-read.sh, and one read
+#               per PR by somebody else). Prints one line per such issue,
 #               "stale #N dispatches=K/CAP since=<run_at> age=<h>h" while it may be dispatched
 #               again, "capped #N ..." once K reached --cap (default ORCHESTRATE_DISPATCH_CAP, 3
 #               dispatches per issue), and "unknown #N <what>" when it could not be read (exit 7).
@@ -270,23 +272,39 @@ iso_epoch() { jq -rn --arg t "$1" '$t | fromdateiso8601'; }
 need_issue() { [[ -n "$issue" ]] || { echo "cloud-dispatch.sh: $cmd needs --issue" >&2; exit 2; }; }
 
 # stale_of N RUN_AT: whether issue N's dispatch at RUN_AT produced anything (#259). Prints young
-# (under --hours), closed, "pr <url>" (an open or merged PR cross-references it), stale, or
+# (under --hours), closed, "pr <url>" (an open or merged PR that counts cross-references it), stale, or
 # "unknown <what>". Reads (only past --hours) go through gh-read.sh.
 stale_of() {
-  local n=$1 e iss st tl url
+  local n=$1 e iss st tl prs p num own app="" ignored=""
   e=$(iso_epoch "$2" 2>/dev/null) || { echo "unknown run_at"; return; }
   if ((now - e < hours * 3600)); then echo young; return; fi
   iss=$(orch_read_retry 3 gh api "repos/$repo/issues/$n") || iss=""
   st=$(jq -r '.state // empty' <<<"$iss" 2>/dev/null) || st=""
   [[ -n "$st" ]] || { echo "unknown issue"; return; }
   if [[ "$st" != open ]]; then echo closed; return; fi
-  tl=$(orch_read_retry 3 gh api --paginate "repos/$repo/issues/$n/timeline?per_page=100") ||
-    { echo "unknown timeline"; return; }
-  url=$(jq -rs 'if all(.[]; type == "array") then . else error("not a timeline") end
-    | [.[][] | select(.event == "cross-referenced") | .source.issue // empty
+  tl=$(orch_pages "repos/$repo/issues/$n/timeline?per_page=100") || { echo "unknown timeline"; return; }
+  # A stranger's PR proves nothing about our dispatch (#898): only one in this repository counts, by an
+  # OWNER, a MEMBER or the App, or from a branch of this repository (orch_pr_counts in _lib.sh).
+  orch_app_login_into app "$repo"
+  prs=$(jq -c --arg repo "$repo" --arg app "$app" "$ORCH_BY_OWNER_JQ$by_whom_jq"'[.[] | select(.event == "cross-referenced") | .source.issue // empty
       | select(.pull_request != null and (.state == "open" or .pull_request.merged_at != null))
-      | .html_url] | first // ""' <<<"$tl" 2>/dev/null) || { echo "unknown timeline"; return; }
-  if [[ -n "$url" ]]; then echo "pr $url"; else echo stale; fi
+      | {number, html_url, counts: (trusted_author($app) and (.repository.full_name // "" | ascii_downcase) == ($repo | ascii_downcase)),
+         here: ((.repository.full_name // "" | ascii_downcase) == ($repo | ascii_downcase)), who: by_whom, maybe: unclear_author}]
+      | unique_by(.html_url) | sort_by(.counts | not) | .[]' <<<"$tl" 2>/dev/null) || { echo "unknown timeline"; return; }
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    if [[ "$(jq -r .counts <<<"$p")" == true ]]; then echo "pr $(jq -r .html_url <<<"$p")"; return; fi
+    if [[ "$(jq -r .here <<<"$p")" == true ]]; then
+      num=$(jq -r .number <<<"$p")
+      own=$(orch_read_retry 3 gh api "repos/$repo/pulls/$num" </dev/null | jq -r --arg repo "$repo" 'if type != "object" or (has("head") | not) then error("not a PR") else . end
+        | ((.head.repo.full_name // "" | ascii_downcase) == ($repo | ascii_downcase)) and ((.head.ref // "") | startswith("dependabot/") | not)' 2>/dev/null) ||
+        { echo "unknown PR #$num"; return; }
+      if [[ "$own" == true ]]; then echo "pr $(jq -r .html_url <<<"$p")"; return; fi
+    fi
+    ignored+="${ignored:+, }$(jq -r '.who + (if .maybe then ", who may be a member whose membership this token can\u0027t see" else "" end)' <<<"$p")"
+  done <<<"$prs"
+  [[ -z "$ignored" ]] || echo "cloud-dispatch.sh: #$n: a pull request that doesn't count as its work names it: $ignored" >&2
+  echo stale
 }
 
 mentions_jq='def mentions: test("fixture|captured|\\.claude/orchestrate/|evidence-"; "i");'
@@ -346,7 +364,10 @@ check_fixtures() {
     # Another author can edit the title and body after the merge: judged by its merge commit instead.
     for m in $(jq -r "$ORCH_BY_OWNER_JQ"'.[] | select((by_owner | not) and .pull_request.merged_at != null) | .number' <<<"$prs"); do
       files=$(merged_fixtures "$m") || unreadable "PR #$m's merge commit"
-      [[ -z "$files" ]] || refs+="${refs:+ }$files"
+      [[ -n "$files" ]] || continue
+      refs+="${refs:+ }$files"
+      echo "cloud-dispatch.sh: #$issue: fixtures taken from a merged PR whose author is not an OWNER or MEMBER, at its merge commit: $(
+        jq -r --argjson m "$m" "$ORCH_BY_OWNER_JQ$by_whom_jq"'.[] | select(.number == $m) | by_whom' <<<"$prs")" >&2
     done
     ignored=$(jq -r "$ORCH_BY_OWNER_JQ$by_whom_jq"'[.[] | select(by_owner | not) | by_whom] | join(", ")' <<<"$prs")
     [[ -n "$refs" || -z "$ignored" ]] || echo "cloud-dispatch.sh: #$issue: not counted as a fixtures PR, by its author or its merge commit: $ignored" >&2
@@ -416,11 +437,12 @@ brief_template() {
   [[ -s "$tpl" ]] || { echo "cloud-dispatch.sh: brief template missing: $tpl" >&2; exit 4; }
   fill_template "$tpl"
 }
-fill_template() { # fill_template FILE: its text with {{REPO}} {{BASE}} {{GATES}} {{APP}} filled
+fill_template() { # fill_template FILE: its text with {{REPO}} {{BASE}} {{GATES}} {{APP}} {{REVIEW_BOT}} filled
   local app=""; orch_app_login_into app "$repo"
-  jq -Rrs --arg repo "$repo" --arg base "$base" --arg gates "$gates" --arg app "$app" '
+  local bot=""; orch_review_bot_into bot
+  jq -Rrs --arg repo "$repo" --arg base "$base" --arg gates "$gates" --arg app "$app" --arg bot "$bot" '
     gsub("\\{\\{REPO\\}\\}"; $repo) | gsub("\\{\\{BASE\\}\\}"; $base)
-    | gsub("\\{\\{GATES\\}\\}"; $gates) | gsub("\\{\\{APP\\}\\}"; $app)' "$1"
+    | gsub("\\{\\{GATES\\}\\}"; $gates) | gsub("\\{\\{APP\\}\\}"; $app) | gsub("\\{\\{REVIEW_BOT\\}\\}"; $bot)' "$1"
 }
 # unedited K FILE: FILE is an earlier version of brief K as install wrote it (../briefs/shipped),
 # alone or followed by the owner-check paragraph that some copies got by hand.
@@ -444,17 +466,17 @@ render_brief() {
   [[ -s "$tpl" ]] || { echo "cloud-dispatch.sh: brief template missing: $tpl" >&2; exit 4; }
   resolve_base
   [[ -n "$gates" ]] || gates="the repository's own test, lint and build commands (README, CI config)"
-  local fix="" app=""
-  orch_app_login_into app "$repo"
+  local fix="" app="" bot=""
+  orch_app_login_into app "$repo"; orch_review_bot_into bot
   if [[ -n "$fixtures" && "$fixtures" != none ]]; then
     fix=" Commit the captured fixtures from $fixtures verbatim; never hand-write, trim or regenerate them."
   fi
   jq -Rrs --arg repo "$repo" --arg n "$issue" --arg base "$base" --arg gates "$gates" --arg fix "$fix" \
-    --arg branch "$branch" --arg note "$note" --arg app "$app" '
+    --arg branch "$branch" --arg note "$note" --arg app "$app" --arg bot "$bot" '
     (if $fix != "" and (test("\\{\\{FIXTURES\\}\\}") | not) then sub("\n*$"; "\n" + ($fix | ltrimstr(" ")) + "\n") else . end)
     | gsub("\\{\\{REPO\\}\\}"; $repo) | gsub("\\{\\{ISSUE\\}\\}"; $n)
     | gsub("\\{\\{BASE\\}\\}"; $base) | gsub("\\{\\{GATES\\}\\}"; $gates)
-    | gsub("\\{\\{APP\\}\\}"; $app)
+    | gsub("\\{\\{APP\\}\\}"; $app) | gsub("\\{\\{REVIEW_BOT\\}\\}"; $bot)
     | gsub("\\{\\{FIXTURES\\}\\}"; $fix)
     | (if $branch != "" then split("work/" + $n + "-auto") | join($branch) else . end)
     | (if $note != "" then sub("\n*$"; "\nNote from an earlier run: " + $note + "\n") else . end)' "$tpl"

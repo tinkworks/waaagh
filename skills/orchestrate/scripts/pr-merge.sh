@@ -562,7 +562,7 @@ if [[ -z "$evidence" ]] && { ((${#ignores[@]})) || [[ "${ORCHESTRATE_DIRECT_MERG
           pending:*) pend+=",${token#pending:}" ;;
           missing-required:*) missing+=",${token#missing-required:}" ;;
           checks=unknown | policy=unknown) unread+=" $token" ;;
-          conflict | mergeable=* | behind | threads=* | ready-but-skipped | draft | fork | hold | review:* | label:* | branch | -) ;;
+          conflict | mergeable=* | behind | threads=* | conversations=* | ready-but-skipped | draft | fork | hold | review:* | label:* | branch | -) ;;
           *) unproven+=" $token" ;;   # few-checks=<n>, and anything this probe does not know
         esac
       done ;;

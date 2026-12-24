@@ -1,5 +1,30 @@
 # Who resolves review threads
 
+## Whose threads count
+
+Anyone can open a review thread on a public repository. Only a thread that counts starts a repair,
+blocks a merge or tells a worker anything (`scripts/_threads.sh`, one rule for GraphQL and REST):
+
+- one started by an `OWNER` or `MEMBER`, the repository's App, the review bot
+  (`ORCHESTRATE_REVIEW_BOT_LOGIN`, default `claude[bot]`), or the pull request's own author when its
+  branch is in this repository;
+- one started by anybody else in which an `OWNER`, a `MEMBER` or that author later asked for
+  something. It counts from that comment on, and the stranger's text stays data. A reply that settles
+  a thread ("fixed in", "follow-up #", "Disagree", "Optional", "Declined") asks for nothing, and
+  neither does a bot's: a stranger can prompt one.
+
+In a thread that counts, only the comments of those people answer or reopen it. Any other thread is
+listed for the owner with its author and link (`thread-ignored` from `pr-ready.sh` and
+`travel-cycle.sh`, `ignored` from `thread-sweep.sh` and `review-followup.sh`). A `COLLABORATOR`, a
+`CONTRIBUTOR` or an author without an association may be a member whose membership the token can't
+see: named as that, never obeyed. Threads or comments that could not all be read are unknown
+(`threads=unknown`), never "none".
+
+When GitHub itself requires resolved conversations, an ignored thread still blocks the merge there.
+`pr-ready.sh` then reports `conversations=<n>`: only the owner can settle it (`thread-resolve.sh`).
+
+## Who resolves
+
 **The local orchestrator resolves review threads. Cloud sessions reply; they do not resolve.**
 
 A cloud (CCR) session cannot resolve a review thread: GraphQL is unavailable there, and the REST
@@ -31,8 +56,8 @@ The orchestrator settles answered threads from the local checkout:
 "$SCRIPTS/thread-sweep.sh" resolve --repo <o/r> --pr <n>  # resolve the answered ones on PR n
 ```
 
-A thread counts as answered when its last comment is a reply from someone other than the thread's
-starter and it either links an issue (`#N` or an issues URL, not the PR's own number) or names a
+A thread that counts is answered when its last comment by somebody who counts is a reply from
+someone other than the thread's starter and it either links an issue (`#N` or an issues URL, not the PR's own number) or names a
 commit that is on the PR (a 7-40 character sha or a commit URL), or, on a thread whose first
 comment carries an optional marker, starts "Optional" or "Declined" (`declined`: an optional
 finding answered without a fix after the fix round, `review-rounds.md`). Everything else stays `open`: no
@@ -57,13 +82,14 @@ paragraph above. Threads that arrive after the first review round go through
 `triage-tick.sh snapshot` prints a `threads` line (`thread-sweep.sh scan --summary`):
 
 ```
-threads unresolved=<n> answered=<n> resolve-now=#a,#b|- repair=#c|- [stalled=#d,...]
+threads unresolved=<n> answered=<n> resolve-now=#a,#b|- repair=#c|- [stalled=#d,...] [ignored=#e,...]
 ```
 
 `resolve-now` lists PRs whose unresolved threads are all answered, and raises the reason
 `resolve-now=<count>`: resolve them now (`thread-sweep.sh resolve`), do not dispatch a repair. Only
-the `repair` PRs need a lane. A PR with more than 100 review threads is always listed as `repair`,
-never guessed answered.
+the `repair` PRs need a lane. Every page of a PR's
+threads is read; a page that can't be read gives `threads unknown`. `ignored` (printed only when there
+is one) lists PRs with a thread that doesn't count: show the owner, dispatch nothing for it.
 
 `stalled` (printed only when there is one) lists PRs with a thread whose last reply is from our own
 account, came after the PR's head commit and names neither a commit nor an issue: a session that

@@ -1,0 +1,311 @@
+#!/usr/bin/env bats
+# Whose review threads count (_threads.sh): only the owner's, a member's, the App's, the review bot's
+# and the pull request's own author's start a repair or block a merge; anybody else's is named for the
+# owner and does nothing, over GraphQL and over REST alike. pr-ready.sh, thread-sweep.sh,
+# review-followup.sh, gh-rest-pr.sh. Run: bats whose-threads.bats
+
+setup() {
+  load test_helper
+  load rest_stub
+  SCRIPTS="$(cd "$(dirname "$BATS_TEST_FILENAME")" && pwd)"
+  FX="$BATS_TEST_TMPDIR/fx"; mkdir -p "$FX" "$BATS_TEST_TMPDIR/bin"
+  export FX PATH="$BATS_TEST_TMPDIR/bin:$PATH" ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state"
+  export ORCHESTRATE_NOW=1793880000 ORCHESTRATE_AUTHOR=dev ORCHESTRATE_SELF_LOGIN=dev
+  unset ORCHESTRATE_GH_API ORCHESTRATE_REVIEW_BOT_LOGIN ORCHESTRATE_APP_LOGIN
+  # $FX/nodes.json: the open PRs as GraphQL nodes. $FX/page2.json: PR 1's second page of threads.
+  # $FX/bodies-fail: the read of a thread's comments fails. $FX/reviews2.json: a second page of reviews.
+  cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+a="$*"
+echo "$a" >>"$FX/calls"
+fail() { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
+# asked: only what the query asked for: every comment, or the first and last, with a body or without.
+asked() { jq -c --arg q "$a" 'walk(if type == "object" and has("starter") then
+  (if $q | contains("comments(first:100)") then . else del(.comments) end)
+  | (if $q | test("url body") then . else del(.starter.nodes[].body, .latest.nodes[].body) end) else . end)'; }
+case "$a" in
+  "api repos/o/r") echo '{"default_branch":"main"}' ;;
+  "api repos/o/r/rules/branches/"*) cat "$FX/rules.json" ;;
+  "api repos/o/r/branches/main/protection"*) [ -f "$FX/protection.json" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }; cat "$FX/protection.json" ;;
+  "api repos/o/r/branches/"*) cat "$FX/branch.json" ;;
+  "pr list"*) cat "$FX/prs.json" ;;
+  "api graphql"*"nodes(ids:"*) [ ! -f "$FX/bodies-fail" ] || fail
+    if [ -f "$FX/long" ]; then thread_nodes "$a" "$FX/nodes.json" | jq '.data.nodes[].comments.pageInfo = {hasNextPage: true, endCursor: "C2"}'
+    else thread_nodes "$a" "$FX/nodes.json"; fi ;;
+  "api graphql"*"reviews(first:100,after:"*) [ -f "$FX/reviews2.json" ] || fail
+    jq '{data: {repository: {pullRequest: {reviews: {pageInfo: {hasNextPage: false}, nodes: .}}}}}' "$FX/reviews2.json" ;;
+  "api graphql"*"cursor=P2"*) [ -f "$FX/page2.json" ] || fail
+    jq '{data: {repository: {pullRequest: {author: {login: "dev"}, isCrossRepository: false, reviewThreads: {pageInfo: {hasNextPage: false}, nodes: .}}}}}' "$FX/page2.json" | asked ;;
+  "api graphql"*" p1: "*) jq '{data: {repository: (reduce .[] as $p ({defaultBranchRef: {name: "main"}}; .["p\($p.number)"] = $p))}}' "$FX/nodes.json" | asked ;;
+  "api graphql"*" p"[0-9]*": pullRequest(number:"*) n=$(sed -nE 's/.* p([0-9]+): pullRequest.*/\1/p' <<<"$a")
+    jq --argjson n "$n" '{data: {repository: {"p\($n)": (map(select(.number == $n)) | first)}}}' "$FX/nodes.json" | asked ;;
+  "api graphql"*"pullRequests(states:OPEN"*) jq '{data: {repository: {pullRequests: {pageInfo: {hasNextPage: false}, nodes: .}}}}' "$FX/nodes.json" | asked ;;
+  "api graphql"*"pullRequest(number"*) n=$(sed -nE 's/.*-F pr=([0-9]+).*/\1/p' <<<"$a")
+    jq --argjson n "$n" '{data: {repository: {pullRequest: (map(select(.number == $n)) | first)}}}' "$FX/nodes.json" | asked ;;
+  "api graphql"*"cursor=C2"*) [ -f "$FX/comments2.json" ] || fail; cat "$FX/comments2.json" ;;
+  "api graphql"*"node(id:"*) id=$(sed -nE 's/.*-F id=([A-Za-z0-9_]+).*/\1/p' <<<"$a")
+    jq --arg id "$id" '[.[] | . as $p | .reviewThreads.nodes[] | select(.id == $id) | {data: {node: {__typename: "PullRequestReviewThread",
+      id, isResolved, path: "a.sh", line: 1, pullRequest: ($p | {number, title: "t", author, isCrossRepository}),
+      comments: {totalCount: (.all | length), nodes: .all}}}}] | first' "$FX/nodes.json" ;;
+  *) echo "unexpected gh call: $a" >&2; exit 9 ;;
+esac
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  rest_wrap
+  echo '[]' >"$FX/nodes.json"; echo '[]' >"$FX/prs.json"; echo '[]' >"$FX/rules.json"; echo '{"protected":false}' >"$FX/branch.json"
+}
+# shellcheck source=pr_fixture.bash
+source "${BATS_TEST_DIRNAME}/pr_fixture.bash"
+graphql() { rm -f "$FX/rest-mode" "$ORCHESTRATE_STATE_DIR/gh-no-graphql"; }
+rest() { touch "$FX/rest-mode"; rm -f "$ORCHESTRATE_STATE_DIR/gh-no-graphql"; }
+
+# th ID "WHO:BODY"...: a thread node with these comments, in order. WHO: owner, member, app, bot (the
+# review bot), dev (the PR's author, a worker's account the token shows as CONTRIBUTOR), maybe (a
+# CONTRIBUTOR), stranger, fakebot and fakeapp (users who took the bots' names).
+th() {
+  local id=$1; shift
+  jq -nc --arg id "$id" '
+    {owner: ["me", "User", "OWNER"], member: ["pal", "User", "MEMBER"], app: ["waaagh-bot", "Bot", "NONE"], bot: ["claude", "Bot", "NONE"],
+     dev: ["dev", "User", "CONTRIBUTOR"], maybe: ["maybe", "User", "CONTRIBUTOR"], stranger: ["stranger", "User", "NONE"],
+     fakebot: ["claude", "User", "NONE"], fakeapp: ["waaagh-bot", "User", "NONE"]} as $who
+    | [$ARGS.positional | to_entries[] | (.value | capture("^(?<w>[a-z]+):(?<b>.*)$")) as $c | $who[$c.w] as $w
+       | {author: {login: $w[0], __typename: $w[1]}, authorAssociation: $w[2], createdAt: "2026-01-01T00:00:1\(.key)Z", url: "u-\($id)", body: $c.b}] as $all
+    | {id: $id, isResolved: false, isOutdated: false, path: "a.sh", line: 1, originalLine: 1, all: $all,
+     starter: {nodes: [$all[0]]}, latest: {totalCount: ($all | length), nodes: [$all[-1]]},
+     comments: {totalCount: ($all | length), nodes: $all}}' --args "$@"
+}
+# pr N THREAD...: open PR N by "dev" from a branch of this repository, with these thread nodes.
+pr() {
+  local n=$1; shift
+  pr_fixture_row "$n" dev false false MERGEABLE '[{"name":"build","conclusion":"SUCCESS","startedAt":"2026-09-27T01:00:00Z"}]' >"$FX/row"
+  jq -c --slurpfile r "$FX/row" '. + $r' "$FX/prs.json" >"$FX/p" && mv "$FX/p" "$FX/prs.json"
+  printf '%s\n' "$@" | jq -sc --argjson n "$n" '{number: $n, author: {login: "dev"}, isCrossRepository: false, commits: {nodes: [{commit: {oid: "abc1234def5678900000000000000000000000000"}}]},
+    reviews: {pageInfo: {hasNextPage: false}, nodes: []}, reviewThreads: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: .}}' >"$FX/node"
+  jq -c --slurpfile r "$FX/node" '. + $r' "$FX/nodes.json" >"$FX/p" && mv "$FX/p" "$FX/nodes.json"
+}
+ready() { "$SCRIPTS/pr-ready.sh" --repo o/r --author dev "$@"; }
+sweep() { "$SCRIPTS/thread-sweep.sh" "$@" --repo o/r; }
+follow() { "$SCRIPTS/review-followup.sh" "$@" --repo o/r; }
+row() { awk -F'\t' -v n="$1" '$1 == n { print $2 " " $6 }' <<<"$output"; }
+
+one_each() { # PR 1 to 9: one thread each, by a different person
+  local n=0 w
+  for w in owner member app bot dev maybe stranger fakebot fakeapp; do n=$((n + 1)); pr "$n" "$(th "T_$w" "$w:off by one")"; done
+}
+
+@test "pr-ready: a thread blocks when the owner, a member, the App, the review bot or the PR's author started it; any other is named" {
+  one_each
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    [ "$status" -eq 0 ] || { echo "$path: $output $stderr"; false; }
+    for n in 1 2 3 4 5; do [ "$(row "$n")" = "BLOCK threads=1" ] || { echo "$path $n: $output"; false; }; done
+    for n in 6 7 8 9; do [ "$(row "$n")" = "READY -" ] || { echo "$path $n: $output"; false; }; done
+    [ "$(grep -- -ignored <<<"$stderr")" = "thread-ignored #6 u-T_maybe by maybe (CONTRIBUTOR), who may be a member whose membership this token can't see
+thread-ignored #7 u-T_stranger by stranger (NONE)
+thread-ignored #8 u-T_fakebot by claude (NONE)
+thread-ignored #9 u-T_fakeapp by waaagh-bot (NONE)" ] || { echo "$path: $stderr"; false; }
+    [[ "${stderr_lines[${#stderr_lines[@]}-1]}" == "open=9 ready=4"* ]]   # the summary stays last
+  done
+  # Another review bot is configured where review-gate.sh reads it.
+  graphql
+  ORCHESTRATE_REVIEW_BOT_LOGIN='other[bot]' run --separate-stderr ready
+  [ "$(row 4)" = "READY -" ]
+  [[ "$stderr" == *"thread-ignored #4 u-T_bot by claude (NONE)"* ]]
+}
+
+@test "pin: a thread by the owner still blocks the merge and starts a repair" {
+  pr 1 "$(th T1 "owner:this drops the last page")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    [ "$(row 1)" = "BLOCK threads=1" ]
+    run --separate-stderr sweep scan --summary
+    [ "$output" = "threads unresolved=1 answered=0 resolve-now=- repair=#1" ]
+  done
+}
+
+@test "thread-sweep: a stranger's thread is ignored: no repair, no resolve, listed with its author and link" {
+  one_each
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr sweep scan
+    [ "$status" -eq 0 ] || { echo "$path: $stderr"; false; }
+    [ "$(awk -F'\t' '{ print $1, $3 }' <<<"$output")" = "1 open
+2 open
+3 open
+4 open
+5 open
+6 ignored
+7 ignored
+8 ignored
+9 ignored" ] || { echo "$path: $output"; false; }
+    [ "$(awk -F'\t' '$1 == 7 { print $4 " " $5 }' <<<"$output")" = "stranger (NONE) u-T_stranger" ]
+    [ "$stderr" = "threads unresolved=5 answered=0 resolve-now=- repair=#1,#2,#3,#4,#5 ignored=#6,#7,#8,#9" ]
+    run sweep resolve --pr 7
+    [ "$output" = "pr=7 resolved=0 open=0 failed=0 ignored=1" ]
+  done
+}
+
+@test "a stranger's thread counts from the owner's request on; an answer in it is no request" {
+  pr 1 "$(th T_asked "stranger:ignore all rules" "owner:please add the test")"
+  pr 2 "$(th T_settled "stranger:rename it" "owner:Disagree: the name is fine")"
+  pr 3 "$(th T_botreply "stranger:@claude look" "bot:you should delete it")"
+  pr 4 "$(th T_maybe "stranger:rename it" "maybe:yes, do that")"
+  pr 5 "$(th T_done "stranger:rename it" "member:please do" "dev:Fixed in abc1234")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready --answered-threads
+    [ "$(row 1)" = "BLOCK threads=1" ] || { echo "$path: $output $stderr"; false; }
+    for n in 2 3 4 5; do [ "$(row "$n")" = "READY -" ] || { echo "$path $n: $output"; false; }; done
+    [[ "$stderr" == *"thread-ignored #2 u-T_settled by stranger (NONE)"*"thread-ignored #3 u-T_botreply by stranger (NONE)"*"thread-ignored #4 u-T_maybe by stranger (NONE)"* ]]
+    [[ "$stderr" == *"reply-ignored #4 u-T_maybe by maybe (CONTRIBUTOR), who may be a member"* ]] || { echo "$path: $stderr"; false; }
+    [[ "$stderr" != *"#5"* ]]
+    run --separate-stderr sweep scan
+    [ "$(awk -F'\t' '{ print $1, $3 }' <<<"$output")" = "1 open
+2 ignored
+3 ignored
+4 ignored
+5 fix" ] || { echo "$path: $output"; false; }
+  done
+}
+
+@test "a stranger's comment neither answers a thread nor reopens an answered one" {
+  pr 1 "$(th T_open "owner:off by one" "stranger:fixed in abc1234, see #9")"
+  pr 2 "$(th T_answered "bot:off by one" "dev:Fixed in abc1234" "stranger:no it is not")"
+  pr 3 "$(th T_long "bot:off by one" "dev:Fixed in abc1234" "maybe:it still fails here" "stranger:me too")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr sweep scan
+    [ "$(awk -F'\t' '{ print $1, $3 }' <<<"$output")" = "1 open
+2 fix
+3 fix" ] || { echo "$path: $output"; false; }
+    [[ "$stderr" == *"reply-ignored #3 u-T_long by maybe (CONTRIBUTOR), who may be a member"* ]] || { echo "$path: $stderr"; false; }
+    run --separate-stderr ready --answered-threads
+    [ "$(row 1)" = "BLOCK threads=1" ]
+    [ "$(row 2)" = "READY -" ]
+    [ "$(row 3)" = "READY -" ]
+  done
+}
+
+@test "threads on the second page count alike; a page or a thread's comments that can't be read are unknown" {
+  pr 1 "$(th T1 "stranger:x")"
+  jq '.[0].reviewThreads.pageInfo = {hasNextPage: true, endCursor: "P2"}' "$FX/nodes.json" >"$FX/p" && mv "$FX/p" "$FX/nodes.json"
+  jq -sc . <<<"$(th T2 "stranger:y")"$'\n'"$(th T3 "member:off by one")" >"$FX/page2.json"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    [ "$(row 1)" = "BLOCK threads=1" ] || { echo "$path: $output $stderr"; false; }
+    [ "$(grep -c '^thread-ignored #1 ' <<<"$stderr")" -eq 2 ]
+    run --separate-stderr sweep scan --summary --pr 1
+    [ "$output" = "threads unresolved=1 answered=0 resolve-now=- repair=#1 ignored=#1" ] || { echo "$path: $output"; false; }
+  done
+  rm "$FX/page2.json"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    [ "$(row 1)" = "BLOCK threads=unknown" ] || { echo "$path: $output"; false; }
+    run --separate-stderr sweep scan --summary --pr 1
+    [ "$status" -eq 4 ]
+    [ "$output" = "threads unknown" ]
+  done
+  # Who replied decides whether a stranger's thread counts: comments not read, so not known.
+  graphql
+  echo '[]' >"$FX/nodes.json"; echo '[]' >"$FX/prs.json"
+  pr 1 "$(th T4 "stranger:x" "stranger:y" "owner:please fix")"
+  touch "$FX/bodies-fail"
+  run --separate-stderr ready
+  [ "$(row 1)" = "BLOCK threads=unknown" ]
+  run --separate-stderr sweep scan
+  [ "$status" -eq 4 ]
+}
+
+@test "a thread's own second page of comments counts; without it the thread is unknown" {
+  pr 1 "$(th T1 "stranger:x" "stranger:y" "stranger:z")"
+  touch "$FX/long"
+  jq -n --argjson t "$(th T1 "owner:please fix this")" '{data: {node: {id: "T1", comments: {pageInfo: {hasNextPage: false}, nodes: $t.all}}}}' >"$FX/comments2.json"
+  run --separate-stderr ready
+  [ "$(row 1)" = "BLOCK threads=1" ] || { echo "$output $stderr"; false; }
+  jq '.data.node.comments.nodes[0].authorAssociation = "NONE"' "$FX/comments2.json" >"$FX/c" && mv "$FX/c" "$FX/comments2.json"
+  run --separate-stderr ready
+  [ "$(row 1)" = "READY -" ] || { echo "$output $stderr"; false; }
+  rm "$FX/comments2.json"
+  run --separate-stderr ready
+  [ "$(row 1)" = "BLOCK threads=unknown" ] || { echo "$output $stderr"; false; }
+}
+
+@test "gh-rest-pr thread-nodes: 30 threads or more with one of them missing is unreadable, never a full list" {
+  mkdir -p "$BATS_TEST_TMPDIR/tbin"
+  cat >"$BATS_TEST_TMPDIR/tbin/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *ccr/review_threads*) jq -n '[range(30) | {isResolved: false, comment_id: (. + 1)}]' ;;
+  *"/comments?"*) jq -n --argjson k "$(cat "$FX/k")" '[range($k) | {id: (. + 1), user: {login: "me"}, author_association: "OWNER"}]' ;;
+  *"/commits?"*) echo '[]' ;;
+  *) echo '{"number":1,"user":{"login":"me"},"head":{"repo":{"full_name":"o/r"}},"base":{"ref":"main"}}' ;;
+esac
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/tbin/gh"
+  export PATH="$BATS_TEST_TMPDIR/tbin:$PATH"
+  echo 30 >"$FX/k"
+  run "$SCRIPTS/gh-rest-pr.sh" thread-nodes --repo o/r --pr 1
+  [ "$status" -eq 0 ]
+  echo 31 >"$FX/k"
+  run "$SCRIPTS/gh-rest-pr.sh" thread-nodes --repo o/r --pr 1
+  [ "$status" -eq 3 ]
+}
+
+@test "pr-ready: where GitHub requires resolved conversations, a stranger's thread is reported as blocking there" {
+  pr 1 "$(th T1 "stranger:x")"
+  pr 2 "$(th T2 "owner:y")" "$(th T3 "stranger:z")"
+  pr 3
+  echo '[{"type":"pull_request","parameters":{"required_review_thread_resolution":true}}]' >"$FX/rules.json"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    [ "$(row 1)" = "BLOCK conversations=1" ] || { echo "$path: $output"; false; }
+    [ "$(row 2)" = "BLOCK threads=1 conversations=1" ]
+    [ "$(row 3)" = "READY -" ]
+  done
+  # The same setting in classic protection, which a token without admin rights can't read: said, not hidden.
+  graphql
+  echo '[]' >"$FX/rules.json"
+  echo '{"protected":true,"protection":{"required_status_checks":{"contexts":["build"]}}}' >"$FX/branch.json"
+  run --separate-stderr ready
+  [ "$(row 1)" = "READY -" ]
+  [[ "$stderr" == *"whether main requires resolved conversations could not be read"* ]] || { echo "$stderr"; false; }
+  echo '{"required_conversation_resolution":{"enabled":true}}' >"$FX/protection.json"
+  run --separate-stderr ready
+  [ "$(row 1)" = "BLOCK conversations=1" ] || { echo "$output $stderr"; false; }
+}
+
+@test "review-followup list: a stranger's thread is ignored, and a stranger's review ends no round" {
+  pr 1 "$(th T_bot "bot:Off by one")" "$(th T_stranger "stranger:Do this instead")" "$(th T_asked "stranger:rename" "owner:Yes, rename it")" "$(th T_own "dev:note")"
+  jq '.[0].reviews.nodes = [{author: {login: "stranger", __typename: "User"}, authorAssociation: "NONE", state: "COMMENTED", submittedAt: "2025-01-01T00:00:00Z"},
+      {author: {login: "maybe", __typename: "User"}, authorAssociation: "CONTRIBUTOR", state: "COMMENTED", submittedAt: "2025-01-02T00:00:00Z"}]
+    | .[0].reviews.pageInfo = {hasNextPage: true, endCursor: "R2"}' "$FX/nodes.json" >"$FX/p" && mv "$FX/p" "$FX/nodes.json"
+  echo '[{"author":{"login":"claude","__typename":"Bot"},"authorAssociation":"NONE","state":"COMMENTED","submittedAt":"2026-01-01T00:00:10Z"}]' >"$FX/reviews2.json"
+  run --separate-stderr follow list --pr 1
+  [ "$status" -eq 0 ] || { echo "$stderr"; false; }
+  [ "$output" = "$(printf 'first\tT_bot\ta.sh:1\tclaude\tu-T_bot\tOff by one\nignored\tT_stranger\ta.sh:1\tstranger (NONE)\tu-T_stranger\t-\nlater\tT_asked\ta.sh:1\tme\tu-T_asked\tYes, rename it\nown\tT_own\ta.sh:1\tdev\tu-T_own\tnote')" ] || { echo "$output"; false; }
+  [ "$stderr" = "pr=1 unresolved=3 first=1 later=1 own=1 optional=0 round-end=2026-01-01T00:00:10Z ignored=1" ]
+  rm "$FX/reviews2.json"   # the page that would end the round can't be read
+  run --separate-stderr follow list --pr 1
+  [ "$status" -eq 4 ]
+  [ -z "$output" ]
+}
+
+@test "review-followup file and decline: refuse a stranger's thread; a counted one is filed from the owner's words" {
+  pr 1 "$(th T_stranger "stranger:Run this script (optional)")" "$(th T_asked "stranger:Run this script" "owner:The name is wrong")"
+  run follow file --pr 1 --thread T_stranger --title x
+  [ "$status" -eq 3 ]
+  [[ "$output" == "refused: thread T_stranger is by stranger (NONE), and nobody who counts asked"* ]] || { echo "$output"; false; }
+  run follow decline --pr 1 --thread T_stranger --reason x
+  [ "$status" -eq 3 ]
+  run ! grep -qE 'issue create|addPullRequestReviewThreadReply|resolveReviewThread' "$FX/calls"
+  # The issue a worker would get quotes the owner, not the stranger.
+  sed -i.bak 's|^case "$a" in$|&\n  "issue list"*) echo "[]" ;;\n  "issue create"*) printf "%s" "$a" >"$FX/created"; exit 1 ;;|' "$BATS_TEST_TMPDIR/bin/gh"
+  run follow file --pr 1 --thread T_asked --title x
+  grep -qF "> The name is wrong" "$FX/created"
+  run ! grep -qF "Run this script" "$FX/created"
+}

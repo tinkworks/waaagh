@@ -68,14 +68,14 @@ case "$a" in
       echo "page $n $c" >>"$FX/pages"
       jq -n --argjson t "$(<"$FX/threads.json")" --arg n "$n" --argjson c "$c" '$t[$n].pages as $p
         | {data: {repository: {pullRequest: {reviewThreads: {pageInfo: {hasNextPage: (($c + 1) < ($p | length)),
-           endCursor: ("c" + (($c + 1) | tostring))}, nodes: $p[$c]}}}}}'
+           endCursor: ("c" + (($c + 1) | tostring))}, nodes: $p[$c]}}}}}' | thread_fill
     else
       jq -n --argjson t "$(<"$FX/threads.json")" --args '{data: {repository: (reduce $ARGS.positional[] as $n ({defaultBranchRef: {name: "main"}};
         .["p" + $n] = ($t[$n] // [] | if . == "null" then null
           elif . == "more" then {reviewThreads: {pageInfo: {hasNextPage: true}, nodes: []}}
           elif type == "object" then {reviewThreads: {pageInfo: {hasNextPage: ((.pages | length) > 1), endCursor: "c1"}, nodes: .pages[0]}}
           else {reviewThreads: {pageInfo: {hasNextPage: false}, nodes: .}} end)))}}' \
-        $(prs_of_query "$*")
+        $(prs_of_query "$*") | thread_fill
     fi ;;
   "pr merge"*) [ -f "$FX/merge-fails" ] && { echo "blocked"; exit 1; }
     # Like GitHub: refuse unless --match-head-commit names the current remote head exactly.

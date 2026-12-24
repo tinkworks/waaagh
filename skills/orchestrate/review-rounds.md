@@ -28,6 +28,8 @@ circle (nit) and purple circle (pre-existing), the word "(optional)", or a
 - `review-followup.sh list --pr N` classifies such a thread `optional` (after round 1: a `later`
   thread, or any thread once the fix round happened; `--after-fix` forces it). Before the fix
   round an optional first-round thread stays `first`, so the one fix push may batch it.
+- A thread by somebody who doesn't count is class `ignored`: nothing to fix, decline or file
+  (`thread-resolution.md`, "Whose threads count").
 - `review-followup.sh decline --pr N --thread ID --reason "<why it can wait>"` replies
   `Optional, not fixed: <reason>` and resolves the thread. It refuses a thread with no optional
   marker: a real defect is fixed (in the one round) or filed (`review-followup.sh file`).

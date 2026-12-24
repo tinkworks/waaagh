@@ -26,12 +26,13 @@ case "$1 $2" in
   "api graphql")
     q=$(arg query "$@")
     case "$q" in
+      *"nodes(ids:"*) thread_nodes "$q" "$FX/prs.json" ;;
       *resolveReviewThread*) echo "resolve $(arg t "$@")" >>"$FX/writes"; touch "$FX/resolved-$(arg t "$@")"; echo '{"data":{}}' ;;
       *" p"[0-9]*": pullRequest(number:"*)
         n=$(printf '%s' "$q" | sed -nE 's/.* p([0-9]+): pullRequest.*/\1/p')
-        jq --argjson n "$n" '{data: {repository: {"p\($n)": (map(select(.number == $n)) | first)}}}' "$FX/prs.json" ;;
-      *pullRequests\(states:OPEN*) jq '{data: {repository: {pullRequests: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: .}}}}' "$FX/prs.json" ;;
-      *pullRequest\(number*) jq --argjson n "$(arg pr "$@")" '{data: {repository: {pullRequest: (map(select(.number == $n)) | first)}}}' "$FX/prs.json" ;;
+        jq --argjson n "$n" '{data: {repository: {"p\($n)": (map(select(.number == $n)) | first)}}}' "$FX/prs.json" | thread_fill ;;
+      *pullRequests\(states:OPEN*) jq '{data: {repository: {pullRequests: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: .}}}}' "$FX/prs.json" | thread_fill ;;
+      *pullRequest\(number*) jq --argjson n "$(arg pr "$@")" '{data: {repository: {pullRequest: (map(select(.number == $n)) | first)}}}' "$FX/prs.json" | thread_fill ;;
       *node*)
         id=$(arg id "$@")
         jq --arg id "$id" --argjson r "$([ -f "$FX/resolved-$id" ] && echo true || echo false)" '
@@ -105,8 +106,8 @@ verdicts() { cut -f1,3-5 <<<"$1"; }   # the scan rows without the thread-id colu
   [[ "${lines[4]}" == 71$'\t'71030$'\t'open* ]]
   [ -f "$MEMO" ]
   grep -q '^api --paginate repos/o/r/pulls/70/ccr/review_threads' "$FX/rest-calls"
-  grep -q '^api --paginate repos/o/r/pulls/71/comments?per_page=100' "$FX/rest-calls"
-  grep -q '^api --paginate repos/o/r/pulls/70/commits?per_page=100' "$FX/rest-calls"
+  grep -q '^api repos/o/r/pulls/71/comments?per_page=100' "$FX/rest-calls"
+  grep -q '^api repos/o/r/pulls/70/commits?per_page=100' "$FX/rest-calls"
   # a PR with no thread costs one read: no comments, no commits
   [ "$(grep -c 'pulls/72/' "$FX/rest-calls")" -eq 1 ]
   [ ! -s "$FX/writes" ]
@@ -159,20 +160,23 @@ case "$*" in
   *ccr/review_threads*) cat "$FX/t-threads" ;;
   *"/comments?"*) cat "$FX/t-comments" ;;
   *"/commits?"*) echo '[{"sha":"abc"}]' ;;
+  *"/pulls/5"*) echo '{"number":5,"user":{"login":"me","type":"User"},"head":{"ref":"b","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}' ;;
 esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/tbin/gh"
   tn() { printf '%s' "$1" >"$FX/t-threads"; PATH="$BATS_TEST_TMPDIR/tbin:$PATH" "$SCRIPTS/gh-rest-pr.sh" thread-nodes --repo o/r --pr 5 2>/dev/null; }
-  echo '[{"id":11,"user":{"login":"bot[bot]"},"body":"finding","html_url":"u11","created_at":"2026-01-01T00:00:01Z"},
-         {"id":13,"in_reply_to_id":11,"user":{"login":"bot[bot]"},"body":"no","created_at":"2026-01-01T00:00:03Z"},
-         {"id":12,"in_reply_to_id":11,"user":{"login":"me"},"body":"follow-up #9","created_at":"2026-01-01T00:00:02Z"},
+  echo '[{"id":11,"user":{"login":"bot[bot]","type":"Bot"},"author_association":"NONE","body":"finding","html_url":"u11","created_at":"2026-01-01T00:00:01Z"},
+         {"id":13,"in_reply_to_id":11,"user":{"login":"bot[bot]","type":"Bot"},"author_association":"NONE","body":"no","created_at":"2026-01-01T00:00:03Z"},
+         {"id":12,"in_reply_to_id":11,"user":{"login":"me","type":"User"},"author_association":"OWNER","html_url":"u12","body":"follow-up #9","created_at":"2026-01-01T00:00:02Z"},
          {"id":20,"user":{"login":"x"},"body":"b","html_url":"u20","created_at":"2026-01-01T00:00:01Z"}]' >"$FX/t-comments"
   out=$(tn '[{"isResolved":false,"comments":{"nodes":[{"id":"PRRC_x","databaseId":11}]}},{"is_resolved":true,"root_comment_id":"20"}]')
   jq -e '.number == 5 and .commits.nodes == [{commit: {oid: "abc", committedDate: null, parents: {totalCount: 0}, committer: {email: null}}}]
-    and .reviewThreads.nodes[0] == {id: "11", isResolved: false, isOutdated: false,
-      starter: {nodes: [{author: {login: "bot"}, url: "u11", body: "finding"}]},
-      latest: {totalCount: 3, nodes: [{author: {login: "bot"}, body: "no", createdAt: "2026-01-01T00:00:03Z"}]},
-      comments: {nodes: [{body: "finding"}, {body: "follow-up #9"}, {body: "no"}]}}
+    and .author == {login: "me"} and .isCrossRepository == false
+    and (.reviewThreads.nodes[0] | .id == "11" and (.isResolved | not) and (.isOutdated | not) and .latest.totalCount == 3
+      and .starter.nodes == [{author: {login: "bot", __typename: "Bot"}, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:01Z", url: "u11", body: "finding"}]
+      and .latest.nodes == [{author: {login: "bot", __typename: "Bot"}, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:03Z", url: "-", body: "no"}]
+      and .comments.nodes[1] == {author: {login: "me", __typename: "User"}, authorAssociation: "OWNER", createdAt: "2026-01-01T00:00:02Z", url: "u12", body: "follow-up #9"}
+      and (.comments.nodes | map(.body)) == ["finding", "follow-up #9", "no"])
     and (.reviewThreads.nodes[1] | .id == "20" and .isResolved and .latest.totalCount == 1)' <<<"$out"
   # a reply's id names the thread it is in
   [ "$(tn '[{"resolved":false,"comment_id":12}]' | jq -r '.reviewThreads.nodes[0].id')" = 11 ]

@@ -225,7 +225,7 @@ if [[ -n "$refresh" ]]; then
     $2 == "BLOCK" && match($6, /(^| )fail:/) {
       before = substr($6, 1, RSTART - 1); rest = substr($6, RSTART + RLENGTH)
       after = ""
-      if (match(rest, / (conflict|missing-required:|few-checks=|pending:|mergeable=|threads=|policy=unknown|checks=unknown|behind)/)) {
+      if (match(rest, / (conflict|missing-required:|few-checks=|pending:|mergeable=|threads=|conversations=|policy=unknown|checks=unknown|behind)/)) {
         after = substr(rest, RSTART); rest = substr(rest, 1, RSTART - 1)
       }
       other = before " " after; gsub(/^ +| +$/, "", other); gsub(/  +/, " ", other)

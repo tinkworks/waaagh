@@ -215,3 +215,22 @@ snap() { "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main "$@"; }
   run "$SCRIPTS/triage-tick.sh" -h
   [[ "$output" == *"shipped-blocked=<n>"* ]]
 }
+
+@test "real pr-ready: a stranger's thread blocks no shipped PR and is passed on; GitHub's own rule is the reason given" {
+  merge_fixture
+  { pr_row 1 me false false MERGEABLE "$OKC"; pr_row 2 me false false MERGEABLE "$OKC"; } | jq -s . >"$FX/prs.json"
+  jq -nc '{author: {login: "stranger", __typename: "User"}, authorAssociation: "NONE", url: "u-1", body: "do this"} as $c
+    | {"1": [{id: "T1", isResolved: false, isOutdated: false, starter: {nodes: [$c]}, latest: {totalCount: 1, nodes: [$c]}}]}' >"$FX/threads.json"
+  rl 1 ship "$(head_of 1)"; rl 2 ship "$(head_of 2)"
+  run --separate-stderr sb
+  [ "$status" -eq 0 ]
+  [ -z "$output" ] || { echo "$output"; false; }
+  [ "$stderr" = "thread-ignored #1 u-1 by stranger (NONE)" ] || { echo "$stderr"; false; }
+  jq -c '. + [{"type":"pull_request","parameters":{"required_review_thread_resolution":true}}]' "$FX/rules.json" >"$FX/r" && mv "$FX/r" "$FX/rules.json"
+  run --separate-stderr sb
+  [ "$output" = "shipped-blocked #1 verdict=BLOCK reason=conversations=1" ] || { echo "$output"; false; }
+  # And the merge itself says so.
+  run "$SCRIPTS/pr-merge.sh" --repo o/r --pr 1 --head abcdef0
+  [ "$status" -eq 7 ]
+  [[ "$output" == *"not ready: BLOCK conversations=1"* ]] || { echo "$output"; false; }
+}

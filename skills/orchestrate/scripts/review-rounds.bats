@@ -72,11 +72,11 @@ case "$q" in
     jq --arg b "$(arg b "$@")" '. + [$b]' "$FX/replies.json" >"$FX/r.tmp" && mv "$FX/r.tmp" "$FX/replies.json"
     echo '{"data":{}}' ;;
   *resolveReviewThread*) echo resolve >>"$FX/writes"; touch "$FX/resolved"; echo '{"data":{}}' ;;
-  *reviewThreads*) cat "$FX/threads.json" ;;
+  *reviewThreads*) thread_fill <"$FX/threads.json" ;;
   *node*)
     jq -n --arg pr "$(cat "$FX/thread-pr")" --argjson r "$([ -f "$FX/resolved" ] && echo true || echo false)" \
       --rawfile s "$FX/starter" --slurpfile rep "$FX/replies.json" '{data: {node: {__typename: "PullRequestReviewThread",
-        isResolved: $r, pullRequest: {number: ($pr | tonumber)}, comments: {nodes: ([{body: $s}] + [$rep[0][] | {body: .}])}}}}' ;;
+        isResolved: $r, pullRequest: {number: ($pr | tonumber)}, comments: {nodes: ([{author: {login: "claude"}, body: $s}] + [$rep[0][] | {author: {login: "me"}, body: .}])}}}}' | thread_fill ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
@@ -209,10 +209,10 @@ stub_sweep() {
   gh_routes <<'R'
 case "$a" in
   "api graphql"*"pullRequests("*)
-    jq '{data: {repository: {pullRequests: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: .}}}}' "$FX/prs.json"; exit 0 ;;
+    jq '{data: {repository: {pullRequests: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: .}}}}' "$FX/prs.json" | thread_fill; exit 0 ;;
   "api graphql"*"pullRequest(number"*)
     n=$(sed -n 's/.*-F pr=\([0-9]*\).*/\1/p' <<<"$a")
-    jq --argjson n "$n" '{data: {repository: {pullRequest: (map(select(.number == $n)) | first)}}}' "$FX/prs.json"; exit 0 ;;
+    jq --argjson n "$n" '{data: {repository: {pullRequest: (map(select(.number == $n)) | first)}}}' "$FX/prs.json" | thread_fill; exit 0 ;;
   "api graphql"*"node(id"*)
     id=$(sed -n 's/.*-F id=\([A-Za-z_0-9]*\).*/\1/p' <<<"$a")
     jq --arg id "$id" '[.[] | .number as $n | .reviewThreads.nodes[] | select(.id == $id)
@@ -246,10 +246,11 @@ ts() { "$SCRIPTS/thread-sweep.sh" "$@" --repo o/r; }
   gh_routes <<'R'
 case "$a" in
   "api --paginate repos/o/r/pulls/5/ccr/review_threads"*) echo '[{"isResolved":false,"root_comment_id":11}]'; exit 0 ;;
-  "api --paginate repos/o/r/pulls/5/comments"*)
-    echo '[{"id":11,"user":{"login":"claude[bot]"},"body":"Could be shorter (optional)","html_url":"u11","created_at":"2026-11-05T08:00:00Z"},
-           {"id":12,"in_reply_to_id":11,"user":{"login":"me"},"body":"Optional, not fixed: fine as is.","created_at":"2026-11-05T10:00:00Z"}]'; exit 0 ;;
-  "api --paginate repos/o/r/pulls/5/commits"*) echo '[{"sha":"abc1234","commit":{"committer":{"date":"2026-11-05T09:00:00Z"}}}]'; exit 0 ;;
+  "api repos/o/r/pulls/5/comments"*)
+    echo '[{"id":11,"user":{"login":"claude[bot]","type":"Bot"},"author_association":"NONE","body":"Could be shorter (optional)","html_url":"u11","created_at":"2026-11-05T08:00:00Z"},
+           {"id":12,"in_reply_to_id":11,"user":{"login":"me","type":"User"},"author_association":"OWNER","body":"Optional, not fixed: fine as is.","created_at":"2026-11-05T10:00:00Z"}]'; exit 0 ;;
+  "api repos/o/r/pulls/5/commits"*) echo '[{"sha":"abc1234","commit":{"committer":{"date":"2026-11-05T09:00:00Z"}}}]'; exit 0 ;;
+  "api repos/o/r/pulls/5"*) echo '{"number":5,"user":{"login":"me","type":"User"},"head":{"ref":"b","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}'; exit 0 ;;
 esac
 R
   run --separate-stderr ts scan --pr 5

@@ -26,7 +26,7 @@ echo "$*" >>"$FX/calls"
 label="" prev=""
 for a in "$@"; do [ "$prev" = --label ] && label=$a; prev=$a; done
 comments() { # issue number -> gh-shaped comments
-  if [ -f "$FX/comments-$1.json" ]; then jq '[.[] | {author: {login: .user.login}, body, createdAt: .created_at}]' "$FX/comments-$1.json"; else echo '[]'; fi
+  if [ -f "$FX/comments-$1.json" ]; then jq '[.[] | {author: {login: .user.login}, authorAssociation: .author_association, body, createdAt: .created_at}]' "$FX/comments-$1.json"; else echo '[]'; fi
 }
 case "$1 $2" in
   "issue list" | "pr list" | "api graphql")
@@ -93,7 +93,7 @@ fixture() {
   pull 11 "Refs #4, not a closing reference" '[]'
   pull 12 "resolves: #1" '[1]'
   merged 20 "Fixes #4" 2026-09-26T11:30:00Z
-  echo '[{"user":{"login":"me"},"body":"Device verification: PASS on android pixel 8","created_at":"2026-09-26T12:00:00Z"}]' >"$FX/comments-4.json"
+  echo '[{"user":{"login":"me"},"author_association":"OWNER","body":"Device verification: PASS on android pixel 8","created_at":"2026-09-26T12:00:00Z"}]' >"$FX/comments-4.json"
 }
 
 # both CMD...: run CMD the GraphQL way, then with GraphQL refused (fresh memo each), and require

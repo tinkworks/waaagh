@@ -84,7 +84,8 @@ report, final report, issue comment), confirm it with one cheap read of the sour
 Refuted: report the source's state, not the claim, and fix whatever relied on it (the counters,
 the decision queue, the lane's next step). Unverified: say "unconfirmed" and check again next tick;
 never relay it as fact. `pr-merge.sh` exit 0 is itself a read of the PR state, so a merge you ran
-needs no second check; a merge a lane or bot reports does.
+needs no second check; a merge a lane or bot reports does. `evidence` counts only a comment by an
+OWNER or MEMBER: on a public repository anyone can post the same words.
 
 ## 4. Approval-file gates go stale on every merge
 

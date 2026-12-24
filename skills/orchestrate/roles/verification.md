@@ -52,7 +52,8 @@ one batch per platform: `{{SCRIPTS}}/verify-on-main.sh batch --repo {{REPO}}` pr
   device from current `origin/{{BASE}}`, or name what is still missing. You implement nothing.
 - **Record the result where the scan reads it**: one issue comment whose first line is
   `Device verification: PASS|FAIL on <platform> (<device>, <OS or API level>) at <tested SHA>`
-  (the line `roles/verify-batch.md` defines; `device-recheck.sh` markers count too). A PASS on a
+  (the line `roles/verify-batch.md` defines; `device-recheck.sh` markers count too), posted from an
+  account whose `author_association` is OWNER or MEMBER: anyone else's doesn't count. A PASS on a
   SHA on `{{BASE}}` makes the issue `closable` on the next scan; a FAIL takes the label off and
   sends it back to implementation; something still missing is a FAIL with the missing part named.
 - **Closing is the owner's** under the close policy (`{{SCRIPTS}}/../owner-decisions.md`, #87).

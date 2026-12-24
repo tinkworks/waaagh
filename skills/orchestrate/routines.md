@@ -98,7 +98,11 @@ Prerequisites, per target repository. Check each one, and fix any that is missin
 
    The repository can read the Actions secrets `GH_APP_ID` and `GH_APP_PRIVATE_KEY`: on tinkworks
    they are organization secrets visible to every repository, and no repository keeps its own copy;
-   elsewhere they are repository secrets. The scripts count statuses and comments from the App's
+   elsewhere they are repository secrets. They are moving into each repository's `app-broker`
+   environment, which allows only the default branch (#673, "The key's environment" in
+   `traveling-mode.md`): the owner creates that environment before the broker workflow first runs
+   (GitHub would create it without protection), and puts the key there with `app-broker-key.sh`,
+   in a terminal. The scripts count statuses and comments from the App's
    login: `tinkworks-bot[bot]` on a tinkworks repository, else `waaagh-bot[bot]`;
    `ORCHESTRATE_APP_LOGIN` (or travel-cycle.sh's `--app`) overrides it.
 2. **The App broker workflow.** Commit the output of `scripts/app-broker.sh workflow` as
@@ -110,7 +114,8 @@ Prerequisites, per target repository. Check each one, and fix any that is missin
    `APP_BROKER_ACTORS` lists who may start the broker: the owner's login, which cloud routines and
    Hive workers dispatch as. Unset, it is the owner on a personal repository, and nobody on an
    organization's (#810): set it there. `app-broker.sh workflow --repo R` checks it and prints the
-   command; `app-broker.sh doctor --repo R` reports the broker of one repository.
+   command; `app-broker.sh doctor --repo R` reports the broker of one repository, and where the
+   App's key can be read.
 3. **The briefs.** Install them with `scripts/cloud-dispatch.sh briefs install --gates "<the repo's
    gate commands>"`, then commit `.claude/briefs/implement.md` and `repair.md` through a PR.
 4. **The labels.** Run `scripts/routines.sh labels --repo R --apply`.

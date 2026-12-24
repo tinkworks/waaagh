@@ -67,7 +67,7 @@ Write each one as one line:
   ("System Settings → Privacy & Security → allow the extension, on the test Mac").
 - **Exact names**: the secret, variable, bundle ID, app or environment names, spelled exactly as
   the code reads them (`AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` in the `ci` environment;
-  `GH_APP_ID`, `GH_APP_PRIVATE_KEY` as repository secrets), and what it unblocks (`#41` device
+  `GH_APP_ID`, `GH_APP_PRIVATE_KEY` in the `app-broker` environment), and what it unblocks (`#41` device
   verification).
 
 Surface an owner blocker the moment it appears, in the next message to the owner, not batched

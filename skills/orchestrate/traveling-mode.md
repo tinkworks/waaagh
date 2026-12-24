@@ -200,7 +200,32 @@ App) on any other target repository; the store does not need it. The scripts kno
   `workflow_dispatch` (#268). `workflow_dispatch` stays for a manual run.
 - **The key.** The `GH_APP_ID` and `GH_APP_PRIVATE_KEY` Actions secrets: on tinkworks, organization
   secrets visible to all its repositories (no repository keeps its own copy); elsewhere, the
-  owner's repository secrets. No other copy exists.
+  owner's repository secrets. No other copy exists, until the move below.
+- **The key's environment (#673).** The key belongs only in each repository's `app-broker`
+  environment, whose deployment branch policy allows only the default branch, so a workflow on
+  another branch cannot read it. The broker job runs in that environment:
+  - GitHub compares the policy with the run's ref. A `repository_dispatch` run has the default
+    branch, so it passes. A manual `workflow_dispatch` passes on the default branch, and on any
+    other ref the job is refused before it starts.
+  - An environment secret wins over a repository secret of the same name, and that over an
+    organization secret. Until the environment holds the two names, the job reads the others as
+    before, so the workflow can be installed first and the key moved later.
+  - GitHub creates an environment that a job names and that does not exist, with no protection and
+    no secret. The broker still works then, but the environment protects nothing: the owner creates it
+    with its policy first (`app-broker.sh doctor` prints the commands).
+  - A job in an environment leaves a deployment record per run by default. The job sets
+    `deployment: false`, which leaves the record out and keeps the environment's secrets and
+    its branch policy. It does not work with a custom deployment protection rule (a GitHub App's):
+    the job fails, so give this environment none. A required reviewer would hold every request.
+  - The move, in order: the environment with its policy in each repository; the new `app-broker.yml`
+    there (a Dependabot bump moves only the pin, so regenerate the file by PR and keep its
+    `dispatch-workflows` list); the owner's `app-broker-key.sh --pem FILE --apply R...`; every other
+    workflow that reads the two names moved to a protected environment; then the owner deletes the
+    organization's or repository's copies. Only that last step takes the key from other branches.
+  - `app-broker.sh doctor --repo R` says how far a repository is, read-only (`move:` lines).
+    What its login may not read is `unknown`.
+  - `app-broker-key.sh` is the owner's, in a terminal. An agent never runs it, and never handles
+    the key.
 - **The token.** One step mints an installation token with `actions/create-github-app-token`,
   scoped to that repository and to the permissions the write needs (`statuses`; `contents` and
   `pull-requests` for `merge`, plus `workflows` only when the PR changes a file in
@@ -244,7 +269,7 @@ App) on any other target repository; the store does not need it. The scripts kno
   its spelling. A `uses` whose value is not plainly `./path`, `docker://...` or
   `owner/repo[/path]@ref` is refused, not skipped. The condition to relax the changed-copy rule
   later is that the App's key lives only in the `app-broker` environment (#673), so a workflow run
-  on a branch cannot read it.
+  on a branch cannot read it (`doctor` prints no `move:` line then).
   **List only workflows with no secret and no write permission.** An unchanged workflow still
   runs the branch's own scripts and files (a `run: ./script.sh`, a Makefile, a test), so a branch can
   make a listed workflow run any code it likes with that workflow's token and every secret its

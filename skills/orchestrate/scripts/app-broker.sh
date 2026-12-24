@@ -46,7 +46,13 @@
 #           repo (owner type), workflow (installed or absent), pin (the action's commit and the
 #           release tag it matches), callers (APP_BROKER_ACTORS, or what unset means there), app (its
 #           installation), op status|merge|rerun|dispatch (the App permission each needs: ok,
-#           missing or unknown where GitHub gives no read), then the fixes it found, as commands
+#           missing or unknown where GitHub gives no read), then the fixes it found, as commands.
+#           Where the App's key is (#673): environment (whether app-broker exists and allows only the
+#           default branch), broker job (whether the installed workflow runs in it), and key in
+#           environment|repository|organization: whether each holds GH_APP_ID and GH_APP_PRIVATE_KEY
+#           (yes, no, or unknown when this login may not read it). Names only: GitHub never returns a
+#           value. `move:` lines say what is left until only the environment holds the key; they do
+#           not change the exit status, since the broker works meanwhile
 # The request is a `repository_dispatch` event (type app-broker, the request in client_payload),
 # which needs only Contents write: a Claude Code cloud session has that, but not the Actions write a
 # workflow_dispatch needs. It runs app-broker.yml from the default branch; only the actors in the
@@ -57,7 +63,7 @@
 # dispatch) on the next pass.
 # Logins: APP_BROKER_ACTORS needs the login that dispatches, the gh user running this (the owner),
 #   which is also the account cloud routines and Hive workers reach GitHub as.
-# Exit: 0 dispatched, or check/result printed, or doctor found nothing wrong | 1 doctor: something
+# Exit: 0 dispatched, or check/result printed, or doctor found nothing that would refuse an op | 1 doctor: something
 #   would refuse an op (the fixes are printed) | 3 the dispatch was refused, or check/result/doctor
 #   could not read | 4 check: no orchestrate/review on SHA; result: no workflow_dispatch run | 2 usage
 set -euo pipefail
@@ -65,6 +71,8 @@ set -euo pipefail
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_broker_env.sh
+source "$here/_broker_env.sh"
 orch_gh_priority high
 
 op=${1:-}
@@ -206,6 +214,60 @@ if [[ "$op" == doctor ]]; then
     [[ "$actors_state" == unreadable ]] || problems+=("$actors_note")
     fixes+=("$actors_fix")
   fi
+  # Where the App's key can be read (#673).
+  env_state="" env_note="" env_blocks=""   # set by broker_env_read
+  broker_env_read "$repo" "$default_branch"
+  echo "environment: $BROKER_ENV: $env_note"
+  jobenv=no in_env="" in_repo="" in_org=""
+  if [[ -z "$wf" ]]; then jobenv=unknown
+  elif awk -v e="$BROKER_ENV" '
+      { sub(/[[:space:]]+#.*$/, ""); gsub(/["\047]/, "") }
+      $1 == "environment:" { if ($2 == e) found = 1; match($0, /[^ ]/); ind = RSTART; inside = ($2 == ""); next }
+      inside && NF { match($0, /[^ ]/); if (RSTART <= ind) inside = 0; else if ($1 == "name:" && $2 == e) found = 1 }
+      END { exit !found }' <<<"$wf"; then jobenv=yes; fi
+  case "$jobenv" in
+    yes) echo "broker job: runs in environment $BROKER_ENV" ;;
+    no) echo "broker job: runs in no environment $BROKER_ENV" ;;
+    *) echo "broker job: unknown (no workflow read)" ;;
+  esac
+  if [[ "$env_state" == absent ]]; then in_env="no no"
+  else broker_names_read in_env "repos/$repo/environments/$BROKER_ENV/secrets"; fi
+  broker_names_read in_repo "repos/$repo/actions/secrets"
+  if [[ "$owner_type" == User ]]; then in_org="no no"
+  else broker_names_read in_org "repos/$repo/actions/organization-secrets"; fi
+  for src in environment repository organization; do
+    case "$src" in environment) v=$in_env ;; repository) v=$in_repo ;; *) v=$in_org ;; esac
+    echo "key in $src: GH_APP_ID ${v% *}, GH_APP_PRIVATE_KEY ${v#* }"
+  done
+  moves=()
+  case "$env_state" in
+    only) ;;
+    unknown) moves+=("cannot tell whether environment $BROKER_ENV allows only $default_branch: run doctor as a login that manages the repository") ;;
+    *) while IFS= read -r line; do moves+=("(the owner's step) $line"); done < <(broker_env_fix "$repo" "$default_branch") ;;
+  esac
+  [[ "$jobenv" != no ]] || moves+=("run the broker job in the environment: app-broker.sh workflow --repo $repo > .github/workflows/app-broker.yml, through a PR (keep its dispatch-workflows list)")
+  case "$in_env" in
+    "yes yes") ;;
+    *unknown*) moves+=("cannot tell whether environment $BROKER_ENV holds the key") ;;
+    *) moves+=("(the owner's step, in a terminal) app-broker-key.sh --pem FILE --apply $repo") ;;
+  esac
+  case "$in_repo $in_org" in
+    *yes*)
+      where=""
+      [[ "$in_repo" != *yes* ]] || where="repository"
+      [[ "$in_org" != *yes* ]] || where+="${where:+ and }organization"
+      moves+=("a workflow on any branch can still read the key: delete the $where secrets once the environment holds it and no other workflow reads them") ;;
+    *unknown*) moves+=("cannot tell whether a repository or organization secret still holds the key") ;;
+  esac
+  # What would refuse an op: a policy that keeps the default branch out, or a name no source gives the job.
+  [[ "$jobenv" != yes || "$env_blocks" != yes ]] ||
+    problems+=("environment $BROKER_ENV does not let $default_branch in: every op is refused")
+  for name in $BROKER_NAMES; do
+    if [[ "$name" == GH_APP_ID ]]; then v="${in_repo% *} ${in_org% *}" k=${in_env% *}; else v="${in_repo#* } ${in_org#* }" k=${in_env#* }; fi
+    [[ "$jobenv" == no ]] || v+=" $k"
+    [[ "$jobenv" == unknown || "$v" == *yes* || "$v" == *unknown* ]] ||
+      problems+=("the broker job can read no $name: every op is refused")
+  done
   # The App's installation and its permissions: an organization lists them to its owner; a personal
   # account's installation can only be read with an App token, so it is unknown there.
   app="" slug=""; orch_app_login_into app "$repo"; slug=${app%\[bot\]}
@@ -243,6 +305,7 @@ if [[ "$op" == doctor ]]; then
   perm contents pull_requests; m=$pline; perm workflows; echo "op merge: $m; a PR that changes a workflow file: $pline"
   perm actions; echo "op rerun: $pline"
   echo "op dispatch: $pline; dispatch-workflows: ${dw:-empty (starts nothing)}"
+  ((${#moves[@]} == 0)) || printf 'move: %s\n' "${moves[@]}"
   if ((${#problems[@]})); then
     printf 'problem: %s\n' "${problems[@]}"
     ((${#fixes[@]} == 0)) || printf 'fix: %s\n' "${fixes[@]}"

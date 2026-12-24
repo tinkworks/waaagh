@@ -219,6 +219,10 @@ tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
   # Everything above the steps is the same file: triggers, permissions, concurrency.
   t="$ROOT/skills/orchestrate/templates/app-broker.yml" w="$ROOT/.github/workflows/app-broker.yml"
   diff <(sed -n '1,/^    steps:$/p' "$t") <(sed -n '1,/^    steps:$/p' "$w")
+  # The job runs in the main-only environment, with no deployment record (#673).
+  [ "$(sed -n '/^  broker:$/,/^    steps:$/p' "$t" | grep -A2 '^    environment:$')" = "    environment:
+      name: app-broker
+      deployment: false" ]
   grep -qF 'uses: ./actions/app-broker' "$w"
   for f in "$t" "$w"; do
     grep -qF 'private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}' "$f"
@@ -353,13 +357,19 @@ EOF
 }
 
 # A target repository for workflow --repo and doctor (#810), from files in $FX/t: repo (login, type,
-# default branch), me, actors (absent: 404), app-broker.yml (absent: 404), installations.json.
+# default branch), me, actors (absent: 404), app-broker.yml (absent: 404), installations.json; and,
+# for the App's key (#673), JSON answers environments, policies, env-secrets, repo-secrets and
+# org-secrets (absent: 403, as for a login that may not read them).
 target() {
   mkdir -p "$FX/t"
   cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$FX/calls"
-t=$FX/t
+t=$FX/t q="${*: -1}"
+answer() {
+  [[ -e "$t/$1" ]] || { echo "HTTP ${NO_READ:-403}: Must have admin rights" >&2; exit 1; }
+  jq -r "$q" "$t/$1"
+}
 case "$*" in
   "api repos/tinkworks/r --jq "*) [[ ! -e "$t/repo-fail" ]] || { echo "HTTP 502" >&2; exit 1; }; cat "$t/repo" ;;
   "api user --jq .login"*) cat "$t/me" ;;
@@ -374,13 +384,28 @@ case "$*" in
   "api --paginate orgs/tinkworks/installations?per_page=100 --jq "*)
     [[ -e "$t/installations.json" ]] || { echo "HTTP 403: Must have admin rights" >&2; exit 1; }
     jq -c "${@: -1}" "$t/installations.json" ;;
+  "api --paginate repos/tinkworks/r/environments?per_page=100 --jq "*) answer environments ;;
+  "api --paginate repos/tinkworks/r/environments/app-broker/deployment-branch-policies?per_page=100 --jq "*) answer policies ;;
+  "api --paginate repos/tinkworks/r/environments/app-broker/secrets?per_page=100 --jq "*) answer env-secrets ;;
+  "api --paginate repos/tinkworks/r/actions/secrets?per_page=100 --jq "*) answer repo-secrets ;;
+  "api --paginate repos/tinkworks/r/actions/organization-secrets?per_page=100 --jq "*) answer org-secrets ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   printf 'tinkworks\tOrganization\tmain\n' >"$FX/t/repo"
   echo kaeawc >"$FX/t/me"
+  environment main; holds env-secrets; holds repo-secrets; holds org-secrets GH_APP_ID GH_APP_PRIVATE_KEY
 }
+# environment POLICY...: app-broker exists and allows the branches named (tag:NAME for a tag).
+environment() {
+  echo '{"environments": [{"name": "production", "deployment_branch_policy": null},
+    {"name": "app-broker", "deployment_branch_policy": {"custom_branch_policies": true, "protected_branches": false}}]}' >"$FX/t/environments"
+  jq -n '{branch_policies: [$ARGS.positional[] | if startswith("tag:") then {type: "tag", name: .[4:]} else {type: "branch", name: .} end]}' --args "$@" >"$FX/t/policies"
+}
+# holds WHERE NAME...: the secret names a listing answers with.
+holds() { local w=$1; shift; jq -n '{secrets: [$ARGS.positional[] | {name: .}]}' --args "$@" >"$FX/t/$w"; }
+doctor() { run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r; }
 # The broker workflow as GitHub stores it, pinned to v0.1.5's commit with the comment given.
 installed() {
   "$SCRIPTS/app-broker.sh" workflow --sha 1111111111111111111111111111111111111111 |
@@ -427,11 +452,18 @@ ALL='{"statuses": "write", "contents": "write", "pull_requests": "write", "workf
 workflow: installed (.github/workflows/app-broker.yml on main)
 pin: tinkworks/waaagh/actions/app-broker@1111111111111111111111111111111111111111 (matches v0.1.5; newest release v0.1.10)
 callers: kaeawc
+environment: app-broker: exists, allows only branch main
+broker job: runs in environment app-broker
+key in environment: GH_APP_ID no, GH_APP_PRIVATE_KEY no
+key in repository: GH_APP_ID no, GH_APP_PRIVATE_KEY no
+key in organization: GH_APP_ID yes, GH_APP_PRIVATE_KEY yes
 app: tinkworks-bot installed on all repositories of tinkworks
 op status: statuses write: ok
 op merge: contents write: ok, pull_requests write: ok; a PR that changes a workflow file: workflows write: ok
 op rerun: actions write: ok
-op dispatch: actions write: ok; dispatch-workflows: empty (starts nothing)" ]
+op dispatch: actions write: ok; dispatch-workflows: empty (starts nothing)
+move: (the owner's step, in a terminal) app-broker-key.sh --pem FILE --apply tinkworks/r
+move: a workflow on any branch can still read the key: delete the organization secrets once the environment holds it and no other workflow reads them" ]
   # Unset on an organization: refused, and the fix is the command, not done.
   rm "$FX/t/actors"
   run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
@@ -469,7 +501,7 @@ op dispatch: actions write: ok; dispatch-workflows: empty (starts nothing)" ]
   run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
   [[ "$output" == *"pin: local (./actions/app-broker"* ]]
   # A personal repository: the App's installation is unknown; unset means the owner.
-  printf 'kaeawc\tUser\tmain\n' >"$FX/t/repo"; rm "$FX/t/actors"
+  printf 'kaeawc\tUser\tmain\n' >"$FX/t/repo"; rm "$FX/t/actors"; holds repo-secrets GH_APP_ID GH_APP_PRIVATE_KEY
   run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r
   [ "$status" -eq 0 ]
   [[ "$output" == *"callers: unset: the owner (kaeawc) only"* && "$output" == *"app: tinkworks-bot: unknown"* ]]
@@ -480,4 +512,90 @@ op dispatch: actions write: ok; dispatch-workflows: empty (starts nothing)" ]
   [ "$status" -eq 3 ]
   run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r --sha "$SHA"
   [ "$status" -eq 2 ]
+}
+
+@test "doctor says where the App's key can be read, and what is left to move (#673)" {
+  target; installed; perms "$ALL"; echo kaeawc >"$FX/t/actors"
+  # Moved: only the environment holds it, and nothing is left.
+  holds env-secrets GH_APP_ID GH_APP_PRIVATE_KEY OTHER; holds org-secrets HOMEBREW
+  doctor
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\n''key in environment: GH_APP_ID yes, GH_APP_PRIVATE_KEY yes'$'\n'* ]]
+  [[ "$output" == *$'\n''key in organization: GH_APP_ID no, GH_APP_PRIVATE_KEY no'$'\n'* ]]
+  [[ "$output" != *"move:"* && "$output" != *"problem:"* ]]
+  # A copy left on the repository is named; so is a job outside the environment, which reads nothing.
+  holds repo-secrets GH_APP_PRIVATE_KEY
+  doctor
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"key in repository: GH_APP_ID no, GH_APP_PRIVATE_KEY yes"* && "$output" == *"delete the repository secrets once"* ]]
+  holds repo-secrets
+  sed -i.bak -e '/^    environment:$/d' -e '/^      name: app-broker$/d' -e '/^      deployment: false$/d' "$FX/t/app-broker.yml"
+  doctor
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"broker job: runs in no environment app-broker"* && "$output" == *"move: run the broker job in the environment"* ]]
+  [[ "$output" == *"problem: the broker job can read no GH_APP_ID"* && "$output" == *"problem: the broker job can read no GH_APP_PRIVATE_KEY"* ]]
+  # The short form counts too.
+  awk '{ print } /^    timeout-minutes: 5$/ { print "    environment: \"app-broker\" # main only" }' "$FX/t/app-broker.yml" >"$FX/t/new"
+  mv "$FX/t/new" "$FX/t/app-broker.yml"
+  doctor
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"broker job: runs in environment app-broker"* ]]
+  # Only reads.
+  [ "$(grep -c -e ' -X ' -e ' set ' "$FX/calls" || true)" -eq 0 ]
+}
+
+@test "doctor accepts only an environment that allows the default branch and nothing else (#673)" {
+  target; installed; perms "$ALL"; echo kaeawc >"$FX/t/actors"
+  for p in "main work/*" "main tag:main" "*" "main*"; do
+    set -f; environment $p; set +f
+    doctor
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"environment: app-broker: exists, but does not allow only branch main (it allows: "* ]] || { echo "$p: $output"; false; }
+    [[ "$output" == *"move: (the owner's step) https://github.com/tinkworks/r/settings/environments"* ]]
+  done
+  # One that keeps main out refuses every op.
+  for p in "" "release" "tag:main"; do
+    environment $p
+    doctor
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"problem: environment app-broker does not let main in: every op is refused"* ]]
+  done
+  for p in null '{"custom_branch_policies": false, "protected_branches": true}'; do
+    jq -n --argjson p "$p" '{environments: [{name: "App-Broker", deployment_branch_policy: $p}]}' >"$FX/t/environments"
+    doctor
+    [[ "$output" == *"environment: app-broker: exists, but allows every "* ]]
+  done
+  # Absent: GitHub would create it with no policy, so the owner creates it first.
+  echo '{"environments": []}' >"$FX/t/environments"
+  doctor
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"environment: app-broker: absent"* && "$output" == *"key in environment: GH_APP_ID no, GH_APP_PRIVATE_KEY no"* ]]
+  [[ "$output" == *"move: (the owner's step) gh api -X PUT repos/tinkworks/r/environments/app-broker "* ]]
+  [[ "$output" == *"move: (the owner's step) gh api -X POST repos/tinkworks/r/environments/app-broker/deployment-branch-policies -f name=main -f type=branch"* ]]
+  # The default branch counts under its own name.
+  printf 'tinkworks\tOrganization\ttrunk\n' >"$FX/t/repo"; environment trunk
+  doctor
+  [[ "$output" == *"environment: app-broker: exists, allows only branch trunk"* ]]
+}
+
+@test "doctor calls what it may not read unknown, never ok or absent (#673)" {
+  target; installed; perms "$ALL"; echo kaeawc >"$FX/t/actors"
+  # GitHub answers 403 or, to hide something, 404: neither says a secret is not there.
+  for code in 403 404; do
+    export NO_READ=$code
+    rm -f "$FX/t/environments" "$FX/t/policies" "$FX/t"/*-secrets
+    doctor
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"environment: app-broker: unknown (cannot list the environments of tinkworks/r)"* ]]
+    for w in environment repository organization; do
+      [[ "$output" == *$'\n'"key in $w: GH_APP_ID unknown, GH_APP_PRIVATE_KEY unknown"$'\n'* ]]
+    done
+    [[ "$output" == *"move: cannot tell whether environment app-broker allows only main"* ]]
+    [[ "$output" == *"move: cannot tell whether environment app-broker holds the key"* ]]
+    [[ "$output" == *"move: cannot tell whether a repository or organization secret still holds the key"* ]]
+    # The environment is there, but not its policies.
+    environment main; rm "$FX/t/policies"
+    doctor
+    [[ "$output" == *"environment: app-broker: exists; its branch policy is unknown (unreadable)"* && "$output" != *"allows only branch"* ]]
+  done
 }

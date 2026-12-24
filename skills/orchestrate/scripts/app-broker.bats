@@ -376,6 +376,7 @@ case "$*" in
   "api repos/tinkworks/r/actions/variables/APP_BROKER_ACTORS --jq .value"*)
     [[ ! -e "$t/actors-forbidden" ]] || { echo "HTTP 403: Resource not accessible" >&2; exit 1; }
     [[ -e "$t/actors" ]] || { echo "HTTP 404: Not Found" >&2; exit 1; }; cat "$t/actors" ;;
+  "api --paginate repos/tinkworks/r/actions/organization-variables?per_page=100 --jq "*) answer org-variables ;;
   "api repos/tinkworks/r/contents/.github/workflows/app-broker.yml --jq "*)
     [[ -e "$t/app-broker.yml" ]] || { echo "HTTP 404: Not Found" >&2; exit 1; }; cat "$t/app-broker.yml" ;;
   "api repos/tinkworks/waaagh/commits/v0.1.5 --jq .sha"*) echo 1111111111111111111111111111111111111111 ;;
@@ -396,6 +397,7 @@ STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   printf 'tinkworks\tOrganization\tmain\n' >"$FX/t/repo"
   echo kaeawc >"$FX/t/me"
+  org_actors
   environment main; holds env-secrets; holds repo-secrets; holds org-secrets GH_APP_ID GH_APP_PRIVATE_KEY
 }
 # environment POLICY...: app-broker exists and allows the branches named (tag:NAME for a tag).
@@ -406,6 +408,8 @@ environment() {
   echo '{"total_count": 0, "custom_deployment_protection_rules": []}' >"$FX/t/custom"
   jq -n '{branch_policies: [$ARGS.positional[] | if startswith("tag:") then {type: "tag", name: .[4:]} else {type: "branch", name: .} end]}' --args "$@" >"$FX/t/policies"
 }
+# org_actors [VALUE]: the organization's variables this repository sees, APP_BROKER_ACTORS among them when given.
+org_actors() { jq -n '{variables: ([{name: "OTHER", value: "x"}] + [$ARGS.positional[] | {name: "APP_BROKER_ACTORS", value: .}])}' --args "$@" >"$FX/t/org-variables"; }
 # holds WHERE NAME...: the secret names a listing answers with.
 holds() { local w=$1; shift; jq -n '{secrets: [$ARGS.positional[] | {name: .}]}' --args "$@" >"$FX/t/$w"; }
 doctor() { run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r; }
@@ -516,6 +520,29 @@ move: a workflow on any branch can still read the key: delete the organization s
   [ "$status" -eq 3 ]
   run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r --sha "$SHA"
   [ "$status" -eq 2 ]
+}
+
+@test "doctor: with no repository variable the organization's APP_BROKER_ACTORS counts, as it does in the job" {
+  target; installed; perms "$ALL"
+  org_actors "kaeawc"
+  doctor
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *$'\n'"callers: kaeawc (the organization's variable)"$'\n'* && "$output" != *"unset"* ]]
+  # Without the login that dispatches, the fix is still printed, with the organization's names kept.
+  org_actors "someone"
+  doctor
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'problem: APP_BROKER_ACTORS on tinkworks/r is "someone", without kaeawc'* && "$output" == *'--body "someone,kaeawc"' ]]
+  # The repository's own variable wins.
+  echo kaeawc >"$FX/t/actors"
+  doctor
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\n''callers: kaeawc'$'\n'* ]]
+  # A list that can't be read is unknown, never unset.
+  rm "$FX/t/actors" "$FX/t/org-variables"
+  doctor
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"callers: unknown (APP_BROKER_ACTORS unreadable)"* ]]
 }
 
 @test "doctor says where the App's key can be read, and what is left to move (#673)" {

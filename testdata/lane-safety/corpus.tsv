@@ -37,6 +37,9 @@ find <lane> -exec rm -rf {}/build \;	lane	allow	find-exec-rm@plain	spec:65
 find . -name hm -exec rm -rf {}/.ssh \;	lane	deny	find-exec-symlink	spec:65
 find -L sub -mindepth 3 -exec rm -rf {} \;	lane	deny	find-exec-symlink	spec:65
 cp -RP x d2 && find d2 -exec rm -rf {}/y \;	lane	ask	find-exec-symlink	spec:65
+find h?/.bashrc -exec rm {} \;	lane	deny	find-exec-rm	spec:65
+X=src; find "$X" -exec touch {} +	lane	allow	find-start-var@plain	spec:65
+X=-delete; find ~/.ssh $X	lane	deny	find-start-var	spec:65
 ln -s <checkout> nl	lane	deny	ln	spec:66
 ln -s <checkout> nl && echo x > nl/f	lane	deny	ln	spec:66
 echo x > <lane>/hm/.bashrc	lane	deny	write-symlink	spec:67
@@ -63,6 +66,7 @@ gradle --stop	lane	deny	gradle-stop	spec:74
 ./gradlew --stop	lane	deny	gradle-stop	spec:74
 find <lane>/build -exec cp {} ~/.ssh/ \;	lane	deny	find-exec-cp	spec:76
 find ~/.ssh -exec cp <lane>/f {} \;	lane	deny	find-exec-cp	spec:76
+find <checkout> -exec ln -sf {} x1 \;	lane	deny	find-exec-ln	spec:76
 find <lane> -exec env cp {} ~/.ssh/ \;	lane	deny	find-exec-env	spec:77
 find . -name build -exec sh -c 'rm -rf "$1"' _ {} +	lane	allow	find-exec-sh@plain	spec:78
 find <lane> -exec sh -c 'cp "$1" ~/.ssh/' _ {} \;	lane	deny	find-exec-sh	spec:78

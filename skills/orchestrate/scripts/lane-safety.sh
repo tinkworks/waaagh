@@ -29,7 +29,11 @@
 #   deletes, moves, writes or runs find; a symlink start is one, and is followed where find follows
 #   it (-H, -L, s2/, s2/.); under -L/-follow below each link too, following chains of links; over
 #   16 links, an unspellable link or a failed scan (no perl, which bounds its time) is asked (#541);
-#   so is a scan after a command earlier in the line that can bring in symlinks (ln, mv, cp
+#   ln's source, and cp -s/-l's, is judged that way too, as START, START/MATCH and each such symlink:
+#   the next run follows the link the first one made. A start holding a glob or a brace expansion is
+#   also read as each path it makes, and a start or an expression word that is $NAME alone as NAME's
+#   recorded literal value.
+#   A scan is asked too after a command earlier in the line that can bring in symlinks (ln, mv, cp
 #   -R/-r/-a/-P/-d, rsync, tar, unzip, ditto, cpio, pax, a mutating git) (#566).
 #   find -exec ... running truncate, tee, dd, shred, rsync, git, touch, sed, perl or find itself
 #   (#566) is judged as run alone, each {} word read as each start and as START/MATCH, and through
@@ -3950,6 +3954,55 @@ find_plain_run() {
   done
   analyze_simple ";" "$base" "$depth" "${pb[@]}"
 }
+# find_lits: find's words that are exactly $NAME or ${NAME} holding a recorded literal (subst_var's
+# terms) of plain characters, replaced by that value in a, so `X=sub; find "$X" -exec touch {} +` is
+# judged as `find sub ...` is, and `X=-delete; find hm/ $X` as `find hm/ -delete`. A value that
+# starts with - is replaced wherever it stands, another only as a start point. Not when the line
+# names IFS (the shell splits $X on it), and not a zsh tied name (tied_moved).
+find_lits() {
+  local k v fst=yes
+  [[ "$vars_text" != *IFS* ]] || return 0
+  for ((k = 0; k < ${#a[@]}; k++)); do
+    case "${a[k]}" in
+      '$'*)
+        if [[ "${a[k]}" =~ ^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$ ]] && ! tied_moved "${a[k]}" &&
+          v=$(subst_var "${a[k]}") && [[ "$v" =~ ^[A-Za-z0-9_./@%+:,=*?-]+$ ]]; then
+          if [[ "$v" == -* || $fst == yes ]]; then a[k]=$v; fi
+          [[ "$v" != -* ]] || fst=no
+        fi ;;
+      -H | -L | -P | -E | -X | -d | -s | -x | -O*) ;;
+      -* | '!' | '(' | ')' | $'\024'* | $'\025'*) fst=no ;;
+    esac
+  done
+}
+# find_globs: adds to starts what the shell makes of each start holding a glob or a brace expansion,
+# once per find that deletes or writes: `find h?/f -exec rm {} \;` with `hm -> $HOME` deletes ~/f,
+# and h?/f/* (what lies below the start) matches nothing. The word itself stays a start, as the
+# hook cannot tell a quoted glob from an unquoted one (#542). The matches of a start are judged
+# apart from the command's other globs, so they leave glob_left as it was.
+find_globs() {
+  local s m rc left gl=() add=()
+  [[ $fg_done == no ]] || return 0
+  fg_done=yes
+  for s in "${starts[@]}"; do
+    { [[ "$s" == *'{'* ]] || globbed "$s"; } && ! lost_rel "$s" || continue
+    left=$glob_left rc=0
+    pre_words "$s" "$base" "find $s" || rc=$?
+    ((rc != 2)) || continue
+    gl=("$s")
+    if ((rc == 0)); then gl=("${bw[@]}"); fi
+    for m in "${gl[@]}"; do
+      ((rc != 0)) || add+=("$m")
+      if ! subst_word "$m" "$base"; then sw=$(subst_var "$m") || continue; fi
+      m=$sw
+      globbed "$m" || continue
+      glob_expand "$m" "$base" "find $s" || break
+      add+=(${gw[@]+"${gw[@]}"})
+    done
+    glob_left=$left
+  done
+  starts+=(${add[@]+"${add[@]}"})
+}
 # find_excl START: find surely yields no START itself as a match, so -delete or an -exec'd rm -r
 # takes only what lies below it (#566): -mindepth N >= 1; or, in a plain chain of tests before the
 # first action (fcx no: no -o, !, -not, comma or parenthesis anywhere in find's own expression), a
@@ -4571,6 +4624,8 @@ analyze_simple() {
     find)
       # Start paths: the operands after find's own options (-H -L -P, BSD -E -X -d -s -x and -f
       # PATH, GNU -D LIST and -OLEVEL) and before the first expression word; `.` when there are none.
+      local fg_done=no
+      find_lits
       local starts=() del=no xdel=no fl=no fh=no maxd=-1 fl_done=no fl_why="" fls=() fla=() flx=()
       for ((j = 0; j < n; j++)); do
         case "${a[j]}" in
@@ -4611,7 +4666,7 @@ analyze_simple() {
       # the -t / --target-directory value) writes into the matches, so it is judged once per start
       # point with {} read as that start (`find ~/.ssh -exec cp f {} \;` writes below ~/.ssh).
       local xw xl="" k xa xself="" mind=0 xlost xp xv xend
-      local xk xc xt xno xlo xsk xgt xdi xs xr o ch xi xdir xsx xm xsc xwh xsf xmt xf
+      local xk xc xt xno xlo xsk xgt xdi xs xr o ch xi xdir xsx xm xsc xwh xsf xmt xf xsl
       local -a xb xam xms xpr
       # -mindepth among find's own expression only, not inside an -exec'd command (`-exec echo
       # -mindepth 1 \;`): each -exec... runs to its `;`, or a `+` right after {}.
@@ -4720,8 +4775,11 @@ analyze_simple() {
             touch | gtouch | sed | gsed | perl) xk=plain ;;
           *) continue ;;
         esac
-        xa=() xpr=() xend=no xc=${xw#g} xt="" xno=0 xlo=-1 xsk="" xdir=no xam=() xsx=no xsc="" xwh=no xsf=no xmt=no
+        find_globs
+        xa=() xpr=() xend=no xc=${xw#g} xt="" xno=0 xlo=-1 xsk="" xdir=no xam=() xsx=no xsc="" xwh=no xsf=no xmt=no xsl=no
         [[ "$xw" != git ]] || xc=git
+        # ln, and cp with -s or -l, make links to the matches (xsl).
+        [[ $xc != ln ]] || xsl=yes
         if [[ $xk == take ]]; then
           xdel=yes xl="${xl:+$xl/}$xc"
           case "$xw" in rmdir | grmdir) xsc=rec ;; mv | gmv) xsc="mv" ;; esac
@@ -4752,6 +4810,7 @@ analyze_simple() {
               --target-directory) xsk=tdir ;;
               --suffix | --mode | --owner | --group | --strip-program | --sparse | --no-preserve) xsk="val" ;;
               --directory) [[ $xc != install ]] || xdir=yes ;;
+              --symbolic-link | --link) [[ $xc != cp ]] || xsl=yes ;;
               --*) : ;;
               *)
                 o=${t#-}
@@ -4766,6 +4825,7 @@ analyze_simple() {
                       elif [[ "${a[k+1]:-}" != -* ]]; then xsk=amb; fi ;;
                     *:S | install:[BfghlMmNo]) [[ -n "$o" ]] || xsk="val"; o="" ;;
                     install:d) xdir=yes ;;
+                    cp:[sl]) xsl=yes ;;
                   esac
                 done ;;
             esac
@@ -4877,12 +4937,14 @@ analyze_simple() {
         # climbs with ..) is a path from each match (#527), judged as a literal operand: read as
         # START/MATCH (any match below the start: `find .. -exec cp x {}.bak \;` writes ../MATCH.bak)
         # and, unless -mindepth N >= 1, as each start too (`find . -maxdepth 0 -exec rm -rf
-        # {}/link/x \;`).
-        if [[ $xdir == yes || $xsx == yes ]] || ((xdi >= 0)); then
+        # {}/link/x \;`). A link's target ({} as ln's source, xsl) is judged too, as it is for ln run
+        # alone (check_ln): `find up/ -exec ln -sf {} x1 \;` makes x1 a link to ../main, and the next
+        # run follows it and writes there. So it is read as each start and START/MATCH.
+        if [[ $xdir == yes || $xsx == yes || $xsl == yes ]] || ((xdi >= 0)); then
           for xs in "${starts[@]}"; do
             xs=${xs%/} xs=${xs:-/} xms=("$xs")
             if ((mind > 0)); then xms=("${xs%/}/MATCH")
-            elif [[ $xsx == yes ]]; then xms+=("${xs%/}/MATCH"); fi
+            elif [[ $xsx == yes || $xsl == yes ]]; then xms+=("${xs%/}/MATCH"); fi
             for xm in "${xms[@]}"; do
               xb=("${xa[@]}")
               for ((k = ${#xb[@]} - 1; k > 0; k--)); do
@@ -4893,6 +4955,7 @@ analyze_simple() {
                 if [[ "$xp" == */../* ]]; then unset 'xb[k]'
                 elif ! find_bare "$xr"; then xb[k]=${xr//'{}'/$xm}
                 elif [[ $xdir == yes ]] || ((k == xdi)); then xb[k]=${xr//'{}'/$xs}
+                elif [[ $xsl == yes ]]; then xb[k]=${xr//'{}'/$xm}
                 else unset 'xb[k]'; fi
               done
               analyze_simple ";" "$base" "$depth" "${xb[@]}"
@@ -4904,10 +4967,10 @@ analyze_simple() {
           analyze_simple ";" "$base" "$depth" "${xb[@]}"
         fi
         # Symlinks among the matches (#541): a {} word that leads through the match ({}/x, {}/), a {}
-        # destination, mv's last operand, or any {} word under -L, is judged once more per symlink
+        # destination, a link's target (xsl), mv's last operand, or any {} word under -L, is judged once more per symlink
         # find can yield (find_links), {} read as that link's path, and under -L as a match below it.
         [[ $xc != mv || "${xa[${#xa[@]}-1]}" != *'{}'* ]] || xsf=yes
-        if [[ $fl == yes || $xsf == yes || $xdir == yes ]] || ((xdi >= 0)); then
+        if [[ $fl == yes || $xsf == yes || $xdir == yes || $xsl == yes ]] || ((xdi >= 0)); then
           if find_links; then
             for ((xf = 0; xf < ${#fls[@]}; xf++)); do
               xm=${fls[xf]} xms=()

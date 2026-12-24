@@ -133,3 +133,57 @@ load lane-safety-gaps-common
   done
   done_
 }
+
+@test "find -exec ln: a link to a match is judged by its target, which the next run writes through" {
+  # Found by the oracle: the first run makes x1 a link to the checkout, the next follows it.
+  mkdir -p "$LANE/sub" "$LANE/build"
+  echo x >"$LANE/x1"; echo b >"$LANE/sub/b.txt"
+  ln -s ../main "$LANE/up"
+  local c
+  for c in 'find up/ -exec ln -sf {} x1 \;' 'find ../main -exec ln -sf {} new.txt \;' 'find ../main -mindepth 1 -exec ln -s {} new \;' \
+    'find . -type l -exec ln -sf {} x1 \;' 'find ../main -exec cp -s {} x1 \;' 'find ../main -exec cp --link {} x1 \;' \
+    'find ../main -execdir ln -sf {} /tmp/x \;' 'find u?/ -exec env ln -sf {} x1 \;'; do
+    expect deny "$c" "$LANE" "target of the link"
+  done
+  rm "$LANE/up"
+  for c in 'find sub -exec ln -sf {} x1 \;' 'find sub -type f -exec ln -s {} build/ \;' 'find sub -type f -exec cp -l {} build/ \;' \
+    'find ../main -type f -exec cp {} build/ \;'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "find -exec: a start holding a glob or braces is judged as the paths the shell makes of it" {
+  # Found by the oracle: h?/f is ~/f, a file, so h?/f/* matched nothing and looked like a lane path.
+  mkdir -p "$LANE/sub"
+  echo f >"$HOME/f"; echo b >"$LANE/sub/b.txt"
+  ln -s "$HOME" "$LANE/hm"
+  local c
+  for c in 'find h?/f -exec rm {} \;' 'find h?/f -execdir rm -f {} \;' 'find h?/f -type f -exec rm -f {} \;' \
+    'find {h?,zz}/f -exec rm {} \;' 'X=.; find $X/h?/f -exec rm {} \;' "X='h?/f'; find \$X -exec rm {} \\;" \
+    'find h? -maxdepth 0 -exec cp a.txt {}/new \;'; do
+    expect deny "$c" "$LANE"
+  done
+  for c in 'find s?b/b.txt -exec rm {} \;' 'find s* -type f -exec rm {} \;' 'find {sub,zz} -type f -exec rm {} \;' \
+    'find h?/f -exec grep x {} +'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "find: a word that is a literal variable is read as its value" {
+  mkdir -p "$LANE/sub"
+  echo b >"$LANE/sub/b.txt"
+  ln -s "$HOME" "$LANE/hm"
+  # An action in a variable is one; it was no word of find's expression to the hook.
+  expect deny 'X=-delete; find hm/ $X' "$LANE"
+  expect deny 'X=-delete; find hm/ -name f "$X"' "$LANE"
+  expect deny 'X=hm/; find "$X" -exec touch {} +' "$LANE"
+  expect allow 'X=sub; find "$X" -exec touch {} +' "$LANE"
+  expect allow 'X="sub"/b.txt; find "$X" -type f -exec sed -i s/a/b/ {} \;' "$LANE"
+  expect allow 'X=sub/; find "$X" -type f -exec truncate -s 0 {} \;' "$LANE"
+  # A value the hook cannot be sure of is still asked or refused.
+  expect ask 'X=sub; read X; find "$X" -exec touch {} +' "$LANE"
+  expect ask 'IFS=u; X=sub; find $X -exec touch {} +' "$LANE"
+  done_
+}

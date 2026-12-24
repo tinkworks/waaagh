@@ -45,7 +45,8 @@
 #   defaults prints one "- [#N ]Q → D (taken DATE)" line per open stated default, for the report,
 #           or "no stated defaults".
 #   steps   prints one "- [ ] #N STEP" line per unchecked owner step in the decisions recorded on
-#           the issues, or "no owner steps".
+#           the issues, or "no owner steps". Only comments by an OWNER or MEMBER count
+#           (author_association); others that claim to be a decision are named on stderr.
 #   record --kind scope  an owner scope change ("only land issues, no verification runs"): records as
 #           above, then prints the checklist of three items that must change together: (a) prompts:
 #           every recurring prompt (the loops installed with loops.sh, listed, and scheduled ticks),
@@ -690,15 +691,19 @@ defaults() {
 }
 
 owner_steps() {
-  local i info out="" rc=0
+  local i info com out="" rc=0
   for i in ${issues//,/ }; do
     if ! info=$(orch_read_retry 3 gh issue view "$i" --repo "$repo" --json comments); then
       echo "unverified: issue $i could not be read" >&2; rc=4; continue
     fi
-    out+=$(jq -r --arg n "$i" '.comments[]?.body | select(test("^Owner decision \\([0-9]{4}-[0-9]{2}-[0-9]{2}\\)(, relayed)?: "))
+    if ! com=$(orch_decision_comments "$repo" "$i" "$info"); then
+      echo "unverified: the comments of issue $i could not be read" >&2; rc=4; continue
+    fi
+    orch_ignored_decisions "$i" "$com" >&2
+    out+=$(jq -r --arg n "$i" "$ORCH_BY_OWNER_JQ"'.[] | select(decides) | .body | select(test("^Owner decision \\([0-9]{4}-[0-9]{2}-[0-9]{2}\\)(, relayed)?: "))
       | split("\n") | map(sub("\r$"; "")) | (index("Owner steps:") // empty) as $at | .[$at + 1:]
       | (map(test("^- \\[[ x]\\] ") | not) | index(true) // length) as $end | .[:$end][]
-      | select(startswith("- [ ] ")) | "- [ ] #\($n) " + .[6:]' <<<"$info")$'\n'
+      | select(startswith("- [ ] ")) | "- [ ] #\($n) " + .[6:]' <<<"$com")$'\n'
   done
   out=$(printf '%s' "$out" | awk 'NF && !seen[$0]++')
   if [[ -n "$out" ]]; then printf '%s\n' "$out"; else echo "no owner steps"; fi

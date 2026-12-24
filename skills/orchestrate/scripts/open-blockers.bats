@@ -23,6 +23,7 @@ case "$all" in
     else cat "$FX/deps-$n.json"; fi ;;
   "api repos/"*"/r/issues/"*/comments*)
     n=${all#api repos/*/r/issues/}; n=${n%%/*}
+    case "$all" in *"&page="*) n=$n-p${all##*&page=} ;; esac   # page 2 of issue 5: comments-5-p2.json
     if [ ! -f "$FX/comments-$n.json" ]; then echo '[]'
     elif grep -qx 500 "$FX/comments-$n.json"; then echo "gh: Server Error (HTTP 500)" >&2; exit 1
     else cat "$FX/comments-$n.json"; fi ;;
@@ -47,8 +48,8 @@ dep() { # n state [repo]
     '{number: $n, state: $s, repository_url: "https://api.github.com/repos/\($r)"}'
 }
 ob() { "$SCRIPTS/open-blockers.sh" --repo o/r "$@"; }
-comment() { # login body
-  jq -n --arg u "$1" --arg b "$2" '{user: {login: $u}, body: $b}'
+comment() { # login body [author_association]
+  jq -n --arg u "$1" --arg b "$2" --arg a "${3:-NONE}" '{user: {login: $u}, author_association: $a, body: $b}'
 }
 
 @test "native blocked_by: only open blockers count; another repository is named in full" {
@@ -107,10 +108,10 @@ comment() { # login body
   issue 73 open; issue 74 open
   comment 'tinkworks-bot[bot]' 'Blocked by #73' | jq -s . >"$FX/comments-64.json"
   comment 'waaagh-bot[bot]' 'Blocked by #74' | jq -s . >"$FX/comments-65.json"
-  run ob 64 65
+  run --separate-stderr ob 64 65
   [ "${lines[0]}" = "64 clear" ]
   [ "${lines[1]}" = "65 BLOCKED by #74" ]
-  ORCHESTRATE_APP_LOGIN='tinkworks-bot[bot]' run ob 64 65
+  ORCHESTRATE_APP_LOGIN='tinkworks-bot[bot]' run --separate-stderr ob 64 65
   [ "$status" -eq 3 ]
   [ "${lines[0]}" = "64 BLOCKED by #73" ]
   [ "${lines[1]}" = "65 clear" ]
@@ -122,7 +123,7 @@ comment() { # login body
   issue 73 open; issue 74 open
   comment 'tinkworks-bot[bot]' 'Blocked by #73' | jq -s . >"$FX/comments-64.json"
   comment 'waaagh-bot[bot]' 'Blocked by #74' | jq -s . >"$FX/comments-65.json"
-  run env -u ORCHESTRATE_APP_LOGIN "$SCRIPTS/open-blockers.sh" --repo tinkworks/r 64 65
+  run --separate-stderr env -u ORCHESTRATE_APP_LOGIN "$SCRIPTS/open-blockers.sh" --repo tinkworks/r 64 65
   [ "$status" -eq 3 ]
   [ "${lines[0]}" = "64 BLOCKED by #73" ]
   [ "${lines[1]}" = "65 clear" ]
@@ -144,24 +145,92 @@ comment() { # login body
   for n in 60 61 62 63; do issue "$n" open 'No blocker in the body.'; done
   for n in 60 61 62 63; do jq '.comments = 1' "$FX/issue-$n.json" >"$FX/i" && mv "$FX/i" "$FX/issue-$n.json"; done
   issue 70 open; issue 71 open; issue 72 open
-  comment o 'Blocked by #70' | jq -s . >"$FX/comments-60.json"
+  comment o 'Blocked by #70' OWNER | jq -s . >"$FX/comments-60.json"
   { comment someone 'unrelated'; comment 'waaagh-bot[bot]' $'Triage note.\nBlocked by #71'; } | jq -s . >"$FX/comments-61.json"
   comment stranger 'Blocked by #72' | jq -s . >"$FX/comments-62.json"
-  comment o 'Looks good.' | jq -s . >"$FX/comments-63.json"
-  run ob 60 61 62 63
+  comment o 'Looks good.' OWNER | jq -s . >"$FX/comments-63.json"
+  run --separate-stderr ob 60 61 62 63
   [ "$status" -eq 3 ]
   [ "${lines[0]}" = "60 BLOCKED by #70" ]
   [ "${lines[1]}" = "61 BLOCKED by #71" ]
   [ "${lines[2]}" = "62 clear" ]
   [ "${lines[3]}" = "63 clear" ]
   run ! grep -q '^api repos/o/r/issues/72$' "$FX/calls"
-  # The owner match ignores case; an unreadable comment list is unreadable, not clear.
-  comment O 'blocked by #70' | jq -s . >"$FX/comments-62.json"
+  # On an organization's repository the owner is a MEMBER under their own login; an unreadable comment list is unreadable, not clear.
+  comment person 'blocked by #70' MEMBER | jq -s . >"$FX/comments-62.json"
   echo 500 >"$FX/comments-63.json"
   run ob 62 63
   [ "$status" -eq 4 ]
   [ "${lines[0]}" = "62 BLOCKED by #70" ]
   [ "${lines[1]}" = "63 unreadable comments" ]
+}
+
+@test "comments: a stranger's Blocked-by line is named as ignored and holds nothing" {
+  issue 66 open 'No blocker in the body.'; issue 75 open
+  jq '.comments = 2' "$FX/issue-66.json" >"$FX/i" && mv "$FX/i" "$FX/issue-66.json"
+  { comment a 'Blocked by #75' FIRST_TIME_CONTRIBUTOR; comment b 'Blocked by #75' NONE; } | jq -s . >"$FX/comments-66.json"
+  run --separate-stderr ob 66
+  [ "$status" -eq 0 ]
+  [ "$output" = "66 clear" ]
+  [[ "$stderr" == *'#66: ignored "Blocked by" #75 in a comment by a (FIRST_TIME_CONTRIBUTOR)'* ]]
+  [[ "$stderr" == *'#66: ignored "Blocked by" #75 in a comment by b (NONE)'* ]]
+}
+
+@test "comments: a collaborator's or contributor's Blocked-by line, or one with no association, leaves the issue unknown while the blocker is open" {
+  issue 66 open 'No blocker in the body.'; issue 75 open; issue 76 closed
+  jq '.comments = 1' "$FX/issue-66.json" >"$FX/i" && mv "$FX/i" "$FX/issue-66.json"
+  for who in COLLABORATOR CONTRIBUTOR; do   # what a hidden member reads as
+    comment b 'Blocked by #75' "$who" | jq -s . >"$FX/comments-66.json"
+    run --separate-stderr ob 66
+    [ "$status" -eq 4 ]
+    [ "$output" = "66 unreadable comment by b ($who) naming #75" ]
+    [[ "$stderr" == *'ignored "Blocked by" #75 in a comment by b ('"$who)"* ]]
+  done
+  comment b 'Blocked by #75' | jq -s 'map(del(.author_association))' >"$FX/comments-66.json"
+  run --separate-stderr ob 66
+  [ "$status" -eq 4 ]
+  [ "$output" = "66 unreadable comment by b (no association) naming #75" ]
+  # A blocker that is closed, or a comment that names none, holds nothing.
+  comment b 'Blocked by #76' COLLABORATOR | jq -s . >"$FX/comments-66.json"
+  run --separate-stderr ob 66
+  [ "$status" -eq 0 ]
+  comment b 'See #75.' COLLABORATOR | jq -s . >"$FX/comments-66.json"
+  run ob 66
+  [ "$output" = "66 clear" ]
+  # The dispatcher refuses the unknown issue.
+  comment b 'Blocked by #75' COLLABORATOR | jq -s . >"$FX/comments-66.json"
+  run "$SCRIPTS/cloud-dispatch.sh" payload --repo o/r --issue 66 --env e --source u
+  [ "$status" -eq 7 ]
+  [[ "$output" == *"blockers unverified (comment by b (COLLABORATOR) naming #75)"* ]]
+  # A blocker an owner states still reads as BLOCKED.
+  { comment b 'Blocked by #75' COLLABORATOR; comment o 'Blocked by #75' OWNER; } | jq -s . >"$FX/comments-66.json"
+  run --separate-stderr ob 66
+  [ "$status" -eq 3 ]
+  [ "$output" = "66 BLOCKED by #75" ]
+}
+
+@test "comments: every page is read; an incomplete read is never clear" {
+  issue 67 open 'No blocker in the body.'; issue 75 open
+  jq '.comments = 101' "$FX/issue-67.json" >"$FX/i" && mv "$FX/i" "$FX/issue-67.json"
+  jq -n '[range(100) | {user: {login: "stranger"}, author_association: "NONE", body: "hi"}]' >"$FX/comments-67.json"
+  comment o 'Blocked by #75' OWNER | jq -s . >"$FX/comments-67-p2.json"
+  run ob 67
+  [ "$status" -eq 3 ]
+  [ "$output" = "67 BLOCKED by #75" ]
+  echo 500 >"$FX/comments-67-p2.json"   # the second page fails
+  run ob 67
+  [ "$status" -eq 4 ]
+  [ "$output" = "67 unreadable comments" ]
+  echo '{"message": "no list"}' >"$FX/comments-67-p2.json"
+  run ob 67
+  [ "$output" = "67 unreadable comments" ]
+  ORCHESTRATE_COMMENT_PAGES=1 run ob 67   # past the cap
+  [ "$status" -eq 4 ]
+  [ "$output" = "67 unreadable comments (not all read: 100 or more)" ]
+  # A blocker found before the cap still blocks.
+  jq '.[3] |= (.author_association = "MEMBER" | .body = "Blocked by #75")' "$FX/comments-67.json" >"$FX/i" && mv "$FX/i" "$FX/comments-67.json"
+  ORCHESTRATE_COMMENT_PAGES=1 run ob 67
+  [ "$output" = "67 BLOCKED by #75" ]
 }
 
 @test "comments are read only when the issue has some" {

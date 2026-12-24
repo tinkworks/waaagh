@@ -45,7 +45,8 @@ so the orchestrator also has four GitHub event triggers (`routines.sh hook --rol
 
 - `pull_request.labeled` with `cloud-tick`. A routine has no trigger for CI finishing, so each
   repository carries `.github/workflows/ci-tick.yml` (`routines.sh ci-tick`): when a run of one of
-  its pull-request workflows completes, it removes and re-adds `cloud-tick` on that PR. A pass
+  its pull-request workflows completes, it removes and re-adds `cloud-tick` on that PR (never on a fork's, nor for a run that waits for
+  approval: anyone can open one, and each label starts a paid run). A pass
   starts minutes after CI turns a PR READY or red.
 - `pull_request.closed` when merged: main moved.
 - `issues.labeled` on an issue carrying `cloud-ready`: new work to dispatch.
@@ -200,7 +201,37 @@ App) on any other target repository; the store does not need it. The scripts kno
   `workflow_dispatch` (#268). `workflow_dispatch` stays for a manual run.
 - **The key.** The `GH_APP_ID` and `GH_APP_PRIVATE_KEY` Actions secrets: on tinkworks, organization
   secrets visible to all its repositories (no repository keeps its own copy); elsewhere, the
-  owner's repository secrets. No other copy exists.
+  owner's repository secrets. No other copy exists, until the move below.
+- **The key's environment (#673).** The key belongs only in each repository's `app-broker`
+  environment, whose deployment branch policy allows only the default branch, so a workflow on
+  another branch cannot read it. The broker job runs in that environment:
+  - GitHub compares the policy with the run's ref. A `repository_dispatch` run has the default
+    branch, so it passes. A manual `workflow_dispatch` passes on the default branch, and on any
+    other ref the job is refused before it starts.
+  - An environment secret wins over a repository secret of the same name, and that over an
+    organization secret. Until the environment holds the two names, the job reads the others as
+    before, so the workflow can be installed first and the key moved later.
+  - GitHub creates an environment that a job names and that does not exist, with no protection and
+    no secret. The broker still works then, but the environment protects nothing: the owner creates it
+    with its policy first (`app-broker.sh doctor` prints the commands).
+  - A job in an environment leaves a deployment record per run by default. The job sets
+    `deployment: false`, which leaves the record out and keeps the environment's secrets and
+    its branch policy. It does not work with a custom deployment protection rule (a GitHub App's):
+    the job fails, so give this environment none. A required reviewer would hold every request.
+    `doctor` reports both.
+  - The move, in order: the environment with its policy in each repository; the new `app-broker.yml`
+    there (a Dependabot bump moves only the pin, so regenerate the file by PR and keep its
+    `dispatch-workflows` list); the owner's `app-broker-key.sh --pem FILE --apply R...`; every other
+    workflow that reads the two names moved to a protected environment; then the owner deletes the
+    organization's or repository's copies. Only that last step takes the key from other branches.
+  - `app-broker.sh doctor --repo R` says how far a repository is, read-only (`move:` lines).
+    What its login may not read is `unknown`.
+  - `app-broker-key.sh` is the owner's, in a terminal. An agent never runs it, and never handles
+    the key. The `.pem` must be a plain file that only the owner can open (`chmod 600`: a browser saves
+    it readable; a symbolic link is refused) and hold one valid RSA key and nothing else. `set` means
+    that `gh` exited 0 for both names; anything else is `failed`, with what was written and how to
+    finish. It cannot tell another App's key from this one's, and the environment's copy wins at once,
+    so have the broker do one op (a `status`) after the write, before any other copy is deleted.
 - **The token.** One step mints an installation token with `actions/create-github-app-token`,
   scoped to that repository and to the permissions the write needs (`statuses`; `contents` and
   `pull-requests` for `merge`, plus `workflows` only when the PR changes a file in
@@ -244,7 +275,7 @@ App) on any other target repository; the store does not need it. The scripts kno
   its spelling. A `uses` whose value is not plainly `./path`, `docker://...` or
   `owner/repo[/path]@ref` is refused, not skipped. The condition to relax the changed-copy rule
   later is that the App's key lives only in the `app-broker` environment (#673), so a workflow run
-  on a branch cannot read it.
+  on a branch cannot read it (`doctor` prints no `move:` line then).
   **List only workflows with no secret and no write permission.** An unchanged workflow still
   runs the branch's own scripts and files (a `run: ./script.sh`, a Makefile, a test), so a branch can
   make a listed workflow run any code it likes with that workflow's token and every secret its
@@ -361,7 +392,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    failing check waits for the host.
 7. **Dispatch.** Add `cloud-dispatch` to `cloud-ready` issues that have no PR, branch, ledger row
    or open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
-   by the owner or the App), up to the campaign's busy-worker target.
+   by an owner, a member or the App), up to the campaign's busy-worker target.
    **Route.** When too few dispatchable `cloud-ready` issues are left, ask worker-triage to route
    a batch of unrouted ones (below).
 8. **Hygiene.** Strip attribution lines from PR bodies the workers opened.
@@ -459,7 +490,7 @@ force-pushes.
 | The App key leaks | The key stays in each repository's Actions secret. No session, prompt or store file ever holds the key or a token |
 | Main red | One `main-red` issue, one fix lane (worker-triage, then a `cloud-ready` fix); merges go on (`forward-fix.md`) |
 | The `cloud-ready` queue drains | The route step: one `route-request` issue, a capped batch for worker-triage, the owner's exclusion honoured |
-| A blocker stated only in a comment | `open-blockers.sh` reads "Blocked by #N" in comments by the owner or the App (`tinkworks-bot[bot]` on tinkworks, else `waaagh-bot[bot]`; #672) |
+| A blocker stated only in a comment | `open-blockers.sh` reads "Blocked by #N" in comments by the App or an author whose `author_association` is OWNER or MEMBER (the App: `tinkworks-bot[bot]` on tinkworks, else `waaagh-bot[bot]`; #672). One by a COLLABORATOR or CONTRIBUTOR, or with no association, may be a member's: it leaves the issue unverified, so not dispatched. Anyone else's is ignored. The pass names both (`blocker-ignored`, `not dispatched`). An issue whose comments can't all be read is not dispatched either |
 | Quota spent | `gh-budget.sh` reserves; skip the step |
 | A secret in state or a prompt | The toggle's scan; prompts carry numbers only |
 | Attribution lines or the skip-CI phrase from a worker | The briefs forbid both. The orchestrator strips attribution, and gives a skip-CI head one empty commit with a normal message |

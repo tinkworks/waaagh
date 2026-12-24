@@ -18,6 +18,7 @@ echo "$*" >>"$FX/calls"
 case "$*" in
   "api repos/o/r/issues/"*"/comments?per_page=100&since="*)
     a="$*"; n=${a#api repos/o/r/issues/}; n=${n%%/*}
+    case "$a" in *"&page="*) n=$n-p${a##*&page=}; n=${n%% *} ;; esac   # page 2 of PR 5: comments-5-p2.json
     [ -f "$FX/comments-$n.json" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }
     cat "$FX/comments-$n.json" ;;
   "api --paginate repos/o/r/issues/"*"/comments?per_page=100") echo '[]' ;;   # the REPAIR-START marker's read (#214)
@@ -36,9 +37,9 @@ STUB
 rl() { "$SCRIPTS/review-ledger.sh" "$1" --repo o/r "${@:2}"; }
 cd_() { "$SCRIPTS/cloud-dispatch.sh" "$@" --repo o/r --no-blocker-check; }
 gate() { run bash -c 'source "$1/_lib.sh"; orch_review_hold_of o/r "$2"' _ "$SCRIPTS" "$1"; }
-comment() { # comment PR CREATED_AT BODY: the PR's comments answer, one comment
-  jq -n --arg t "$2" --arg b "$3" --arg u "https://github.com/o/r/pull/$1#issuecomment-9" \
-    '[{created_at: $t, body: $b, html_url: $u}]' >"$FX/comments-$1.json"
+comment() { # comment PR CREATED_AT BODY [ASSOCIATION [LOGIN]]: the PR's comments answer, one comment
+  jq -n --arg t "$2" --arg b "$3" --arg u "https://github.com/o/r/pull/$1#issuecomment-9" --arg a "${4:-MEMBER}" --arg l "${5:-someone}" \
+    '[{created_at: $t, author_association: $a, user: {login: $l}, body: $b, html_url: $u}]' >"$FX/comments-$1.json"
 }
 has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1; }; }
 
@@ -148,6 +149,49 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   [ "$output" = "inflight #7 session:trig_c since:2026-09-27T12:00:00Z" ]
 }
 
+@test "settle: a stranger's REPAIR-END does not end a repair; the App's does" {
+  rl repair --pr 5 --session trig_a >/dev/null
+  comment 5 2026-09-27T12:30:00Z "REPAIR-END done: trust me" CONTRIBUTOR
+  run rl settle
+  [ "${lines[0]}" = "inflight #5 session:trig_a since:2026-09-27T12:00:00Z" ]
+  # It says so: whoever wrote it, the repair would else stay in flight with no reason given.
+  [ "${lines[1]}" = "ignored #5 session:trig_a by:someone association:CONTRIBUTOR count:1 https://github.com/o/r/pull/5#issuecomment-9" ]
+  comment 5 2026-09-27T12:30:00Z "a remark" NONE
+  run rl settle
+  [ "$output" = "inflight #5 session:trig_a since:2026-09-27T12:00:00Z" ]
+  comment 5 2026-09-27T12:30:00Z "REPAIR-END done: fixed" NONE 'waaagh-bot[bot]'
+  run rl settle
+  [[ "$output" == "settled #5 session:trig_a "* ]]
+}
+
+@test "settle: every page of comments is read; an incomplete read is unknown, with the reason" {
+  rl repair --pr 5 --session trig_a >/dev/null
+  comment 5 2026-09-27T12:40:00Z "REPAIR-END done: fixed"
+  mv "$FX/comments-5.json" "$FX/end"
+  jq -n '[range(100) | {created_at: "2026-09-27T12:30:00Z", author_association: "NONE", user: {login: "s"}, body: "hi", html_url: "u"}]' >"$FX/comments-5.json"
+  # The second page can't be read: the closing comment may be on it.
+  run rl settle
+  [ "$status" -eq 7 ]
+  [ "$output" = "unknown #5 session:trig_a comments unreadable" ]
+  run "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main
+  [ "$(snap_line repair-unknown)" = "repair-unknown #5 session:trig_a comments unreadable" ]
+  ORCHESTRATE_COMMENT_PAGES=1 run rl settle
+  [ "$status" -eq 7 ]
+  [ "$output" = "unknown #5 session:trig_a comments not all read: 100 or more" ]
+  cp "$FX/end" "$FX/comments-5-p2.json"
+  run rl settle
+  [ "$status" -eq 0 ]
+  [[ "$output" == "settled #5 session:trig_a "* ]]
+}
+
+@test "settle: the ignored line names an author who may be a member before a later stranger" {
+  rl repair --pr 5 --session trig_a >/dev/null
+  jq -n '[["CONTRIBUTOR", "pal"], ["NONE", "stranger"]] | map({created_at: "2026-09-27T12:30:00Z", author_association: .[0],
+    user: {login: .[1]}, body: "REPAIR-END done", html_url: "u-\(.[1])"})' >"$FX/comments-5.json"
+  run rl settle
+  [ "${lines[1]}" = "ignored #5 session:trig_a by:pal association:CONTRIBUTOR count:2 u-pal" ]
+}
+
 @test "cloud-dispatch.sh: a recorded repair marks the PR repairing; a second repair is refused while it runs" {
   run cd_ record --issue 5 --kind repair --trigger trig_r --run-at 2026-09-27T12:01:20Z
   [ "$status" -eq 2 ]
@@ -194,12 +238,13 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   rl repair --pr 7 --session trig_c >/dev/null
   comment 5 2026-09-27T11:00:00Z "REPAIR-END blocked: no device"
   echo '[]' >"$FX/comments-6.json"
-  echo '[]' >"$FX/comments-7.json"
+  comment 7 2026-09-27T12:30:00Z "REPAIR-END done: trust me" COLLABORATOR pal
   run "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main --hold-hours 12
   required_snapshot_lines
   [[ "$(snap_line verdict)" == "verdict act "*"repaired=1"*"repair-stale=1"* ]]
   [ "$(snap_line repairs)" = "repairs inflight=#6,#7 settled=#5 unknown=-" ]
   [ "$(snap_line repair-stale)" = "repair-stale #6 session:trig_b since:2026-09-26T22:00:00Z" ]
+  [ "$(snap_line repair-end-ignored)" = "repair-end-ignored #7 session:trig_c by:pal association:COLLABORATOR count:1 https://github.com/o/r/pull/7#issuecomment-9" ]
   [ "$(rl latest --pr 5 | cut -f3)" = repaired ]
 }
 

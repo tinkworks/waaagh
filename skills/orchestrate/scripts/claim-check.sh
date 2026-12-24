@@ -11,11 +11,14 @@
 #   merged        the PR's state is MERGED (prints the merge commit and time)
 #   open          the PR or issue is still open
 #   closed        the issue is closed (with that state reason, when --reason is given)
-#   evidence      a comment on the PR or issue contains TEXT (a fixed string), at or after --since;
-#                 prints the newest such comment's URL
+#   evidence      a comment on the PR or issue by an OWNER or MEMBER (author_association) contains TEXT
+#                 (a fixed string), at or after --since; prints the newest such comment's URL. Only
+#                 one by somebody else: refuted, or unverified when it is a COLLABORATOR's or has no
+#                 association (maybe a member's this token can't see); the line names its author
 #   device-clear  "no device check needed" or "device verified": device-recheck.sh check is clear
 # One line: `confirmed: ...` or `refuted: ...` (relay the source's state, not the claim).
-# Exit: 0 confirmed | 2 usage | 3 refuted | 4 unverified (a read failed): do not relay the claim
+# Exit: 0 confirmed | 2 usage | 3 refuted | 4 unverified (a read failed, or evidence by an unclear
+#       author): do not relay the claim
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -86,11 +89,19 @@ case "$cmd" in
     if [[ -n "$reason" && "$sr" != "$reason" ]]; then echo "refuted: issue $n is closed as $sr, not $reason"; exit 3; fi
     echo "confirmed: issue $n is closed ($sr) at $(jq -r '.closed_at // "-"' <<<"$j")"; exit 0 ;;
   evidence)
-    j=$(orch_read_retry 3 gh api --paginate "repos/$repo/issues/$n/comments?per_page=100") &&
-      hit=$(jq -s -r --arg m "$match" --arg s "$since" '[.[] | if type == "array" then .[] else . end
-        | select((.body // "") | contains($m)) | select($s == "" or .created_at >= $s)]
-        | sort_by(.created_at) | last | if . == null then "" else "\(.html_url) \(.created_at)" end' <<<"$j") ||
+    rc=0; j=$(orch_pages "repos/$repo/issues/$n/comments?per_page=100") || rc=$?
+    ((rc == 0 || rc == 5)) &&
+      found=$(jq -c --arg m "$match" --arg s "$since" '[.[]
+        | select((.body // "") | contains($m)) | select($s == "" or .created_at >= $s)] | sort_by(.created_at)' <<<"$j") ||
       { echo "unverified: the comments of $what $n could not be read"; exit 4; }
+    hit=$(jq -r "$ORCH_BY_OWNER_JQ"'map(select(by_owner)) | last // empty | "\(.html_url) \(.created_at)"' <<<"$found")
     if [[ -n "$hit" ]]; then echo "confirmed: $what $n has the evidence comment ${hit% *} (${hit##* })"; exit 0; fi
+    ((rc == 0)) || { echo "unverified: the comments of $what $n: $(orch_pages_why "$rc")"; exit 4; }
+    # Anyone can write the words on a public repository: name who did, and leave the claim unconfirmed.
+    who=' | "\(.html_url) by \(.user.login // "unknown") (\(if (.author_association // "") == "" then "no association" else .author_association end))"'
+    hit=$(jq -r "$ORCH_BY_OWNER_JQ"'map(select(unclear_author)) | last // empty'"$who" <<<"$found")
+    if [[ -n "$hit" ]]; then echo "unverified: $what $n has $hit, who may not be a member"; exit 4; fi
+    hit=$(jq -r 'last // empty'"$who" <<<"$found")
+    if [[ -n "$hit" ]]; then echo "refuted: no OWNER or MEMBER comment on $what $n contains \"$match\"${since:+ since $since}, only $hit"; exit 3; fi
     echo "refuted: no comment on $what $n contains \"$match\"${since:+ since $since}"; exit 3 ;;
 esac

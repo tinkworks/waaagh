@@ -36,7 +36,7 @@ issue() {
   jq -n --argjson cur "$cur" --argjson n "$1" --arg t "$2" --arg l "$3" --argjson c "${4:-[]}" \
     '$cur + [{number: $n, title: $t, labels: ($l | split(",") | map({name: .})), comments: $c}]' >"$FX/issues.json"
 }
-comment() { jq -n --arg b "$1" --arg t "${2:-2026-09-27T10:00:00Z}" '{body: $b, createdAt: $t}'; }
+comment() { jq -n --arg b "$1" --arg t "${2:-2026-09-27T10:00:00Z}" '{body: $b, createdAt: $t, authorAssociation: "MEMBER"}'; }
 row() { printf '%s\n' "$output" | awk -F'\t' -v n="$1" '$2 == n'; }
 
 @test "sweep sorts needs-local issues into A, B, C and D and groups B by platform" {

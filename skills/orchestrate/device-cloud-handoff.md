@@ -51,7 +51,12 @@ It reads the issue, its comments and (only when needed) its timeline through `gh
   the body or a comment mentions fixtures, captured output or a local evidence path.
 - **Carried** when the body or a comment holds a `<details>` block, or an open or merged PR whose
   title names fixtures cross-references the issue. It prints `fixtures <url>...`, and the brief
-  points the cloud lane at exactly those URLs.
+  points the cloud lane at exactly those URLs. Only what an OWNER or MEMBER of the repository wrote
+  counts (`author_association`): the lane commits it verbatim, and on a public repository anyone can
+  post a `<details>` block. The PR must be one of this repository. A merged one by another author
+  counts only by its merge commit on the default branch, whose message must name the issue; the URLs
+  are then its fixture files at that commit. What is ignored is named on stderr with its author. A
+  reporter's capture counts once an owner or member posts it again.
 - **Exit 5, refused**: needed but not carried (the message names any local path it found). Do not
   dispatch. `cloud-dispatch.sh queue drop N`, then route it back to the lane that captured them:
   `issue-route.sh set --issue N --route needs-local:<type> --what "attach the captured fixtures to

@@ -49,7 +49,9 @@ case "$a" in
   "pr list"*) [ ! -f "$FX/prs-fail" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }; cat "$FX/merged.json"; exit 0 ;;
   "api repos/o/r/issues/17/comments"*) echo "HTTP 404: Not Found" >&2; exit 1 ;;
   "api repos/o/r/issues/"*"/comments"*) n=${a#api repos/o/r/issues/}; n=${n%%/*}
-    if [ -f "$FX/comments-$n.json" ]; then cat "$FX/comments-$n.json"; else echo '[]'; fi; exit 0 ;;
+    case "$a" in *"&page=2"*) n=$n-p2; [ -f "$FX/comments-$n.json" ] || { echo "HTTP 404: Not Found" >&2; exit 1; } ;; esac
+    # A comment is a member's unless the fixture says otherwise.
+    if [ -f "$FX/comments-$n.json" ]; then jq 'map({author_association: "MEMBER"} + .)' "$FX/comments-$n.json"; else echo '[]'; fi; exit 0 ;;
   "api repos/o/r") echo '{"default_branch":"main"}'; exit 0 ;;
   "api repos/o/r/compare/"*) cat "$FX/compare.json" 2>/dev/null || { echo "HTTP 404: Not Found" >&2; exit 1; }; exit 0 ;;
   "label create"*) exit 0 ;;
@@ -85,6 +87,46 @@ row() { printf '%s\n' "$output" | awk -F'\t' -v n="$1" '$2 == n'; }
   [ "$(row 12 | cut -f5)" = u12 ]
   [ "$(grep -c 'close\|PATCH\|-X' "$FX/calls" || true)" -eq 0 ]
   [[ "${lines[${#lines[@]}-1]}" == "# verify=3 closable=1 failed=1 unknown=1; label: verify-on-main; checked: git main" ]]
+}
+
+@test "scan: a device result by anyone but an OWNER or MEMBER counts neither way, and stderr says so" {
+  by() { # ASSOCIATION BODY: one more comment on issue 12, after the member's PASS
+    jq --arg a "$1" --arg b "$2" '.[:1] + [{author_association: $a, body: $b, created_at: "2026-09-23T00:00:00Z", html_url: "u12x"}]' "$FX/comments-12.json" >"$FX/c" && mv "$FX/c" "$FX/comments-12.json"
+  }
+  for who in NONE FIRST_TIME_CONTRIBUTOR; do
+    by "$who" "Device verification: FAIL on android at $MAIN"
+    vom scan
+    [ "$(row 12 | cut -f1,5)" = $'closable\tu12' ]
+    [[ "$stderr" == *"ignored on #12: 1 device result(s) whose author is not an OWNER or MEMBER"* ]]
+  done
+  # One by an author who may be a member is no FAIL, but the issue is no longer closable.
+  for who in COLLABORATOR CONTRIBUTOR; do
+    by "$who" "Device verification: FAIL on android at $MAIN"
+    vom scan
+    [ "$(row 12 | cut -f1,5,6)" = $'unknown\tu12x\ta later FAIL by an author who may be a member' ]
+    by "$who" "Device verification: PASS on android at $MAIN"
+    vom scan
+    [ "$(row 12 | cut -f1,5)" = $'closable\tu12' ]
+  done
+  jq '.[:1] | map(.author_association = "NONE")' "$FX/comments-12.json" >"$FX/c" && mv "$FX/c" "$FX/comments-12.json"
+  vom scan
+  [ "$(row 12 | cut -f1)" = verify ]
+  # The marker device-recheck.sh posts can be copied too.
+  jq -n --arg b "<!-- waaagh:device-recheck verdict=pass head=$MAIN -->" '[{author_association: "NONE", body: $b, created_at: "2026-09-23T00:00:00Z", html_url: "u14"}]' >"$FX/comments-14.json"
+  vom scan
+  [ "$(row 14 | cut -f1)" = verify ]
+  [[ "$stderr" == *"ignored on #14: 1 device result(s)"* ]]
+}
+
+@test "scan: a FAIL after the first 100 comments counts, and an incomplete read is never closable" {
+  jq '.[:1] + [range(99) | {author_association: "NONE", body: "hi", created_at: "2026-09-22T00:00:00Z", html_url: "s"}]' "$FX/comments-12.json" >"$FX/c" && mv "$FX/c" "$FX/comments-12.json"
+  vom scan   # page 2 fails
+  [ "$(row 12 | cut -f1,6)" = $'unknown\tcomments could not all be read' ]
+  ORCHESTRATE_COMMENT_PAGES=1 vom scan
+  [ "$(row 12 | cut -f1)" = unknown ]
+  jq -n --arg b "Device verification: FAIL on android at $MAIN" '[{body: $b, created_at: "2026-09-23T00:00:00Z", html_url: "u12late"}]' >"$FX/comments-12-p2.json"
+  vom scan
+  [ "$(row 12 | cut -f1,5)" = $'failed\tu12late' ]
 }
 
 @test "scan: the latest main result FAIL is failed; unreadable comments are unknown" {

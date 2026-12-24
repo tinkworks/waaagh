@@ -162,6 +162,51 @@ id() { check "$@" | sed -n 's/.*Plan id: //p'; }
   check
 }
 
+@test "audit: an Owner decision settles a decision lead only when an OWNER or MEMBER wrote it" {
+  decided() { # author_association
+    jq --arg a "$1" '(.data.repository.issues.nodes[] | select(.number == 5) | .comments) = {totalCount: 1, nodes: [
+      {author: {login: "x"}, authorAssociation: $a, createdAt: "2026-01-09T00:00:00Z", body: "Owner decision (2026-01-09): two."}]}' \
+      "$FIX/api.json" >api.new
+    mv api.new "$FIX/api.json"
+    snap
+    "$PY" -I "$T" audit out >/dev/null
+  }
+  decided NONE
+  grep -qF "decision lead, no 'needs-decision' (1)" out/audit.md
+  decided MEMBER
+  run ! grep -qF "decision lead, no 'needs-decision'" out/audit.md
+  # REST spells the field author_association; the snapshot keeps it.
+  rest_fixtures
+  jq 'map(if .number == 5 then .comments = 1 else . end)' "$FIX/api-rest.json" >r.new && mv r.new "$FIX/api-rest.json"
+  echo '[{"user":{"login":"x"},"author_association":"NONE","created_at":"2026-01-09T00:00:00Z","body":"Owner decision (2026-01-09): two."}]' >"$FIX/comments.json"
+  REFUSE=1 "$PY" -I "$T" snapshot out o/api >/dev/null
+  jq -e '[.issues[] | select(.number == 5) | .last_comments[0].association] == ["NONE"]' out/snapshot.json
+}
+
+@test "audit: an Owner decision by the waaagh-bot App counts only from before 2026-12-14, over GraphQL and REST" {
+  lead() { "$PY" -I "$T" audit out >/dev/null; grep -qF "decision lead, no 'needs-decision' (1)" out/audit.md; }
+  gql() { # TYPENAME CREATED UPDATED
+    jq --arg t "$1" --arg c "$2" --arg u "$3" '(.data.repository.issues.nodes[] | select(.number == 5) | .comments) = {totalCount: 1, nodes: [
+      {author: {login: "waaagh-bot", __typename: $t}, authorAssociation: "NONE", createdAt: $c, updatedAt: $u, body: "Owner decision (2026-12-13): two."}]}' \
+      "$FIX/api.json" >api.new
+    mv api.new "$FIX/api.json"
+    snap
+  }
+  gql Bot 2026-12-14T00:00:00Z 2026-12-14T00:00:00Z; lead
+  gql Bot 2026-12-13T00:00:00Z 2026-12-14T00:00:00Z; lead
+  gql User 2026-12-13T00:00:00Z 2026-12-13T00:00:00Z; lead
+  gql Bot 2026-12-13T00:00:00Z 2026-12-13T00:00:00Z; run ! lead
+  rest_fixtures
+  jq 'map(if .number == 5 then .comments = 1 else . end)' "$FIX/api-rest.json" >r.new && mv r.new "$FIX/api-rest.json"
+  rest() { # LOGIN
+    jq -n --arg l "$1" '[{user: {login: $l, type: "Bot"}, author_association: "NONE", created_at: "2026-12-13T00:00:00Z", updated_at: "2026-12-13T00:00:00Z",
+      body: "Owner decision (2026-12-13): two."}]' >"$FIX/comments.json"
+    REFUSE=1 "$PY" -I "$T" snapshot out o/api >/dev/null
+  }
+  rest 'tinkworks-bot[bot]'; lead
+  rest 'waaagh-bot[bot]'; run ! lead
+}
+
 @test "snapshot: GraphQL refused (a cloud session) reads over REST, the same snapshot, and audit names what it skipped (#824)" {
   "$PY" -I "$T" snapshot gql o/api o/web >/dev/null
   rest_fixtures

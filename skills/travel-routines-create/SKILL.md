@@ -40,7 +40,11 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
      routines and Hive workers dispatch as. On an organization's repository it must be set, or the
      broker refuses every caller. Never set it yourself: give the owner the `gh variable set` command
      it prints. `"$SCRIPTS/app-broker.sh" doctor --repo R` reports the whole broker, read-only: the
-     workflow, its pin, its callers and the App's permissions per op.
+     workflow, its pin, its callers, the App's permissions per op, and where the App's key can be read.
+   - The broker's environment (#673): the broker job runs in `app-broker`, which must allow only the
+     default branch. Give the owner the `move:` commands `doctor` prints, before the workflow first
+     runs: GitHub creates a missing environment without protection. Never create it, and never run
+     `app-broker-key.sh` or handle the key yourself: that script is the owner's, in a terminal.
    - The ci-tick workflow: in the same PR, `"$SCRIPTS/routines.sh" ci-tick --dir <checkout>` as
      `.github/workflows/ci-tick.yml`. It starts the orchestrator when a PR's CI finishes.
    - The briefs: `cloud-dispatch.sh briefs install --gates "<gates>"` in a checkout, then a PR. Ask
@@ -51,6 +55,7 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
    The GitHub App is `tinkworks-bot` (App ID 6221913) on a tinkworks repository: already installed
    on every tinkworks repository, with `GH_APP_ID` and `GH_APP_PRIVATE_KEY` as organization secrets,
    so add no repository copy. Elsewhere it is `waaagh-bot`, with those secrets on the repository.
+   Both are moving into each repository's `app-broker` environment (#673).
    Stop and ask the user about what only they can do: installing the GitHub App, its secrets,
    its permissions (Workflows write too, to merge a PR that changes a workflow file; and Actions
    write: worker-triage re-runs a flake through the broker's `rerun`,

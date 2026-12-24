@@ -35,7 +35,7 @@ case "$all" in
   "api --paginate repos/o/r/pulls?state=open&per_page=100 --jq "*) [ ! -f "$FX/open-fail" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }; cat "$FX/open" ;;
   "api repos/o/r/pulls/"*" --jq "*) n=${all#api repos/o/r/pulls/}; n=${n%% *}; [ -f "$FX/pull-$n" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }; cat "$FX/pull-$n" ;;
   "pr ready "*) n=${all#pr ready }; n=${n%% *}; [ ! -f "$FX/ready-rc-$n" ] || { echo "GraphQL: refused" >&2; exit 1; } ;;
-  "api repos/o/r/issues/"*"/comments"*) echo '[]' ;;
+  "api repos/o/r/issues/"*"/comments"*) cat "$FX/comments" 2>/dev/null || echo '[]' ;;
   *) echo "unexpected gh call: $all" >&2; exit 9 ;;
 esac
 STUB
@@ -329,6 +329,20 @@ pass() { run "$SCRIPTS/shepherd.sh" pass --repo o/r --dry-run "$@"; }
   grep -q "^$NOW_ISO	103	ready	a103aaa	-$" "$STATE/shepherd.tsv"
   [[ "$output" == *"merge-pass merged 101"* ]]
   [ "${lines[${#lines[@]}-1]}" = "shepherd prs=3 review=0 re-review=0 hold=1 repair=0 ready=1 merge=1 follow-up=0 wait=0 skip=0" ]
+}
+
+@test "a REPAIR-END by someone who may not end a repair is named on stderr, not among the actions" {
+  pr 101 READY a101aaa
+  ledger 2026-11-29T00:00:00Z 101 repairing a101aaa trig_a
+  jq -n '[{created_at: "2026-11-29T00:30:00Z", author_association: "NONE", user: {login: "x"}, body: "REPAIR-END done", html_url: "u"}]' >"$FX/comments"
+  run --separate-stderr "$SCRIPTS/shepherd.sh" pass --repo o/r
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"repair-end-ignored #101 session:trig_a by:x association:NONE count:1 u"* ]]
+  [[ "$output" != *repair-end-ignored* ]]
+  # Comments that can't be read are named with the reason too.
+  echo '{"message": "no list"}' >"$FX/comments"
+  run --separate-stderr "$SCRIPTS/shepherd.sh" pass --repo o/r
+  [[ "$stderr" == *"repair-unknown #101 session:trig_a comments unreadable"* ]]
 }
 
 @test "a failed draft mark is reported and exits 5, with nothing recorded" {

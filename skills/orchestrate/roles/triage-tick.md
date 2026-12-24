@@ -20,7 +20,10 @@ issue is the one fix lane's claim, and every READY PR keeps merging. `MAIN_RED` 
    `dispatch`, `slots`, `cron`, `threads`, `host`, then `holds n=<k> stale=<m>` and one
    `hold-stale` line per stale hold when the merge loop holds any PR (`hold.sh`), then `repairs
    inflight=… settled=… unknown=…` and one `repair-stale` line per long repair when a repair
-   session is in flight (`review-ledger.sh settle`), and a `repair-writers` line per such PR with a
+   session is in flight (`review-ledger.sh settle`), a `repair-end-ignored` line per closing comment
+   whose author may not end a repair (report it: if the owner vouches for it, record `review-ledger.sh repaired`),
+   a `repair-unknown` line per repair whose comments could not all be read (look at the PR yourself),
+   and a `repair-writers` line per such PR with a
    second writer (`repair-writer.sh check`). `triage-tick.sh
    -h` is the source of truth for the lines and their order; find a line by its name, not its
    position or the count. The first is the verdict: `verdict ok`, or `verdict act <reason>,...`. It refreshes main health (sets or clears `MAIN_RED`) in the same

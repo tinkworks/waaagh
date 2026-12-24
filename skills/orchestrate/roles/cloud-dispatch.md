@@ -122,7 +122,8 @@ appends a row to `versions.tsv` (the bump rule, `../briefs/README.md`):
 
 1. `cloud-dispatch.sh briefs install --dir <checkout> --base <base> --gates "GATES"` writes both
    with the repository, base and gates filled (the per-issue values stay in the one-line prompt);
-   it never overwrites a different file without `--force`. Commit them on a branch and merge them
+   it replaces an earlier version that nobody edited, and never overwrites any other different file
+   without `--force`. Commit them on a branch and merge them
    by PR like any change; edit them later only by PR.
 2. `cloud-dispatch.sh briefs check --remote` reads them from the base branch: `ok`, `custom` (no
    version line: the repository wrote its own; kept), `outdated` (waaagh's template is newer:
@@ -141,7 +142,10 @@ appends a row to `versions.tsv` (the bump rule, `../briefs/README.md`):
    first pushed commit is not the end of its repair. A second repair of P is refused (`payload`
    exit 3) while one is in flight. It ends when the session posts its closing comment
    (`REPAIR-END done:`, `REPAIR-END blocked:` or `SUPERSEDED-CANDIDATE`, from `repair.md`):
-   `review-ledger.sh settle`, which every triage tick runs, records it `repaired`. When the
+   `review-ledger.sh settle`, which every triage tick runs, records it `repaired`; a comment
+   counts only from an OWNER, a MEMBER (`author_association`) or the App; one by anyone else ends
+   nothing and is reported as `ignored` (`repair-end-ignored` in the tick), and comments
+   that can't all be read as `unknown` with the reason (`repair-unknown`). When the
    session's run ended without that comment (the routine shows it finished or failed), record it
    yourself: `review-ledger.sh repaired --pr P --session <trigger> --note "run ended"`. A
    `repaired` PR still waits for a review of its final head; only that `ship` lets it merge.
@@ -149,7 +153,7 @@ appends a row to `versions.tsv` (the bump rule, `../briefs/README.md`):
    wakes on P's CI, review and bot events and can push after the repair session has. So `record
    --kind repair --pr P` also posts one marker comment on P, starting `REPAIR-START session <trigger>:`
    with the hidden key `<!-- waaagh:repairing pr=P session=<trigger> -->` (`repair-writer.sh mark`;
-   it reads P's comments over REST first and posts nothing when the key is there). The implement
+   it reads P's comments over REST first and posts nothing when an OWNER, MEMBER or the App already posted the key). The implement
    brief (v4) reads P's comments before every push and stops at a `REPAIR-START`; the repair brief (v8) stops at a newer one and also at a head that is not the dispatched SHA or a descendant of it. Exit 10 means
    the row and the `repairing` mark stand but the marker was not posted: run the `repair-writer.sh
    mark` line it prints before the repair session starts. The triage tick runs `repair-writer.sh

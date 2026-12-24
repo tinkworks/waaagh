@@ -94,6 +94,18 @@ bump() { # bump K: raise K.md's version by one in $W
   [ "$status" -eq 0 ]
 }
 
+@test "every body under shipped/ is a version versions.tsv records, and not the current one" {
+  n=0
+  for f in "$BRIEFS"/shipped/*-v*.md; do
+    b=$(basename "$f" .md) k=${b%-v*} v=${b##*-v}
+    [[ "$(sed -n 1p "$f")" == "<!-- waaagh-brief $k v$v."* ]]
+    grep -qxF "$k	$v	$(tail -n +2 "$f" | git hash-object --stdin)" "$BRIEFS/versions.tsv"
+    run ! grep -qF "waaagh-brief $k v$v." "$BRIEFS/$k.md"
+    n=$((n + 1))
+  done
+  [ "$n" -ge 3 ]
+}
+
 @test "an old version string is never reused, and the kind must match the file" {
   v=$(awk -F'\t' '$1 == "implement" { m = $2 } END { print m }' "$W/versions.tsv")
   printf 'implement\t%s\tdeadbeef\n' "$((v + 1))" >>"$W/versions.tsv"

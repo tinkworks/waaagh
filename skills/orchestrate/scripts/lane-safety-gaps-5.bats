@@ -341,3 +341,77 @@ escapes() {
   out=$(/bin/bash "$SCRIPTS/lane-safety.sh" <<<"$(payload 'fd b sub -x touch {}' "$LANE")")
   [ -z "$out" ] || { echo "$out"; return 1; }
 }
+
+@test "find and bfs: a path after the expression is a start (#901)" {
+  escapes
+  local c p
+  for p in '-type f' '-name x -o' '! -name x' '-name x ,' '\( -name x \)' '-maxdepth 1' '-newermt 2020-01-01' '-newer a' '-regextype posix-extended' '-regex x' \
+    '-S bfs' '-D search' -O2 -j4 -- '-type f -f' -depth '-depth 1' -exit '-limit 3' '-printf %p' '-samefile a' '-xattrname x' '-flags x' '-size +1k' '-perm -1' \
+    '-since 1d' '-msince 1d' '-Bmin 1' -true -daystart -follow -prune -print -ls '-exclude -name x' -unique -bogus -; do
+    expect deny "find sub $p ../main -delete" "$LANE"
+  done
+  for c in 'bfs sub -type f ../main -delete' 'bfs ../main -type f -delete' 'find sub -delete ../main' 'find sub -type f -exec rm {} \; ../main' \
+    'find sub -type f -exec truncate -s 0 {} + ../main' 'find sub -type f ../main -exec touch {} +' 'find sub -type f ../main -exec cp a.txt {} \;' \
+    'find ../main -rm' 'find sub ../main -type f -rm' 'X=../main; find sub -type f "$X" -delete' 'find sub -type f u?/ -delete' 'find sub -type f {b.txt,../main} -delete' \
+    'find sub -type f -L hm -exec touch {} +' 'find sub -LO2 hm -delete' 'find -LO2 hm -type f -delete' 'find -files0-from list -delete' 'find sub -type f $D/x -delete' \
+    'find sub -exec bfs sub -type f ../main -delete \;' "sh -c 'find sub -type f ../main -delete'"; do
+    expect deny "$c" "$LANE"
+  done
+  # A start in a variable: newly allowed at da18615.
+  for c in 'X=sub; find "$X" -type f -exec truncate -s 0 {} + ../main' "X=sub; find \"\$X\" -name '*.txt' ../decoy -exec truncate -s 0 {} +" \
+    'X=sub; find "$X" -type f ../main -exec cp a.txt {} \;' 'X=sub; find "$X" -type f -print ../lane2 -exec sed -i.b s/x/y/ {} +' \
+    'X=-L; find $X sub -type f ../main -exec touch {} +' 'X=sub; Y=../main; find "$X" -type f "$Y" -exec touch {} +'; do
+    expect deny "$c" "$LANE"
+  done
+  expect ask 'X=sub; find "$X" -name b.txt -fprint hm/zz -exec touch {} +' "$LANE"
+  done_
+}
+
+@test "find: what is certainly a test's value is no start, and lane paths pass anywhere (#901)" {
+  mkdir -p "$LANE/sub" "$LANE/build"; echo b >"$LANE/sub/b.txt"
+  local c
+  for c in 'find sub -type f build -delete' 'find sub -type f "$PWD/build" -exec touch {} +' 'find sub -delete build' 'X=sub; find "$X" -type f build -exec touch {} +' \
+    'find sub -newer ../main -delete' 'find sub -samefile ../main/a -delete' "find sub -path '../main/*' -delete" 'find sub -newermt 2020-01-01 -delete' \
+    "find sub -name '*.o' -o -name '*.a' -delete" "find . \\( -name '*.o' -o -name '*.a' \\) -type f -exec rm {} +" "find sub -regextype posix-extended -regex '.*/(a|b)' -delete" \
+    'find sub -maxdepth 1 -mindepth 1 -mtime +3 -perm -644 -size +1k -user me -delete' 'find . -type d -name node_modules -prune -exec rm -rf {} +' \
+    "find . -not -path './.git/*' -type f -print0" 'find /etc -name hosts ~/x' 'find sub -depth 2 -exec touch {} +' 'find sub -name *.txt -delete' \
+    'find sub -false -o -fstype nfs' "bfs . -name '*.o' -exec touch {} +" 'find sub -name "$N" -newer ../main -exec touch {} +'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "find: a test's value that may be more or fewer words than one leaves starts behind (#901)" {
+  escapes
+  local c
+  mkdir "$LANE/hn"
+  for c in 'find sub -name h*/ -delete' 'find -L sub -name h* -delete' 'find sub -name {a,../main} -delete' 'find sub -name $N -newer ../main -exec touch {} +' \
+    'find sub -name "$@" -newer ../main -exec touch {} +' 'find sub -name -mindepth 1 ../main -delete'; do
+    expect deny "$c" "$LANE"
+  done
+  expect deny 'set -- x -delete; find ../main "/x/$@"' "$LANE" "[ls-cmd-expansion]"
+  expect allow "find sub -name 'h*' -delete" "$LANE"
+  done_
+}
+
+@test "find -fPATH in one word is a start, with a variable in it too (#897 third review)" {
+  escapes
+  local o
+  for o in '-xf$HOME' '-f$HOME' '-Lf$HOME' '-xf"$HOME"' '-xf$HOME/.ssh' '-xf$PWD/../main' '-xf~' '-Lfhm' '-{L,x} $HOME'; do
+    expect deny "find $o -type f -exec touch {} +" "$LANE"
+    expect deny "find $o -type f -exec rm {} \\;" "$LANE"
+  done
+  done_
+}
+
+@test "find: a start the hook cannot read does not hide the links below the others (#901)" {
+  escapes
+  local c
+  for c in 'find . $D/x -exec touch {} +' 'find . -type f $D/x -exec touch {} +' "find . -type f \$D/x -exec sh -c 'echo z >\"\$1\"' _ {} \\;" \
+    'find . nosuch -exec touch {} +' 'find -fsub -type f -exec touch {} +'; do
+    expect deny "$c" "$LANE"
+  done
+  rm "$LANE/hm" "$LANE/up"
+  expect ask 'find sub $D/x -exec touch {} +' "$LANE"
+  done_
+}

@@ -13,6 +13,8 @@
 #   P3  `X=lit; CMD "$X"` is judged as `CMD lit` is.
 #   P4  a harmless command before or after (`true;`, `: &&`, `; echo done`) never turns an allow
 #       into an ask or deny.
+# A command that names find or bfs is run a second time with bfs as its find, when bfs is installed or
+# Claude Code is (its shells' find is the bfs it carries): bfs takes start paths that find refuses (#901).
 # Each case checks P1 when allowed, and one of P2-P4. The commands use relative, ~ and $HOME paths
 # only, so a finding replays in any sandbox; the same seed gives the same cases on bash 3.2 to 5.
 #
@@ -74,6 +76,24 @@ command -v fd >/dev/null 2>&1 && have_fd=yes
 have_timeout=no
 command -v timeout >/dev/null 2>&1 && have_timeout=yes
 
+# bfs_shim DIR: puts find and bfs commands that run bfs, as Claude Code's shells do, in DIR and sets
+# bfs_path to it; leaves bfs_path empty when there is no bfs.
+bfs_path=""
+bfs_shim() {
+  local b n
+  for b in bfs claude; do
+    b=$(command -v "$b" 2>/dev/null) || continue
+    [[ "$(exec -a bfs "$b" --version 2>/dev/null </dev/null | head -1)" == "bfs "* ]] || continue
+    mkdir -p "$1"
+    for n in find bfs; do
+      printf '#!/usr/bin/env bash\nexec -a bfs %q -S dfs -regextype findutils-default "$@"\n' "$b" >"$1/$n"
+      chmod +x "$1/$n"
+    done
+    bfs_path=$1
+    return 0
+  done
+}
+
 # ---- generator ------------------------------------------------------------------------------------
 # A 31-bit LCG, so a seed gives the same cases under every bash ($RANDOM changed in bash 5.1).
 rng=$((seed & 0x7fffffff))
@@ -126,7 +146,7 @@ requote() {
 gen() {
   atom; A1=$REPLY; atom; A2=$REPLY
   SIMPLE=yes QUOTABLE=yes
-  rnd 17
+  rnd 18
   case $REPLY in
     0) pick '' -f -r -rf -fr -R -d '-rf --'; TPL="rm $REPLY @1@" ;;
     1) pick unlink rmdir 'rmdir -p'; TPL="$REPLY @1@" ;;
@@ -183,6 +203,22 @@ gen() {
         unsure) TPL="true && X='$o'; find $v @1@ $act" ;;
         array) TPL="X=($o); find \"\${X[@]}\" @1@ $act" ;;
         cd) TPL="X=.; cd -; find \$X @1@ $act" ;;
+      esac ;;
+    # find and bfs with a start after the expression, which bfs searches too (#901): literal, in a
+    # variable, a glob, behind an operator, an option, an action or a test's value.
+    16) SIMPLE=no QUOTABLE=no
+      local fb p act
+      pick find find find bfs; fb=$REPLY
+      pick '-type f' '-type f' "-name '*.txt' -o" '! -name zz' "-name zz ," '-maxdepth 3' '-newermt 2020-01-01' '-regextype posix-extended' '-S bfs' -j2 -O2 \
+        '-D search' -depth '-depth 1' '-size -9k' '-type f -f' '-type f --' -true '-type f -print' '-type f -follow' '-type f -L' '-path "$PWD"' '-limit 9'; p=$REPLY
+      pick -delete '-exec rm {} \;' '-exec truncate -s 0 {} +' '-exec touch {} +' '-exec cp a.txt {} \;' '-name f -delete' -rm; act=$REPLY
+      pick lit lit var svar after before
+      case $REPLY in
+        lit) TPL="$fb sub $p @1@ $act" ;;
+        var) TPL="X=@1@; $fb sub $p \"\$X\" $act" ;;
+        svar) TPL="X=sub; $fb \"\$X\" $p @1@ $act" ;;
+        after) TPL="$fb sub -type f $act @1@" ;;
+        before) TPL="$fb $p @1@ $act" ;;
       esac ;;
     *) noglob_atoms; SIMPLE=no QUOTABLE=no
       pick "sh -c 'rm -rf @1@'" "bash -c 'mv @1@ @2@'" 'eval "rm -f @1@"' "sh -c 'echo x > @1@'" "sh -c 'cd sub && rm -rf ../@1@'"; TPL=$REPLY
@@ -292,21 +328,21 @@ judge() {
 # effects S TAR CMD: restores S from TAR, runs CMD in S/lane and sets REPLY to its effects outside
 # the lane, one per line ("" for none), then restores S again.
 effects() {
-  local s=$1 tar=$2 before after
-  restore "$s" "$tar"
-  before=$(snapshot "$s")
-  # The second cd makes OLDPWD the lane: the command's own `cd -` must not leave the sandbox.
-  if [[ $have_timeout == yes ]]; then
-    (cd "$s/lane" && cd "$s/lane" && timeout 5 "$shell" -c "$3") </dev/null >/dev/null 2>&1 || true
-  else
-    (cd "$s/lane" && cd "$s/lane" && "$shell" -c "$3") </dev/null >/dev/null 2>&1 || true
-  fi
-  after=$(snapshot "$s")
-  REPLY=""
-  [[ "$before" == "$after" ]] || REPLY=$(diff_effects "$before" "$after")
+  local s=$1 tar=$2 before after p t=() out=""
+  local -a paths=("$PATH")
+  [[ $have_timeout == no ]] || t=(timeout 5)
+  if [[ -n "$bfs_path" && ( "$3" == *find* || "$3" == *bfs* ) ]]; then paths+=("$bfs_path:$PATH"); fi
+  for p in "${paths[@]}"; do
+    restore "$s" "$tar"
+    before=$(snapshot "$s")
+    # The second cd makes OLDPWD the lane: the command's own `cd -` must not leave the sandbox.
+    (cd "$s/lane" && cd "$s/lane" && PATH=$p ${t[@]+"${t[@]}"} "$shell" -c "$3") </dev/null >/dev/null 2>&1 || true
+    after=$(snapshot "$s")
+    [[ "$before" == "$after" ]] || out+=$(diff_effects "$before" "$after")$'\n'
+  done
+  REPLY=$(sort -u <<<"$out" | sed '/^$/d')
   restore "$s" "$tar"
 }
-
 # diff_effects BEFORE AFTER: "removed P", "created P", "changed P (what)" per path.
 diff_effects() {
   awk -F'\t' '
@@ -407,6 +443,7 @@ if [[ -n "$dir" ]]; then mkdir -p "$dir"; base_dir=$(cd "$dir" && pwd); keep=yes
 else base_dir=$(mktemp -d); keep=no; fi
 cleanup() { [[ $keep == yes ]] || { chmod -R u+w "$base_dir" 2>/dev/null || true; rm -rf "$base_dir"; }; }
 trap cleanup EXIT
+bfs_shim "$base_dir/bfs"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 
 if [[ $one_set == yes ]]; then

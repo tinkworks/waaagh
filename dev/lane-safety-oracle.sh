@@ -69,6 +69,8 @@ done
 [[ -x "$hook" ]] || { echo "dev/lane-safety-oracle.sh: no hook at $hook" >&2; exit 2; }
 have_rsync=no
 command -v rsync >/dev/null 2>&1 && have_rsync=yes
+have_fd=no
+command -v fd >/dev/null 2>&1 && have_fd=yes
 have_timeout=no
 command -v timeout >/dev/null 2>&1 && have_timeout=yes
 
@@ -124,7 +126,7 @@ requote() {
 gen() {
   atom; A1=$REPLY; atom; A2=$REPLY
   SIMPLE=yes QUOTABLE=yes
-  rnd 14
+  rnd 16
   case $REPLY in
     0) pick '' -f -r -rf -fr -R -d '-rf --'; TPL="rm $REPLY @1@" ;;
     1) pick unlink rmdir 'rmdir -p'; TPL="$REPLY @1@" ;;
@@ -153,6 +155,21 @@ gen() {
     12) A1=$(rebase "$A1") A2=$(rebase "$A2")
       pick 'cd sub && rm -rf @1@' 'cd sub && mv @1@ @2@' 'cd sub && echo x > @1@' 'cd sub; cp @1@ @2@' 'cd .. && rm -f lane/@1@'; TPL=$REPLY
       [[ "$TPL" != *lane/@1@* ]] || { A1=${A1#../}; [[ "$A1" != [\~\$]* ]] || A1=a.txt; QUOTABLE=no SIMPLE=no; } ;;
+    # find and fd with a start, an action or a command in a variable, one that may have been set
+    # again, and a start that is a glob or ends in /. or /.. (#897's review).
+    13) SIMPLE=no QUOTABLE=no
+      pick 'X=-delete; find @1@ $X' 'X=-delete; find @1@ "${X}"' "X='-name f -delete'; find @1@ \$X" 'true && X=-delete; find @1@ $X' \
+        'X=rm; find @1@ -exec $X -f {} \;' 'find -H @1@ -delete' 'find -H @1@ -name f -delete' 'find @1@ -mindepth 1 -delete' \
+        'find @1@ -exec ln -sf {} x1 \;' 'find @1@ -exec cp -s {} x1 \;'; TPL=$REPLY
+      # fd is not on every host, so a seed gives other cases here where it is missing, as rsync's do.
+      if [[ $have_fd == yes ]] && chance 30; then pick 'fd . @1@ -x rm -f' 'fd . @1@ -X rm -f' 'fd . @1@ -x cp a.txt {//}/zz'; TPL=$REPLY; fi ;;
+    14) noglob_atoms; SIMPLE=no QUOTABLE=no
+      # $PWD/X only means something for a path relative to the lane.
+      [[ "$A1" != [\~\$]* ]] || pick hm up sub ../decoy; [[ "$A1" != [\~\$]* ]] || A1=$REPLY
+      pick 'X=$PWD/@1@/.; find "$X" -name f -delete' 'X=$PWD/@1@/.; find $X -mindepth 1 -delete' 'X=$PWD/@1@/.; find "$X" -delete' \
+        'X=$PWD/@1@/src/..; find "$X" -mindepth 1 -delete' 'D=$PWD; X=$D/@1@/.; find "$X" -name x1 -delete' \
+        'X=sub; export {W..Y}=@1@; find "$X" -exec touch {} +' 'X=sub; declare {A..Z}=@1@; find "$X" -exec touch {} +' \
+        'X=sub; export {W..Y}=@1@; rm -rf "$X"/f' 'X=@1@; find "$X" -exec touch {} +' 'X=@1@; find "$X" -name x1 -delete'; TPL=$REPLY ;;
     *) noglob_atoms; SIMPLE=no QUOTABLE=no
       pick "sh -c 'rm -rf @1@'" "bash -c 'mv @1@ @2@'" 'eval "rm -f @1@"' "sh -c 'echo x > @1@'" "sh -c 'cd sub && rm -rf ../@1@'"; TPL=$REPLY
       [[ "$TPL" != *../@1@* ]] || A1=$(strip_up "$A1") ;;

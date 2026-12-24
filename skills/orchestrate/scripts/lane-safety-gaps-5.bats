@@ -171,19 +171,96 @@ load lane-safety-gaps-common
   done_
 }
 
-@test "find: a word that is a literal variable is read as its value" {
-  mkdir -p "$LANE/sub"
-  echo b >"$LANE/sub/b.txt"
-  ln -s "$HOME" "$LANE/hm"
-  # An action in a variable is one; it was no word of find's expression to the hook.
-  expect deny 'X=-delete; find hm/ $X' "$LANE"
-  expect deny 'X=-delete; find hm/ -name f "$X"' "$LANE"
+# escapes: a home and a forbidden checkout the lane's links lead to.
+escapes() {
+  mkdir -p "$LANE/sub" "$HOME/Library"
+  echo b >"$LANE/sub/b.txt"; echo f >"$HOME/f"
+  ln -s "$HOME" "$LANE/hm"; ln -s ../main "$LANE/up"
+}
+
+@test "a recorded value keeps its spelling: a last /. or /.. leads through the link (#897 review)" {
+  escapes
+  local v a
+  for v in '$PWD/hm/.' '$PWD/hm/Library/..' '$PWD/hm//.' '$PWD/hm/./' '$PWD/hm//' '~/../lane/hm/.' "$LANE/hm/."; do
+    for a in '-name f -delete' '-mindepth 1 -delete' '-delete'; do
+      expect deny "X=$v; find \"\$X\" $a" "$LANE"
+    done
+  done
+  expect deny 'D=$PWD; X=$D/hm/.; find "$X" -name f -delete' "$LANE"
+  expect deny 'D=$PWD/up; X=$D/.; find $X -mindepth 1 -delete' "$LANE"
+  expect allow 'X=$PWD/sub/.; find "$X" -name b.txt -delete' "$LANE"
+  done_
+}
+
+@test "a brace range alone may set a name again (#897 review)" {
+  escapes
+  local c
+  for c in 'export {W..Y}=hm/' 'declare {A..Z}=hm/' 'read {W..Y} <<<"hm/ hm/ hm/"' 'for i in 1; do export {W..Y}=hm/; done'; do
+    expect deny "X=sub; $c; rm -rf \"\$X\"/f" "$LANE" "[ls-vars-moved]"
+    expect deny "X=sub; $c; find \"\$X\" -exec touch {} +" "$LANE" "[ls-vars-moved]"
+  done
+  expect allow 'X=sub; echo {1..3}; rm -rf "$X"/f' "$LANE"
+  done_
+}
+
+@test "find knows a variable only when nothing since could have set one (#897 review)" {
+  escapes
+  local c
+  for c in 'X=sub; find "$X" -exec touch {} +' 'X="sub"/b.txt; find "$X" -type f -exec sed -i s/a/b/ {} \;' \
+    'X=sub/; find "$X" -type f -exec truncate -s 0 {} \;' 'true; X=sub; echo start; find "$X" -exec touch {} +'; do
+    expect allow "$c" "$LANE"
+  done
   expect deny 'X=hm/; find "$X" -exec touch {} +' "$LANE"
-  expect allow 'X=sub; find "$X" -exec touch {} +' "$LANE"
-  expect allow 'X="sub"/b.txt; find "$X" -type f -exec sed -i s/a/b/ {} \;' "$LANE"
-  expect allow 'X=sub/; find "$X" -type f -exec truncate -s 0 {} \;' "$LANE"
-  # A value the hook cannot be sure of is still asked or refused.
-  expect ask 'X=sub; read X; find "$X" -exec touch {} +' "$LANE"
-  expect ask 'IFS=u; X=sub; find $X -exec touch {} +' "$LANE"
+  for c in 'X=sub; set -f; find "$X" -exec touch {} +' 'X=sub; declare ?=hm/; find "$X" -exec touch {} +' 'X=sub; read X; find "$X" -exec touch {} +' \
+    'IFS=u; X=sub; find $X -exec touch {} +' 'X=sub; for i in 1 2; do find "$X" -exec touch {} +; done' 'X=sub; . ./x; find "$X" -exec touch {} +'; do
+    expect ask "$c" "$LANE"
+  done
+  done_
+}
+
+@test "find: a word the hook cannot read is a possible action or command (#897 review)" {
+  escapes
+  local c
+  for c in 'X=-delete; find hm/ $X' 'X=-delete; find hm/ "${X}"' "X='-name f -delete'; find hm/ \$X" "X='sub hm/'; find \$X -exec rm -rf {} +" \
+    'X=rm; find hm/f -exec $X {} \;' "X='-exec rm'; find hm/f \$X {} \\;"; do
+    expect deny "$c" "$LANE"
+  done
+  for c in 'true && X=-delete; find hm/ $X' 'declare X=-delete; find hm/ $X' "bash -c 'X=-delete; find hm/ \$X'" 'X=delete; find hm/ -$X' \
+    'X=-dele; find hm/ ${X}te' 'X=-delete; find hm/ ${X:-}' 'find hm/ $1' 'find hm/ "${X[@]}"' 'find hm/ $(echo -delete)' 'find . -name f $X' \
+    'true && X=rm; find hm/f -exec $X {} \;'; do
+    expect deny "$c" "$LANE" "[ls-cmd-expansion]"
+  done
+  # A first start, a path below a variable and a test's value are no action.
+  for c in 'find "$D" -name x' 'find $D/src "$D"/tests -name "$P"' 'find sub -maxdepth "$N" -newer "$F" -print' 'find $(git rev-parse --show-toplevel) -name x' \
+    'find sub -exec "$B/tool" {} \;' 'find sub -exec grep "$P" {} +' "find sub -name '\$X'"; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "find -H GLOB -delete is judged as the paths the glob makes (#897 review)" {
+  escapes
+  local c
+  for c in 'find -H h? -delete' 'find -H h? -name f -delete' 'find -H {h?,sub} -mindepth 1 -delete' "X='h*'; find \$X/f -exec rm {} \\;"; do
+    expect deny "$c" "$LANE"
+  done
+  expect allow "find s* -name '*.txt' -delete" "$LANE"
+  expect allow 'find -H h? -name f' "$LANE"
+  done_
+}
+
+@test "fd -x and -X are judged as find -exec is (#897 review)" {
+  escapes
+  local c
+  for c in 'fd . hm/ -x rm' 'fd . hm/ -X rm' 'fd . hm -xrm -f' 'fd -Hx rm -f {} \; . hm/' 'fd --exec=rm . hm/' 'fd . --search-path hm -x rm' \
+    'fd --base-directory=hm f --exec-batch rm' "fd f hm/ -x sh -c 'rm \"\$1\"' _ {}" 'fdfind . ../main -x ln -sf {} x1' 'fd . hm/ -x cp a.txt {//}/zz' \
+    "X='-x rm'; fd . hm/ \$X" 'X=rm; fd . hm/ -x $X' 'fd . h? -x rm'; do
+    expect deny "$c" "$LANE"
+  done
+  expect deny 'true && X=-x; fd . hm/ $X rm' "$LANE" "[ls-cmd-expansion]"
+  rm "$LANE/hm" "$LANE/up"
+  for c in 'fd -e txt . sub -x rm' 'fd -x wc -l' 'fd "$P" "$D" -t f' "fd -E '*.o' -t f . sub -x rm -f {}" 'fd . sub -X touch' 'fd . /etc -x grep x'; do
+    expect allow "$c" "$LANE"
+  done
   done_
 }

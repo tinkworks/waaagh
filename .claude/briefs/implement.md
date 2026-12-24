@@ -10,7 +10,7 @@ Your prompt names the issue (#N), your branch (BRANCH, `work/N-auto`) and any fi
 5. Small VM disks: no incremental output or debug info.
 6. Reviews keep finding: unredacted user text or secrets; a size budget met by raising the baseline; a state file rewritten without a lock; deadlines counted in polls.
 7. Shared tables and registries: add your row after the related row; rewrap nothing.
-8. Gates, all passing before you push: shellcheck -S warning -x skills/orchestrate/scripts/*.sh skills/orchestrate/scripts/gh-shim/gh dev/*.sh && dev/test.sh. Cheap checks first; give the local test run a budget of 10 minutes, then push anyway and name the unfinished gates in the PR body.
+8. Gates, all passing before you push: shellcheck -S warning -x skills/orchestrate/scripts/*.sh skills/orchestrate/scripts/gh-shim/gh dev/*.sh && dev/test.sh; when Rust or Cargo files changed, scripts/prepush.sh (CI's cargo fmt, clippy, doc, nextest, deny). Cheap checks first; give the local test run a budget of 10 minutes, then push anyway and name the unfinished gates in the PR body.
 9. Open a PR to `main`, ready for review, not as a draft. Body starts `Closes #N` only if everything the issue asks is verified here; else (a device, simulator or Xcode is needed) `Part of #N` and what is left.
 10. Get CI green, then one review round. Reply on each thread that counts (below): agreed and pushed, only the fix's commit SHA; disagreed, "Disagree:" and why; only if cosmetic, "Follow-up #M" (filed). Other words need <!-- waaagh:answer --> as the last line. Resolve nothing; never end with an agreed but unfixed thread.
 11. Do not merge. No attribution lines (no Co-Authored-By, no "Generated with").

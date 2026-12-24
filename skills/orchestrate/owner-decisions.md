@@ -71,8 +71,8 @@ REST): on a public repository anyone can write the same words. One exception: un
 `waaagh-bot` App recorded decisions, so a comment by `waaagh-bot[bot]` (user type Bot) in the form
 above still counts when it was created and last edited before 2026-12-14. No later comment by an App
 counts: record a decision with the owner's or a member's account. A token that can't see a private
-organization membership gets another value, such as COLLABORATOR, and the decision then doesn't
-count (a worker reports it, asks and stops): make the owner's membership public if cloud workers must
+organization membership gets another value (COLLABORATOR, or CONTRIBUTOR for someone with commits in the repository), and the
+decision then doesn't count (a worker reports it, asks and stops; the scripts name the author): make the owner's membership public if cloud workers must
 see it.
 
 The record is what `issue-close.sh --as completed` accepts as the owner's yes under `owner-only`, so

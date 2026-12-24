@@ -111,6 +111,7 @@ $evidence"
     [[ -z "$pr" ]] || pr_merged "$pr" || refuse "PR $pr is not merged"
     comments=$(orch_decision_comments "$repo" "$issue" "$info") || { echo "unverified: the comments of issue $issue could not be read"; exit 9; }
     decision=$(decision_line "$comments")
+    orch_ignored_decisions "$issue" "$comments" >&2
     if [[ -n "$decision" ]]; then
       proof="$decision"
     elif [[ "$policy" == verified ]]; then

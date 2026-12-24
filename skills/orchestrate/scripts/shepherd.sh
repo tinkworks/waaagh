@@ -118,7 +118,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # --- reads -------------------------------------------------------------------------------------
-[[ "$dry" == yes ]] || orch_run review-ledger.sh settle --repo "$repo" 2>/dev/null | sed -n 's/^ignored /shepherd.sh: repair-end-ignored /p' >&2 || true
+[[ "$dry" == yes ]] || orch_run review-ledger.sh settle --repo "$repo" 2>/dev/null | sed -n -e 's/^ignored /shepherd.sh: repair-end-ignored /p' -e 's/^unknown /shepherd.sh: repair-unknown /p' >&2 || true
 
 # Open PRs: number  login  head ref  draft  head sha.
 if ! "$here/gh-read.sh" --tries 3 -- api --paginate "repos/$repo/pulls?state=open&per_page=100" \

@@ -213,7 +213,7 @@ review_covers() { # SHA ANSWERED: the App's status at SHA is success and newer t
 }
 
 # --- 3 settle ------------------------------------------------------------------------------------
-[[ "$dry" == yes ]] || orch_run review-ledger.sh settle --repo "$repo" 2>/dev/null | sed -n 's/^ignored /repair-end-ignored /p' || true
+[[ "$dry" == yes ]] || orch_run review-ledger.sh settle --repo "$repo" 2>/dev/null | sed -n -e 's/^ignored /repair-end-ignored /p' -e 's/^unknown /repair-unknown /p' || true
 # A worker that ends without its REPAIR-END comment leaves the repair in flight for good: every ship
 # is then refused and the PR never merges. Its label gone (removed by the worker, or as stale
 # below) and --stale-hours passed, the repair is over. The hold stays until a review says ship.
@@ -453,12 +453,20 @@ while read -r n; do
   [[ "$n" =~ ^[0-9]+$ ]] || continue
   if grep -qx "$n" <<<"$closed_by"; then unavailable=$((unavailable + 1)); continue; fi
   ((live < busy)) || continue
-  ob=$(orch_run open-blockers.sh --repo "$repo" "$n" 2>/dev/null) || {
+  rc=0 ob=$(orch_run open-blockers.sh --repo "$repo" "$n" 2>&1) || rc=$?
+  # A "Blocked by" comment that didn't count is passed on whatever the answer: nobody else reads this check.
+  sed -n 's/^open-blockers\.sh: \(#[0-9]*\): ignored /blocker-ignored \1 /p' <<<"$ob"
+  if ((rc != 0)); then
     unavailable=$((unavailable + 1))
-    # A person has to settle this one, so it is said: a blocker stated by an author who may not be a member.
-    [[ "$ob" != "$n unreadable comment by "* ]] || say "not dispatched #$n: blocked according to a ${ob#"$n unreadable "}"
+    ob=$(grep "^$n " <<<"$ob" || true)
+    # A person has to settle these, so they are said: an author who may not be a member, comments not all read, a failed read.
+    case "$ob" in
+      "$n BLOCKED "*) ;;
+      "$n unreadable comment by "*) say "not dispatched #$n: blocked according to a ${ob#"$n unreadable "}" ;;
+      *) say "not dispatched #$n: blockers unverified (${ob#"$n unreadable "})" ;;
+    esac
     continue
-  }
+  fi
   add_label "$n" cloud-dispatch
   journal label "item=$n label=cloud-dispatch"
   say "dispatch #$n"

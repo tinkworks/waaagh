@@ -460,7 +460,7 @@ force-pushes.
 | The App key leaks | The key stays in each repository's Actions secret. No session, prompt or store file ever holds the key or a token |
 | Main red | One `main-red` issue, one fix lane (worker-triage, then a `cloud-ready` fix); merges go on (`forward-fix.md`) |
 | The `cloud-ready` queue drains | The route step: one `route-request` issue, a capped batch for worker-triage, the owner's exclusion honoured |
-| A blocker stated only in a comment | `open-blockers.sh` reads "Blocked by #N" in comments by the App or an author whose `author_association` is OWNER or MEMBER (the App: `tinkworks-bot[bot]` on tinkworks, else `waaagh-bot[bot]`; #672). One by a COLLABORATOR or with no association leaves the issue unverified, so not dispatched; anyone else's is ignored, and named on stderr |
+| A blocker stated only in a comment | `open-blockers.sh` reads "Blocked by #N" in comments by the App or an author whose `author_association` is OWNER or MEMBER (the App: `tinkworks-bot[bot]` on tinkworks, else `waaagh-bot[bot]`; #672). One by a COLLABORATOR or CONTRIBUTOR, or with no association, may be a member's: it leaves the issue unverified, so not dispatched. Anyone else's is ignored. The pass names both (`blocker-ignored`, `not dispatched`). An issue whose comments can't all be read is not dispatched either |
 | Quota spent | `gh-budget.sh` reserves; skip the step |
 | A secret in state or a prompt | The toggle's scan; prompts carry numbers only |
 | Attribution lines or the skip-CI phrase from a worker | The briefs forbid both. The orchestrator strips attribution, and gives a skip-CI head one empty commit with a normal message |

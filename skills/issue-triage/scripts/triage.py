@@ -54,8 +54,8 @@ DEFAULTS = {
     "epic_labels": ["epic", "tracking"],
     # Set by a workflow, a worker or Dependabot; their meaning is an event, so triage never touches them.
     # Names can have the wildcards of a shell.
-    "bot_labels": ["bench-regression", "ci:mac", "ci:windows", "cloud-dispatch*", "cloud-repair", "cloud-review",
-                   "cloud-tick", "cloud-triage", "dependencies", "docker", "fleet-pause", "github_actions",
+    "bot_labels": ["bench-regression", "ci:mac", "ci:windows", "cloud-dispatch*", "cloud-repair*", "cloud-review*",
+                   "cloud-tick", "cloud-triage", "cloud-triaging", "dependencies", "docker", "fleet-pause", "github_actions",
                    "hive-*", "hive: *", "javascript", "main-red*", "orchestrate-pause", "red-from-main",
                    "route-request", "rust", "rust_toolchain_package_manager", "superseded-candidate",
                    "verify-on-main"],

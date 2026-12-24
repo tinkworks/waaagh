@@ -69,7 +69,7 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
    - Send the printed JSON with `RemoteTrigger create`. Take `trigger.id` from the response.
    - `"$SCRIPTS/routines.sh" record --role ROLE --repo R --trigger-id ID`.
    - Send each line `"$SCRIPTS/routines.sh" hook --role ROLE --repo R --trigger-id ID` prints with
-     `RemoteTrigger create_webhook_trigger`: one for a worker, four for the orchestrator.
+     `RemoteTrigger create_webhook_trigger`: one for a worker, three for the orchestrator.
    The issue-triage pass is not one of the five roles and `routines.sh` does not render it. If the
    user wants one, it is a sixth routine, `travel: issue-triage (owner/repo)`, with the one-line
    prompt in `../orchestrate/routines.md` ("The issue-triage routine"). Create it disabled, like the rest.
@@ -80,6 +80,8 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
 6. **Report.** For each repository, give:
    - the routine names, their IDs and claude.ai links (`https://claude.ai/code/routines/<id>`);
    - that the routines are disabled;
+   - how many implement workers may be in flight (3; the store's `<owner>__<repo>/workers` file) and the
+     dry pass's `workers:` line, which says how many the first passes could start;
    - the commands to start traveling: `travel.sh enter --repo R... --store <checkout> --app-id N
      [--runner-var NAME] --apply`, then `RemoteTrigger update {"enabled": true}` for each routine;
    - and to come back: disable the routines, then run `travel.sh exit ... --apply`.

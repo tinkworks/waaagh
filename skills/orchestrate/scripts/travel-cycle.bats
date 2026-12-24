@@ -78,7 +78,8 @@ load travel-cycle-common
   # The PR's own checks red: still no merge, main red or not.
   [ "$(calls 'app-broker.sh merge --repo o/r --pr 6')" -eq 0 ]
   # The main-red issue is filed as before: the one fix lane's claim.
-  grep -q ' -f labels\[\]=main-red -f labels\[\]=cloud-triage --jq .number$' "$FX/calls"
+  grep -q ' -f labels\[\]=main-red --jq .number$' "$FX/calls"
+  grep -qxF 'gh api -X POST repos/o/r/issues/77/labels -f labels[]=cloud-triage' "$FX/calls"
   [[ "$output" == *"main-red issue #77 runs=111"* ]]
   # main unknown merges too.
   echo 2 >"$FX/main-rc"; : >"$FX/health"; : >"$FX/calls"
@@ -237,7 +238,8 @@ load travel-cycle-common
   run cyc
   [ "$status" -eq 0 ]
   grep -q '^gh api -X POST repos/o/r/issues -f title=main is red: CI,Lint -f body=' "$FX/calls"
-  grep -q ' -f labels\[\]=main-red -f labels\[\]=cloud-triage --jq .number$' "$FX/calls"
+  grep -q ' -f labels\[\]=main-red --jq .number$' "$FX/calls"
+  grep -qxF 'gh api -X POST repos/o/r/issues/77/labels -f labels[]=cloud-triage' "$FX/calls"
   grep -q 'actions/runs/111' "$FX/calls"
   [[ "$output" == *"main-red issue #77 runs=111,222"* ]]
   [[ "$(cat "$T/store/o__r/journal.tsv")" == *$'\tmain-red\tissue=77 runs=111,222'* ]]

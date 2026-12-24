@@ -34,7 +34,7 @@ the routines, follow `../routines.md`, or use the `travel-routines-create`, `-re
   - If that fails, the run stops. It never falls back to the checkout.
 - **Workers act only on their own label.**
   - Each worker first reads the triggering event, and exits with no changes unless the event added
-    its label.
+    its label. Then it claims the label (`../scripts/travel-claim.sh`): of two runs, one gets it.
   - worker-implement and worker-repair follow the target repository's `.claude/briefs/implement.md`
     and `repair.md` (`../scripts/cloud-dispatch.sh briefs install`).
 - **No identity of its own for a verdict or a merge.**

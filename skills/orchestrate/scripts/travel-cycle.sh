@@ -6,7 +6,7 @@
 #
 # Usage: travel-cycle.sh run --repo OWNER/REPO --store DIR --holder ID [--app LOGIN]
 #                            [--merge-cap N] [--review-cap N] [--repair-cap N] [--busy N]
-#                            [--ready-label L] [--stale-hours H] [--route-low N] [--route-cap N]
+#                            [--workers N] [--ready-label L] [--stale-hours H] [--route-low N] [--route-cap N]
 #                            [--route-hours H] [--route-again-hours H] [--dry-run]
 #   --store   a checkout of the state store; its <owner>__<repo>/ folder is the state dir
 #   --holder  this run's lease holder id, e.g. cloud-run:<session id>
@@ -14,24 +14,33 @@
 #             else tinkworks-bot[bot] on a tinkworks repository, else waaagh-bot[bot])
 #   caps      merges per pass (8), cloud-review labels per pass (6), cloud-repair labels per pass
 #             (4), worker labels live at once before dispatch stops (10)
+#   --workers  implement workers in flight in this repository at once (#904). Default: the number in
+#              the store's <owner>__<repo>/workers file, else 3. 0 dispatches nothing
 #   --ready-label  issues a cloud worker may take (default cloud-ready)
 #   --stale-hours  a worker label this old with no activity on its item is removed (default 3)
 #   --route-low    fewer dispatchable --ready-label issues than this asks for routing (default twice
 #                  --busy); --route-cap issues per request (10); --route-hours between requests (6);
 #                  --route-again-hours before an issue still unrouted is asked for again (72)
 #   --dry-run  read everything, take no lease and write nothing: each write is printed as
-#              `would <action> ...` instead
+#              `would <action> ...` instead, and a "workers:" line says how many implement workers this
+#              pass and the next could start, with the issues it would have routed
+# Labels start paid runs, and a trigger's label filter matches every label the item carries, not the one
+#   just added (#904). So: a worker's label (cloud-dispatch, cloud-repair, cloud-review, cloud-triage) is
+#   always added alone and last; the worker takes it off first (travel-claim.sh) and carries a mark no
+#   trigger filters on (cloud-dispatched, cloud-repairing, cloud-reviewing, cloud-triaging); a pull
+#   request has one worker at a time; and cloud-tick comes off once a pass has seen it.
 # Steps, each journaled to the store (journal.tsv) unless --dry-run:
 #   1 lease     MODE must be traveling and the lease must be free, expired or this holder's
 #   2 main      main-health.sh, reported as main=<state>; it never stops merging (forward-fix.md:
 #               a red main is one worklane's job while the rest keep merging). Red: file the
 #               main-red issue (or comment on the open one) with cloud-triage, once per set of red
-#               runs; that issue is the one fix lane's claim
-#   3 settle    review-ledger.sh settle; end a repair --stale-hours old whose PR no longer carries
-#               cloud-repair (its worker ended without a REPAIR-END comment): the PR stays held until
+#               runs (again when GitHub refused the label); that issue is the one fix lane's claim
+#   3 settle    review-ledger.sh settle; end a repair --stale-hours old whose PR carries neither
+#               cloud-repair nor cloud-repairing (its worker ended without a REPAIR-END comment): the PR stays held until
 #               a review says ship; mirror the App's orchestrate/review statuses into the
 #               ledger; confirm earlier merge requests that GitHub shows merged; remove worker
-#               labels older than --stale-hours with no activity since; remove cloud-dispatched
+#               labels and marks (triage's only on the main-red issue) older than --stale-hours with no
+#               activity since; remove cloud-dispatched
 #               from an issue whose work/<N>-auto PR merged after its latest dispatch (a "Part of
 #               #N" PR leaves the issue open, cloud-ready kept), or that has no open PR on that
 #               branch or naming #N and is --stale-hours idle. Here and in steps 7 and 7b only a PR
@@ -43,33 +52,42 @@
 #               counts: pr-ready.sh answered:<time>), latest ledger verdict ship, no repair in
 #               flight, not held: app-broker.sh merge
 #   5 review    READY PRs, and PRs otherwise READY but held until review-ship (a repair's hold),
-#               with no App status at the head (or none newer than an answered thread) and no
-#               cloud-review label: add it
+#               with no App status at the head (or none newer than an answered thread), no
+#               worker's label or mark and no review asked for at that head in the last hour: add
+#               cloud-review
 #   6 repair    BLOCK PRs with a failing check or a conflict; PRs SKIP review:stale or
 #               review:fix-first, or held until review-ship (never the hold label or an owner's
 #               hold), whose judged verdict is BLOCK with a failing check or a conflict; BLOCK PRs
 #               whose only blocker is unresolved review threads (no review-ship hold; only threads that
 #               count, _threads.sh: any other gets a "thread-ignored" line); and PRs whose
-#               App orchestrate/review at the head is failure (fix-first); with no cloud-repair
-#               label, no repair in flight and none added in the last hour (all but the first kind:
+#               App orchestrate/review at the head is failure (fix-first); with no worker's label
+#               or mark (a review's too), no repair in flight and none added in the last hour (all but the first kind:
 #               none ever at that head): add it and record the repair (review-ledger.sh repair).
 #               A Dependabot PR is never labelled: a conflict gets `@dependabot rebase` once per head
-#   7 dispatch  open --ready-label issues with no worker label, no open PR closing them and no
-#               open blocker (open-blockers.sh): add cloud-dispatch until --busy labels are live
+#   7 dispatch  open --ready-label issues, main-red first, with no worker or triage label, no open PR closing
+#               them, no open blocker (open-blockers.sh), no `hold` label and not held by another engine
+#               (`hive: in progress`, hive-ready, an active lanes.tsv row, a cloud-sessions.tsv
+#               dispatch of the last 24 hours): add cloud-dispatched, then cloud-dispatch, until
+#               --workers are in flight or --busy labels are live. In flight: every issue with either
+#               label, but not one whose open PR's dispatch is over --stale-hours old
 #   7b route    fewer than --route-low dispatchable --ready-label issues left after step 7 (no worker
 #               label, no open PR closing them, not found blocked): ask worker-triage to route the
 #               oldest --route-cap unrouted open issues (no route label, no skip label, not
 #               excluded by the owner: route:parked or a label in <state dir>/route-exclude; opened
-#               by the owner or a bot of ours, unassigned, no worker label or hold, no open PR
+#               by the owner or a bot of ours, unassigned, no worker label or hold, not held by
+#               another engine as in step 7, no open PR
 #               naming it, not asked for in the last --route-again-hours). One open route-request
 #               issue carries the batch and cloud-triage, like main-red; no new request within
-#               --route-hours of the last. A cloud-triage left on it longer is a failed run: the
-#               label is taken off and added again with the next batch (#672)
+#               --route-hours of the last. A cloud-triage or cloud-triaging left on it longer is a
+#               failed run: the label is taken off and added again with the next batch (#672)
+#   Steps 5 to 7 give up after 3 automatic starts: a review with no App status since, a repair of a failing
+#               check at one head (the other repairs: 1), a dispatch with no merged PR since. A "gave
+#               up" line for the owner says so; the worker's label added by hand starts one more
 #   8 hygiene   strip Co-Authored-By and "Generated with" lines from bodies of PRs on work/*-auto
 #   9 release   journal the pass and release the lease
 # Output: progress lines; then, when there is anything only the owner can look at (review threads and
-#   pull requests by people who don't count, replies nobody can judge), "for the owner:" and a line for
-#   each with its link, those that hold a merge first, at most 20 and then "and <n> more"; last, always,
+#   pull requests by people who don't count, replies nobody can judge, work given up on), "for the
+#   owner:" and a line for each with its link, those that hold a merge first, at most 20 and then "and <n> more"; last, always,
 #   one summary line. The routine's report ends with this part (templates/routines/orchestrator.txt):
 #   pass merged=<n> reviews=<n> repairs=<n> dispatched=<n> main=<green|red|unknown> [skipped=<why>] [store=<what>]
 #   store= appears only when the store missed a write: lease-not-released (it stays held until it
@@ -85,7 +103,7 @@ orch_gh_priority normal
 
 [[ "${1:-}" == run ]] || { [[ "${1:-}" == -h || "${1:-}" == --help ]] && { orch_usage; exit 0; }; orch_usage >&2; exit 2; }
 shift
-repo="" store="" holder="" app="" merge_cap=8 review_cap=6 repair_cap=4 busy=10 ready_label=cloud-ready stale_h=3 dry=no
+repo="" store="" holder="" app="" merge_cap=8 review_cap=6 repair_cap=4 busy=10 wlimit="" ready_label=cloud-ready stale_h=3 dry=no
 route_low="" route_cap=10 route_h=6 route_again_h=72
 while (($#)); do
   case "$1" in
@@ -97,6 +115,7 @@ while (($#)); do
     --review-cap) review_cap=${2:-}; shift 2 ;;
     --repair-cap) repair_cap=${2:-}; shift 2 ;;
     --busy) busy=${2:-}; shift 2 ;;
+    --workers) wlimit=${2:-}; shift 2 ;;
     --ready-label) ready_label=${2:-}; shift 2 ;;
     --stale-hours) stale_h=${2:-}; shift 2 ;;
     --route-low) route_low=${2:-}; shift 2 ;;
@@ -108,7 +127,7 @@ while (($#)); do
     *) echo "travel-cycle.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-for v in "$merge_cap" "$review_cap" "$repair_cap" "$busy" "$stale_h" "${route_low:-0}" "$route_cap" "$route_h" "$route_again_h"; do
+for v in "$merge_cap" "$review_cap" "$repair_cap" "$busy" "${wlimit:-0}" "$stale_h" "${route_low:-0}" "$route_cap" "$route_h" "$route_again_h"; do
   [[ "$v" =~ ^[0-9]+$ ]] || { echo "travel-cycle.sh: caps and --stale-hours must be numbers" >&2; exit 2; }
 done
 route_low=${route_low:-$((busy * 2))}
@@ -118,7 +137,17 @@ route_low=${route_low:-$((busy * 2))}
 export ORCHESTRATE_STATE_DIR=$store ORCHESTRATE_GH_API=${ORCHESTRATE_GH_API:-rest}
 ns=${repo//\//__} sdir="$store/$ns"
 now=$(orch_now)
+# The one setting for the workers in flight (#904): --workers, else the store's file, else 3.
+if [[ -z "$wlimit" ]]; then
+  wlimit=3
+  if [[ -s "$sdir/workers" ]]; then
+    w=$(sed -E 's/#.*//; s/[[:space:]]//g' "$sdir/workers" | awk 'NF { print; exit }')
+    if [[ "$w" =~ ^[0-9]{1,3}$ ]]; then wlimit=$((10#$w))
+    else echo "workers: $ns/workers is not a number, using $wlimit"; fi
+  fi
+fi
 merged=0 reviews=0 repairs=0 dispatched=0 main=unknown leased=no lost_rows=0
+max_starts=3   # automatic starts of one worker for one item (a PR: at one head), each a paid run
 
 ts() { orch_run travel-store.sh "$@" --store "$store" --repo "$repo"; }
 say() { printf '%s\n' "$*"; }
@@ -147,7 +176,7 @@ finish() {
   release
   [[ -z "$owner_lines" ]] || printf '%s' "$owner_lines" |
     sed -E "s|^(pr-ignored open PR #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|; s|^(not mergeable #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|" |
-    awk '/^(thread-(unclear|unknown|request)|not mergeable) / { hold[++h] = $0; next } { rest[++r] = $0 }
+    awk '/^(thread-(unclear|unknown|request)|not mergeable|gave up (review|repair)) / { hold[++h] = $0; next } { rest[++r] = $0 }
       END { print "for the owner:"
         for (i = 1; i <= h + r && i <= 20; i++) print (i <= h ? hold[i] : rest[i - h])
         if (h + r > 20) print "and " (h + r - 20) " more" }'
@@ -160,6 +189,22 @@ read_json() { orch_run gh-read.sh --json -- api "$1" 2>/dev/null; }
 write() { if [[ "$dry" == yes ]]; then say "would gh $*"; else gh "$@" >/dev/null; fi; }
 add_label() { write api -X POST "repos/$repo/issues/$1/labels" -f "labels[]=$2"; }
 remove_label() { write api -X DELETE "repos/$repo/issues/$1/labels/$2"; }
+# drop_label N L: remove_label where L may be gone already (a 404 is no failure).
+drop_label() { remove_label "$1" "$2" 2>/dev/null || true; }
+# starts ITEM LABEL [HEAD] [SINCE] [threads]: how many workers LABEL started for ITEM, per the journal: for a PR
+# at HEAD since SINCE, for an issue since its last merged work/N-auto PR. A label that went stale was never
+# taken, so it started nobody. A threads repair fixes no check: it counts only when the last argument says so.
+starts() {
+  local head=${3:-}
+  [[ -f "$sdir/journal.tsv" ]] || { echo 0; return; }
+  awk -F'\t' -v d="item=$1 label=$2 " -v h="${head:0:9}" -v since="${4:-}" -v t="${5:-}" -v m="item=$1 label=cloud-dispatched pr=" '
+    $3 == "label-cleared" && h == "" && index($4, m) == 1 { c = last = 0 }
+    index($4 " ", d) != 1 { next }
+    $3 == "label" { last = ((h == "" || index($4 " ", " head=" h " ")) && $1 >= since && (t != "" || $4 !~ / kind=threads$/)) ? 1 : 0; c += last }
+    $3 == "label-stale" { c -= last; last = 0 }
+    END { print c + 0 }' "$sdir/journal.tsv"
+}
+hours_since() { echo $(( (now - $(jq -rn --arg t "$1" '$t | fromdateiso8601' 2>/dev/null || echo "$now")) / 3600 )); }
 
 # --- 1 lease -----------------------------------------------------------------------------------
 mode=$(ts mode) || { echo "travel-cycle.sh: the store could not be read" >&2; exit 3; }
@@ -178,25 +223,47 @@ say "main $main"
 # Red: one open main-red issue names the red runs and carries cloud-triage, which fires the
 # worker-triage routine (Sonnet). A new set of red runs comments on that issue and re-adds the
 # label; the same runs seen again do nothing, so frequent passes file nothing twice.
+triage_asked=0   # the main-red issue, once this pass asked for its triage: step 7 leaves it alone
 if [[ "$main" == red ]]; then
   red_runs=$(grep -oE '\([0-9]+\)' <<<"$health" | tr -d '()' | sort -u | paste -sd, - || true)
   seen=$(awk -F'\t' '$3 == "main-red" { d = $4 } END { print d }' "$sdir/journal.tsv" 2>/dev/null || true)
   if [[ -n "$red_runs" && "$seen" != *"runs=$red_runs" ]]; then
     links=$(tr ',' '\n' <<<"$red_runs" | sed "s|^|- https://github.com/$repo/actions/runs/|")
     text=$(printf 'The default branch is red (main-health.sh, traveling mode):\n\n`%s`\n\nRed runs:\n%s\n\nworker-triage reads these runs and comments with a diagnosis.' "$health" "$links")
-    issue=$(orch_run gh-issues.sh issues --repo "$repo" --label main-red --fields number,labels --limit 20 2>/dev/null |
-      jq -r '[.[] | select(any(.labels[]?; .name == "main-red"))] | first | .number // empty' 2>/dev/null || true)
-    if [[ "$dry" == yes ]]; then
+    red=$(orch_run gh-issues.sh issues --repo "$repo" --label main-red --fields number,labels,updatedAt --limit 20 2>/dev/null |
+      jq -c '[.[] | select(any(.labels[]?; .name == "main-red"))] | first // empty' 2>/dev/null || true)
+    issue=$(jq -r '.number // empty' <<<"$red" 2>/dev/null || true)
+    if [[ -n "$issue" ]] && jq -e 'any(.labels[]?; .name == "cloud-triaging")' <<<"$red" >/dev/null 2>&1 &&
+      (($(hours_since "$(jq -r '.updatedAt // ""' <<<"$red")") < stale_h)); then
+      # Two triage runs never work on one issue: these runs wait, not journaled, for a later pass.
+      say "main-red issue #$issue: triage is at work, runs $red_runs wait for it"; red_runs=""
+    elif [[ "$dry" == yes ]]; then
       say "would ${issue:+comment on #$issue and }file or label the main-red issue for runs $red_runs"
     elif [[ -n "$issue" ]]; then
-      gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1 || true
-      remove_label "$issue" cloud-triage 2>/dev/null || true
-      add_label "$issue" cloud-triage || true
+      # Runs whose label was refused last time are on the issue already.
+      told=$(awk -F'\t' '$3 == "main-red-unlabelled" { d = $4 } END { print d }' "$sdir/journal.tsv" 2>/dev/null || true)
+      [[ "$told" == "issue=$issue runs=$red_runs" ]] ||
+        gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1 || true
+      drop_label "$issue" cloud-triaging
+      drop_label "$issue" cloud-triage
     else
+      # cloud-triage on its own, after the issue exists: labels given together are an event each, and
+      # each event carries both, so each would start a triage run.
       issue=$(gh api -X POST "repos/$repo/issues" -f title="main is red: $(grep -oE '[^ ]+=(failure|timed_out|startup_failure|cancelled|action_required)' <<<"$health" | cut -d= -f1 | paste -sd, -)" \
-        -f body="$text" -f "labels[]=main-red" -f "labels[]=cloud-triage" --jq .number 2>/dev/null || true)
+        -f body="$text" -f "labels[]=main-red" --jq .number 2>/dev/null || true)
     fi
-    [[ "$dry" == yes ]] || { journal main-red "issue=${issue:-?} runs=$red_runs"; say "main-red issue #${issue:-?} runs=$red_runs"; }
+    # Journaled as asked for only once cloud-triage is on; until then every pass tries again.
+    if [[ "$dry" == yes || -z "$red_runs" ]]; then :
+    elif [[ ! "$issue" =~ ^[0-9]+$ ]]; then say "main-red: the issue could not be filed; the next pass tries again"
+    else
+      triage_asked=$issue
+      if add_label "$issue" cloud-triage 2>/dev/null; then
+        journal main-red "issue=$issue runs=$red_runs"; say "main-red issue #$issue runs=$red_runs"
+      else
+        journal main-red-unlabelled "issue=$issue runs=$red_runs"
+        say "main-red: cloud-triage could not be added to #$issue; the next pass tries again"
+      fi
+    fi
   fi
 fi
 
@@ -227,6 +294,24 @@ rm -f "$ready_err"
 for_owner < <(awk -F'\t' '$2 == "BLOCK" && $6 ~ /(^| )conversations=[0-9]/ { print "not mergeable #" $1 ": GitHub wants every conversation resolved, and only the owner can settle the ignored ones (" $6 ")" }' <<<"$rows")
 held=$(orch_run hold.sh prs --repo "$repo" 2>/dev/null || true)
 has_label() { jq -e --argjson n "$1" --arg l "$2" '.[] | select(.number == $n) | any(.labels[]?; .name == $l)' <<<"$prs" >/dev/null 2>&1; }
+# A pull request has one worker at a time: with two workers' labels on it, each label added would start
+# both. pr_worker N: N carries a worker's label or mark, or got one in this pass.
+asked_prs=" "
+pr_worker() {
+  [[ "$asked_prs" == *" $1 "* ]] || jq -e --argjson n "$1" 'any(.[]; .number == $n and any(.labels[]?;
+    .name | IN("cloud-repair", "cloud-repairing", "cloud-review", "cloud-reviewing")))' <<<"$prs" >/dev/null 2>&1
+}
+# ask_worker N LABEL: start a worker on pull request N. cloud-tick comes off first, or this label would
+# start the orchestrator too; also when the list doesn't show it, since CI may have ticked meanwhile.
+ask_worker() {
+  [[ "$dry" == yes ]] || drop_label "$1" cloud-tick
+  add_label "$1" "$2"
+  asked_prs+="$1 "
+}
+# A tick has done its work once a pass runs. Left on, every later label would start another pass.
+while read -r n; do
+  [[ ! "$n" =~ ^[0-9]+$ ]] || drop_label "$n" cloud-tick
+done < <(jq -r '.[] | select(any(.labels[]?; .name == "cloud-tick")) | .number' <<<"$prs")
 # app_state SHA: the newest orchestrate/review the App posted on SHA (success, failure, ...), or none.
 app_state() { local a; a=$(app_status "$1"); printf '%s\n' "${a%%$'\t'*}"; }
 # app_status SHA: that status as "state<TAB>time" (time empty when none).
@@ -248,13 +333,13 @@ review_covers() { # SHA ANSWERED: the App's status at SHA is success and newer t
 # --- 3 settle ------------------------------------------------------------------------------------
 [[ "$dry" == yes ]] || orch_run review-ledger.sh settle --repo "$repo" 2>/dev/null | sed -n -e 's/^ignored /repair-end-ignored /p' -e 's/^unknown /repair-unknown /p' || true
 # A worker that ends without its REPAIR-END comment leaves the repair in flight for good: every ship
-# is then refused and the PR never merges. Its label gone (removed by the worker, or as stale
-# below) and --stale-hours passed, the repair is over. The hold stays until a review says ship.
+# is then refused and the PR never merges. Its label and mark gone (removed by the worker, or as
+# stale below) and --stale-hours passed, the repair is over. The hold stays until a review says ship.
 while IFS=$'\t' read -r n session since; do
   [[ "$n" =~ ^[0-9]+$ && "$session" == label:cloud-repair ]] || continue
   jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$prs" >/dev/null 2>&1 || continue
-  has_label "$n" cloud-repair && continue
-  age=$(( (now - $(jq -rn --arg t "$since" '$t | fromdateiso8601' 2>/dev/null || echo "$now")) / 3600 ))
+  { has_label "$n" cloud-repair || has_label "$n" cloud-repairing; } && continue
+  age=$(hours_since "$since")
   ((age >= stale_h)) || continue
   if [[ "$dry" == yes ]]; then say "would end the repair on #$n (${age}h, label gone)"; continue; fi
   orch_run review-ledger.sh repaired --repo "$repo" --pr "$n" --session "$session" --note "no REPAIR-END comment; cloud-repair label gone" >/dev/null 2>&1 || continue
@@ -280,20 +365,33 @@ if [[ -f "$sdir/journal.tsv" ]]; then
   done < <(awk -F'\t' '$3 == "merge-request" { split($4, a, " "); sub("pr=", "", a[1]); req[a[1]] = 1 }
     $3 == "merged" { split($4, a, " "); sub("pr=", "", a[1]); delete req[a[1]] } END { for (p in req) print p }' "$sdir/journal.tsv")
 fi
-# Worker labels with no activity for --stale-hours: remove them, once.
-for label in cloud-dispatch cloud-repair cloud-review; do
-  items=$(orch_run gh-issues.sh issues --repo "$repo" --label "$label" --fields number,updatedAt --limit 100 2>/dev/null || echo '[]')
+named_by_open_pr() { # N: the body of an open PR that counts names #N (Part of, Closes, Fixes, Refs ...)
+  jq -e --argjson n "$1" 'any(.[]; any(.closingIssuesReferences[]?; .number == $n)
+    or ((.body // "") | test("(^|[^0-9A-Za-z_&])#\($n)([^0-9]|$)")))' <<<"$pr_ours" >/dev/null 2>&1
+}
+has_open_pr() { # N: an open PR that counts is on work/N-auto or names #N
+  jq -e --arg b "work/$1-auto" 'any(.[]; .headRefName == $b)' <<<"$pr_ours" >/dev/null 2>&1 || named_by_open_pr "$1"
+}
+# Worker labels and marks with no activity for --stale-hours: remove them, once. An issue nobody took is
+# free again at once, so its cloud-dispatched goes too; but not when cloud-dispatch is gone already:
+# then a worker has just claimed it; nor when a PR is open for it (or not all were read): its worker ran.
+# A triage label counts only on the main-red issue, whose fix it holds up; step 7b retries a routing request.
+cleared=""
+for label in cloud-dispatch cloud-repair cloud-repairing cloud-review cloud-reviewing cloud-triage cloud-triaging; do
+  items=$(orch_run gh-issues.sh issues --repo "$repo" --label "$label" --fields number,labels,updatedAt --limit 100 2>/dev/null || echo '[]')
+  [[ "$label" != cloud-triag* ]] || items=$(jq -c --argjson t "$triage_asked" 'map(select(.number != $t and any(.labels[]?; .name == "main-red")))' <<<"$items" 2>/dev/null || echo '[]')
   items=$(jq -c --argjson p "$(jq -c --arg l "$label" '[.[] | select(any(.labels[]?; .name == $l)) | {number, updatedAt}]' <<<"$prs")" '. + $p | unique_by(.number)' <<<"$items" 2>/dev/null || echo '[]')
   while IFS=$'\t' read -r n upd; do
     [[ "$n" =~ ^[0-9]+$ ]] || continue
-    age=$(( (now - $(jq -rn --arg t "$upd" '$t | fromdateiso8601' 2>/dev/null || echo "$now")) / 3600 ))
+    age=$(hours_since "$upd")
     ((age >= stale_h)) || continue
+    remove_label "$n" "$label" 2>/dev/null || { say "stale $label on #$n (${age}h idle): not removed, it may just have been taken"; continue; }
     say "stale $label on #$n (${age}h idle): removed"
-    remove_label "$n" "$label"
+    if [[ "$label" == cloud-dispatch && "$prs_all" == yes ]] && ! has_open_pr "$n"; then drop_label "$n" cloud-dispatched; cleared+="$n "; fi
     journal label-stale "item=$n label=$label idle_h=$age"
   done < <(jq -r '.[] | "\(.number)\t\(.updatedAt)"' <<<"$items" 2>/dev/null)
 done
-# cloud-dispatched: worker-implement swaps cloud-dispatch for it, and a "Part of #N" PR leaves the
+# cloud-dispatched: on the issue from just before its dispatch, and a "Part of #N" PR leaves the
 # issue open when it merges, so nothing else ever removes it and the issue is never dispatched
 # again. Its PR is on work/<N>-auto (the implement brief's branch). An open PR keeps the label. A
 # PR there that merged after the issue's latest dispatch clears it (cloud-ready stays: what is left
@@ -308,14 +406,9 @@ dispatched_at() { # N: the latest dispatch of N (the journal, else the label's t
     and ((.label.name // "") | IN("cloud-dispatch", "cloud-dispatched"))) | .created_at] | last // empty' 2>/dev/null || true)
   printf '%s' "$t"
 }
-named_by_open_pr() { # N: the body of an open PR that counts names #N (Part of, Closes, Fixes, Refs ...)
-  jq -e --argjson n "$1" 'any(.[]; any(.closingIssuesReferences[]?; .number == $n)
-    or ((.body // "") | test("(^|[^0-9A-Za-z_&])#\($n)([^0-9]|$)")))' <<<"$pr_ours" >/dev/null 2>&1
-}
-cleared=""
 items=$(orch_run gh-issues.sh issues --repo "$repo" --label cloud-dispatched --fields number,labels,updatedAt --limit 100 2>/dev/null || echo '[]')
 while IFS=$'\t' read -r n upd; do
-  [[ "$n" =~ ^[0-9]+$ ]] || continue
+  [[ "$n" =~ ^[0-9]+$ && " $cleared" != *" $n "* ]] || continue
   [[ "$prs_all" == yes ]] || continue
   jq -e --arg b "work/$n-auto" 'any(.[]; .headRefName == $b)' <<<"$pr_ours" >/dev/null 2>&1 && continue
   merged_prs=$(read_json "repos/$repo/pulls?state=closed&head=${repo%%/*}:work/$n-auto&per_page=10" |
@@ -328,15 +421,15 @@ while IFS=$'\t' read -r n upd; do
   fi
   if [[ "$mp" =~ ^[0-9]+$ ]]; then
     say "cloud-dispatched on #$n: PR #$mp merged, removed"
-    remove_label "$n" cloud-dispatched
+    drop_label "$n" cloud-dispatched
     journal label-cleared "item=$n label=cloud-dispatched pr=$mp merged"
   else
-    age=$(( (now - $(jq -rn --arg t "$upd" '$t | fromdateiso8601' 2>/dev/null || echo "$now")) / 3600 ))
+    age=$(hours_since "$upd")
     ((age >= stale_h)) || continue
     named_by_open_pr "$n" && continue
     say "stale cloud-dispatched on #$n (${age}h idle, no open PR): removed"
     for_owner < <(orch_ignored_prs "$prs" "[$n]" | sed 's/^/pr-ignored /')
-    remove_label "$n" cloud-dispatched
+    drop_label "$n" cloud-dispatched
     journal label-stale "item=$n label=cloud-dispatched idle_h=$age"
   fi
   cleared+="$n "
@@ -370,12 +463,20 @@ done <<<"$rows"
 # and pr-ready.sh shows a held PR as SKIP. Such a PR, otherwise READY, is exactly what this step
 # must review: skipping it would leave the hold waiting on a review that is never asked for.
 review_held=$(orch_run hold.sh list --repo "$repo" 2>/dev/null | awk -F'\t' '$2 == "review-ship" { print $1 }' || true)
+# review_asked N HEAD STATUS_TIME: asked for at HEAD in the last hour, with no App status since. A worker
+# takes cloud-review off before it puts cloud-reviewing on, so for a moment (for good, if it died there)
+# the PR shows neither.
+review_asked() {
+  [[ -f "$sdir/journal.tsv" ]] || return 1
+  awk -F'\t' -v d="item=$1 label=cloud-review head=${2:0:9}" -v since="$(orch_iso $((now - 3600)))" -v st="$3" \
+    '$3 == "label" && $4 == d && $1 > since && $1 >= st { f = 1 } END { exit !f }' "$sdir/journal.tsv"
+}
 while IFS=$'\t' read -r n verdict head _ _ detail judged; do
   ((reviews < review_cap)) || break
   [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
   if [[ "$verdict" == SKIP && "$detail" == "hold ready-but-skipped"* ]] && grep -qx "$n" <<<"$review_held"; then :
   elif [[ "$verdict" != READY ]]; then continue; fi
-  has_label "$n" cloud-review && continue
+  pr_worker "$n" && continue
   # No App verdict at the head, or (an answered thread) none newer than the newest answer: a reply
   # with no push leaves the head's earlier verdict in place, and that answer still needs a review.
   # A verdict of any kind posted after the answer has judged it: a failure goes to step 6, not to
@@ -385,7 +486,12 @@ while IFS=$'\t' read -r n verdict head _ _ detail judged; do
   if [[ "${st%%$'\t'*}" == none ]]; then :
   elif [[ -n "$at" && "$at" != "?" && ! "${st#*$'\t'}" > "$at" ]]; then :
   else continue; fi
-  add_label "$n" cloud-review
+  review_asked "$n" "$head" "${st#*$'\t'}" && continue
+  if (($(starts "$n" cloud-review "$head" "${st#*$'\t'}") >= max_starts)); then
+    for_owner <<<"gave up review #$n https://github.com/$repo/pull/$n: $max_starts reviews at ${head:0:9} posted no orchestrate/review status; cloud-review by hand starts one more"
+    continue
+  fi
+  ask_worker "$n" cloud-review
   journal label "item=$n label=cloud-review head=${head:0:9}"
   say "review #$n"
   reviews=$((reviews + 1))
@@ -396,13 +502,10 @@ recent_repair() { # N: a cloud-repair label added in the last hour, per the jour
   [[ -f "$sdir/journal.tsv" ]] || return 1
   awk -F'\t' -v n="item=$1 " -v since="$(orch_iso $((now - 3600)))" '$1 >= since && $3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ { f = 1 } END { exit !f }' "$sdir/journal.tsv"
 }
-# head_repaired N HEAD [threads]: a cloud-repair label was ever journaled for N at HEAD (its first 9
-# characters). A threads repair only answers threads, so it counts for another threads repair alone:
-# a review that finds the answer inadequate still gets its own fix-first repair at that head.
-head_repaired() {
-  [[ -f "$sdir/journal.tsv" ]] || return 1
-  awk -F'\t' -v n="item=$1 " -v h="head=${2:0:9}" -v t="${3:-}" '(t != "" || $4 !~ / kind=threads$/) && $3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ && index($4 " ", h " ") { f = 1 } END { exit !f }' "$sdir/journal.tsv"
-}
+# head_repaired N HEAD [threads]: a repair of N at HEAD was started. A threads repair only answers
+# threads, so it counts for another threads repair alone: a review that finds the answer inadequate
+# still gets its own fix-first repair at that head.
+head_repaired() { (($(starts "$1" cloud-repair "$2" "" "${3:-}") > 0)); }
 # A fix-first verdict is a failing commit status, not a failing check run, and readiness ignores
 # orchestrate/review (#610), so the row alone never shows it: read the App's status at the head
 # (#647). It needs one repair per head: a repair that pushes nothing is not sent again. Once the
@@ -437,7 +540,8 @@ rebase_asked() { # N HEAD: @dependabot rebase was journaled for N at HEAD
 while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
   ((repairs < repair_cap)) || break
   [[ "$n" =~ ^[0-9]+$ ]] || continue
-  has_label "$n" cloud-repair && continue
+  # Not while a review runs either: its verdict could be posted after a reply it never read.
+  pr_worker "$n" && continue
   has_label "$n" hold && continue
   kind=""
   if [[ "$verdict" == BLOCK && ("$detail" == *fail:* || "$mergeable" == CONFLICTING) ]]; then kind=check
@@ -445,10 +549,8 @@ while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
     { [[ "${detail%% *}" == review:stale || "${detail%% *}" == review:fix-first ]] ||
       { [[ "${detail%% *}" == hold ]] && grep -qx "$n" <<<"$review_held"; }; }; then kind=judged
   elif [[ "$verdict" == BLOCK && "$detail" =~ ^threads=[1-9][0-9]*(\ conversations=[0-9]+)?$ ]]; then
-    # Not while a review runs: its verdict could be posted after a reply it never read.
-    has_label "$n" cloud-review && continue
     kind=threads
-  elif fix_first_candidate "$n" "$verdict" "$detail" && [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] && ! head_repaired "$n" "$head" &&
+  elif fix_first_candidate "$n" "$verdict" "$detail" && [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] &&
     [[ "$(app_state "$head")" == failure ]]; then kind=fix-first
   else continue; fi
   if is_dependabot "$n"; then
@@ -459,12 +561,24 @@ while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
     fi
     continue
   fi
-  if [[ "$kind" == judged || "$kind" == threads ]]; then
-    if [[ ! "$head" =~ ^[0-9a-f]{7,40}$ ]] || head_repaired "$n" "$head" "${kind#judged}"; then continue; fi
-  fi
+  # A failing check gets max_starts repairs at a head, the other kinds one; then the owner is told.
+  spent=no
+  case "$kind" in
+    check) (($(starts "$n" cloud-repair "$head") < max_starts)) || spent=yes ;;
+    *)
+      [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
+      t=""; [[ "$kind" != threads ]] || t=threads
+      ! head_repaired "$n" "$head" "$t" || spent=yes ;;
+  esac
   [[ -z "$(orch_run review-ledger.sh inflight --repo "$repo" --pr "$n" 2>/dev/null)" ]] || continue
   recent_repair "$n" && continue
-  add_label "$n" cloud-repair
+  if [[ "$spent" == yes ]]; then
+    why=$detail; [[ "$kind" != judged ]] || why=$judged
+    [[ "$kind" != fix-first ]] || why="the review's fix-first"
+    for_owner <<<"gave up repair #$n https://github.com/$repo/pull/$n: repaired at ${head:0:9} and still $why; a push, or cloud-repair by hand, starts again"
+    continue
+  fi
+  ask_worker "$n" cloud-repair
   if [[ "$kind" != threads && "$dry" == no ]]; then
     orch_run review-ledger.sh repair --repo "$repo" --pr "$n" --session "label:cloud-repair" >/dev/null 2>&1 || true
   fi
@@ -474,22 +588,58 @@ while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
 done <<<"$rows"
 
 # --- 7 dispatch ------------------------------------------------------------------------------------
-live=$(jq '[.[] | select(any(.labels[]?; .name == "cloud-repair" or .name == "cloud-review"))] | length' <<<"$prs")
+live=$(jq '[.[] | select(any(.labels[]?; .name | IN("cloud-repair", "cloud-repairing", "cloud-review", "cloud-reviewing")))] | length' <<<"$prs")
 issues=$(orch_run gh-issues.sh issues --repo "$repo" --limit 1000 --fields number,labels,author,assignees 2>/dev/null) || issues='[]'
-# The cloud-dispatched labels step 3 removed count as gone, even where the list still shows them.
+# The dispatch labels step 3 removed count as gone, even where the list still shows them.
 issues=$(jq -c --arg c "$cleared" '($c | split(" ") | map(select(. != "") | tonumber)) as $c
-  | map(if (.number as $n | $c | index($n)) then .labels |= map(select(.name != "cloud-dispatched")) else . end)' <<<"$issues" 2>/dev/null) || issues='[]'
+  | map(if (.number as $n | $c | index($n)) then .labels |= map(select(.name != "cloud-dispatched" and .name != "cloud-dispatch")) else . end)' <<<"$issues" 2>/dev/null) || issues='[]'
 live=$((live + $(jq '[.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name == "cloud-dispatched"))] | length' <<<"$issues")))
 closed_by=$(jq -r '[.[] | .closingIssuesReferences[]?.number] | unique | .[]' <<<"$pr_ours")
 [[ "$prs_all" == yes ]] || busy=0
-candidates=$(jq -r --arg l "$ready_label" '.[] | select(any(.labels[]?; .name == $l))
-  | select(all(.labels[]?; .name != "cloud-dispatch" and .name != "cloud-dispatched")) | .number' <<<"$issues" | sort -n)
+# Workers in flight (#904): dispatched, claimed or running. cloud-dispatched stays on until the PR merges,
+# long after its worker ended, so an issue with an open PR stops counting --stale-hours after its
+# dispatch: PRs that wait for the owner must not use up the limit for good.
+inflight=0
+while IFS=$'\t' read -r n unclaimed; do
+  [[ "$n" =~ ^[0-9]+$ ]] || continue
+  if [[ "$unclaimed" == false ]] && has_open_pr "$n"; then
+    at=$(dispatched_at "$n")
+    [[ -z "$at" ]] || (($(hours_since "$at") < stale_h)) || continue
+  fi
+  inflight=$((inflight + 1))
+done < <(jq -r '.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name == "cloud-dispatched"))
+  | "\(.number)\t\(any(.labels[]; .name == "cloud-dispatch"))"' <<<"$issues" 2>/dev/null)
+in_flight=$inflight
+# Issues another engine holds, as "number<TAB>who": the claims engine-route.sh reads. A cloud dispatch
+# counts for a day: nothing marks its row as ended while the host is off.
+held_by=$({
+  [[ ! -f "$sdir/lanes.tsv" ]] || awk -F'\t' 'NF >= 6 && $1 !~ /^#/ && $6 !~ /^(done|merged|closed|abandoned)$/ {
+    k = split($3, a, ","); for (i = 1; i <= k; i++) { gsub(/[^0-9]/, "", a[i]); if (a[i] != "") print a[i] "\tlane " $1 } }' "$sdir/lanes.tsv"
+  [[ ! -f "$sdir/cloud-sessions.tsv" ]] || awk -F'\t' -v since="$(orch_iso $((now - 86400)))" '$1 == "" || $5 == "repair" { next }
+    $5 == "expired" { delete t[$1]; next } { t[$1] = ($3 > $4 ? $3 : $4); w[$1] = $2 }
+    END { for (i in t) if (t[i] > since) print i "\tcloud:" w[i] }' "$sdir/cloud-sessions.tsv"
+  jq -r '.[] | .number as $n | [.labels[]?.name | select(ascii_downcase | IN("hold", "hive: in progress", "hive-ready"))] | first // empty | "\($n)\tlabel \(.)"' <<<"$issues"
+} 2>/dev/null || true)
+# An issue that triage works on waits: cloud-triage on it would start triage again with each label added.
+candidates=""
+while read -r n; do
+  [[ "$n" =~ ^[0-9]+$ ]] || continue
+  who=$(awk -F'\t' -v n="$n" '$1 == n && !f { print $2; f = 1 }' <<<"$held_by")
+  if [[ -n "$who" ]]; then say "not dispatched #$n: held ($who)"; else candidates+=$n$'\n'; fi
+done < <(jq -r --arg l "$ready_label" --argjson t "$triage_asked" '[.[] | select(any(.labels[]?; .name == $l))
+  | select(.number != $t and all(.labels[]?; .name | IN("cloud-dispatch", "cloud-dispatched", "cloud-triage", "cloud-triaging") | not))]
+  | sort_by([all(.labels[]; .name != "main-red"), .number]) | .[].number' <<<"$issues")
+candidates=${candidates%$'\n'}
 for_owner < <(orch_ignored_prs "$prs" "$(jq -Rsc 'split("\n") | map(select(. != "") | tonumber)' <<<"$candidates")" | sed 's/^/pr-ignored /')
-unavailable=0   # candidates with an open PR closing them, or found blocked
+unavailable=0   # candidates with an open PR closing them, given up on, or found blocked
 while read -r n; do
   [[ "$n" =~ ^[0-9]+$ ]] || continue
   if grep -qx "$n" <<<"$closed_by"; then unavailable=$((unavailable + 1)); continue; fi
-  ((live < busy)) || continue
+  if (($(starts "$n" cloud-dispatch) >= max_starts)); then
+    for_owner <<<"gave up dispatch #$n https://github.com/$repo/issues/$n: $max_starts workers ended without a merged PR; cloud-dispatch by hand starts one more"
+    unavailable=$((unavailable + 1)); continue
+  fi
+  ((live < busy && inflight < wlimit)) || continue
   rc=0 ob=$(orch_run open-blockers.sh --repo "$repo" "$n" 2>&1) || rc=$?
   # A "Blocked by" comment that didn't count is passed on whatever the answer: nobody else reads this check.
   sed -n 's/^open-blockers\.sh: \(#[0-9]*\): ignored /blocker-ignored \1 /p' <<<"$ob"
@@ -504,10 +654,13 @@ while read -r n; do
     esac
     continue
   fi
-  add_label "$n" cloud-dispatch
+  # The mark first, the label that starts the worker last: one start, and from here to the merge the
+  # issue is never without a mark, so a worker that dies while it claims leaves no gap to dispatch into.
+  add_label "$n" cloud-dispatched || { say "dispatch #$n: cloud-dispatched could not be added"; continue; }
+  add_label "$n" cloud-dispatch || { drop_label "$n" cloud-dispatched; say "dispatch #$n: cloud-dispatch could not be added"; continue; }
   journal label "item=$n label=cloud-dispatch"
   say "dispatch #$n"
-  dispatched=$((dispatched + 1)) live=$((live + 1))
+  dispatched=$((dispatched + 1)) live=$((live + 1)) inflight=$((inflight + 1))
 done <<<"$candidates"
 
 # --- 7b route ---------------------------------------------------------------------------------------
@@ -515,21 +668,22 @@ done <<<"$candidates"
 # dispatch stops, however large the unrouted backlog (#672). Routing is judgment, so this pass only
 # notices the need and hands a bounded batch to worker-triage, the way step 2 hands it a red main.
 supply=$(($(grep -c . <<<"$candidates" || true) - dispatched - unavailable))
+coming=0   # issues a routing request, sent now or already out, could add to the supply
 if ((supply < route_low)); then
   # Not routable: routed already (hive-ready too), a skip label (issue-route.sh's defaults), the
   # owner's exclusion, or the orchestrator's own issues.
   exclude=(physical-device needs-human blocked desktop epic needs-decision "${ORCHESTRATE_VERIFY_ON_MAIN_LABEL:-verify-on-main}"
-    route:parked main-red route-request hold cloud-dispatch cloud-dispatched cloud-triage)
+    route:parked main-red route-request hold "hive: in progress" cloud-dispatch cloud-dispatched cloud-triage cloud-triaging)
   if [[ -s "$sdir/route-exclude" ]]; then
     while IFS= read -r l; do exclude+=("$l"); done < <(sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' "$sdir/route-exclude" | awk 'NF')
   fi
   # GitHub label names ignore case, so the comparison does too.
   ex_json=$(printf '%s\n' "${exclude[@]}" | jq -R ascii_downcase | jq -sc .)
   # Numbers asked for lately: an issue triage leaves unrouted (done, needs a decision) gets no mark,
-  # and would otherwise stay the oldest and fill every batch. cloud-triage still on the request means
+  # and would otherwise stay the oldest and fill every batch. cloud-triage or cloud-triaging still on the request means
   # its run failed, so that last batch may go again, after everything not asked for yet.
   req=$(jq -r '[.[] | select(any(.labels[]?; .name == "route-request"))] | sort_by(.number) | first // empty
-    | "\(.number) \(any(.labels[]?; .name == "cloud-triage"))"' <<<"$issues" 2>/dev/null || true)
+    | "\(.number) \(any(.labels[]?; .name == "cloud-triage" or .name == "cloud-triaging"))"' <<<"$issues" 2>/dev/null || true)
   retry='[]'
   [[ "$req" != *" true" ]] || retry=$(awk -F'\t' '$3 == "route-request" { d = $4 } END { sub(/.*batch=/, "", d); gsub(/,/, "\n", d); print d }' \
     "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || retry='[]'
@@ -538,12 +692,13 @@ if ((supply < route_low)); then
       sub(/.*batch=/, "", $4); gsub(/,/, "\n", $4); print $4 }' "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || asked='[]'
   # Only issues we opened: on a public repository a stranger's issue must not reach a worker unattended.
   ours=$(printf '%s\n' "$me" "${repo%%/*}" "$app" 'github-actions[bot]' | jq -R . | jq -sc .)
-  batch=$(jq -r --argjson ex "$ex_json" --argjson asked "$asked" --argjson retry "$retry" --argjson ours "$ours" --slurpfile p <(printf '%s\n' "$pr_ours") '
+  batch=$(jq -r --argjson ex "$ex_json" --argjson asked "$asked" --argjson retry "$retry" --argjson ours "$ours" \
+      --argjson held "$(cut -f1 <<<"$held_by" | jq -R 'tonumber? // empty' | jq -sc .)" --slurpfile p <(printf '%s\n' "$pr_ours") '
       # gh names an App `app/X` over GraphQL and `X[bot]` over REST; a plain user X is neither.
       def who: (. // "") | ascii_downcase | if startswith("app/") then .[4:] + "[bot]" else . end;
       ($ours | map(who) | map(select(. != ""))) as $ours
       | ([$p[0][].closingIssuesReferences[]?.number] + [$p[0][] | select((.headRefName // "") | startswith("dependabot/") | not) | .body // "" | scan("(?:^|[^0-9A-Za-z_&])#([0-9]+)") | .[0] | tonumber]) as $claimed
-      | [.[] | select(.number as $n | (($asked - $retry) + $claimed) | index([$n]) | not)
+      | [.[] | select(.number as $n | (($asked - $retry) + $claimed + $held) | index([$n]) | not)
         | select((.author.login | who) as $a | $ours | index([$a])) | select((.assignees // []) == [])
         | select(all(.labels[]?.name | ascii_downcase; . != "cloud-ready" and . != "hive-ready"
       and (startswith("needs-local:") | not) and (. as $x | $ex | index([$x]) | not))) | .number] | sort_by([(. as $n | $retry | index([$n]) != null), .]) | .[]' <<<"$issues" |
@@ -551,29 +706,36 @@ if ((supply < route_low)); then
   last=$(awk -F'\t' '$3 == "route-request" { t = $1 } END { print t }' "$sdir/journal.tsv" 2>/dev/null || true)
   if [[ -z "$batch" ]]; then say "route supply=$supply: nothing unrouted to route"
   elif [[ -n "$last" && "$last" > "$(orch_iso $((now - route_h * 3600)))" ]]; then
-    if [[ "$req" == *" true" ]]; then say "route supply=$supply: request #${req%% *} still in flight"
+    if [[ "$req" == *" true" ]]; then coming=$(jq length <<<"$retry"); say "route supply=$supply: request #${req%% *} still in flight"
     else say "route supply=$supply: last request at $last"; fi
   else
-    issue=${req%% *} unlabelled=""
+    issue=${req%% *} unlabelled="" coming=$(tr ',' '\n' <<<"$batch" | grep -c . || true)
     text=$(printf 'Traveling mode is short of routed work: %s dispatchable `%s` issues, fewer than %s (travel-cycle.sh).\n\nRoute these unrouted open issues, oldest first, at most %s: %s\n\nExcluded from routing (never route an issue carrying one): %s.\n\nworker-triage routes each with issue-route.sh set and comments a summary here.' \
       "$supply" "$ready_label" "$route_low" "$route_cap" "$batch" "$(printf '%s\n' "${exclude[@]}" | paste -sd, - | sed 's/,/, /g')")
     if [[ "$dry" == yes ]]; then
       say "would ${issue:+comment on #$issue and }file or label the route-request issue for $batch"
     elif [[ -n "$issue" ]]; then
       # Still labelled after --route-hours: that run failed. Only adding the label starts another.
-      if [[ "$req" == *" true" ]]; then remove_label "$issue" cloud-triage 2>/dev/null || true; fi
-      if gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1; then
-        # Journaled either way, so a label GitHub refuses does not bring a comment every pass.
-        add_label "$issue" cloud-triage 2>/dev/null || { unlabelled=" unlabelled=yes"; say "route: cloud-triage could not be added to #$issue"; }
-      else issue=""; fi
+      if [[ "$req" == *" true" ]]; then drop_label "$issue" cloud-triage; drop_label "$issue" cloud-triaging; fi
+      gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1 || issue=""
     else
       issue=$(gh api -X POST "repos/$repo/issues" -f title="Route unrouted issues (traveling mode)" \
-        -f body="$text" -f "labels[]=route-request" -f "labels[]=cloud-triage" --jq .number 2>/dev/null || true)
+        -f body="$text" -f "labels[]=route-request" --jq .number 2>/dev/null || true)
+    fi
+    # cloud-triage alone and last, so one event passes worker-triage's filter: one run. Journaled either
+    # way, so a label GitHub refuses does not bring a comment every pass.
+    if [[ "$dry" == no && "$issue" =~ ^[0-9]+$ ]]; then
+      add_label "$issue" cloud-triage 2>/dev/null || { unlabelled=" unlabelled=yes"; say "route: cloud-triage could not be added to #$issue"; }
     fi
     if [[ "$dry" == yes ]]; then :
     elif [[ ! "$issue" =~ ^[0-9]+$ ]]; then say "route supply=$supply: the request could not be posted; the next pass tries again"
     else journal route-request "issue=$issue supply=$supply${unlabelled} batch=$batch"; say "route-request issue #$issue supply=$supply batch=$batch"; fi
   fi
+fi
+
+if [[ "$dry" == yes ]]; then
+  least() { local m=$1 v; for v in "$@"; do ((v >= m)) || m=$v; done; echo $((m < 0 ? 0 : m)); }
+  say "workers: limit $wlimit, $in_flight in flight; this pass could start $dispatched, the next $(least $((wlimit - inflight)) $((supply + coming))), or up to $(least "$wlimit" $((supply + coming))) if running ones end first ($supply ready now, $coming more once routed)"
 fi
 
 # --- 8 hygiene -------------------------------------------------------------------------------------

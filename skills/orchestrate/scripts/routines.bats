@@ -66,7 +66,7 @@ ENV=env_0123abc
   [ "$(jq -r '.job_config.ccr.session_context.model' <<<"$output")" = claude-sonnet-5-5 ]
 }
 
-@test "hook: workers get github.com scope_id, a labeled event and a filter clause on their label; the orchestrator four events" {
+@test "hook: workers get github.com scope_id, a labeled event and a filter clause on their label; the orchestrator three events, none on an issue (#904)" {
   run rt hook --role implement --repo o/r --trigger-id trig_01A
   [ "$(jq -r '.scope_id' <<<"$output")" = github.com/o/r ]
   [ "$(jq -c '[.routine_trigger_id, .hook_type, .source]' <<<"$output")" = '["trig_01A","app","github"]' ]
@@ -86,10 +86,10 @@ ENV=env_0123abc
   # The orchestrator: one compact body per line, every one scoped and wired to the same routine.
   run rt hook --role orchestrator --repo o/r --trigger-id trig_01D
   [ "$status" -eq 0 ]
-  [ "$(wc -l <<<"$output" | tr -d ' ')" -eq 4 ]
+  [ "$(wc -l <<<"$output" | tr -d ' ')" -eq 3 ]
   [ "$(jq -sc '[.[] | .routine_trigger_id + " " + .scope_id] | unique' <<<"$output")" = '["trig_01D github.com/o/r"]' ]
-  [ "$(jq -sc '[.[] | .events[0]]' <<<"$output")" = '["pull_request.labeled","pull_request.closed","issues.labeled","pull_request_review.submitted"]' ]
-  [ "$(jq -sc '[.[] | .filter.clauses[0].values[0] // null]' <<<"$output")" = '["cloud-tick","true","cloud-ready",null]' ]
+  [ "$(jq -sc '[.[] | .events[0]]' <<<"$output")" = '["pull_request.labeled","pull_request.closed","pull_request_review.submitted"]' ]
+  [ "$(jq -sc '[.[] | .filter.clauses[0].values[0] // null]' <<<"$output")" = '["cloud-tick","true",null]' ]
   [ "$(jq -sc '.[1].filter.clauses[0] | [.field, .op]' <<<"$output")" = '["pr.merged","FILTER_OP_EQ"]' ]
 }
 
@@ -186,6 +186,29 @@ STUB
   [[ "$output" == review$'\t'trig_01B* ]]
 }
 
+@test "triggers: what routines that exist must lose and keep, for every recorded repository or one (#904)" {
+  run rt triggers
+  [ "$output" = "none recorded" ]
+  for r in o/a__b o/r; do
+    for role in orchestrator implement repair review triage; do rt record --role "$role" --repo "$r" --trigger-id "trig_${role}1" >/dev/null; done
+  done
+  run rt triggers
+  [ "$status" -eq 0 ]
+  # One trigger per repository goes, seven stay, none is made.
+  [ "$(grep -c '^remove' <<<"$output") $(grep -c '^keep' <<<"$output") $(grep -c '^make' <<<"$output")" = "2 14 1" ]
+  [[ "$output" == *$'remove\to/a__b\torchestrator\ttrig_orchestrator1\tissues.labeled\tissue.labels IN cloud-ready\thttps://claude.ai/code/routines/trig_orchestrator1'* ]]
+  [[ "$output" == *$'keep\to/r\timplement\ttrig_implement1\tissues.labeled\tissue.labels IN cloud-dispatch\t'* ]]
+  [[ "$output" == *$'keep\to/r\torchestrator\ttrig_orchestrator1\tpull_request.closed\tpr.merged EQ true\t'* ]]
+  [[ "$output" == *$'\tpull_request_review.submitted\t-\t'* ]]
+  # What is to be removed is no longer in hook's bodies.
+  [[ "$(rt hook --role orchestrator --repo o/r --trigger-id trig_orchestrator1)" != *cloud-ready* ]]
+  run rt triggers --repo o/r
+  [ "$(grep -c '^remove' <<<"$output")" -eq 1 ]
+  [[ "$output" != *a__b* ]]
+  run rt triggers --repo bad
+  [ "$status" -eq 2 ]
+}
+
 @test "render: a source is listed once when the target repository is the waaagh checkout itself" {
   for role in orchestrator review; do
     run rt render --role "$role" --repo tinkworks/waaagh --env "$ENV"
@@ -204,7 +227,7 @@ STUB
   [[ "$output" == *"have cloud-ready"*"would create cloud-dispatch"*"have cloud-review"* ]]
   [ -z "$(grep -- "-X POST" "$FX/calls" 2>/dev/null)" ]
   run rt labels --repo o/r --apply
-  [ "$(grep -c -- '-X POST' "$FX/calls")" -eq 8 ]
+  [ "$(grep -c -- '-X POST' "$FX/calls")" -eq 11 ]
   grep -q 'api -X POST repos/o/r/labels -f name=cloud-dispatched' "$FX/calls"
   grep -vq 'label list' "$FX/calls"
   touch "$FX/labels-two-pages"

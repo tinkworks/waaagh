@@ -27,7 +27,8 @@
 # physical-device, needs-human, blocked, desktop, epic, needs-decision, and the verify-on-main label
 # ($ORCHESTRATE_VERIFY_ON_MAIN_LABEL; verify-on-main.sh) (--skip-label replaces them).
 # The owner's routing exclusion is skipped too, whatever --skip-label says (#672): the label
-# `route:parked`, and each label listed in <state dir>/route-exclude (one per line; # comments).
+# `route:parked`, and each label listed in <state dir>/route-exclude (one per line; # comments). So are
+# `hold` and `hive: in progress` (another engine works on the issue, #904).
 # Reads at most 1000 open issues (over REST where GraphQL is refused). Writes append to <state dir>/route-actions.log.
 # Exit: 0 ok (or would change) | 2 usage | 3 refused | 4 issues or labels could not be read |
 #       5 write failed (rerun finishes it) | 9 outcome unknown (the issue could not be read back).
@@ -62,8 +63,9 @@ case "$cmd" in status | labels | set) ;; -h | --help) orch_usage; exit 0 ;; *) u
 ((${#skip[@]})) || skip=(physical-device needs-human blocked desktop epic needs-decision "${ORCHESTRATE_VERIFY_ON_MAIN_LABEL:-verify-on-main}")
 repo=$(orch_repo "$repo")
 state=$(orch_state_dir "$repo")
-# The owner's routing exclusion (#672): never routed, here or by travel-cycle.sh's route request.
-skip+=(route:parked)
+# The owner's routing exclusion (#672), a hold, and an issue another engine works on (#904): never
+# routed, here or by travel-cycle.sh's route request.
+skip+=(route:parked hold "hive: in progress")
 if [[ -s "$state/route-exclude" ]]; then
   while IFS= read -r l; do skip+=("$l"); done < <(sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' "$state/route-exclude" | awk 'NF')
 fi

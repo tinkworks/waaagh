@@ -222,7 +222,8 @@ labels() { jq -r '[.labels[].name] | join(",")' "$FX/pr.json"; }
   [ "$status" -eq 0 ]
   [ "$output" = "confirmed: PR 7 has the evidence comment u3 (2026-11-07T05:00:00Z)" ]
   run "$SCRIPTS/claim-check.sh" evidence --repo o/r --issue 7 --match "verified on Duo" --since 2026-11-08T00:00:00Z
-  [ "$status" -eq 3 ] && [ "$output" = 'refuted: no comment on issue 7 contains "verified on Duo" since 2026-11-08T00:00:00Z' ]
+  [ "$status" -eq 3 ]
+  [ "$output" = 'refuted: no comment on issue 7 contains "verified on Duo" since 2026-11-08T00:00:00Z' ]
   # Comments not all read refute nothing.
   ORCHESTRATE_COMMENT_PAGES=1 run "$SCRIPTS/claim-check.sh" evidence --repo o/r --pr 7 --match "on a Pixel"
   [ "$status" -eq 4 ]

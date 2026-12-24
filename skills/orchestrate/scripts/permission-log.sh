@@ -138,9 +138,9 @@ subs_xcrun=" altool devicectl lipo notarytool otool simctl stapler swift xcodebu
 subs_waaagh=" build "
 subs_fly=" apps auth certs config deploy ips logs machine machines proxy releases scale secrets ssh status volumes "
 subs_flyctl=$subs_fly
-subs_launchctl=" bootout bootstrap disable enable kickstart kill list load print unload "
 subs_bazel=" aquery build clean cquery fetch help info mod query run shutdown sync test version "
 subs_bazelisk=$subs_bazel
+subs_launchctl=" bootout bootstrap disable enable kickstart kill list load print unload "
 
 # subs_of PROG: set SUBS to PROG's subcommands; 1 if it takes none we log. The lists are top-level
 # one-line assignments (no multi-line case arm, which bashcov on Linux misattributes), found by name.
@@ -190,9 +190,9 @@ gh_group() {
 grp_xcrun_simctl=" addmedia boot bootstatus clone create delete diagnose erase get_app_container getenv help install io keychain "
 grp_xcrun_simctl+=" launch list listapps location logverbose openurl pbcopy pbpaste privacy push rename runtime shutdown spawn "
 grp_xcrun_simctl+=" status_bar terminate ui uninstall "
-grp_waaagh_build=" cancel history queue run serve shutdown status uninstall "
 grp_fly_machine=" clone cordon create destroy exec kill list restart run start status stop suspend uncordon update "
 grp_flyctl_machine=$grp_fly_machine
+grp_waaagh_build=" cancel history queue run serve shutdown status uninstall "
 
 # group PROG SUB: set SUBS to the commands under PROG SUB; 1 where there is no second level.
 group() {

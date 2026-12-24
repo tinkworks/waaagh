@@ -38,7 +38,8 @@
 #   that runs a command or writes a file (rg --pre, jj --config, kubectl --kubeconfig, cargo tree
 #   --config, tree -o, file -C, actionlint -shellcheck, typos -w, sysctl name=value, memory_pressure -l,
 #   xcrun simctl list --json-output=FILE), that run what the checkout names (cargo fmt: an alias or a
-#   toolchain path), or that can print secrets (fly logs, fly machine status --display-config) are not on the read-only list.
+#   toolchain path), or that can print secrets (fly logs, fly machine status --display-config) are not
+#   on the read-only list.
 # Env: WAAAGH_PERMISSION_LOG=on (the hook's opt-in), ORCHESTRATE_STATE_DIR, ORCHESTRATE_NOW (clock, tests).
 # Exit: 0; the hook always 0; 2 a usage error.
 # shellcheck disable=SC2034 # the subs_*, ghsubs_* and grp_* lists are read by name (${!v}) in subs_of, gh_group and group

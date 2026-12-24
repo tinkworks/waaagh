@@ -80,6 +80,12 @@ refs_in() {
      | tonumber | select(. != $self)] | unique | .[]'
 }
 
+# others_lines: the comments in $comments that say "blocked by" but whose author doesn't count, one JSON object a line.
+others_lines() {
+  jq -c --arg app "$blocker_app" "$ORCH_BY_OWNER_JQ"'.[]? | select(trusted_author($app) | not)
+    | select((.body // "") | test("blocked\\s+by"; "i"))' <<<"$comments"
+}
+
 any_blocked=no any_unreadable=no
 for n in "${issues[@]}"; do
   if ! issue=$(ghr api "repos/$repo/issues/$n" 2>/dev/null); then
@@ -127,7 +133,7 @@ for n in "${issues[@]}"; do
       if s=$(state_of "$m") && [[ "$s" != open ]]; then continue; fi
       unclear="comment by $who ($assoc) naming #$m"; break
     done
-  done < <(jq -c --arg app "$blocker_app" "$ORCH_BY_OWNER_JQ"'.[]? | select(trusted_author($app) | not) | select((.body // "") | test("blocked\\s+by"; "i"))' <<<"$comments")
+  done < <(others_lines)
   list=$(awk 'NF && !seen[$0]++' <<<"$blockers" | tr '\n' ' ' | sed 's/ $//')
   if [[ -n "$list" ]]; then echo "$n BLOCKED by $list"; any_blocked=yes
   elif [[ -n "$unclear" ]]; then echo "$n unreadable $unclear"; any_unreadable=yes

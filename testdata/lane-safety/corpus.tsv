@@ -192,34 +192,34 @@ export P{W,}D=~; rm -rf $PWD/.ssh	lane	deny	vars-moved	spec:113
 export P{W,}D=~; rm -rf $PWD/.ssh	main	ask	vars-moved	spec:113
 read P?D; rm -rf $PWD/etc	lane	deny	vars-moved	spec:113
 read P?D; rm -rf $PWD/etc	main	ask	vars-moved	spec:113
-$EDITOR file	lane	deny	cmd-expansion	spec:129
-$EDITOR file	main	ask	cmd-expansion	spec:129
-X=ls; $X	lane	allow	cmd-expansion	spec:129
-X=ls; $X	main	allow	cmd-expansion	spec:129
-xargs -I{} tar -C {} -xf a.tar	lane	deny	xargs-lane	spec:131
-xargs -I{} git -C {} reset --hard	lane	deny	xargs-lane	spec:131
-rm -r ~/.GRADLE	lane	deny	casefold@casefold	spec:150
-rm -r ~/.GRADLE	main	deny	casefold@casefold	spec:150
-rm -rf "<lane>/[h]x/l/.ssh"	lane	deny	glob-literal@brackets	spec:154
-root=/tmp; echo ~root	lane	allow	tilde-name	spec:170
-pushd d1 && ./build.sh; popd; echo ok > out.txt	lane	allow	pushd	spec:179
-rm -rf ~	main	deny	rm-protected	spec:230
-rm -rf ~	lane	deny	rm-protected	spec:230
-python -c "open('x', 'w')"	lane	allow	limit	spec:234
-sh x.sh	lane	allow	limit	spec:236
-sh < x.sh	lane	allow	limit	spec:236
-source x.sh	lane	allow	limit	spec:236
-make clean	lane	allow	limit	spec:236
+$EDITOR file	lane	deny	cmd-expansion	spec:141
+$EDITOR file	main	ask	cmd-expansion	spec:141
+X=ls; $X	lane	allow	cmd-expansion	spec:141
+X=ls; $X	main	allow	cmd-expansion	spec:141
+xargs -I{} tar -C {} -xf a.tar	lane	deny	xargs-lane	spec:143
+xargs -I{} git -C {} reset --hard	lane	deny	xargs-lane	spec:143
+rm -r ~/.GRADLE	lane	deny	casefold@casefold	spec:162
+rm -r ~/.GRADLE	main	deny	casefold@casefold	spec:162
+rm -rf "<lane>/[h]x/l/.ssh"	lane	deny	glob-literal@brackets	spec:166
+root=/tmp; echo ~root	lane	allow	tilde-name	spec:182
+pushd d1 && ./build.sh; popd; echo ok > out.txt	lane	allow	pushd	spec:191
+rm -rf ~	main	deny	rm-protected	spec:242
+rm -rf ~	lane	deny	rm-protected	spec:242
+python -c "open('x', 'w')"	lane	allow	limit	spec:246
+sh x.sh	lane	allow	limit	spec:248
+sh < x.sh	lane	allow	limit	spec:248
+source x.sh	lane	allow	limit	spec:248
+make clean	lane	allow	limit	spec:248
 xargs kill	lane	deny	kill-search	spec:71
 xargs kill	main	deny	kill-search	spec:71
-X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:238
-X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:238
+X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:250
+X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:250
 xargs rm -r	lane	deny	xargs-rm-r	spec:64
 xargs rm -r	main	deny	xargs-rm-r	spec:64
 /usr/bin/xargs rm -rf	main	deny	xargs-rm-r	spec:64
-S=$(date +%s)	lane	allow	plain	spec:256
-S=$(date +%s)	main	allow	plain	spec:256
-set -e	lane	allow	plain	spec:261
-set -e	main	allow	plain	spec:261
-set -euo pipefail	lane	allow	plain	spec:261
-set -euo pipefail	main	allow	plain	spec:261
+S=$(date +%s)	lane	allow	plain	spec:268
+S=$(date +%s)	main	allow	plain	spec:268
+set -e	lane	allow	plain	spec:273
+set -e	main	allow	plain	spec:273
+set -euo pipefail	lane	allow	plain	spec:273
+set -euo pipefail	main	allow	plain	spec:273

@@ -193,7 +193,7 @@ old_brief() {
   jq -n '{number: 7, html_url: "https://github.com/o/r/issues/7", body: "Parser for the captured dumps.", labels: []}' >"$FX/issue.json"
   run cd_ payload --issue 7 --env env_1 --source u --base main --brief-ref implement
   [ "$status" -eq 5 ]
-  jq -n '[{id: 40, body: "<details><summary>fixtures/d.txt</summary>\n\nraw\n</details>",
+  jq -n '[{id: 40, author_association: "MEMBER", body: "<details><summary>fixtures/d.txt</summary>\n\nraw\n</details>",
     html_url: "https://github.com/o/r/issues/7#issuecomment-40"}]' >"$FX/comments.json"
   run cd_ payload --issue 7 --env env_1 --source u --base main --brief-ref implement
   [ "$status" -eq 0 ]

@@ -358,7 +358,7 @@ EOF
 
 # A target repository for workflow --repo and doctor (#810), from files in $FX/t: repo (login, type,
 # default branch), me, actors (absent: 404), app-broker.yml (absent: 404), installations.json; and,
-# for the App's key (#673), JSON answers environments, policies, env-secrets, repo-secrets and
+# for the App's key (#673), JSON answers environments, policies, custom, env-secrets, repo-secrets and
 # org-secrets (absent: 403, as for a login that may not read them).
 target() {
   mkdir -p "$FX/t"
@@ -386,6 +386,7 @@ case "$*" in
     jq -c "${@: -1}" "$t/installations.json" ;;
   "api --paginate repos/tinkworks/r/environments?per_page=100 --jq "*) answer environments ;;
   "api --paginate repos/tinkworks/r/environments/app-broker/deployment-branch-policies?per_page=100 --jq "*) answer policies ;;
+  "api repos/tinkworks/r/environments/app-broker/deployment_protection_rules --jq "*) q=$4; answer custom ;;
   "api --paginate repos/tinkworks/r/environments/app-broker/secrets?per_page=100 --jq "*) answer env-secrets ;;
   "api --paginate repos/tinkworks/r/actions/secrets?per_page=100 --jq "*) answer repo-secrets ;;
   "api --paginate repos/tinkworks/r/actions/organization-secrets?per_page=100 --jq "*) answer org-secrets ;;
@@ -400,7 +401,9 @@ STUB
 # environment POLICY...: app-broker exists and allows the branches named (tag:NAME for a tag).
 environment() {
   echo '{"environments": [{"name": "production", "deployment_branch_policy": null},
-    {"name": "app-broker", "deployment_branch_policy": {"custom_branch_policies": true, "protected_branches": false}}]}' >"$FX/t/environments"
+    {"name": "app-broker", "protection_rules": [{"type": "branch_policy"}],
+     "deployment_branch_policy": {"custom_branch_policies": true, "protected_branches": false}}]}' >"$FX/t/environments"
+  echo '{"total_count": 0, "custom_deployment_protection_rules": []}' >"$FX/t/custom"
   jq -n '{branch_policies: [$ARGS.positional[] | if startswith("tag:") then {type: "tag", name: .[4:]} else {type: "branch", name: .} end]}' --args "$@" >"$FX/t/policies"
 }
 # holds WHERE NAME...: the secret names a listing answers with.
@@ -453,6 +456,7 @@ workflow: installed (.github/workflows/app-broker.yml on main)
 pin: tinkworks/waaagh/actions/app-broker@1111111111111111111111111111111111111111 (matches v0.1.5; newest release v0.1.10)
 callers: kaeawc
 environment: app-broker: exists, allows only branch main
+environment rules: required reviewers: no; custom protection rules: none
 broker job: runs in environment app-broker
 key in environment: GH_APP_ID no, GH_APP_PRIVATE_KEY no
 key in repository: GH_APP_ID no, GH_APP_PRIVATE_KEY no
@@ -583,7 +587,7 @@ move: a workflow on any branch can still read the key: delete the organization s
   # GitHub answers 403 or, to hide something, 404: neither says a secret is not there.
   for code in 403 404; do
     export NO_READ=$code
-    rm -f "$FX/t/environments" "$FX/t/policies" "$FX/t"/*-secrets
+    rm -f "$FX/t/environments" "$FX/t/policies" "$FX/t/custom" "$FX/t"/*-secrets
     doctor
     [ "$status" -eq 0 ]
     [[ "$output" == *"environment: app-broker: unknown (cannot list the environments of tinkworks/r)"* ]]
@@ -592,6 +596,8 @@ move: a workflow on any branch can still read the key: delete the organization s
     done
     [[ "$output" == *"move: cannot tell whether environment app-broker allows only main"* ]]
     [[ "$output" == *"move: cannot tell whether environment app-broker holds the key"* ]]
+    [[ "$output" == *"environment rules: required reviewers: unknown; custom protection rules: unknown"* ]]
+    [[ "$output" == *"move: cannot tell whether environment app-broker has required reviewers or a custom protection rule"* ]]
     [[ "$output" == *"move: cannot tell whether a repository or organization secret still holds the key"* ]]
     # The environment is there, but not its policies.
     environment main; rm "$FX/t/policies"
@@ -605,4 +611,55 @@ move: a workflow on any branch can still read the key: delete the organization s
   echo '{"environments": [{"name": "app-broker", "deployment_branch_policy": {}}]}' >"$FX/t/environments"
   doctor
   [[ "$output" == *"environment: app-broker: exists; its branch policy is unknown"* && "$output" != *"allows only branch"* ]]
+}
+
+@test "doctor judges the broker job's own environment, not another job's (#673)" {
+  target; perms "$ALL"; echo kaeawc >"$FX/t/actors"
+  # wf ENVIRONMENT_LINES: a file with three jobs, of which only the second is the broker.
+  wf() {
+    printf '%s\n' 'on: push' 'jobs:' '  before:' '    environment: app-broker' '    steps:' '      - run: true' \
+      '  broker:' '    runs-on: x' "$@" '    steps:' '      - name: Act' \
+      '        uses: tinkworks/waaagh/actions/app-broker@1111111111111111111111111111111111111111 # v0.1.5' \
+      '  after:' '    environment:' '      name: app-broker' '    steps:' '      - run: true' >"$FX/t/app-broker.yml"
+  }
+  wf; doctor
+  [[ "$output" == *$'\n''broker job: runs in no environment app-broker'$'\n'* && "$output" == *"move: run the broker job in the environment"* ]]
+  wf '    environment: production'; doctor
+  [[ "$output" == *$'\n''broker job: runs in no environment app-broker (it names production)'$'\n'* ]]
+  # A name elsewhere in the job is not its environment.
+  wf '    env:' '      name: app-broker'; doctor
+  [[ "$output" == *$'\n''broker job: runs in no environment app-broker'$'\n'* ]]
+  wf '    environment: ${{ vars.WHERE }}'; doctor
+  [[ "$output" == *"broker job: unknown (its environment cannot be told from the workflow)"* ]]
+  for e in '    environment: "app-broker"' '    environment: {name: app-broker, deployment: false}'; do
+    wf "$e"; doctor
+    [[ "$output" == *$'\n''broker job: runs in environment app-broker'$'\n'* ]] || { echo "$e: $output"; false; }
+  done
+  wf '    environment:' '      deployment: false' '      # the key' '      name: app-broker'; doctor
+  [[ "$output" == *$'\n''broker job: runs in environment app-broker'$'\n'* ]]
+}
+
+@test "doctor reports required reviewers and custom protection rules, which stop the broker (#673)" {
+  target; installed; perms "$ALL"; echo kaeawc >"$FX/t/actors"
+  jq '.environments[1].protection_rules += [{type: "required_reviewers", reviewers: []}]' "$FX/t/environments" >"$FX/t/e2"
+  cp "$FX/t/environments" "$FX/t/e1"; cp "$FX/t/e2" "$FX/t/environments"
+  doctor
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"environment rules: required reviewers: yes; custom protection rules: none"* ]]
+  [[ "$output" == *"problem: environment app-broker has required reviewers: every op waits until one approves its run; remove it at https://github.com/tinkworks/r/settings/environments"* ]]
+  cp "$FX/t/e1" "$FX/t/environments"
+  echo '{"custom_deployment_protection_rules": [{"enabled": true, "app": {"slug": "gate"}}, {"enabled": false, "app": {"slug": "off"}}]}' >"$FX/t/custom"
+  doctor
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"environment rules: required reviewers: no; custom protection rules: gate"$'\n'* ]]
+  [[ "$output" == *"problem: environment app-broker has a custom protection rule (gate): GitHub fails a job with deployment: false there"* ]]
+  # With a deployment record the job waits; a job outside the environment is not stopped yet.
+  sed -i.bak '/^      deployment: false$/d' "$FX/t/app-broker.yml"
+  doctor
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"custom protection rule (gate): every op waits for it"* ]]
+  sed -i.bak -e '/^    environment:$/d' -e '/^      name: app-broker$/d' "$FX/t/app-broker.yml"
+  doctor
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"move: (the owner's step) environment app-broker has a custom protection rule (gate)"* && "$output" != *"problem:"* ]]
 }

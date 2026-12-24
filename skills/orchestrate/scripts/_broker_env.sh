@@ -7,24 +7,26 @@
 
 BROKER_ENV=app-broker
 BROKER_NAMES="GH_APP_ID GH_APP_PRIVATE_KEY"
-env_state="" env_note="" env_blocks=""
+env_state="" env_note="" env_blocks="" env_reviewers="" env_custom=""
 _broker_dir=${BASH_SOURCE[0]%/*}
 _broker_rd() { "$_broker_dir/gh-read.sh" -- "$@" 2>/dev/null; }
 
 # broker_env_read REPO DEFAULT_BRANCH -> env_state (only: exists and allows only DEFAULT_BRANCH;
 # open: exists and allows something else; absent; unknown), env_note (that in words) and
-# env_blocks=yes when no policy lets DEFAULT_BRANCH in.
+# env_blocks=yes when no policy lets DEFAULT_BRANCH in. env_reviewers: yes, no or unknown, whether
+# a run waits for a required reviewer.
 broker_env_read() {
-  local repo=$1 branch=$2 envs kind="" name k type n=0 match=no odd=no list=""
-  env_state=unknown env_note="unknown (cannot list the environments of $repo)" env_blocks=no
+  local repo=$1 branch=$2 envs kind="" name k rev type n=0 match=no odd=no list=""
+  env_state=unknown env_note="unknown (cannot list the environments of $repo)" env_blocks=no env_reviewers=unknown
   envs=$(_broker_rd api --paginate "repos/$repo/environments?per_page=100" --jq \
-    '.environments[] | [.name, (.deployment_branch_policy | if . == null then "any" elif .custom_branch_policies then "custom" elif .protected_branches then "protected" else "?" end)] | @tsv') || return 0
-  while IFS=$'\t' read -r name k; do
+    '.environments[] | [.name, (.deployment_branch_policy | if . == null then "any" elif .custom_branch_policies then "custom" elif .protected_branches then "protected" else "?" end),
+      (.protection_rules | if . == null then "unknown" elif any(.[]; .type == "required_reviewers") then "yes" else "no" end)] | @tsv') || return 0
+  while IFS=$'\t' read -r name k rev; do
     # Environment names are not case sensitive on GitHub.
-    [[ "$(tr '[:upper:]' '[:lower:]' <<<"$name")" != "$BROKER_ENV" ]] || kind=$k
+    [[ "$(tr '[:upper:]' '[:lower:]' <<<"$name")" != "$BROKER_ENV" ]] || { kind=$k env_reviewers=$rev; }
   done <<<"$envs"
   case "$kind" in
-    "") env_state=absent env_note="absent"; return 0 ;;
+    "") env_state=absent env_note="absent" env_reviewers=no; return 0 ;;
     any) env_state=open env_note="exists, but allows every branch and tag"; return 0 ;;
     protected) env_state=open env_note="exists, but allows every protected branch, not $branch by name"; return 0 ;;
     custom) ;;
@@ -51,6 +53,47 @@ broker_env_read() {
   else
     env_state=open env_note="exists, but does not allow only branch $branch (it allows: ${list:-nothing})"
   fi
+}
+
+# broker_custom_read REPO -> env_custom: none, unknown, or the names of the GitHub Apps whose custom
+# deployment protection rules the environment has enabled.
+broker_custom_read() {
+  env_custom=$(_broker_rd api "repos/$1/environments/$BROKER_ENV/deployment_protection_rules" --jq \
+    '[.custom_deployment_protection_rules[] | select(.enabled != false) | .app.slug // "an App"] | if length == 0 then "none" else join(", ") end') || env_custom=""
+  env_custom=${env_custom:-unknown}
+}
+
+# broker_job_env: from a workflow on stdin, one line `NAME<TAB>DEPLOYMENT` for each job that uses
+# actions/app-broker: the environment of that job, not of another (`-` when it has none, `?` for one
+# this cannot read, such as an expression), and its `deployment` (`-` when not given).
+broker_job_env() {
+  awk '
+    function flush() { if (uses) print (name == "" ? "-" : name) "\t" (dep == "" ? "-" : dep); uses = 0; name = dep = ""; inside = 0 }
+    function plain(v) { return v ~ /^[A-Za-z0-9._\/-]+$/ ? v : "?" }
+    /^[[:space:]]*(#|$)/ { next }
+    { sub(/[[:space:]]+#.*$/, ""); sub(/[[:space:]]+$/, ""); gsub(/["\047]/, ""); match($0, /[^ ]/); ind = RSTART; s = substr($0, ind) }
+    ind == 1 { flush(); jobs = (s == "jobs:"); jobind = keyind = 0; next }
+    !jobs { next }
+    !jobind { jobind = ind }
+    ind == jobind { flush(); keyind = 0; next }
+    !keyind { keyind = ind }
+    ind == keyind { inside = 0 }
+    ind == keyind && s ~ /^environment:/ {
+      v = s; sub(/^environment:[ ]*/, "", v)
+      if (v == "") { inside = 1; name = "?" }
+      else if (v ~ /^\{.*\}$/) {
+        name = "?"; gsub(/^\{|\}$/, "", v); n = split(v, part, ",")
+        for (i = 1; i <= n; i++) {
+          gsub(/^[ ]+|[ ]+$/, "", part[i]); x = part[i]
+          if (sub(/^name:[ ]*/, "", x)) name = plain(x); else if (sub(/^deployment:[ ]*/, "", x)) dep = plain(x)
+        }
+      } else name = plain(v)
+      next
+    }
+    inside && s ~ /^name:/ { v = s; sub(/^name:[ ]*/, "", v); name = plain(v) }
+    inside && s ~ /^deployment:/ { v = s; sub(/^deployment:[ ]*/, "", v); dep = plain(v) }
+    s ~ /^(-[ ]+)?uses:[ ]*[^ ]*actions\/app-broker(@|$)/ { uses = 1 }
+    END { flush() }'
 }
 
 # broker_env_fix REPO DEFAULT_BRANCH -> the owner's commands for what broker_env_read found, one per line.

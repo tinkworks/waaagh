@@ -217,6 +217,7 @@ App) on any other target repository; the store does not need it. The scripts kno
     `deployment: false`, which leaves the record out and keeps the environment's secrets and
     its branch policy. It does not work with a custom deployment protection rule (a GitHub App's):
     the job fails, so give this environment none. A required reviewer would hold every request.
+    `doctor` reports both.
   - The move, in order: the environment with its policy in each repository; the new `app-broker.yml`
     there (a Dependabot bump moves only the pin, so regenerate the file by PR and keep its
     `dispatch-workflows` list); the owner's `app-broker-key.sh --pem FILE --apply R...`; every other
@@ -225,7 +226,11 @@ App) on any other target repository; the store does not need it. The scripts kno
   - `app-broker.sh doctor --repo R` says how far a repository is, read-only (`move:` lines).
     What its login may not read is `unknown`.
   - `app-broker-key.sh` is the owner's, in a terminal. An agent never runs it, and never handles
-    the key.
+    the key. The `.pem` must be a plain file that only the owner can open (`chmod 600`: a browser saves
+    it readable; a symbolic link is refused) and hold one valid RSA key and nothing else. `set` means
+    that `gh` exited 0 for both names; anything else is `failed`, with what was written and how to
+    finish. It cannot tell another App's key from this one's, and the environment's copy wins at once,
+    so have the broker do one op (a `status`) after the write, before any other copy is deleted.
 - **The token.** One step mints an installation token with `actions/create-github-app-token`,
   scoped to that repository and to the permissions the write needs (`statuses`; `contents` and
   `pull-requests` for `merge`, plus `workflows` only when the PR changes a file in

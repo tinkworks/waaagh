@@ -48,7 +48,9 @@
 #           installation), op status|merge|rerun|dispatch (the App permission each needs: ok,
 #           missing or unknown where GitHub gives no read), then the fixes it found, as commands.
 #           Where the App's key is (#673): environment (whether app-broker exists and allows only the
-#           default branch), broker job (whether the installed workflow runs in it), and key in
+#           default branch), environment rules (required reviewers would hold every run; a custom
+#           protection rule fails a job with deployment: false), broker job (whether the job that uses
+#           the action runs in the environment, whatever another job of the file does), and key in
 #           environment|repository|organization: whether each holds GH_APP_ID and GH_APP_PRIVATE_KEY
 #           (yes, no, or unknown when this login may not read it). Names only: GitHub never returns a
 #           value. `move:` lines say what is left until only the environment holds the key; they do
@@ -215,20 +217,27 @@ if [[ "$op" == doctor ]]; then
     fixes+=("$actors_fix")
   fi
   # Where the App's key can be read (#673).
-  env_state="" env_note="" env_blocks=""   # set by broker_env_read
+  env_state="" env_note="" env_blocks="" env_reviewers="" env_custom=""   # set by _broker_env.sh
   broker_env_read "$repo" "$default_branch"
   echo "environment: $BROKER_ENV: $env_note"
-  jobenv=no in_env="" in_repo="" in_org=""
-  if [[ -z "$wf" ]]; then jobenv=unknown
-  elif awk -v e="$BROKER_ENV" '
-      { sub(/[[:space:]]+#.*$/, ""); gsub(/["\047]/, "") }
-      $1 == "environment:" { if ($2 == e) found = 1; match($0, /[^ ]/); ind = RSTART; inside = ($2 == ""); next }
-      inside && NF { match($0, /[^ ]/); if (RSTART <= ind) inside = 0; else if ($1 == "name:" && $2 == e) found = 1 }
-      END { exit !found }' <<<"$wf"; then jobenv=yes; fi
+  if [[ "$env_state" == absent ]]; then env_custom=none; else broker_custom_read "$repo"; fi
+  [[ "$env_state" == absent ]] || echo "environment rules: required reviewers: $env_reviewers; custom protection rules: $env_custom"
+  # The job that uses the broker action, not another job of the file.
+  jobenv="" jobname="" nodeploy=no in_env="" in_repo="" in_org=""
+  while IFS=$'\t' read -r name v; do
+    [[ -n "$name" ]] || continue
+    [[ "$v" != false ]] || nodeploy=yes
+    if [[ "$(tr '[:upper:]' '[:lower:]' <<<"$name")" == "$BROKER_ENV" ]]; then jobenv=${jobenv:-yes}
+    elif [[ "$name" == "?" ]]; then [[ "$jobenv" == no ]] || jobenv=unknown
+    else jobenv=no jobname=$name; fi
+  done < <([[ -z "$wf" ]] || broker_job_env <<<"$wf")
+  jobenv=${jobenv:-unknown}
   case "$jobenv" in
     yes) echo "broker job: runs in environment $BROKER_ENV" ;;
-    no) echo "broker job: runs in no environment $BROKER_ENV" ;;
-    *) echo "broker job: unknown (no workflow read)" ;;
+    no) [[ "$jobname" == - ]] && v="" || v=" (it names $jobname)"
+      echo "broker job: runs in no environment $BROKER_ENV$v" ;;
+    *) [[ -z "$wf" ]] && v="no workflow read" || v="its environment cannot be told from the workflow"
+      echo "broker job: unknown ($v)" ;;
   esac
   if [[ "$env_state" == absent ]]; then in_env="no no"
   else broker_names_read in_env "repos/$repo/environments/$BROKER_ENV/secrets"; fi
@@ -262,6 +271,21 @@ if [[ "$op" == doctor ]]; then
   # What would refuse an op: a policy that keeps the default branch out, or a name no source gives the job.
   [[ "$jobenv" != yes || "$env_blocks" != yes ]] ||
     problems+=("environment $BROKER_ENV does not let $default_branch in: every op is refused")
+  # Two rules that stop the broker (#673): a reviewer has to approve each run, and a custom rule fails
+  # a job with deployment: false, or holds one without it. Before the job runs there, a step to take.
+  rules=()
+  [[ "$env_reviewers" != yes ]] || rules+=("environment $BROKER_ENV has required reviewers: every op waits until one approves its run")
+  case "$env_custom" in
+    none | unknown) ;;
+    *) [[ "$nodeploy" == yes || "$jobenv" != yes ]] && v="GitHub fails a job with deployment: false there" || v="every op waits for it"
+      rules+=("environment $BROKER_ENV has a custom protection rule ($env_custom): $v") ;;
+  esac
+  for v in ${rules[@]+"${rules[@]}"}; do
+    v+="; remove it at https://github.com/$repo/settings/environments"
+    if [[ "$jobenv" == yes ]]; then problems+=("$v"); else moves+=("(the owner's step) $v"); fi
+  done
+  [[ "$env_reviewers" != unknown && "$env_custom" != unknown ]] ||
+    moves+=("cannot tell whether environment $BROKER_ENV has required reviewers or a custom protection rule, which would stop the broker")
   for name in $BROKER_NAMES; do
     if [[ "$name" == GH_APP_ID ]]; then v="${in_repo% *} ${in_org% *}" k=${in_env% *}; else v="${in_repo#* } ${in_org#* }" k=${in_env#* }; fi
     [[ "$jobenv" == no ]] || v+=" $k"

@@ -406,3 +406,30 @@ touched() { # N FILE: something just happened on item N
   run cyc
   [ "$(starts review)" -eq 4 ]
 }
+
+@test "a label nobody took is no start: with the usage spent for hours, nothing is given up" {
+  setup_burst
+  fresh() { touched 40 issues; for n in 10 11 12; do touched "$n" prs; done; }   # GitHub does it when a label changes
+  ready_issues 40 40
+  pr 10; pr 11; pr 12
+  printf '10\tREADY\t%s\tMERGEABLE\t3\t-\n11\tBLOCK\t%s\tMERGEABLE\t2\tfail:lint\n12\tBLOCK\t%s\tMERGEABLE\t2\tthreads=1\n' "${H40:0:9}" "${B40:0:9}" "${C40:0:9}" >"$FX/rows"
+  for _ in 1 2 3 4 5; do                    # no worker starts, so every label goes stale
+    run cyc; fresh; run cyc                 # a pull request whose label one pass clears is asked for by the next
+    [[ "$output" != *"gave up"* ]]
+    [ "$(labels_of 40)|$(labels_of 10)|$(labels_of 11)|$(labels_of 12)" = "cloud-dispatch cloud-dispatched cloud-ready|cloud-review|cloud-repair|cloud-repair" ]
+    fresh
+    later $((4 * 3600))
+  done
+  # Usage is back: from here each start counts, and the ones before still don't.
+  for i in 1 2 3; do
+    run cyc; fresh; run cyc
+    [[ "$output" != *"gave up review"* && "$(labels_of 40)" == *"cloud-dispatch "* ]]
+    claim implement 40; claim review 10; finish review 10; claim repair 11; finish repair 11
+    if ((i == 1)); then claim repair 12; finish repair 12; fi
+    fresh
+    later $((4 * 3600))
+  done
+  run cyc
+  [[ "$output" == *" reviews=0 repairs=0 dispatched=0 "* ]]
+  for w in "dispatch #40" "review #10" "repair #11" "repair #12"; do [[ "$output" == *"gave up $w "* ]]; done
+}

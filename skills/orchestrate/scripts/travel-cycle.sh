@@ -191,14 +191,17 @@ add_label() { write api -X POST "repos/$repo/issues/$1/labels" -f "labels[]=$2";
 remove_label() { write api -X DELETE "repos/$repo/issues/$1/labels/$2"; }
 # drop_label N L: remove_label where L may be gone already (a 404 is no failure).
 drop_label() { remove_label "$1" "$2" 2>/dev/null || true; }
-# starts ITEM LABEL [HEAD] [SINCE]: how often the journal says LABEL was added to ITEM: a PR's at HEAD since
-# SINCE (a threads repair fixes no check, so it doesn't count), an issue's since its last merged PR.
+# starts ITEM LABEL [HEAD] [SINCE] [threads]: how many workers LABEL started for ITEM, per the journal: for a PR
+# at HEAD since SINCE, for an issue since its last merged work/N-auto PR. A label that went stale was never
+# taken, so it started nobody. A threads repair fixes no check: it counts only when the last argument says so.
 starts() {
   local head=${3:-}
   [[ -f "$sdir/journal.tsv" ]] || { echo 0; return; }
-  awk -F'\t' -v d="item=$1 label=$2 " -v h="${head:0:9}" -v since="${4:-}" -v m="item=$1 label=cloud-dispatched pr=" '
-    $3 == "label-cleared" && h == "" && index($4, m) == 1 { c = 0 }
-    $3 == "label" && index($4 " ", d) == 1 && (h == "" || index($4 " ", " head=" h " ")) && $1 >= since && $4 !~ / kind=threads$/ { c++ }
+  awk -F'\t' -v d="item=$1 label=$2 " -v h="${head:0:9}" -v since="${4:-}" -v t="${5:-}" -v m="item=$1 label=cloud-dispatched pr=" '
+    $3 == "label-cleared" && h == "" && index($4, m) == 1 { c = last = 0 }
+    index($4 " ", d) != 1 { next }
+    $3 == "label" { last = ((h == "" || index($4 " ", " head=" h " ")) && $1 >= since && (t != "" || $4 !~ / kind=threads$/)) ? 1 : 0; c += last }
+    $3 == "label-stale" { c -= last; last = 0 }
     END { print c + 0 }' "$sdir/journal.tsv"
 }
 hours_since() { echo $(( (now - $(jq -rn --arg t "$1" '$t | fromdateiso8601' 2>/dev/null || echo "$now")) / 3600 )); }
@@ -499,13 +502,10 @@ recent_repair() { # N: a cloud-repair label added in the last hour, per the jour
   [[ -f "$sdir/journal.tsv" ]] || return 1
   awk -F'\t' -v n="item=$1 " -v since="$(orch_iso $((now - 3600)))" '$1 >= since && $3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ { f = 1 } END { exit !f }' "$sdir/journal.tsv"
 }
-# head_repaired N HEAD [threads]: a cloud-repair label was ever journaled for N at HEAD (its first 9
-# characters). A threads repair only answers threads, so it counts for another threads repair alone:
-# a review that finds the answer inadequate still gets its own fix-first repair at that head.
-head_repaired() {
-  [[ -f "$sdir/journal.tsv" ]] || return 1
-  awk -F'\t' -v n="item=$1 " -v h="head=${2:0:9}" -v t="${3:-}" '(t != "" || $4 !~ / kind=threads$/) && $3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ && index($4 " ", h " ") { f = 1 } END { exit !f }' "$sdir/journal.tsv"
-}
+# head_repaired N HEAD [threads]: a repair of N at HEAD was started. A threads repair only answers
+# threads, so it counts for another threads repair alone: a review that finds the answer inadequate
+# still gets its own fix-first repair at that head.
+head_repaired() { (($(starts "$1" cloud-repair "$2" "" "${3:-}") > 0)); }
 # A fix-first verdict is a failing commit status, not a failing check run, and readiness ignores
 # orchestrate/review (#610), so the row alone never shows it: read the App's status at the head
 # (#647). It needs one repair per head: a repair that pushes nothing is not sent again. Once the

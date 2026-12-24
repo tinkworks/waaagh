@@ -83,8 +83,9 @@ request and ten workers in three minutes (#904). The order of the labels now kee
 - **Giving up.** Every start is paid for, so a worker that gets nowhere is not started for ever. After
   3 automatic starts a pass stops and lists the item under `for the owner:` ("gave up ..."): an issue
   with no merged PR since the first of them, a PR whose check still fails at the same head (its other
-  repairs get 1), a PR whose review posted no status at that head. A merged PR, a push or a posted
-  status starts the count again. The worker's label, added by hand, starts one more at any time.
+  repairs get 1), a PR whose review posted no status at that head. The issue's merged
+  `work/<N>-auto` PR, a push or a posted status starts the count again. A label nobody took, which the
+  stale rule removes, is no start: spent usage or a dropped event gives nothing up. The worker's label, added by hand, starts one more at any time.
 - **Triage and the fix lane take turns.** No issue is dispatched while `cloud-triage` or
   `cloud-triaging` is on it. Left on the `main-red` issue by a dead run, they go after 3 hours.
 - **What is left.** A label added by somebody else, or by a CI tick, in the minute between the start and

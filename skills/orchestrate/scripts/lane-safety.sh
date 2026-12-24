@@ -4023,6 +4023,9 @@ find_words() {
       # An unread word may end -exec (`P=';'`), so a literal end after it may not be one: a start
       # in a variable then asks (fpr), and an action or no end at all is refused (xun).
       [[ "$prev" == -exec* || "$prev" == -ok* ]] || ! unread "$k" || xun=yes fpr=yes
+      # So may a brace expansion or a glob (`{\;,x}`, `[;]` beside a file named `;`).
+      um=${t//'{}'/}
+      [[ "$um" != *['*?[{']* ]] || xun=yes fpr=yes
       [[ "$t" != ';' ]] || inx=no xun=no
       [[ "$t" != + || "${prev//$'\021\022'/'{}'}" != '{}' ]] || inx=no xun=no
       if [[ $xun == yes && "$t" =~ ^-(exec|execdir|ok|okdir|delete|rm|fprint0?|fprintf|fls)$ ]]; then glob_refuse ls-cmd-expansion "find $t" "$act_why"; fi

@@ -439,3 +439,22 @@ escapes() {
   done
   done_
 }
+
+@test "find: a brace expansion or a glob may be an -exec end (#897 fifth review)" {
+  escapes
+  local c
+  # Each may end -exec before ../main: an action after it is refused.
+  for c in 'find "$X" -exec true {\;,../main} -exec touch {} +' 'find "$X" -exec true {x,\;} ../main -exec touch {} +' \
+    'find "$X" -exec true {} {+,../main} -exec touch {} +' 'find "$X" -exec true {\{\},+} ../main -exec touch {} +' \
+    'find "$X" -exec true {{},+} ../main -exec touch {} +' 'find "$X" -exec true {:..\;} ../main -exec touch {} +' \
+    "find \"\$X\" -exec true {';',../main} -exec touch {} +" 'find "$X" -exec true ""{\;,../main} -exec touch {} +' \
+    "touch ';'; find \"\$X\" -exec true [\\;] ../main -exec truncate -s 0 {} +" "touch ';'; find \"\$X\" -exec true ? ../main -exec touch {} +" \
+    "touch ';'; find \"\$X\" -exec true [\";\"] ../main -exec touch {} +" 'touch +; find "$X" -exec true {} [+] ../main -exec truncate -s 0 {} +'; do
+    expect deny "X=sub; $c" "$LANE"
+  done
+  expect ask 'X=sub; find "$X" -exec touch {} \; -exec true {\;,../main} -name \;' "$LANE"
+  for c in "find sub -exec grep -l '*.c' {} +" "find sub -exec awk '{print}' {} \\;" 'X=sub; find "$X" -exec touch {} +'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}

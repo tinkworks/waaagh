@@ -152,6 +152,11 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   rl repair --pr 5 --session trig_a >/dev/null
   comment 5 2026-09-27T12:30:00Z "REPAIR-END done: trust me" CONTRIBUTOR
   run rl settle
+  [ "${lines[0]}" = "inflight #5 session:trig_a since:2026-09-27T12:00:00Z" ]
+  # It says so: whoever wrote it, the repair would else stay in flight with no reason given.
+  [ "${lines[1]}" = "ignored #5 session:trig_a by:someone association:CONTRIBUTOR count:1 https://github.com/o/r/pull/5#issuecomment-9" ]
+  comment 5 2026-09-27T12:30:00Z "a remark" NONE
+  run rl settle
   [ "$output" = "inflight #5 session:trig_a since:2026-09-27T12:00:00Z" ]
   comment 5 2026-09-27T12:30:00Z "REPAIR-END done: fixed" NONE 'waaagh-bot[bot]'
   run rl settle
@@ -204,12 +209,13 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   rl repair --pr 7 --session trig_c >/dev/null
   comment 5 2026-09-27T11:00:00Z "REPAIR-END blocked: no device"
   echo '[]' >"$FX/comments-6.json"
-  echo '[]' >"$FX/comments-7.json"
+  comment 7 2026-09-27T12:30:00Z "REPAIR-END done: trust me" COLLABORATOR pal
   run "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main --hold-hours 12
   required_snapshot_lines
   [[ "$(snap_line verdict)" == "verdict act "*"repaired=1"*"repair-stale=1"* ]]
   [ "$(snap_line repairs)" = "repairs inflight=#6,#7 settled=#5 unknown=-" ]
   [ "$(snap_line repair-stale)" = "repair-stale #6 session:trig_b since:2026-09-26T22:00:00Z" ]
+  [ "$(snap_line repair-end-ignored)" = "repair-end-ignored #7 session:trig_c by:pal association:COLLABORATOR count:1 https://github.com/o/r/pull/7#issuecomment-9" ]
   [ "$(rl latest --pr 5 | cut -f3)" = repaired ]
 }
 

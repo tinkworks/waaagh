@@ -143,7 +143,8 @@ appends a row to `versions.tsv` (the bump rule, `../briefs/README.md`):
    exit 3) while one is in flight. It ends when the session posts its closing comment
    (`REPAIR-END done:`, `REPAIR-END blocked:` or `SUPERSEDED-CANDIDATE`, from `repair.md`):
    `review-ledger.sh settle`, which every triage tick runs, records it `repaired`; a comment
-   counts only from an OWNER, a MEMBER (`author_association`) or the App. When the
+   counts only from an OWNER, a MEMBER (`author_association`) or the App; one by anyone else ends
+   nothing and is reported as `ignored` (`repair-end-ignored` in the tick). When the
    session's run ended without that comment (the routine shows it finished or failed), record it
    yourself: `review-ledger.sh repaired --pr P --session <trigger> --note "run ended"`. A
    `repaired` PR still waits for a review of its final head; only that `ship` lets it merge.

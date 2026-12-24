@@ -137,6 +137,10 @@ ENV=env_0123abc
   cond=$(grep '^    if: ' "$f")
   [[ "$cond" == *"github.event.workflow_run.head_repository.full_name == github.repository"* ]]
   [[ "$cond" == *"github.event.workflow_run.conclusion != 'action_required'"* ]]
+  # A fork's pull request can have our head commit: its run must not share (and so cancel) our run's group.
+  for w in "$f" "$SCRIPTS/../../../.github/workflows/ci-tick.yml"; do
+    [[ "$(grep '^  group: ' "$w")" == *'${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_sha }}' ]]
+  done
   # The step itself, on a commit that is the head of our own PR 1, a fork's PR 2, a deleted fork's PR 3 and a closed PR 4.
   cat >"$T/bin/gh" <<'STUB'
 #!/usr/bin/env bash

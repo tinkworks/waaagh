@@ -135,7 +135,7 @@ query($owner:String!,$name:String!,$endCursor:String){repository(owner:$owner,na
  issues(states:OPEN,first:50,after:$endCursor){totalCount pageInfo{hasNextPage endCursor} nodes{
   number title body createdAt updatedAt author{login}
   labels(first:100){totalCount nodes{name}} milestone{title}
-  comments(last:3){totalCount nodes{author{login} authorAssociation createdAt body}}
+  comments(last:3){totalCount nodes{author{login __typename} authorAssociation createdAt updatedAt body}}
   parent{number title state repository{nameWithOwner}}
   subIssues(first:100){totalCount nodes{number state repository{nameWithOwner}}}
   blockedBy(first:50){totalCount nodes{number state repository{nameWithOwner}}}
@@ -262,7 +262,8 @@ def read_issues_rest(repo):
             "labels": {"totalCount": len(x["labels"]), "nodes": [{"name": y["name"]} for y in x["labels"]]},
             "milestone": {"title": x["milestone"]["title"]} if x.get("milestone") else None,
             "comments": {"totalCount": x["comments"], "nodes": [
-                {"author": {"login": c["user"]["login"]} if c.get("user") else None, "createdAt": c["created_at"],
+                {"author": {"login": c["user"]["login"], "__typename": c["user"].get("type")} if c.get("user") else None,
+                 "createdAt": c["created_at"], "updatedAt": c.get("updated_at"),
                  "authorAssociation": c.get("author_association"), "body": c["body"]} for c in last]},
             "parent": {"number": up["number"], "repository": {"nameWithOwner": repo_of(up["repository_url"])}} if up else None,
             "subIssues": rest_links(f"{base}/sub_issues?per_page=100") if subs != 0 else {"totalCount": 0, "nodes": []},
@@ -273,6 +274,16 @@ def read_issues_rest(repo):
     found = {"nameWithOwner": full, "visibility": (head.get("visibility") or ("private" if head.get("private") else "public")).upper(),
              "defaultBranchRef": {"name": head["default_branch"]} if head.get("default_branch") else None}
     return found, nodes, REST_LACKS
+
+
+def can_decide(c):
+    """Whether an "Owner decision" by this comment's author counts: an OWNER or MEMBER, or the waaagh-bot
+    App, which recorded decisions until 2026-12-13 (created and last edited before 2026-12-14). GraphQL
+    leaves the [bot] out of an App's login."""
+    if c.get("association") in ("OWNER", "MEMBER"):
+        return True
+    return (c.get("bot") is True and c["author"] in ("waaagh-bot", "waaagh-bot[bot]")
+            and c["created"] < "2026-12-14" and (c.get("updated") or "9") < "2026-12-14")
 
 
 def flatten(repo, n):
@@ -287,6 +298,7 @@ def flatten(repo, n):
         "milestone": (n["milestone"] or {}).get("title"),
         "comments": n["comments"]["totalCount"],
         "last_comments": [{"author": (c["author"] or {}).get("login"), "association": c.get("authorAssociation"),
+                           "bot": (c["author"] or {}).get("__typename") == "Bot", "updated": c.get("updatedAt"),
                            "created": c["createdAt"], "body": c["body"]}
                           for c in n["comments"]["nodes"]],
         "parent": ref_of(n["parent"]) if n["parent"] else None,
@@ -519,7 +531,7 @@ def audit(a):
         if decision and "needs-decision" not in labels and "needs-decision" in has:
             note("decision without 'needs-decision'", i)
         if DECIDE.search(body) and not decision and not any(
-                c["body"].startswith("Owner decision (") and c.get("association") in ("OWNER", "MEMBER") for c in i["last_comments"]):
+                c["body"].startswith("Owner decision (") and can_decide(c) for c in i["last_comments"]):
             note("decision lead, no 'needs-decision'", i)
         if not epic and not decision and not DONE.search(body):
             note("no 'Done when'", i, judgment=False)

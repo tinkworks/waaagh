@@ -169,9 +169,28 @@ orch_app_login_into() {
 # another value for a member: the comment then doesn't count.
 # trusted_author($app): by_owner, or the App (orch_app_login_into), whose comments start and end repairs
 # and state blockers.
+# unclear_author: a COLLABORATOR, or no association at all: maybe a member this token can't see. A
+# stranger can't get either value, so what such an author wrote is reported and asked about, not dropped.
+# decides: who can record an "Owner decision". by_owner, or waaagh-bot, which recorded decisions until
+# 2026-12-13: only its comments created and last edited before 2026-12-14 count. It needs REST's fields
+# (orch_decision_comments).
 # shellcheck disable=SC2034  # read by the scripts that source this file
 ORCH_BY_OWNER_JQ='def by_owner: (.authorAssociation // .author_association // "") as $a | $a == "OWNER" or $a == "MEMBER";
-  def trusted_author($app): by_owner or ((.user.login // "" | ascii_downcase) == ($app | ascii_downcase));'
+  def trusted_author($app): by_owner or ((.user.login // "" | ascii_downcase) == ($app | ascii_downcase));
+  def unclear_author: (.authorAssociation // .author_association // "") as $a | $a == "COLLABORATOR" or $a == "";
+  def decides: by_owner or (.user.login == "waaagh-bot[bot]" and .user.type == "Bot"
+    and (.created_at // "9") < "2026-12-14" and (.updated_at // "9") < "2026-12-14");'
+
+# orch_decision_comments OWNER/REPO N INFO -> the comments to look for owner decisions in, as a JSON
+# array. INFO is `gh issue view --json comments`, which gives neither the author's type nor the last
+# edit: with an "Owner decision" by waaagh-bot in it, the comments are read again over REST. Exit 1
+# when that read fails.
+orch_decision_comments() {
+  if jq -e 'any(.comments[]?; ((.author.login // "") | test("^waaagh-bot(\\[bot\\])?$")) and ((.body // "") | startswith("Owner decision (")))' <<<"$3" >/dev/null; then
+    orch_read_retry 3 gh api --paginate "repos/$1/issues/$2/comments?per_page=100" |
+      jq -cs 'if length > 0 and all(.[]; type == "array") then add else error("not a list") end' 2>/dev/null || return 1
+  else jq -c '[.comments[]?]' <<<"$3"; fi
+}
 
 # orch_state_root -> the root of all durable campaign state: ORCHESTRATE_STATE_DIR, default ~/.claude/orchestrate.
 # The one place that default is spelled (#304).

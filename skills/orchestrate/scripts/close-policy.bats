@@ -41,6 +41,9 @@ case "$*" in
     fi
     touch "$FX/closed-$n" ;;
   "pr view"*) cat "$FX/pr.json" ;;
+  "api --paginate repos/o/r/issues/5/comments?per_page=100"*)
+    [ -f "$FX/rest-5" ] || { echo "HTTP 502" >&2; exit 1; }
+    cat "$FX/rest-5" ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
@@ -104,6 +107,44 @@ close_completed() { run "$SCRIPTS/issue-close.sh" --repo o/r --issue 5 --as comp
   [ "$status" -eq 0 ]
   [ "$output" = "- [ ] #5 the real step" ]
   [[ "$stderr" == *'ignored on #5: 1 "Owner decision" comment(s)'* ]]
+}
+
+@test "an Owner decision by waaagh-bot counts only as a Bot's, created and last edited before 2026-12-14" {
+  # What gh issue view shows of an App's comment, and the same comment over REST with one field changed.
+  jq -n '[{author: {login: "waaagh-bot"}, authorAssociation: "NONE", createdAt: "2026-12-13T09:00:00Z", body: "Owner decision (2026-12-13): close it"}]' >"$FX/view-app"
+  rest() { # LOGIN TYPE CREATED UPDATED
+    cp "$FX/view-app" "$FX/comments-5"
+    jq -n --arg l "$1" --arg t "$2" --arg c "$3" --arg u "$4" '[{user: {login: $l, type: $t}, author_association: "NONE", created_at: $c, updated_at: $u,
+      body: "Owner decision (2026-12-13): close it\n\nOwner steps:\n- [ ] the old step"}]' >"$FX/rest-5"
+  }
+  steps() { run --separate-stderr "$SCRIPTS/decision.sh" steps --issues 5 --repo o/r; }
+  refused() {
+    close_completed --pr 9
+    [ "$status" -eq 3 ]
+    steps
+    [ "$output" = "no owner steps" ]
+    [[ "$stderr" == *'ignored on #5: 1 "Owner decision" comment(s)'* ]]
+  }
+  early=2026-12-13T23:59:59Z late=2026-12-14T00:00:00Z
+  rest 'waaagh-bot[bot]' Bot "$late" "$late"; refused
+  rest 'waaagh-bot[bot]' Bot "$early" "$late"; refused
+  rest waaagh-bot User "$early" "$early"; refused
+  rest 'waaagh-bot[bot]' User "$early" "$early"; refused
+  rest 'tinkworks-bot[bot]' Bot "$early" "$early"; refused
+  jq 'map(del(.updated_at))' "$FX/rest-5" >"$FX/r" && mv "$FX/r" "$FX/rest-5"; refused
+  # Unreadable is unverified, neither a yes nor a no.
+  rest 'waaagh-bot[bot]' Bot "$early" "$early"; mv "$FX/rest-5" "$FX/rest-good"
+  close_completed --pr 9
+  [ "$status" -eq 9 ]
+  steps
+  [ "$status" -eq 4 ]
+  run ! grep -q 'issue close' "$FX/calls"
+  mv "$FX/rest-good" "$FX/rest-5"
+  steps
+  [ "$output" = "- [ ] #5 the old step" ]
+  close_completed --pr 9
+  [ "$status" -eq 0 ]
+  [[ "$(jq -r '.[-1].body' "$FX/comments-5")" == *"Owner decision (2026-12-13): close it"* ]]
 }
 
 @test "verified: a merged PR plus device evidence for every touched platform closes; gaps are refused" {

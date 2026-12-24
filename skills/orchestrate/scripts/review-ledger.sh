@@ -52,7 +52,9 @@
 #   settle   for each repair in flight (of PR N), read the PR's comments since the dispatch: one
 #            starting REPAIR-END or SUPERSEDED-CANDIDATE (briefs/repair.md) ends it as `repaired`.
 #            Prints `settled #N session:ID <comment url>`, `inflight #N session:ID since:ISO`, or
-#            `unknown #N session:ID comments unreadable` (then exit 7, after the others).
+#            `unknown #N session:ID comments unreadable` (then exit 7, after the others). An inflight
+#            line is followed by `ignored #N session:ID by:LOGIN association:A count:C <comment url>`
+#            when such comments were posted by someone who is not an OWNER, a MEMBER or the App.
 #   inflight local only: `pr  session  since` for every repair in flight (of PR N).
 #   latest   the PR's newest row. Exit 3 when the PR has no verdict.
 #   blocked  local only: `pr  verdict` for every PR whose latest verdict is not ship.
@@ -459,7 +461,16 @@ case "$cmd" in
            | select((.body // "") | test("^\\s*(REPAIR-END|SUPERSEDED-CANDIDATE)")) | (.html_url // "-")]
           | first // "" end' <<<"$com" 2>/dev/null) || rc=1
       if ((rc != 0)); then echo "unknown #$p session:$fs comments unreadable"; src=7; continue; fi
-      if [[ -z "$url" ]]; then echo "inflight #$p session:$fs since:$ft"; continue; fi
+      if [[ -z "$url" ]]; then
+        echo "inflight #$p session:$fs since:$ft"
+        # Closing comments that don't count, else nobody learns why the repair stays in flight: the newest, and how many.
+        jq -r --arg t "$ft" --arg app "$app" --arg p "$p" --arg s "$fs" "$ORCH_BY_OWNER_JQ"'
+          [.[] | select((.created_at // "") >= $t) | select(trusted_author($app) | not)
+           | select((.body // "") | test("^\\s*(REPAIR-END|SUPERSEDED-CANDIDATE)"))]
+          | select(length > 0) | last as $c
+          | "ignored #\($p) session:\($s) by:\($c.user.login // "unknown") association:\($c.author_association // "none") count:\(length) \($c.html_url // "-")"' <<<"$com"
+        continue
+      fi
       pr=$p head="" note="closing comment $url"
       append repaired "$fs" >/dev/null
       hold_after repaired </dev/null >/dev/null

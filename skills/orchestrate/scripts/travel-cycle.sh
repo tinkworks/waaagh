@@ -213,7 +213,7 @@ review_covers() { # SHA ANSWERED: the App's status at SHA is success and newer t
 }
 
 # --- 3 settle ------------------------------------------------------------------------------------
-[[ "$dry" == yes ]] || orch_run review-ledger.sh settle --repo "$repo" >/dev/null 2>&1 || true
+[[ "$dry" == yes ]] || orch_run review-ledger.sh settle --repo "$repo" 2>/dev/null | sed -n 's/^ignored /repair-end-ignored /p' || true
 # A worker that ends without its REPAIR-END comment leaves the repair in flight for good: every ship
 # is then refused and the PR never merges. Its label gone (removed by the worker, or as stale
 # below) and --stale-hours passed, the repair is over. The hold stays until a review says ship.
@@ -453,7 +453,12 @@ while read -r n; do
   [[ "$n" =~ ^[0-9]+$ ]] || continue
   if grep -qx "$n" <<<"$closed_by"; then unavailable=$((unavailable + 1)); continue; fi
   ((live < busy)) || continue
-  orch_run open-blockers.sh --repo "$repo" "$n" >/dev/null 2>&1 || { unavailable=$((unavailable + 1)); continue; }
+  ob=$(orch_run open-blockers.sh --repo "$repo" "$n" 2>/dev/null) || {
+    unavailable=$((unavailable + 1))
+    # A person has to settle this one, so it is said: a blocker stated by an author who may not be a member.
+    [[ "$ob" != "$n unreadable comment by "* ]] || say "not dispatched #$n: blocked according to a ${ob#"$n unreadable "}"
+    continue
+  }
   add_label "$n" cloud-dispatch
   journal label "item=$n label=cloud-dispatch"
   say "dispatch #$n"

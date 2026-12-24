@@ -146,6 +146,17 @@ load travel-cycle-common
   grep -q $'\trepair-ended\titem=90 ' "$T/store/o__r/journal.tsv"
 }
 
+@test "a pass says which REPAIR-END it ignored, and which issue a comment by an unclear author holds" {
+  stub review-ledger.sh 'case "$1" in settle) printf "inflight #90 session:s since:x\nignored #90 session:s by:pal association:COLLABORATOR count:1 u\n" ;; latest) exit 3 ;; esac'
+  stub open-blockers.sh 'echo "20 unreadable comment by pal (COLLABORATOR) naming #1"; exit 4'
+  ready_issues 20 20
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"repair-end-ignored #90 session:s by:pal association:COLLABORATOR count:1 u"* ]]
+  [[ "$output" == *"not dispatched #20: blocked according to a comment by pal (COLLABORATOR) naming #1"* ]]
+  [[ "$output" == *" dispatched=0 "* ]]
+}
+
 @test "stale worker labels are removed; attribution lines are stripped from worker PRs" {
   pr 40 cloud-review work/40-auto $'Fixes #3\n\nCo-Authored-By: Someone <x@y>\n🤖 Generated with [Claude Code](https://claude.ai/code)'
   jq '(.[] | select(.number == 40) | .updatedAt) = "2026-11-20T00:00:00Z"' "$FX/prs.json" >"$FX/p" && mv "$FX/p" "$FX/prs.json"

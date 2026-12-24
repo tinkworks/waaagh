@@ -691,17 +691,20 @@ defaults() {
 }
 
 owner_steps() {
-  local i info skipped out="" rc=0
+  local i info com skipped out="" rc=0
   for i in ${issues//,/ }; do
     if ! info=$(orch_read_retry 3 gh issue view "$i" --repo "$repo" --json comments); then
       echo "unverified: issue $i could not be read" >&2; rc=4; continue
     fi
-    skipped=$(jq -r "$ORCH_BY_OWNER_JQ"'[.comments[]? | select(by_owner | not) | select(.body | test("^Owner decision \\("))] | length' <<<"$info")
+    if ! com=$(orch_decision_comments "$repo" "$i" "$info"); then
+      echo "unverified: the comments of issue $i could not be read" >&2; rc=4; continue
+    fi
+    skipped=$(jq -r "$ORCH_BY_OWNER_JQ"'[.[] | select(decides | not) | select(.body | test("^Owner decision \\("))] | length' <<<"$com")
     ((skipped == 0)) || echo "ignored on #$i: $skipped \"Owner decision\" comment(s) whose author is not an OWNER or MEMBER" >&2
-    out+=$(jq -r --arg n "$i" "$ORCH_BY_OWNER_JQ"'.comments[]? | select(by_owner) | .body | select(test("^Owner decision \\([0-9]{4}-[0-9]{2}-[0-9]{2}\\)(, relayed)?: "))
+    out+=$(jq -r --arg n "$i" "$ORCH_BY_OWNER_JQ"'.[] | select(decides) | .body | select(test("^Owner decision \\([0-9]{4}-[0-9]{2}-[0-9]{2}\\)(, relayed)?: "))
       | split("\n") | map(sub("\r$"; "")) | (index("Owner steps:") // empty) as $at | .[$at + 1:]
       | (map(test("^- \\[[ x]\\] ") | not) | index(true) // length) as $end | .[:$end][]
-      | select(startswith("- [ ] ")) | "- [ ] #\($n) " + .[6:]' <<<"$info")$'\n'
+      | select(startswith("- [ ] ")) | "- [ ] #\($n) " + .[6:]' <<<"$com")$'\n'
   done
   out=$(printf '%s' "$out" | awk 'NF && !seen[$0]++')
   if [[ -n "$out" ]]; then printf '%s\n' "$out"; else echo "no owner steps"; fi

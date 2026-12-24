@@ -13,7 +13,7 @@
 #   completed  the issue's work is done. Gated by the campaign's close policy (campaign.sh
 #              close-policy): owner-only (default) needs an owner decision recorded on the issue
 #              ("Owner decision (YYYY-MM-DD): ...", decision.sh record) by an author whose
-#              author_association is OWNER or MEMBER; verified also accepts a
+#              author_association is OWNER or MEMBER, or by waaagh-bot before 2026-12-14; verified also accepts a
 #              MERGED --pr P plus --platforms (every platform the change touches, or none) and one
 #              --device PLATFORM=EVIDENCE per platform. A given --pr must be merged either way.
 # Refuses an issue carrying a --keep-label (default: pinned, epic, needs-human, needs-decision;
@@ -65,9 +65,9 @@ jset() { orch_journal "$journal" "$(jq -c --arg s "$1" '.state = $s' "$journal")
 view() { orch_read_retry 3 gh issue view "$issue" --repo "$repo" --json state,labels,comments; }
 has_marker() { jq -e --arg m "$marker" '[.comments[]?.body | select(contains($m))] | length > 0' <<<"$1" >/dev/null; }
 stops() { "$here/lane-claim.sh" on-issue --issues "$issue" --repo "$repo" || true; }
-# The newest owner decision recorded on the issue by its owner or a member (its first line), or nothing.
+# The newest owner decision in a list of comments, by an author who can record one (its first line), or nothing.
 decision_line() {
-  jq -r "$ORCH_BY_OWNER_JQ"'[.comments[]? | select(by_owner) | .body | select(test("^Owner decision \\([0-9]{4}-[0-9]{2}-[0-9]{2}\\): "))] | last // empty
+  jq -r "$ORCH_BY_OWNER_JQ"'[.[] | select(decides) | .body | select(test("^Owner decision \\([0-9]{4}-[0-9]{2}-[0-9]{2}\\): "))] | last // empty
     | split("\n")[0]' <<<"$1"
 }
 pr_merged() { [[ "$(gh pr view "$1" --repo "$repo" --json state | jq -r .state)" == MERGED ]]; }
@@ -109,7 +109,8 @@ $evidence"
     policy=owner-only
     [[ ! -f "$state/campaign.json" ]] || policy=$(jq -r '.close_policy // "owner-only"' "$state/campaign.json")
     [[ -z "$pr" ]] || pr_merged "$pr" || refuse "PR $pr is not merged"
-    decision=$(decision_line "$info")
+    comments=$(orch_decision_comments "$repo" "$issue" "$info") || { echo "unverified: the comments of issue $issue could not be read"; exit 9; }
+    decision=$(decision_line "$comments")
     if [[ -n "$decision" ]]; then
       proof="$decision"
     elif [[ "$policy" == verified ]]; then

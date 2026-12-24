@@ -13,7 +13,8 @@ on:
     types: [completed]
 permissions: {}
 concurrency:
-  group: ci-tick-${{ github.event.workflow_run.head_sha }}
+  # With the head repository: a fork's pull request can have the same head commit, and its run must not cancel ours.
+  group: ci-tick-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: true
 jobs:
   tick:

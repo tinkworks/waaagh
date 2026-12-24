@@ -95,6 +95,8 @@
 #                  their closing comment and now need a review of the final head; omitted with
 #                  none in flight. Then one line per repair in flight longer than --hold-hours:
 #       repair-stale #<pr> session:<id> since:<iso>
+#       repair-end-ignored #<pr> session:<id> by:<login> association:<a> count:<n> <url>
+#                  a closing comment that ended nothing: its author is not an OWNER, a MEMBER or the App
 #       rounds #<pr>=<n>,...   fix rounds per open PR (review-ledger.sh rounds, #257); omitted with
 #                  none. Then one line per PR at or past ORCHESTRATE_REVIEW_ROUND_CAP (default 2):
 #       review-loop #<pr> rounds=<n> since=<iso> hours=<h> reviewed=<sha|->
@@ -651,7 +653,7 @@ fi
 
 # Repairs in flight (review-ledger.sh, #212): each is settled against its closing comment, and one
 # in flight past --hold-hours is named so its session is checked. Omitted with none in flight.
-repairs_line="" stale_repairs="" writers=""
+repairs_line="" stale_repairs="" ignored_ends="" writers=""
 if fl=$(orch_run review-ledger.sh inflight --repo "$repo" 2>/dev/null) && [[ -n "$fl" ]]; then
   # A second writer on a PR under repair (#214), checked before settle ends any of them.
   writers=$(orch_run repair-writer.sh check --repo "$repo" 2>/dev/null | awk '$1 != "clear"') || true
@@ -663,6 +665,7 @@ if fl=$(orch_run review-ledger.sh inflight --repo "$repo" 2>/dev/null) && [[ -n 
     END { printf "repairs inflight=%s settled=%s unknown=%s", (k["inflight"] == "" ? "-" : k["inflight"]),
       (k["settled"] == "" ? "-" : k["settled"]), (k["unknown"] == "" ? "-" : k["unknown"]) }' <<<"$st")
   stale_repairs=$(awk -v cut="$cut" '$1 == "inflight" { t = $4; sub(/^since:/, "", t); if (t < cut) print $2 " " $3 " " $4 }' <<<"$st")
+  ignored_ends=$(sed -n 's/^ignored /repair-end-ignored /p' <<<"$st")
   ns=$(awk '$1 == "settled" { c++ } END { print c + 0 }' <<<"$st")
   ((ns == 0)) || reasons+=("repaired=$ns")
   [[ -z "$stale_repairs" ]] || reasons+=("repair-stale=$(awk 'END { print NR }' <<<"$stale_repairs")")
@@ -701,5 +704,6 @@ echo "$hosto"
 [[ -z "$stale_holds" ]] || sed 's/^/hold-stale /' <<<"$stale_holds"
 [[ -z "$repairs_line" ]] || echo "$repairs_line"
 [[ -z "$stale_repairs" ]] || sed 's/^/repair-stale /' <<<"$stale_repairs"
+[[ -z "$ignored_ends" ]] || echo "$ignored_ends"
 [[ -z "$rounds_lines" ]] || printf '%s\n' "$rounds_lines"
 [[ -z "$writers" ]] || sed 's/^/repair-writers /' <<<"$writers"

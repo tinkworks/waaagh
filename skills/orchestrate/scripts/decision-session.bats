@@ -24,7 +24,7 @@ case "$*" in
   "issue view"*) jq -n --slurpfile c "$FX/comments" --slurpfile l "$FX/labels" '{state: "OPEN", labels: $l[0], comments: $c[0]}' ;;
   "issue comment"*)
     while [ $# -gt 0 ]; do [ "$1" != --body ] || b=$2; shift; done
-    jq --arg b "$b" '. + [{body: $b}]' "$FX/comments" >"$FX/c2" && mv "$FX/c2" "$FX/comments" ;;
+    jq --arg b "$b" '. + [{body: $b, authorAssociation: "MEMBER"}]' "$FX/comments" >"$FX/c2" && mv "$FX/c2" "$FX/comments" ;;
   "issue edit"*) echo '[]' >"$FX/labels" ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac

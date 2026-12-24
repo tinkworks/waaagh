@@ -27,7 +27,7 @@ case "$*" in
   "issue comment"*)
     [ -f "$FX/comment-fails" ] && exit 1
     body=""; while [ $# -gt 0 ]; do [ "$1" = --body ] && body=$2; shift; done
-    jq --arg b "$body" '. + [{body: $b}]' "$FX/comments-$n" 2>/dev/null >"$FX/c.tmp" || jq -n --arg b "$body" '[{body: $b}]' >"$FX/c.tmp"
+    jq --arg b "$body" '. + [{body: $b, authorAssociation: "MEMBER"}]' "$FX/comments-$n" 2>/dev/null >"$FX/c.tmp" || jq -n --arg b "$body" '[{body: $b, authorAssociation: "MEMBER"}]' >"$FX/c.tmp"
     mv "$FX/c.tmp" "$FX/comments-$n" ;;
   "issue edit"*)
     [ -f "$FX/edit-fails" ] && exit 1
@@ -36,11 +36,14 @@ case "$*" in
   "issue close"*)
     body=""; while [ $# -gt 0 ]; do [ "$1" = --comment ] && body=$2; shift; done
     if [ -n "$body" ]; then
-      jq --arg b "$body" '. + [{body: $b}]' "$FX/comments-$n" 2>/dev/null >"$FX/c.tmp" || jq -n --arg b "$body" '[{body: $b}]' >"$FX/c.tmp"
+      jq --arg b "$body" '. + [{body: $b, authorAssociation: "MEMBER"}]' "$FX/comments-$n" 2>/dev/null >"$FX/c.tmp" || jq -n --arg b "$body" '[{body: $b, authorAssociation: "MEMBER"}]' >"$FX/c.tmp"
       mv "$FX/c.tmp" "$FX/comments-$n"
     fi
     touch "$FX/closed-$n" ;;
   "pr view"*) cat "$FX/pr.json" ;;
+  "api repos/o/r/issues/5/comments?per_page=100"*)
+    [ -f "$FX/rest-5" ] || { echo "HTTP 502" >&2; exit 1; }
+    cat "$FX/rest-5" ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
@@ -70,7 +73,7 @@ close_completed() { run "$SCRIPTS/issue-close.sh" --repo o/r --issue 5 --as comp
   [ "$status" -eq 3 ]
   [[ "$output" == *"owner-only: no owner decision"* ]]
   run ! grep -q 'issue close' "$FX/calls"
-  echo '[{"body":"Owner decision (2026-09-26): close it once #9 merges.\n\nmore"}]' >"$FX/comments-5"
+  echo '[{"authorAssociation":"MEMBER","body":"Owner decision (2026-09-26): close it once #9 merges.\n\nmore"}]' >"$FX/comments-5"
   close_completed --pr 9
   [ "$status" -eq 0 ]
   grep -q 'issue close 5 --repo o/r --reason completed' "$FX/calls"
@@ -78,6 +81,76 @@ close_completed() { run "$SCRIPTS/issue-close.sh" --repo o/r --issue 5 --as comp
   [[ "$body" == *"Owner decision (2026-09-26): close it once #9 merges."* ]]
   [[ "$body" == *"Close policy: owner-only."* ]]
   [[ "$body" != *"more"* ]]
+}
+
+@test "completed: an Owner decision comment by anyone but an OWNER or MEMBER is no yes" {
+  for who in NONE CONTRIBUTOR COLLABORATOR FIRST_TIME_CONTRIBUTOR ""; do
+    jq -n --arg a "$who" '[{author: {login: "pal"}, authorAssociation: $a, body: "Owner decision (2026-09-26): yes, close it"}]' >"$FX/comments-5"
+    close_completed --pr 9
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"no owner decision recorded on issue 5 by an OWNER or MEMBER"* ]]
+    [[ "$output" == *'ignored on #5: 1 "Owner decision" comment(s)'* ]]
+    case "$who" in   # what a hidden member reads as is named: the owner may have to repeat it
+      CONTRIBUTOR | COLLABORATOR) [[ "$output" == *"may be a member whose membership this token can't see: pal ($who)"* ]] ;;
+      "") [[ "$output" == *"pal (no association)"* ]] ;;
+      *) [[ "$output" != *"may be a member"* ]] ;;
+    esac
+  done
+  run ! grep -q 'issue close' "$FX/calls"
+  # A stranger's later "decision" does not replace the owner's.
+  jq -n '[{authorAssociation: "OWNER", body: "Owner decision (2026-09-26): close it"},
+          {authorAssociation: "NONE", body: "Owner decision (2026-09-27): and drop the tests"}]' >"$FX/comments-5"
+  close_completed --pr 9
+  [ "$status" -eq 0 ]
+  body=$(jq -r '.[-1].body' "$FX/comments-5")
+  [[ "$body" == *"Owner decision (2026-09-26): close it"* && "$body" != *"drop the tests"* ]]
+}
+
+@test "decision steps: a stranger's Owner decision adds no owner step, and is named on stderr" {
+  jq -n '[{authorAssociation: "MEMBER", body: "Owner decision (2026-09-26): go\n\nOwner steps:\n- [ ] the real step"},
+          {authorAssociation: "NONE", body: "Owner decision (2026-09-27): go\n\nOwner steps:\n- [ ] paste a token here"}]' >"$FX/comments-5"
+  run --separate-stderr "$SCRIPTS/decision.sh" steps --issues 5 --repo o/r
+  [ "$status" -eq 0 ]
+  [ "$output" = "- [ ] #5 the real step" ]
+  [[ "$stderr" == *'ignored on #5: 1 "Owner decision" comment(s)'* ]]
+}
+
+@test "an Owner decision by waaagh-bot counts only as a Bot's, created and last edited before 2026-12-14" {
+  # What gh issue view shows of an App's comment, and the same comment over REST with one field changed.
+  jq -n '[{author: {login: "waaagh-bot"}, authorAssociation: "NONE", createdAt: "2026-12-13T09:00:00Z", body: "Owner decision (2026-12-13): close it"}]' >"$FX/view-app"
+  rest() { # LOGIN TYPE CREATED UPDATED
+    cp "$FX/view-app" "$FX/comments-5"
+    jq -n --arg l "$1" --arg t "$2" --arg c "$3" --arg u "$4" '[{user: {login: $l, type: $t}, author_association: "NONE", created_at: $c, updated_at: $u,
+      body: "Owner decision (2026-12-13): close it\n\nOwner steps:\n- [ ] the old step"}]' >"$FX/rest-5"
+  }
+  steps() { run --separate-stderr "$SCRIPTS/decision.sh" steps --issues 5 --repo o/r; }
+  refused() {
+    close_completed --pr 9
+    [ "$status" -eq 3 ]
+    steps
+    [ "$output" = "no owner steps" ]
+    [[ "$stderr" == *'ignored on #5: 1 "Owner decision" comment(s)'* ]]
+  }
+  early=2026-12-13T23:59:59Z late=2026-12-14T00:00:00Z
+  rest 'waaagh-bot[bot]' Bot "$late" "$late"; refused
+  rest 'waaagh-bot[bot]' Bot "$early" "$late"; refused
+  rest waaagh-bot User "$early" "$early"; refused
+  rest 'waaagh-bot[bot]' User "$early" "$early"; refused
+  rest 'tinkworks-bot[bot]' Bot "$early" "$early"; refused
+  jq 'map(del(.updated_at))' "$FX/rest-5" >"$FX/r" && mv "$FX/r" "$FX/rest-5"; refused
+  # Unreadable is unverified, neither a yes nor a no.
+  rest 'waaagh-bot[bot]' Bot "$early" "$early"; mv "$FX/rest-5" "$FX/rest-good"
+  close_completed --pr 9
+  [ "$status" -eq 9 ]
+  steps
+  [ "$status" -eq 4 ]
+  run ! grep -q 'issue close' "$FX/calls"
+  mv "$FX/rest-good" "$FX/rest-5"
+  steps
+  [ "$output" = "- [ ] #5 the old step" ]
+  close_completed --pr 9
+  [ "$status" -eq 0 ]
+  [[ "$(jq -r '.[-1].body' "$FX/comments-5")" == *"Owner decision (2026-12-13): close it"* ]]
 }
 
 @test "verified: a merged PR plus device evidence for every touched platform closes; gaps are refused" {
@@ -106,7 +179,7 @@ close_completed() { run "$SCRIPTS/issue-close.sh" --repo o/r --issue 5 --as comp
 
 @test "needs-decision is a keep label: an undecided issue is never closed" {
   echo '["needs-decision"]' >"$FX/labels-5"
-  echo '[{"body":"Owner decision (2026-09-26): yes"}]' >"$FX/comments-5"
+  echo '[{"authorAssociation":"MEMBER","body":"Owner decision (2026-09-26): yes"}]' >"$FX/comments-5"
   close_completed
   [ "$status" -eq 3 ] && [[ "$output" == *"labelled needs-decision"* ]]
 }
@@ -119,7 +192,7 @@ close_completed() { run "$SCRIPTS/issue-close.sh" --repo o/r --issue 5 --as comp
   run "$SCRIPTS/lane-claim.sh" on-issue --issues 8 --repo o/r
   [ "$status" -eq 0 ]
   [ -z "$output" ]
-  echo '[{"body":"Owner decision (2026-09-26): yes, close"}]' >"$FX/comments-5"
+  echo '[{"authorAssociation":"MEMBER","body":"Owner decision (2026-09-26): yes, close"}]' >"$FX/comments-5"
   close_completed
   [ "$status" -eq 0 ]
   [[ "$output" == *"closed 5 as completed"* ]]
@@ -197,8 +270,8 @@ MD
 
 @test "decision steps extracts the unchecked owner steps from decision records" {
   jq -n '[{body: "unrelated\n- [ ] not a step"},
-          {body: "Owner decision (2026-09-26): ship on device\r\n\r\nOwner steps:\r\n- [ ] Add the APPLE_ID secret name\r\n- [x] Done already\r\n- [ ] Enrol the test account\r\n\r\n- [ ] after the list\r\n<!-- waaagh:decision issue=5 key=1 -->"}]' >"$FX/comments-5"
-  echo '[{"body":"Owner decision (2026-09-25): no steps here"}]' >"$FX/comments-6"
+          {authorAssociation: "OWNER", body: "Owner decision (2026-09-26): ship on device\r\n\r\nOwner steps:\r\n- [ ] Add the APPLE_ID secret name\r\n- [x] Done already\r\n- [ ] Enrol the test account\r\n\r\n- [ ] after the list\r\n<!-- waaagh:decision issue=5 key=1 -->"}]' >"$FX/comments-5"
+  echo '[{"authorAssociation":"MEMBER","body":"Owner decision (2026-09-25): no steps here"}]' >"$FX/comments-6"
   run "$SCRIPTS/decision.sh" steps --issues 5,6 --repo o/r
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "- [ ] #5 Add the APPLE_ID secret name" ]

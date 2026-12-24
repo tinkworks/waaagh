@@ -163,6 +163,71 @@ orch_app_login_into() {
   else printf -v "$1" '%s' 'waaagh-bot[bot]'; fi
 }
 
+# jq: keeps a comment only when the repository's owner or a member of its organization wrote it; on a
+# public repository anyone else can write the same words. `gh ... --json comments` spells the field
+# authorAssociation, REST author_association. A token that can't see a private membership gets
+# another value for a member: the comment then doesn't count.
+# trusted_author($app): by_owner, or the App (orch_app_login_into), whose comments start and end repairs
+# and state blockers.
+# unclear_author: a COLLABORATOR, a CONTRIBUTOR, or no association at all: maybe a member this token
+# can't see (one who has commits in the repository then reads as CONTRIBUTOR). What such an author wrote
+# is never obeyed and never dropped in silence: it is reported and asked about. Anyone with one merged
+# PR is a CONTRIBUTOR too, so they can make a script ask. A hidden member with neither reads as NONE.
+# decides: who can record an "Owner decision". by_owner, or waaagh-bot, which recorded decisions until
+# 2026-12-13: only its comments created and last edited before 2026-12-14 count. It needs REST's fields
+# (orch_decision_comments).
+# shellcheck disable=SC2034  # read by the scripts that source this file
+ORCH_BY_OWNER_JQ='def by_owner: (.authorAssociation // .author_association // "") as $a | $a == "OWNER" or $a == "MEMBER";
+  def trusted_author($app): by_owner or ((.user.login // "" | ascii_downcase) == ($app | ascii_downcase));
+  def unclear_author: (.authorAssociation // .author_association // "") as $a | $a == "COLLABORATOR" or $a == "CONTRIBUTOR" or $a == "";
+  def decides: by_owner or (.user.login == "waaagh-bot[bot]" and .user.type == "Bot"
+    and (.created_at // "9") < "2026-12-14" and (.updated_at // "9") < "2026-12-14");'
+
+# orch_pages PATH -> every page of a REST list as one JSON array. PATH must hold ?per_page=100. Read page
+# by page: --paginate can stop after the first page in a cloud session. Exit 1 when a page can't be read
+# or is no list (nothing printed); 5 when page ORCHESTRATE_COMMENT_PAGES (default 20) is still full: what
+# was read is printed, and the caller must not take it for the whole list.
+orch_pages() {
+  local _orch_pg=1 _orch_n _orch_c _orch_all="" _orch_max=${ORCHESTRATE_COMMENT_PAGES:-20} _orch_u _orch_rc=0
+  while :; do
+    _orch_u=$1
+    ((_orch_pg == 1)) || _orch_u="$1&page=$_orch_pg"
+    _orch_c=$(orch_read_retry 3 gh api "$_orch_u" </dev/null) || return 1
+    _orch_n=$(jq 'if type == "array" then length else error("not a list") end' <<<"$_orch_c" 2>/dev/null) || return 1
+    [[ "$_orch_n" =~ ^[0-9]+$ ]] || return 1   # an empty body
+    _orch_all+=$_orch_c$'\n'
+    ((_orch_n >= 100)) || break
+    if ((_orch_pg >= _orch_max)); then _orch_rc=5; break; fi
+    _orch_pg=$((_orch_pg + 1))
+  done
+  jq -cs 'add' <<<"$_orch_all" || return 1
+  return "$_orch_rc"
+}
+# orch_pages_why RC -> why an orch_pages read is incomplete, in a few words.
+orch_pages_why() {
+  if (($1 == 5)); then echo "not all read: $((${ORCHESTRATE_COMMENT_PAGES:-20} * 100)) or more"; else echo "unreadable"; fi
+}
+
+# orch_decision_comments OWNER/REPO N INFO -> the comments to look for owner decisions in, as a JSON
+# array. INFO is `gh issue view --json comments`, which gives neither the author's type nor the last
+# edit: with an "Owner decision" by waaagh-bot in it, the comments are read again over REST. Exit 1
+# when that read fails or is incomplete.
+orch_decision_comments() {
+  if jq -e 'any(.comments[]?; ((.author.login // "") | test("^waaagh-bot(\\[bot\\])?$")) and ((.body // "") | startswith("Owner decision (")))' <<<"$3" >/dev/null; then
+    orch_pages "repos/$1/issues/$2/comments?per_page=100" || return 1
+  else jq -c '[.comments[]?]' <<<"$3"; fi
+}
+
+# orch_ignored_decisions N COMMENTS: a line when COMMENTS (orch_decision_comments of issue N) holds an
+# "Owner decision" whose author can't record one: how many, and which authors may be members this
+# token can't see.
+orch_ignored_decisions() {
+  jq -r --arg n "$1" "$ORCH_BY_OWNER_JQ"'[.[] | select(decides | not) | select((.body // "") | test("^Owner decision \\("))]
+    | select(length > 0) | "ignored on #\($n): \(length) \"Owner decision\" comment(s) whose author is not an OWNER or MEMBER"
+      + ([.[] | select(unclear_author) | "\(.author.login // .user.login // "unknown") (\((.authorAssociation // .author_association // "") | if . == "" then "no association" else . end))"]
+         | unique | if length > 0 then "; may be a member whose membership this token can\u0027t see: " + join(", ") else "" end)' <<<"$2"
+}
+
 # orch_state_root -> the root of all durable campaign state: ORCHESTRATE_STATE_DIR, default ~/.claude/orchestrate.
 # The one place that default is spelled (#304).
 orch_state_root() { local _orch_sr; orch_state_root_into _orch_sr; echo "$_orch_sr"; }

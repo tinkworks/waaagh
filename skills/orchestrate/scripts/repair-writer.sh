@@ -10,8 +10,9 @@
 #   mark   post the repairing marker on PR P once (cloud-dispatch.sh record --kind repair runs it):
 #          a comment starting "REPAIR-START session ID:" that carries the hidden key
 #          <!-- waaagh:repairing pr=P session=ID -->. The PR's comments are read first (REST
-#          through gh-read.sh); when one already carries that key nothing is posted, so a rerun is
-#          safe. Prints "marked PR #P session ID" or "already marked PR #P session ID".
+#          through gh-read.sh); when one by an OWNER or MEMBER (author_association) or the App
+#          already carries that key nothing is posted, so a rerun is safe; the same text by anyone
+#          else is ignored, as the briefs ignore it. Prints "marked PR #P session ID" or "already marked PR #P session ID".
 #   check  for each repair in flight (review-ledger.sh inflight; only PR P with --pr), read the
 #          PR's commits and issue events (REST through gh-read.sh, two reads per PR) and look for
 #          a second writer since the dispatch. Prints per PR:
@@ -73,7 +74,8 @@ if [[ "$cmd" == mark ]]; then
   key="<!-- waaagh:repairing pr=$pr session=$session -->"
   com=$(pages "repos/$repo/issues/$pr/comments?per_page=100") ||
     { echo "repair-writer.sh: PR #$pr's comments could not be read; no marker posted (rerun)" >&2; exit 7; }
-  if jq -e --arg k "$key" 'any(.[]; (.body // "") | contains($k))' >/dev/null <<<"$com"; then
+  app=""; orch_app_login_into app "$repo"
+  if jq -e --arg k "$key" --arg app "$app" "$ORCH_BY_OWNER_JQ"'any(.[]; trusted_author($app) and ((.body // "") | contains($k)))' >/dev/null <<<"$com"; then
     echo "already marked PR #$pr session $session"; exit 0
   fi
   branch="this PR's branch"

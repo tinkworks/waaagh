@@ -23,6 +23,12 @@ the highest one recorded, or when the row is missing, and its message prints the
 test hardcodes a version, so a bump needs no test edit. A whitespace-only change counts too: the hash
 covers every byte of the body.
 
+Before editing, copy the body that ships now to `shipped/K-vV.md`. `briefs install` compares an
+installed copy with those files (rendered with the same `--base` and `--gates`) and replaces one that
+nobody edited without `--force`; a copy with local edits is still refused.
+`shipped/added-owner-check.md` is a paragraph some copies got by hand before the briefs had the rule:
+a shipped version followed by it counts as unedited too.
+
 The check reads a committed manifest instead of diffing against the merge base, so it needs no git
 history: CI's shallow checkout has none to compare against.
 

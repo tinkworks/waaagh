@@ -41,7 +41,7 @@ case "$*" in
     fi
     touch "$FX/closed-$n" ;;
   "pr view"*) cat "$FX/pr.json" ;;
-  "api --paginate repos/o/r/issues/5/comments?per_page=100"*)
+  "api repos/o/r/issues/5/comments?per_page=100"*)
     [ -f "$FX/rest-5" ] || { echo "HTTP 502" >&2; exit 1; }
     cat "$FX/rest-5" ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
@@ -85,10 +85,16 @@ close_completed() { run "$SCRIPTS/issue-close.sh" --repo o/r --issue 5 --as comp
 
 @test "completed: an Owner decision comment by anyone but an OWNER or MEMBER is no yes" {
   for who in NONE CONTRIBUTOR COLLABORATOR FIRST_TIME_CONTRIBUTOR ""; do
-    jq -n --arg a "$who" '[{authorAssociation: $a, body: "Owner decision (2026-09-26): yes, close it"}]' >"$FX/comments-5"
+    jq -n --arg a "$who" '[{author: {login: "pal"}, authorAssociation: $a, body: "Owner decision (2026-09-26): yes, close it"}]' >"$FX/comments-5"
     close_completed --pr 9
     [ "$status" -eq 3 ]
     [[ "$output" == *"no owner decision recorded on issue 5 by an OWNER or MEMBER"* ]]
+    [[ "$output" == *'ignored on #5: 1 "Owner decision" comment(s)'* ]]
+    case "$who" in   # what a hidden member reads as is named: the owner may have to repeat it
+      CONTRIBUTOR | COLLABORATOR) [[ "$output" == *"may be a member whose membership this token can't see: pal ($who)"* ]] ;;
+      "") [[ "$output" == *"pal (no association)"* ]] ;;
+      *) [[ "$output" != *"may be a member"* ]] ;;
+    esac
   done
   run ! grep -q 'issue close' "$FX/calls"
   # A stranger's later "decision" does not replace the owner's.

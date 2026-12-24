@@ -130,6 +130,26 @@ gh org list|gh org list
 gh ssh-key list|gh ssh-key list
 gh gpg-key add f|gh gpg-key add
 gh api -X GET x|gh api
+adb -s serial-S3cret shell pm list|adb shell
+adb devices -l|adb devices
+adb -H host-S3cret -P 1 -L tcp:x kill-server|adb kill-server
+xcrun simctl list devices booted|xcrun simctl list
+xcrun simctl --set /private/dir boot x|xcrun simctl boot
+xcrun --sdk x --toolchain y simctl list|xcrun simctl list
+xcrun simctl frob x|xcrun simctl ?
+xcrun simctl|xcrun simctl
+xcrun xctrace record x|xcrun xctrace
+waaagh build queue|waaagh build queue
+waaagh build run --cores-max 4 -- cargo test|waaagh build run
+fly -a app machine status 1|fly machine status
+flyctl logs -a app|flyctl logs
+fly -t S3cret --access-token S3cret status|fly status
+flyctl machine list --json|flyctl machine list
+launchctl print system/x|launchctl print
+bazel --output_user_root /private/dir build //x|bazel build
+sysctl -n vm.loadavg|sysctl
+vm_stat|vm_stat
+actionlint -shellcheck x|actionlint
 echo $HOME; ls|echo ; ls
 echo $(f (x); y); pwd|echo ; pwd
 EOF
@@ -256,6 +276,21 @@ EOF
   [ ! -e "${LOG%/*}/rotate.lock" ]
 }
 
+@test "rotation: a log another hook moved before this one took the lock is not rotated again" {
+  mkdir -p "${LOG%/*}" "$BATS_TEST_TMPDIR/bin"
+  awk 'BEGIN { for (i = 0; i < 40000; i++) printf "2025-12-01T00:00:00Z\tBash\tgit log\n" }' >"$LOG"
+  # The other hook: it rotates just before this one gets the lock, and appends just before a move.
+  printf '#!/bin/bash\n[[ "$*" != *rotate.lock ]] || %q -f %q %q\nexec %q "$@"\n' "$(command -v mv)" "$LOG" "$LOG.1" "$(command -v mkdir)" >"$BATS_TEST_TMPDIR/bin/mkdir"
+  printf '#!/bin/bash\necho fresh >>%q\nexec %q "$@"\n' "$LOG" "$(command -v mv)" >"$BATS_TEST_TMPDIR/bin/mv"
+  chmod +x "$BATS_TEST_TMPDIR/bin/mkdir" "$BATS_TEST_TMPDIR/bin/mv"
+  run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" WAAAGH_PERMISSION_LOG=on "$S" hook <<<"$(bash_req "git status")"
+  [ "$(wc -l <"$LOG.1")" -eq 40000 ]
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ "$(wc -l <"$LOG")" -eq 1 ]
+  [ ! -e "${LOG%/*}/rotate.lock" ]
+}
+
 @test "bash 3.2 (/bin/bash on macOS): the hook logs an ISO time and exits 0" {
   [ -x /bin/bash ] || skip "no /bin/bash"
   run env WAAAGH_PERMISSION_LOG=on /bin/bash "$S" hook < <(bash_req "git --git-dir d status # c")
@@ -324,6 +359,21 @@ EOF
   run "$S" suggest
   [ "$status" -eq 0 ]
   [ "$(wc -l <<<"$output")" -eq 2 ]
+}
+
+@test "suggest: the host reads a lane repeats; never the same program's commands that change something" {
+  mkdir -p "${LOG%/*}"
+  for s in "adb devices" "waaagh build queue" "waaagh build status" vm_stat "fly machine status" \
+    "adb shell" "xcrun simctl list" "cargo fmt" "fly logs" "fly status" "fly machine list" "xcrun simctl boot" "xcrun simctl" "waaagh build run" "fly machine stop" sysctl memory_pressure actionlint typos \
+    "launchctl load" "bazel run"; do
+    printf '2025-12-13T00:00:00Z\tBash\t%s\n' "$s"
+  done >"$LOG"
+  run "$S" suggest
+  [ "$status" -eq 0 ]
+  [ "$(grep -v '^#' <<<"$output" | cut -f2)" = 'Bash(adb devices:*)
+Bash(vm_stat:*)
+Bash(waaagh build queue:*)
+Bash(waaagh build status:*)' ]
 }
 
 @test "suggest: an MCP tool named for reading, by its full name; never one named for a change, nor a built-in tool" {

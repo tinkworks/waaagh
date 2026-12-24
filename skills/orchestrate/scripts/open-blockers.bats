@@ -23,6 +23,7 @@ case "$all" in
     else cat "$FX/deps-$n.json"; fi ;;
   "api repos/"*"/r/issues/"*/comments*)
     n=${all#api repos/*/r/issues/}; n=${n%%/*}
+    case "$all" in *"&page="*) n=$n-p${all##*&page=} ;; esac   # page 2 of issue 5: comments-5-p2.json
     if [ ! -f "$FX/comments-$n.json" ]; then echo '[]'
     elif grep -qx 500 "$FX/comments-$n.json"; then echo "gh: Server Error (HTTP 500)" >&2; exit 1
     else cat "$FX/comments-$n.json"; fi ;;
@@ -167,22 +168,24 @@ comment() { # login body [author_association]
 @test "comments: a stranger's Blocked-by line is named as ignored and holds nothing" {
   issue 66 open 'No blocker in the body.'; issue 75 open
   jq '.comments = 2' "$FX/issue-66.json" >"$FX/i" && mv "$FX/i" "$FX/issue-66.json"
-  { comment a 'Blocked by #75' CONTRIBUTOR; comment b 'Blocked by #75' NONE; } | jq -s . >"$FX/comments-66.json"
+  { comment a 'Blocked by #75' FIRST_TIME_CONTRIBUTOR; comment b 'Blocked by #75' NONE; } | jq -s . >"$FX/comments-66.json"
   run --separate-stderr ob 66
   [ "$status" -eq 0 ]
   [ "$output" = "66 clear" ]
-  [[ "$stderr" == *'#66: ignored "Blocked by" #75 in a comment by a (CONTRIBUTOR)'* ]]
+  [[ "$stderr" == *'#66: ignored "Blocked by" #75 in a comment by a (FIRST_TIME_CONTRIBUTOR)'* ]]
   [[ "$stderr" == *'#66: ignored "Blocked by" #75 in a comment by b (NONE)'* ]]
 }
 
-@test "comments: a collaborator's Blocked-by line, or one with no association, leaves the issue unknown while the blocker is open" {
+@test "comments: a collaborator's or contributor's Blocked-by line, or one with no association, leaves the issue unknown while the blocker is open" {
   issue 66 open 'No blocker in the body.'; issue 75 open; issue 76 closed
   jq '.comments = 1' "$FX/issue-66.json" >"$FX/i" && mv "$FX/i" "$FX/issue-66.json"
-  comment b 'Blocked by #75' COLLABORATOR | jq -s . >"$FX/comments-66.json"
-  run --separate-stderr ob 66
-  [ "$status" -eq 4 ]
-  [ "$output" = "66 unreadable comment by b (COLLABORATOR) naming #75" ]
-  [[ "$stderr" == *'ignored "Blocked by" #75 in a comment by b (COLLABORATOR)'* ]]
+  for who in COLLABORATOR CONTRIBUTOR; do   # what a hidden member reads as
+    comment b 'Blocked by #75' "$who" | jq -s . >"$FX/comments-66.json"
+    run --separate-stderr ob 66
+    [ "$status" -eq 4 ]
+    [ "$output" = "66 unreadable comment by b ($who) naming #75" ]
+    [[ "$stderr" == *'ignored "Blocked by" #75 in a comment by b ('"$who)"* ]]
+  done
   comment b 'Blocked by #75' | jq -s 'map(del(.author_association))' >"$FX/comments-66.json"
   run --separate-stderr ob 66
   [ "$status" -eq 4 ]
@@ -204,6 +207,30 @@ comment() { # login body [author_association]
   run --separate-stderr ob 66
   [ "$status" -eq 3 ]
   [ "$output" = "66 BLOCKED by #75" ]
+}
+
+@test "comments: every page is read; an incomplete read is never clear" {
+  issue 67 open 'No blocker in the body.'; issue 75 open
+  jq '.comments = 101' "$FX/issue-67.json" >"$FX/i" && mv "$FX/i" "$FX/issue-67.json"
+  jq -n '[range(100) | {user: {login: "stranger"}, author_association: "NONE", body: "hi"}]' >"$FX/comments-67.json"
+  comment o 'Blocked by #75' OWNER | jq -s . >"$FX/comments-67-p2.json"
+  run ob 67
+  [ "$status" -eq 3 ]
+  [ "$output" = "67 BLOCKED by #75" ]
+  echo 500 >"$FX/comments-67-p2.json"   # the second page fails
+  run ob 67
+  [ "$status" -eq 4 ]
+  [ "$output" = "67 unreadable comments" ]
+  echo '{"message": "no list"}' >"$FX/comments-67-p2.json"
+  run ob 67
+  [ "$output" = "67 unreadable comments" ]
+  ORCHESTRATE_COMMENT_PAGES=1 run ob 67   # past the cap
+  [ "$status" -eq 4 ]
+  [ "$output" = "67 unreadable comments (not all read: 100 or more)" ]
+  # A blocker found before the cap still blocks.
+  jq '.[3] |= (.author_association = "MEMBER" | .body = "Blocked by #75")' "$FX/comments-67.json" >"$FX/i" && mv "$FX/i" "$FX/comments-67.json"
+  ORCHESTRATE_COMMENT_PAGES=1 run ob 67
+  [ "$output" = "67 BLOCKED by #75" ]
 }
 
 @test "comments are read only when the issue has some" {

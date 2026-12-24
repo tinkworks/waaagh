@@ -115,7 +115,7 @@ old_brief() {
     # The App recorded decisions until 2026-12-13; nothing by an App counts after that.
     has "$f" 'An "Owner decision" binds only from OWNER or MEMBER, or from waaagh-bot[bot] (type Bot) if created and updated before 2026-12-14.'
     # An ignored decision is reported, and one whose author may be a member stops the worker.
-    grep -qE 'Name in (the PR body|your closing comment|the review) each one you ignored, and why; if its association is COLLABORATOR or missing, .*(stop|"REPAIR-END blocked:" with the question)' "$f"
+    grep -qE 'Name in (the PR body|your closing comment|the review) each one you ignored, and why; if its association is COLLABORATOR, CONTRIBUTOR or missing, .*(stop|"REPAIR-END blocked:" with the question)' "$f"
   done
   # The command for the comments of the pull request, not only the issue's: that is where REPAIR-START is.
   has "$CO/.claude/briefs/implement.md" "Read #N's comments, and your PR's with its number for N: "

@@ -13,11 +13,12 @@
 #   each one's state is looked up (a reference that does not exist is not a blocker)
 #   the same lines in comments whose author_association is OWNER or MEMBER, or by the App (#672: ORCHESTRATE_APP_LOGIN,
 #   default tinkworks-bot[bot] on a tinkworks repository, else waaagh-bot[bot]); a comment
-#   by anyone else states no blocker, and stderr says it was ignored. One by a COLLABORATOR, or with no
+#   by anyone else states no blocker, and stderr says it was ignored. One by a COLLABORATOR or CONTRIBUTOR, or with no
 #   association, may be a member's whose membership the token can't see: while the issue it names
 #   is open (and nothing else blocks), the result is unreadable, not clear. An owner then links the blocker,
 #   repeats the line, or deletes the comment. GET repos/{o}/{r}/issues/{n}/comments, read only when the issue has
-#   comments (its first 100)
+#   comments: every page, to ORCHESTRATE_COMMENT_PAGES (20) of 100. Past that, or when a page fails,
+#   the result is unreadable (or BLOCKED, by a blocker found before the cap), never clear
 # Output, one line per issue, in argument order:
 #   <n> BLOCKED by #a #b       open blockers (OWNER/REPO#c for another repository)
 #   <n> clear                  no open blocker
@@ -103,11 +104,10 @@ for n in "${issues[@]}"; do
   known=$(jq -r --arg repo "$repo" '.[] | (.repository_url // "" | sub("^.*/repos/"; "")) as $r
     | select($r == "" or ($r | ascii_downcase) == ($repo | ascii_downcase)) | .number' <<<"$deps")
   # Comments by an owner, a member or the App: a blocker stated there counts like one in the body (#672).
-  texts=$(jq -c '[.body // ""]' <<<"$issue") comments='[]'
+  texts=$(jq -c '[.body // ""]' <<<"$issue") comments='[]' rc=0
   if [[ "$(jq -r 'if (.comments | type) == "number" and .comments > 0 then "yes" else "no" end' <<<"$issue")" == yes ]]; then
-    if ! comments=$(ghr api "repos/$repo/issues/$n/comments?per_page=100" 2>/dev/null); then
-      echo "$n unreadable comments"; any_unreadable=yes; continue
-    fi
+    comments=$(orch_pages "repos/$repo/issues/$n/comments?per_page=100") || rc=$?
+    if ((rc != 0 && rc != 5)); then echo "$n unreadable comments"; any_unreadable=yes; continue; fi
     texts=$(jq -c --argjson t "$texts" --arg app "$blocker_app" "$ORCH_BY_OWNER_JQ"'$t + [.[]? | select(trusted_author($app)) | .body // ""]' <<<"$comments")
   fi
   # Body and comment references not already answered by the dependency list.
@@ -136,6 +136,7 @@ for n in "${issues[@]}"; do
   done < <(others_lines)
   list=$(awk 'NF && !seen[$0]++' <<<"$blockers" | tr '\n' ' ' | sed 's/ $//')
   if [[ -n "$list" ]]; then echo "$n BLOCKED by $list"; any_blocked=yes
+  elif ((rc == 5)); then echo "$n unreadable comments ($(orch_pages_why 5))"; any_unreadable=yes
   elif [[ -n "$unclear" ]]; then echo "$n unreadable $unclear"; any_unreadable=yes
   else echo "$n clear"; fi
 done

@@ -157,6 +157,21 @@ load travel-cycle-common
   [[ "$output" == *" dispatched=0 "* ]]
 }
 
+@test "a pass says every blocker comment that did not count, and why comments could not be judged" {
+  stub review-ledger.sh 'case "$1" in settle) echo "unknown #90 session:s comments unreadable"; exit 7 ;; latest) exit 3 ;; esac'
+  ready_issues 20 21
+  stub open-blockers.sh 'case "$*" in
+    *" 20") echo "open-blockers.sh: #20: ignored \"Blocked by\" #1 in a comment by x (NONE)" >&2; echo "20 clear" ;;
+    *) echo "21 unreadable comments (not all read: 2000 or more)"; exit 4 ;; esac'
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"repair-unknown #90 session:s comments unreadable"* ]]
+  [[ "$output" == *'blocker-ignored #20 "Blocked by" #1 in a comment by x (NONE)'* ]]
+  [[ "$output" == *"dispatch #20"* ]]
+  [[ "$output" == *"not dispatched #21: blockers unverified (comments (not all read: 2000 or more))"* ]]
+  [[ "$output" == *" dispatched=1 "* ]]
+}
+
 @test "stale worker labels are removed; attribution lines are stripped from worker PRs" {
   pr 40 cloud-review work/40-auto $'Fixes #3\n\nCo-Authored-By: Someone <x@y>\n🤖 Generated with [Claude Code](https://claude.ai/code)'
   jq '(.[] | select(.number == 40) | .updatedAt) = "2026-11-20T00:00:00Z"' "$FX/prs.json" >"$FX/p" && mv "$FX/p" "$FX/prs.json"

@@ -339,6 +339,10 @@ pass() { run "$SCRIPTS/shepherd.sh" pass --repo o/r --dry-run "$@"; }
   [ "$status" -eq 0 ]
   [[ "$stderr" == *"repair-end-ignored #101 session:trig_a by:x association:NONE count:1 u"* ]]
   [[ "$output" != *repair-end-ignored* ]]
+  # Comments that can't be read are named with the reason too.
+  echo '{"message": "no list"}' >"$FX/comments"
+  run --separate-stderr "$SCRIPTS/shepherd.sh" pass --repo o/r
+  [[ "$stderr" == *"repair-unknown #101 session:trig_a comments unreadable"* ]]
 }
 
 @test "a failed draft mark is reported and exits 5, with nothing recorded" {

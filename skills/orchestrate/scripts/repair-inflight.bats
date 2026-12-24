@@ -18,6 +18,7 @@ echo "$*" >>"$FX/calls"
 case "$*" in
   "api repos/o/r/issues/"*"/comments?per_page=100&since="*)
     a="$*"; n=${a#api repos/o/r/issues/}; n=${n%%/*}
+    case "$a" in *"&page="*) n=$n-p${a##*&page=}; n=${n%% *} ;; esac   # page 2 of PR 5: comments-5-p2.json
     [ -f "$FX/comments-$n.json" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }
     cat "$FX/comments-$n.json" ;;
   "api --paginate repos/o/r/issues/"*"/comments?per_page=100") echo '[]' ;;   # the REPAIR-START marker's read (#214)
@@ -161,6 +162,34 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   comment 5 2026-09-27T12:30:00Z "REPAIR-END done: fixed" NONE 'waaagh-bot[bot]'
   run rl settle
   [[ "$output" == "settled #5 session:trig_a "* ]]
+}
+
+@test "settle: every page of comments is read; an incomplete read is unknown, with the reason" {
+  rl repair --pr 5 --session trig_a >/dev/null
+  comment 5 2026-09-27T12:40:00Z "REPAIR-END done: fixed"
+  mv "$FX/comments-5.json" "$FX/end"
+  jq -n '[range(100) | {created_at: "2026-09-27T12:30:00Z", author_association: "NONE", user: {login: "s"}, body: "hi", html_url: "u"}]' >"$FX/comments-5.json"
+  # The second page can't be read: the closing comment may be on it.
+  run rl settle
+  [ "$status" -eq 7 ]
+  [ "$output" = "unknown #5 session:trig_a comments unreadable" ]
+  run "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main
+  [ "$(snap_line repair-unknown)" = "repair-unknown #5 session:trig_a comments unreadable" ]
+  ORCHESTRATE_COMMENT_PAGES=1 run rl settle
+  [ "$status" -eq 7 ]
+  [ "$output" = "unknown #5 session:trig_a comments not all read: 100 or more" ]
+  cp "$FX/end" "$FX/comments-5-p2.json"
+  run rl settle
+  [ "$status" -eq 0 ]
+  [[ "$output" == "settled #5 session:trig_a "* ]]
+}
+
+@test "settle: the ignored line names an author who may be a member before a later stranger" {
+  rl repair --pr 5 --session trig_a >/dev/null
+  jq -n '[["CONTRIBUTOR", "pal"], ["NONE", "stranger"]] | map({created_at: "2026-09-27T12:30:00Z", author_association: .[0],
+    user: {login: .[1]}, body: "REPAIR-END done", html_url: "u-\(.[1])"})' >"$FX/comments-5.json"
+  run rl settle
+  [ "${lines[1]}" = "ignored #5 session:trig_a by:pal association:CONTRIBUTOR count:2 u-pal" ]
 }
 
 @test "cloud-dispatch.sh: a recorded repair marks the PR repairing; a second repair is refused while it runs" {

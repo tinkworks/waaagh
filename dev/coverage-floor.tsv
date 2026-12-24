@@ -2,6 +2,7 @@
 # The coverage workflow fails when a script drops below its floor or a script has no row here. It runs
 # on PRs that change scripts (#157): a PR that adds branches to a script must cover them, or it goes red.
 # Set at the credited % (dev/coverage.sh, #147) rounded down, minus 1. Raise a floor in the PR that adds the tests.
+skills/orchestrate/scripts/_broker_env.sh	93
 skills/orchestrate/scripts/_build_daemon.sh	99
 skills/orchestrate/scripts/_build_dirs.sh	94
 skills/orchestrate/scripts/_build_grant.sh	90
@@ -10,6 +11,7 @@ skills/orchestrate/scripts/_ledger_lock.sh	99
 skills/orchestrate/scripts/_lib.sh	94
 skills/orchestrate/scripts/_proc_start.sh	90
 skills/orchestrate/scripts/_slots.sh	99
+skills/orchestrate/scripts/app-broker-key.sh	93
 skills/orchestrate/scripts/app-broker.sh	85
 skills/orchestrate/scripts/approval-refresh.sh	80
 skills/orchestrate/scripts/bench.sh	99

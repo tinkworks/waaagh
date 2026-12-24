@@ -367,6 +367,22 @@ REAL=("Optional, but please fix the leak" "Disagree: this loses data" "Fixed in 
   done
 }
 
+@test "an answer clears every request before it, a request its writer never saw too: the briefs and the repair prompt say to read again first, and which replies need the marker" {
+  pr 1 "$(th T1 "stranger:rename it" "owner:please do" "owner:and keep the old name as an alias" "dev:Fixed in abc1234")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    [ "$(row 1)" = "READY -" ] || { echo "$path: $output"; false; }
+  done
+  for k in implement repair; do
+    f="$SCRIPTS/../briefs/$k.md"
+    grep -qE 'Reread, then answer each thread that counts' "$f" || { echo "$k: no second read"; false; }
+    # "Disagree: why" is one of them: "Other words need ..." could be read as if it were not.
+    grep -qE 'All but a SHA( or follow-up)? end with the line <!-- waaagh:answer -->' "$f" || { echo "$k: marker"; false; }
+  done
+  grep -qF 'read the thread again and reply at once' "$SCRIPTS/../templates/routines/repair.txt"
+}
+
 @test "a stranger's marker, or one by somebody who may be a member, changes nothing; the App's counts" {
   pr 1 "$(th T1 "stranger:rename it$MARK")"
   pr 2 "$(th T2 "stranger:rename it" "dev:please do" "stranger:Disagree: no$MARK")"

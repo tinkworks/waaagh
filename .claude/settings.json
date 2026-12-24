@@ -23,7 +23,23 @@
       "mcp__ccd_pr__get_status",
       "mcp__ccd_session_mgmt__list_sessions",
       "mcp__ccd_session_mgmt__list_events",
-      "mcp__ccd_session_mgmt__search_session_transcripts"
+      "mcp__ccd_session_mgmt__search_session_transcripts",
+      "Bash(cargo fmt --all --check)",
+      "Bash(cargo fmt --check)",
+      "Bash(xcrun simctl list *)",
+      "Bash(adb devices)",
+      "Bash(adb devices -l)",
+      "Bash(waaagh build queue)",
+      "Bash(waaagh build status)",
+      "Bash(actionlint .github/workflows/*)",
+      "Bash(sysctl -n hw.ncpu)",
+      "Bash(sysctl -n hw.ncpu hw.memsize)",
+      "Bash(vm_stat)",
+      "Bash(memory_pressure)",
+      "Bash(top -l *)",
+      "Bash(launchctl list)",
+      "Bash(rustup target list --installed)",
+      "mcp__ccd_session_mgmt__get_session"
     ]
   }
 }

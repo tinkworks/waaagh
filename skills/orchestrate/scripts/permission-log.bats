@@ -130,6 +130,22 @@ gh org list|gh org list
 gh ssh-key list|gh ssh-key list
 gh gpg-key add f|gh gpg-key add
 gh api -X GET x|gh api
+adb -s serial-S3cret shell pm list|adb shell
+adb devices -l|adb devices
+xcrun simctl list devices booted|xcrun simctl list
+xcrun simctl --set /private/dir boot x|xcrun simctl boot
+xcrun simctl frob x|xcrun simctl ?
+xcrun simctl|xcrun simctl
+xcrun xctrace record x|xcrun xctrace
+waaagh build queue|waaagh build queue
+waaagh build run --cores-max 4 -- cargo test|waaagh build run
+fly -a app machine status 1|fly machine status
+flyctl logs -a app|flyctl logs
+launchctl print system/x|launchctl print
+bazel --output_user_root /private/dir build //x|bazel build
+sysctl -n vm.loadavg|sysctl
+vm_stat|vm_stat
+actionlint -shellcheck x|actionlint
 echo $HOME; ls|echo ; ls
 echo $(f (x); y); pwd|echo ; pwd
 EOF
@@ -324,6 +340,23 @@ EOF
   run "$S" suggest
   [ "$status" -eq 0 ]
   [ "$(wc -l <<<"$output")" -eq 2 ]
+}
+
+@test "suggest: the host reads a lane repeats; never the same program's commands that change something" {
+  mkdir -p "${LOG%/*}"
+  for s in "adb devices" "xcrun simctl list" "waaagh build queue" "waaagh build status" vm_stat "fly machine status" \
+    "adb shell" "xcrun simctl boot" "xcrun simctl" "waaagh build run" "fly machine stop" sysctl memory_pressure actionlint typos \
+    "launchctl load" "bazel run"; do
+    printf '2025-12-13T00:00:00Z\tBash\t%s\n' "$s"
+  done >"$LOG"
+  run "$S" suggest
+  [ "$status" -eq 0 ]
+  [ "$(grep -v '^#' <<<"$output" | cut -f2)" = 'Bash(adb devices:*)
+Bash(fly machine status:*)
+Bash(vm_stat:*)
+Bash(waaagh build queue:*)
+Bash(waaagh build status:*)
+Bash(xcrun simctl list:*)' ]
 }
 
 @test "suggest: an MCP tool named for reading, by its full name; never one named for a change, nor a built-in tool" {

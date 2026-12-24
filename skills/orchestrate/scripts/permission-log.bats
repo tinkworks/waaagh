@@ -132,8 +132,10 @@ gh gpg-key add f|gh gpg-key add
 gh api -X GET x|gh api
 adb -s serial-S3cret shell pm list|adb shell
 adb devices -l|adb devices
+adb -H host-S3cret -P 1 -L tcp:x kill-server|adb kill-server
 xcrun simctl list devices booted|xcrun simctl list
 xcrun simctl --set /private/dir boot x|xcrun simctl boot
+xcrun --sdk x --toolchain y simctl list|xcrun simctl list
 xcrun simctl frob x|xcrun simctl ?
 xcrun simctl|xcrun simctl
 xcrun xctrace record x|xcrun xctrace
@@ -141,6 +143,8 @@ waaagh build queue|waaagh build queue
 waaagh build run --cores-max 4 -- cargo test|waaagh build run
 fly -a app machine status 1|fly machine status
 flyctl logs -a app|flyctl logs
+fly -t S3cret --access-token S3cret status|fly status
+flyctl machine list --json|flyctl machine list
 launchctl print system/x|launchctl print
 bazel --output_user_root /private/dir build //x|bazel build
 sysctl -n vm.loadavg|sysctl
@@ -344,19 +348,17 @@ EOF
 
 @test "suggest: the host reads a lane repeats; never the same program's commands that change something" {
   mkdir -p "${LOG%/*}"
-  for s in "adb devices" "xcrun simctl list" "waaagh build queue" "waaagh build status" vm_stat "fly machine status" \
-    "adb shell" "xcrun simctl boot" "xcrun simctl" "waaagh build run" "fly machine stop" sysctl memory_pressure actionlint typos \
+  for s in "adb devices" "waaagh build queue" "waaagh build status" vm_stat "fly machine status" \
+    "adb shell" "xcrun simctl list" "cargo fmt" "fly logs" "fly status" "fly machine list" "xcrun simctl boot" "xcrun simctl" "waaagh build run" "fly machine stop" sysctl memory_pressure actionlint typos \
     "launchctl load" "bazel run"; do
     printf '2025-12-13T00:00:00Z\tBash\t%s\n' "$s"
   done >"$LOG"
   run "$S" suggest
   [ "$status" -eq 0 ]
   [ "$(grep -v '^#' <<<"$output" | cut -f2)" = 'Bash(adb devices:*)
-Bash(fly machine status:*)
 Bash(vm_stat:*)
 Bash(waaagh build queue:*)
-Bash(waaagh build status:*)
-Bash(xcrun simctl list:*)' ]
+Bash(waaagh build status:*)' ]
 }
 
 @test "suggest: an MCP tool named for reading, by its full name; never one named for a change, nor a built-in tool" {

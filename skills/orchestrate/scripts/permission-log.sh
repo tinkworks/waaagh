@@ -36,7 +36,9 @@
 #   Never an interpreter, shell, task runner, env, xargs, sudo or gh api, whatever the list says.
 #   Built-in tools are left out: a Read rule would read any path. Programs that read but have a flag
 #   that runs a command or writes a file (rg --pre, jj --config, kubectl --kubeconfig, cargo tree
-#   --config, tree -o, file -C, actionlint -shellcheck, typos -w, sysctl name=value, memory_pressure -l) are not on the read-only list.
+#   --config, tree -o, file -C, actionlint -shellcheck, typos -w, sysctl name=value, memory_pressure -l,
+#   xcrun simctl list --json-output=FILE), that run what the checkout names (cargo fmt: an alias or a
+#   toolchain path), or that can print secrets (fly logs, fly machine status --display-config) are not on the read-only list.
 # Env: WAAAGH_PERMISSION_LOG=on (the hook's opt-in), ORCHESTRATE_STATE_DIR, ORCHESTRATE_NOW (clock, tests).
 # Exit: 0; the hook always 0; 2 a usage error.
 # shellcheck disable=SC2034 # the subs_*, ghsubs_* and grp_* lists are read by name (${!v}) in subs_of, gh_group and group
@@ -57,8 +59,7 @@ auto_shapes+=" gh_label_list gh_workflow_list gh_workflow_view gh_auth_status do
 
 # Read-only shapes it asks about: a whole program, or "program subcommand".
 ro_shapes=" gh_run_watch gh_repo_list gh_variable_list npm_ls npm_view brew_list brew_info "
-ro_shapes+=" adb_devices xcrun_simctl_list waaagh_build_queue waaagh_build_status vm_stat fly_status fly_logs flyctl_status flyctl_logs "
-ro_shapes+=" fly_machine_list fly_machine_status flyctl_machine_list flyctl_machine_status "
+ro_shapes+=" adb_devices waaagh_build_queue waaagh_build_status vm_stat "
 
 # Words in an MCP tool's name (its last part, split at _ and -) that say it reads; a word that says it changes
 # something wins over them.

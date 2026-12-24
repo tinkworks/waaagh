@@ -11,7 +11,7 @@ session.
 5. Superseded? If #N is closed by a merged PR other than #P, or main's side of the conflicting hunks came from later merged PRs for #N (`git blame origin/main`), do not resolve. Comment once on #P starting "SUPERSEDED-CANDIDATE" with a table (file, #P's lines, main's lines, merged PR); stop. Close nothing. In shared tables and registries keep both sides, each row after its related row.
 6. Recheck: secrets redacted, size budgets met without raising a baseline, locks on state-file rewrites, clock-measured deadlines; performance or README changes follow the repository's benchmark and public-docs rules.
 7. Gates, all passing before you push: shellcheck -S warning -x skills/orchestrate/scripts/*.sh skills/orchestrate/scripts/gh-shim/gh dev/*.sh && dev/test.sh. Cheap checks first; give the local test run a budget of 10 minutes (or the prompt's number), then push anyway and name the unfinished gates in a comment: CI is the verifier.
-8. Reply on each thread: agreed, with the fix's commit SHA; disagreed, "Disagree:" and why. After an earlier REPAIR-END, optional findings ("(optional)", yellow or purple circle) get "Optional, not fixed:" and why. Never end with an agreed but unfixed thread.
+8. Reply on each thread: agreed, with the fix's commit SHA; disagreed, "Disagree:" and why. After an earlier REPAIR-END, optional findings ("(optional)", yellow or purple circle) get "Optional, not fixed:" and why; never end with an agreed but unfixed thread.
 9. Get CI green; one round only. Do not merge. No attribution lines (no Co-Authored-By, no "Generated with").
 10. Last, once you will push nothing more: comment on #P starting "REPAIR-END done:", a line per change.
 

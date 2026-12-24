@@ -11,7 +11,7 @@
 #   ~/.claude/orchestrate; never the repository, nothing leaves the machine):
 #     <ISO time, UTC> TAB <tool> TAB <shape>
 #   For Bash the shape is each part's program, plus a subcommand for programs that take one (git,
-#   gh with two levels, cargo, npm, jj, docker, kubectl, ...), parts joined by " ; ". Only what is
+#   gh, xcrun simctl, waaagh build and fly machine with two levels, cargo, npm, jj, docker, kubectl, ...), parts joined by " ; ". Only what is
 #   provably a name is logged: a program only if it is on this script's fixed list (`known`), a
 #   subcommand only if it is on that program's fixed list (`subs_of`), anything else `?`. So no
 #   argument, path, value, comment or secret can reach the log, however the command is split. The
@@ -36,10 +36,13 @@
 #   Never an interpreter, shell, task runner, env, xargs, sudo or gh api, whatever the list says.
 #   Built-in tools are left out: a Read rule would read any path. Programs that read but have a flag
 #   that runs a command or writes a file (rg --pre, jj --config, kubectl --kubeconfig, cargo tree
-#   --config, tree -o, file -C, actionlint -shellcheck, typos -w) are not on the read-only list.
+#   --config, tree -o, file -C, actionlint -shellcheck, typos -w, sysctl name=value, memory_pressure -l,
+#   xcrun simctl list --json-output=FILE), that run what the checkout names (cargo fmt: an alias or a
+#   toolchain path), or that can print secrets (fly logs, fly machine status --display-config) are not
+#   on the read-only list.
 # Env: WAAAGH_PERMISSION_LOG=on (the hook's opt-in), ORCHESTRATE_STATE_DIR, ORCHESTRATE_NOW (clock, tests).
 # Exit: 0; the hook always 0; 2 a usage error.
-# shellcheck disable=SC2034 # the subs_* and ghsubs_* lists are read by name (${!v}) in subs_of and gh_group
+# shellcheck disable=SC2034 # the subs_*, ghsubs_* and grp_* lists are read by name (${!v}) in subs_of, gh_group and group
 set -uo pipefail
 
 usage() { echo "Usage: permission-log.sh hook|report [--top N]|suggest" >&2; exit 2; }
@@ -57,6 +60,7 @@ auto_shapes+=" gh_label_list gh_workflow_list gh_workflow_view gh_auth_status do
 
 # Read-only shapes it asks about: a whole program, or "program subcommand".
 ro_shapes=" gh_run_watch gh_repo_list gh_variable_list npm_ls npm_view brew_list brew_info "
+ro_shapes+=" adb_devices waaagh_build_queue waaagh_build_status vm_stat "
 
 # Words in an MCP tool's name (its last part, split at _ and -) that say it reads; a word that says it changes
 # something wins over them.
@@ -79,6 +83,7 @@ known+=" export unset set source read sleep wait kill pkill pgrep ps top lsof cu
 known+=" open pbcopy pbpaste shellcheck shfmt bats sqlite3 psql rustc gcc clang cc xcrun xcodebuild java javac kotlinc adb "
 known+=" base64 shasum sha256sum md5 md5sum od xxd hexdump less man mktemp type hash trap exit return for case select "
 known+=" fly flyctl waaagh "
+known+=" sysctl vm_stat memory_pressure launchctl bazel bazelisk actionlint typos "
 
 # Shell keywords skipped before a part's program; a part of keywords only has no shape.
 keywords=" if then else elif fi do done while until esac ! { } "
@@ -129,6 +134,15 @@ subs_aws+=" secretsmanager sns sqs ssm sts "
 subs_terraform=" apply console destroy fmt force-unlock get graph import init login logout output plan providers refresh "
 subs_terraform+=" show state taint test untaint validate version workspace "
 subs_swift=" build format package run test "
+subs_adb=" connect devices disconnect emu exec-out forward install kill-server logcat pull push reboot reverse root shell "
+subs_adb+=" start-server uninstall version wait-for-device "
+subs_xcrun=" altool devicectl lipo notarytool otool simctl stapler swift xcodebuild xctrace "
+subs_waaagh=" build "
+subs_fly=" apps auth certs config deploy ips logs machine machines proxy releases scale secrets ssh status volumes "
+subs_flyctl=$subs_fly
+subs_bazel=" aquery build clean cquery fetch help info mod query run shutdown sync test version "
+subs_bazelisk=$subs_bazel
+subs_launchctl=" bootout bootstrap disable enable kickstart kill list load print unload "
 
 # subs_of PROG: set SUBS to PROG's subcommands; 1 if it takes none we log. The lists are top-level
 # one-line assignments (no multi-line case arm, which bashcov on Linux misattributes), found by name.
@@ -174,6 +188,23 @@ gh_group() {
   [[ -n "$SUBS" ]]
 }
 
+# The second level of the programs besides gh that have one: grp_PROG_SUBCOMMAND.
+grp_xcrun_simctl=" addmedia boot bootstatus clone create delete diagnose erase get_app_container getenv help install io keychain "
+grp_xcrun_simctl+=" launch list listapps location logverbose openurl pbcopy pbpaste privacy push rename runtime shutdown spawn "
+grp_xcrun_simctl+=" status_bar terminate ui uninstall "
+grp_fly_machine=" clone cordon create destroy exec kill list restart run start status stop suspend uncordon update "
+grp_flyctl_machine=$grp_fly_machine
+grp_waaagh_build=" cancel history queue run serve shutdown status uninstall "
+
+# group PROG SUB: set SUBS to the commands under PROG SUB; 1 where there is no second level.
+group() {
+  if [[ "$1" == gh ]]; then gh_group "$2"; return; fi
+  [[ "$2" =~ ^[a-z0-9]+$ ]] || return 1
+  local v=grp_$1_$2
+  SUBS=${!v-}
+  [[ -n "$SUBS" ]]
+}
+
 # skip_opts PROG: advance the caller's i past options in the caller's w, with the values of the
 # options of PROG that take one as a separate word (git --git-dir DIR status).
 skip_opts() {
@@ -191,6 +222,10 @@ skip_opts() {
     uv) v=" --directory --project " ;;
     aws) v=" --profile --region --output --endpoint-url " ;;
     gcloud) v=" --project --account --configuration " ;;
+    adb) v=" -s -t -H -P -L " ;;
+    xcrun) v=" --sdk --toolchain --set " ;;
+    fly | flyctl) v=" -a --app -c --config -t --access-token " ;;
+    bazel | bazelisk) v=" --output_user_root --output_base --bazelrc " ;;
   esac
   while ((i < ${#w[@]})); do
     case "${w[i]}" in
@@ -226,16 +261,16 @@ part_shape() {
   sub=${w[i]:-}
   [[ -n "$sub" ]] || { printf '%s' "$prog"; return; }
   word_ok "$sub" && [[ "$SUBS" == *" $sub "* ]] || { printf '%s ?' "$prog"; return; }
-  if [[ "$prog" == gh ]] && gh_group "$sub"; then
+  if group "$prog" "$sub"; then
     i=$((i + 1))
-    skip_opts gh
+    skip_opts "$prog"
     sub2=${w[i]:-}
     if [[ -z "$sub2" ]]; then
-      printf 'gh %s' "$sub"
+      printf '%s %s' "$prog" "$sub"
     elif word_ok "$sub2" && [[ "$SUBS" == *" $sub2 "* ]]; then
-      printf 'gh %s %s' "$sub" "$sub2"
+      printf '%s %s %s' "$prog" "$sub" "$sub2"
     else
-      printf 'gh %s ?' "$sub"
+      printf '%s %s ?' "$prog" "$sub"
     fi
   else
     printf '%s %s' "$prog" "$sub"
@@ -307,18 +342,26 @@ bash_shape() {
   printf '%s' "${out:-?}"
 }
 
+# past_max: true when the log is there and larger than max_bytes. Another hook may move it at any
+# moment, so a log that is gone counts as empty.
+past_max() {
+  local n
+  n=$(wc -c 2>/dev/null <"$log") || n=0
+  ((${n:-0} > max_bytes))
+}
+
 # rotate: move a log past max_bytes to requests.tsv.1, under a mkdir lock: a hook that finds the
 # lock taken appends to the current file and leaves rotating to the holder, which checks the size
 # again, so a second rotation can never move a fresh log over the archived one.
 rotate() {
   local lock=$dir/rotate.lock
-  [[ -f "$log" ]] && (($(wc -c <"$log") > max_bytes)) || return 0
+  past_max 2>/dev/null || return 0
   if ! mkdir "$lock" 2>/dev/null; then
     # A hook killed while holding the lock would stop rotation for good: clear a stale one.
     [[ -z "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]] || rmdir "$lock" 2>/dev/null
     return 0
   fi
-  (($(wc -c <"$log") <= max_bytes)) || mv -f "$log" "$log.1" 2>/dev/null
+  past_max 2>/dev/null && mv -f "$log" "$log.1" 2>/dev/null
   rmdir "$lock" 2>/dev/null
   return 0
 }

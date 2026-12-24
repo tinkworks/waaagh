@@ -166,6 +166,10 @@
 # A subagent (payload agent_id) has no one to answer an ask: every ask above, and every "asked"
 #   elsewhere in this header, is a deny for it, its reason prefixed "a subagent has no one to ask,
 #   so this is denied" (#568). WAAAGH_SUBAGENT_ASK=ask keeps the ask. The main session still asks.
+# Text the hook cannot read (a command named by a variable, an eval or -c script with an expansion,
+#   rm -r of an unknown "$VAR", ...; rewrite_ids) is refused once per session with a call to rewrite
+#   it, and asked when the same command comes back (#704). A payload with no session_id asks.
+#   WAAAGH_LANE_SAFETY_REWRITE=ask asks at once.
 # A newline in a nested sh/bash/zsh -c or eval script (any depth; under find -exec and xargs too) ends
 #   a command as `;` does; one quoted inside that script stays text (#588). `function f { BODY; }`
 #   is judged by BODY, as `f() { BODY; }` is (#587).
@@ -304,6 +308,57 @@ rule_ids() {
   local i out=","
   for i in "$@"; do [[ "$out" == *",$i,"* ]] || out+="$i,"; done
   out=${out#,}; printf '%s' "${out%,}"
+}
+
+# rewritable IDS: every id of the comma list IDS is a refusal of text the hook cannot read, so the
+# session can settle it by writing the command another way (#704). Never a rule about what the
+# command does where the hook can read it (a write or deletion outside, a silenced or backgrounded
+# destructive command), nor code that comes from a program's output (a pipe into sh, source <(...),
+# eval "$(CMD)", an unread -c script, eval or here-string on a line with a command substitution, a
+# pipe into $SHELL) or a line that names a downloader: saved to a file, the same code would run with
+# nobody asked, so a refusal must not steer there. Those are the owner's to approve.
+rewrite_ids=" ls-cmd-expansion ls-rm-var ls-vars-blind ls-vars-moved ls-unspelled ls-unseen-setup "
+rewrite_ids+=" ls-stdin-expansion ls-xargs-sh-inword ls-xargs-sh-pass ls-xargs-repl "
+rewrite_ids+=" ls-heredoc ls-subst ls-ansi-c ls-dollar-quote ls-brace-var ls-brace-quoted ls-zsh-glob "
+rewritable() {
+  local i list
+  [[ "$cmd" != *[Cc][Uu][Rr][Ll]* && "$cmd" != *[Ww][Gg][Ee][Tt]* ]] || return 1
+  # A script the hook cannot spell out beside any command's output, or a pipe into $SHELL.
+  if [[ ",$1," == *,ls-unspelled,* || ",$1," == *,ls-stdin-expansion,* ]] && [[ "$cmd" == *'$('* || "$cmd" == *'`'* || "$cmd" == *'<('* || "$cmd" == *'| '*read* ]]; then return 1; fi
+  [[ ! "$cmd" =~ \|\&?[[:space:]]*[\"\']?\$ ]] || return 1
+  IFS=, read -r -a list <<<"$1"
+  ((${#list[@]})) || return 1
+  for i in "${list[@]}"; do [[ "$rewrite_ids" == *" $i "* ]] || return 1; done
+}
+# rewrite_first: this command was not refused for a rewrite before in this session, and that is now
+# recorded, as a sha256 of session, cwd and command in <state root>/lane-safety/rewrites (rotated to
+# rewrites.1 past 256 KiB). 1, so the owner is asked as before, when it was, when the payload names
+# no session, or when the record cannot be written or read back: a refusal is never repeated for a
+# command that cannot be rewritten.
+rewrite_first() {
+  local session dir f sha
+  session=$(jq -r '.session_id // empty | tostring' <<<"$payload" 2>/dev/null) || return 1
+  [[ -n "$session" ]] || return 1
+  dir=${ORCHESTRATE_STATE_DIR:-${HOME:-/nonexistent}/.claude/orchestrate}/lane-safety f=$dir/rewrites
+  if command -v sha256sum >/dev/null; then sha=$(printf '%s\n%s\n%s' "$session" "$cwd" "$cmd" | sha256sum) || return 1
+  else sha=$(printf '%s\n%s\n%s' "$session" "$cwd" "$cmd" | shasum -a 256) || return 1; fi
+  sha=${sha%% *}
+  [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+  if grep -Fqxs -e "$sha" "$f" "$f.1"; then return 1; fi
+  (
+    umask 077
+    mkdir -p "$dir" || exit 1
+    # One rotation at a time, the size read again under the lock: two at once would move the fresh
+    # file over the old one. A lock left by a killed hook is cleared after a minute.
+    if [[ -f "$f" ]] && (($(wc -c <"$f") >= 262144)); then
+      if mkdir "$f.lock"; then
+        if (($(wc -c <"$f") >= 262144)); then mv -f "$f" "$f.1"; fi
+        rmdir "$f.lock"
+      elif [[ -n "$(find "$f.lock" -maxdepth 0 -mmin +1)" ]]; then rmdir "$f.lock" || true; fi
+    fi
+    printf '%s\n' "$sha" >>"$f"
+  ) 2>/dev/null || return 1
+  grep -Fqxs -e "$sha" "$f" "$f.1"
 }
 
 # lane_lookup LANE COMMON_DIR STATE_ROOT HOME: LANE, a linked worktree's root, has a live row in a
@@ -769,7 +824,7 @@ lost_rel() {
   case "$1" in *'$'* | *'`'* | /*) return 1 ;; esac
   return 0
 }
-lost_why() { printf '%s' "the working directory is unknown after $cwd_lost; use an absolute path"; }
+lost_why() { printf '%s' "the working directory is unknown after $cwd_lost; use an absolute path (git -C /abs/dir ..., or cd /abs/dir && ..., the path written out)"; }
 # cdpath_word WORD: WORD is a cd target bash looks up in CDPATH (not /, ./, ../, . or ..).
 cdpath_word() { case "$1" in /* | ./* | ../* | . | .. | "") return 1 ;; esac; return 0; }
 # inside A B: A is B or below it.
@@ -5252,7 +5307,14 @@ decision="" reason=""
 # it gets a deny with the same reasons instead (#568); WAAAGH_SUBAGENT_ASK=ask keeps the ask.
 if [[ -n "$denies" ]]; then decision=deny reason="lane safety (lane-safety.md): $denies"
 elif [[ -n "$asks" && -n "$agent" && "${WAAAGH_SUBAGENT_ASK:-deny}" != ask ]]; then decision=deny reason="lane safety (lane-safety.md; a subagent has no one to ask, so this is denied): $asks"
-elif [[ -n "$asks" ]]; then decision=ask reason="lane safety (lane-safety.md): $asks"; fi
+elif [[ -n "$asks" ]]; then
+  decision=ask reason="lane safety (lane-safety.md): $asks"
+  # Text the hook cannot read is refused once per session, for a rewrite, before the owner is asked
+  # (#704): a deny stops more than an ask. WAAAGH_LANE_SAFETY_REWRITE=ask asks at once.
+  if [[ "${WAAAGH_LANE_SAFETY_REWRITE:-deny}" != ask ]] && rewritable "$(rule_ids "${ask_ids[@]}")" && rewrite_first; then
+    decision=deny reason="lane safety (lane-safety.md; write the command so the hook can read it: literal absolute paths, the program named, one step per call; the same command again asks the owner): ${asks// (this worktree is no registered lane: approve only if you are the owner)/}"
+  fi
+fi
 if [[ -n "$denies" ]]; then ids=$(rule_ids "${deny_ids[@]}")
 elif [[ -n "$asks" ]]; then ids=$(rule_ids "${ask_ids[@]}")
 else ids=""; fi

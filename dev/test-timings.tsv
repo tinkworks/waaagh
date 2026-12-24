@@ -5,6 +5,7 @@
 # 2026-12-20 (this change's pull request): 2,107 s in all, the slowest shard's 245 s taking 65 s of
 # wall. A suite with no row weighs its @test count. Refresh: the `scripts` job keeps the last run's rows
 # (dev/shard.sh merge); to commit them, merge that file over this one.
+# strangers-prs and whose-threads: measured on a Mac 2026-12-24 (22 and 63 s), times 0.65, the ratio of six suites with rows here.
 app-broker.bats	3
 approval-refresh-2.bats	15
 approval-refresh.bats	20
@@ -198,6 +199,7 @@ stalled-threads.bats	2
 state-repo-id.bats	2
 stated-defaults.bats	1
 stranded-merges.bats	6
+strangers-prs.bats	14
 stub-gh-args.bats	1
 stub-gh-routes.bats	1
 subagent-hygiene.bats	1
@@ -219,6 +221,7 @@ update-pace.bats	2
 usage-header.bats	3
 verdict-shapes.bats	2
 verify-on-main.bats	7
+whose-threads.bats	41
 worktree-create-2.bats	7
 worktree-create.bats	44
 worktree-guard.bats	5

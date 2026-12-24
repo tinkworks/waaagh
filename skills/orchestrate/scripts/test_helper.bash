@@ -224,7 +224,9 @@ gh_stub_args() {
 # gh_stub_header [fast]: with `fast`, the shebang is stub_shebang's (the stub must then run on bash 3.2).
 gh_stub_header() {
   if [[ "${1:-}" == fast ]]; then stub_shebang; else echo '#!/usr/bin/env bash'; fi
-  declare -f gh_stub_args
+  # In the stub, not exported to it: a script that starts gh through sh loses exported functions
+  # where sh is dash (pr-ready.sh's REST readers).
+  declare -f gh_stub_args thread_fill thread_nodes
 }
 # stub_shebang: the shebang for a stub a suite calls hundreds of times (#112): /bin/bash where it
 # exists, which on macOS is the system bash 3.2 and starts in about a quarter of the time of a

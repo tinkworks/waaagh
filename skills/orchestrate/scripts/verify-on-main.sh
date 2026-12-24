@@ -15,7 +15,8 @@
 #                      to the owner; nothing here closes an issue (close policy, #87)
 #            failed    the latest result on a default-branch SHA after the fix is FAIL: it still
 #                      needs implementation, so the label comes off
-#            unknown   its comments could not be read: no change
+#            unknown   its comments could not all be read, or after the PASS an author who may be a
+#                      member (COLLABORATOR, CONTRIBUTOR, no association) posted a FAIL: no change
 #          A last "# " line counts the states and says how SHAs were checked (git REF, rest, none).
 #          --apply puts the label on verify and closable rows that lack it and takes it off failed
 #          rows (REST label writes, logged to <state dir>/verify-on-main.log). Without it, read-only.
@@ -38,7 +39,8 @@
 # $ORCHESTRATE_VERIFY_REF_WORDS (a regex alternation; default
 # "part of|refs?|references|related to|towards?|addresses|follow-up to"), then #N.
 # Label: --label, else $ORCHESTRATE_VERIFY_ON_MAIN_LABEL, else verify-on-main. Defaults:
-# --since-days 180. Reads at most 1000 open issues and 1000 merged PRs, one comment page per issue.
+# --since-days 180. Reads at most 1000 open issues and 1000 merged PRs, every comment page
+# of an issue (to ORCHESTRATE_COMMENT_PAGES, 20, of 100).
 # Exit: 0 ok | 2 usage | 4 issues or merged PRs could not be read | 5 a label write failed (rerun
 #       finishes it)
 set -euo pipefail
@@ -102,29 +104,27 @@ jq -c --slurpfile prs "$tmp/prs" --arg label "$label" --arg prefix "$prefix" --a
         refs: ($f | map(.ref) | unique), fixed_at: ([$f[].t] | max // 0)}]' "$tmp/issues" >"$tmp/cands" ||
   read_fail "open issues or merged PRs"
 
-# Results on each candidate (one comment page each): {v, w, sha, t, url}.
+# Results on each candidate (every comment page): {v, w, sha, t, url, x}; x: by an author who may be a member.
 : >"$tmp/unread"
 echo '{}' >"$tmp/results"
 for n in $(jq -r '.[].n' "$tmp/cands"); do
-  if ! c=$(orch_read_retry 3 gh api "repos/$repo/issues/$n/comments?per_page=100") ||
-    ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$c"; then
-    echo "$n" >>"$tmp/unread"; continue
-  fi
+  # A page that fails, or more pages than the cap: a FAIL may be on the rest.
+  if ! c=$(orch_pages "repos/$repo/issues/$n/comments?per_page=100"); then echo "$n" >>"$tmp/unread"; continue; fi
   # On a public repository anyone can post a result line.
-  jq -c "$ORCH_BY_OWNER_JQ"'map(select(by_owner))' <<<"$c" >"$tmp/c"
+  jq -c "$ORCH_BY_OWNER_JQ"'map(select(by_owner or unclear_author) | .x = (by_owner | not))' <<<"$c" >"$tmp/c"
   ignored=$(jq -r "$ORCH_BY_OWNER_JQ"'[.[] | select(by_owner | not) | select((.body // "")
     | test("^[\\s>*_-]*device (verification|evidence)[*_]*\\s*:\\s*[*_]*\\s*(pass|fail)\\b|<!-- waaagh:device-recheck verdict="; "i"))] | length' <<<"$c")
   ((ignored == 0)) || echo "verify-on-main.sh: ignored on #$n: $ignored device result(s) whose author is not an OWNER or MEMBER" >&2
   jq -c --slurpfile c "$tmp/c" --arg n "$n" '
     def epoch: sub("\\.[0-9]+"; "") | fromdateiso8601;
     def verdict_re: "^[\\s>*_-]*device (?:verification|evidence)[*_]*\\s*:\\s*[*_]*\\s*(?<v>pass|fail)\\b(?<rest>.*)$";
-    .[$n] = [$c[0][] | (.created_at | epoch) as $t | (.html_url // "-") as $url | (.body // "") as $b
+    .[$n] = [$c[0][] | (.created_at | epoch) as $t | (.html_url // "-") as $url | .x as $x | (.body // "") as $b
       | ([$b | split("\n")[] | capture(verdict_re; "i")
           | {v: (.v | ascii_upcase), w: ((.rest | capture("^\\s*on\\s+(?<w>[A-Za-z0-9_.-]+)"; "i") | .w | ascii_downcase) // ""),
              sha: ((.rest | capture("\\bat\\s+`?(?<s>[0-9a-fA-F]{7,40})\\b") | .s | ascii_downcase) // "")}]
          + [$b | capture("<!-- waaagh:device-recheck verdict=(?<v>pass|fail) head=(?<s>[0-9a-f]{7,40}) -->")
           | {v: (.v | ascii_upcase), w: "", sha: .s}])[]
-      | select(.sha != "") + {t: $t, url: $url}]' "$tmp/results" >"$tmp/r" && mv "$tmp/r" "$tmp/results"
+      | select(.sha != "") + {t: $t, url: $url, x: $x}]' "$tmp/results" >"$tmp/r" && mv "$tmp/r" "$tmp/results"
 done
 
 # Is each result SHA on the default branch? git first, REST compare where the checkout lacks it.
@@ -163,16 +163,22 @@ rows=$(jq -r --slurpfile res "$tmp/results" --slurpfile on "$tmp/onmain.json" --
   def covers($w; $p): ($p | ascii_downcase) as $p | $w == $p or ($p | startswith($w + "-")) or ($w | startswith($p + "-"));
   def dash: if . == "" then "-" else . end;
   [.[] | . as $i | ($res[0]["\($i.n)"] // []) as $all
-   | [$all[] | select(.t >= $i.fixed_at and $on[0][.sha] == "yes")] as $main
+   | [$all[] | select(.t >= $i.fixed_at and $on[0][.sha] == "yes")] as $any
+   | [$any[] | select(.x | not)] as $main
    # The latest main result on each platform; a platform-less result covers a single-platform issue.
    | (if ($i.platforms | length) == 0 then [{p: "any", r: ($main | last)}]
       else [$i.platforms[] as $p | {p: $p, r: ([$main[] | select((.w == "" and ($i.platforms | length) == 1) or (.w != "" and covers(.w; $p)))] | last)}]
       end) as $cov
    | ($cov | map(select(.r == null or .r.v != "PASS") | .p)) as $missing
-   | (if ($unread[0] | index($i.n)) then ["unknown", "-", "comments could not be read"]
+   # A later FAIL by an author who may be a member: not a FAIL, but no longer closable.
+   | [$any[] | select(.x and .v == "FAIL") | . as $f | select(any($cov[]; .r != null and .r.t <= $f.t
+        and (.p == "any" or $f.w == "" or (.p as $p | covers($f.w; $p)))))] as $doubt
+   | (if ($unread[0] | index($i.n)) then ["unknown", "-", "comments could not all be read"]
       elif any($cov[]; .r != null and .r.v == "FAIL") then
         ["failed", ([$cov[] | select(.r.v == "FAIL") | .r.url] | unique | join(",")),
          "FAIL on a default-branch SHA after the fix: " + ([$cov[] | select(.r.v == "FAIL") | .p] | join(","))]
+      elif ($missing | length) == 0 and ($doubt | length) > 0 then
+        ["unknown", ([$doubt[].url] | unique | join(",")), "a later FAIL by an author who may be a member"]
       elif ($missing | length) == 0 then
         ["closable", ([$cov[].r.url] | unique | join(",")), "PASS on a default-branch SHA after the fix"]
       elif ($i.refs | length) == 0 then ["verify", "-", "labelled; no merged reference in the window; verify on " + ($missing | join(","))]

@@ -89,12 +89,14 @@ case "$cmd" in
     if [[ -n "$reason" && "$sr" != "$reason" ]]; then echo "refuted: issue $n is closed as $sr, not $reason"; exit 3; fi
     echo "confirmed: issue $n is closed ($sr) at $(jq -r '.closed_at // "-"' <<<"$j")"; exit 0 ;;
   evidence)
-    j=$(orch_read_retry 3 gh api --paginate "repos/$repo/issues/$n/comments?per_page=100") &&
-      found=$(jq -s -c --arg m "$match" --arg s "$since" '[.[] | if type == "array" then .[] else . end
+    rc=0; j=$(orch_pages "repos/$repo/issues/$n/comments?per_page=100") || rc=$?
+    ((rc == 0 || rc == 5)) &&
+      found=$(jq -c --arg m "$match" --arg s "$since" '[.[]
         | select((.body // "") | contains($m)) | select($s == "" or .created_at >= $s)] | sort_by(.created_at)' <<<"$j") ||
       { echo "unverified: the comments of $what $n could not be read"; exit 4; }
     hit=$(jq -r "$ORCH_BY_OWNER_JQ"'map(select(by_owner)) | last // empty | "\(.html_url) \(.created_at)"' <<<"$found")
     if [[ -n "$hit" ]]; then echo "confirmed: $what $n has the evidence comment ${hit% *} (${hit##* })"; exit 0; fi
+    ((rc == 0)) || { echo "unverified: the comments of $what $n: $(orch_pages_why "$rc")"; exit 4; }
     # Anyone can write the words on a public repository: name who did, and leave the claim unconfirmed.
     who=' | "\(.html_url) by \(.user.login // "unknown") (\(if (.author_association // "") == "" then "no association" else .author_association end))"'
     hit=$(jq -r "$ORCH_BY_OWNER_JQ"'map(select(unclear_author)) | last // empty'"$who" <<<"$found")

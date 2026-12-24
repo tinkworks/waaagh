@@ -17,8 +17,11 @@ case "$*" in
   "api repos/o/r/issues/"*"/comments?per_page=100"*) f=comments ;;
   "api repos/o/r/issues/"*"/timeline?per_page=100"*) f=timeline ;;
   "api repos/o/r/issues/"*) f=issue ;;
+  "api repos/o/r/pulls/"*) f=pull-${2##*/} ;;
+  "api repos/o/r/commits/"*) f=commit-${2##*/} ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
+case "$2" in *"&page="*) f=$f-p${2##*&page=} ;; esac   # page 2: comments-p2.json
 [ -f "$FX/$f.json" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }
 cat "$FX/$f.json"
 STUB
@@ -31,13 +34,24 @@ STUB
 }
 cd_() { "$SCRIPTS/cloud-dispatch.sh" "$@" --repo o/r --no-blocker-check; }   # blockers: cloud-blockers.bats
 issue() { # issue BODY [LABEL [ASSOCIATION]]
-  jq -n --arg b "$1" --arg l "${2:-}" --arg a "${3:-MEMBER}" '{number: 7, html_url: "https://github.com/o/r/issues/7", body: $b, author_association: $a,
+  jq -n --arg b "$1" --arg l "${2:-}" --arg a "${3:-MEMBER}" '{number: 7, html_url: "https://github.com/o/r/issues/7", body: $b, author_association: $a, user: {login: "pal"},
     labels: (if $l == "" then [] else [{name: $l}] end)}' >"$FX/issue.json"
 }
 comment() { # comment ID BODY [ASSOCIATION] (appended)
-  jq --arg id "$1" --arg b "$2" --arg a "${3:-MEMBER}" '. + [{id: ($id | tonumber), body: $b, author_association: $a,
+  jq --arg id "$1" --arg b "$2" --arg a "${3:-MEMBER}" '. + [{id: ($id | tonumber), body: $b, author_association: $a, user: {login: "pal"},
     html_url: ("https://github.com/o/r/issues/7#issuecomment-" + $id)}]' "$FX/comments.json" >"$FX/c.tmp"
   mv "$FX/c.tmp" "$FX/comments.json"
+}
+# linked NUMBER STATE MERGED_AT ASSOCIATION [REPO [TITLE]]: the timeline, one cross-referencing PR
+linked() {
+  jq -n --argjson n "$1" --arg s "$2" --arg m "$3" --arg a "$4" --arg r "${5:-o/r}" --arg t "${6:-Fixtures}" '[{event: "cross-referenced", source: {issue: {
+    number: $n, html_url: "https://github.com/\($r)/pull/\($n)", title: $t, state: $s, author_association: $a, user: {login: "pal"},
+    repository: {full_name: $r}, pull_request: {merged_at: (if $m == "" then null else $m end)}}}}]' >"$FX/timeline.json"
+}
+# merged_as NUMBER SHA MESSAGE [BASE] FILES...: what GitHub keeps of a merged PR: its merge commit
+merged_as() {
+  jq -n --arg s "$2" --arg b "$4" '{merged: true, merge_commit_sha: $s, base: {ref: $b, repo: {default_branch: "main"}}}' >"$FX/pull-$1.json"
+  jq -n --arg m "$3" '{commit: {message: $m}, files: [$ARGS.positional[] | {filename: ., status: "added"}]}' --args "${@:5}" >"$FX/commit-$2.json"
 }
 has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1; }; }
 
@@ -83,8 +97,7 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
     {event: "labeled"}]' >"$FX/timeline.json"
   run cd_ fixtures --issue 7
   [ "$status" -eq 5 ]
-  jq -n '[{event: "cross-referenced", source: {issue: {html_url: "https://github.com/o/r/pull/32",
-      title: "Smart Stack fixtures", state: "closed", pull_request: {merged_at: "2026-11-08T00:00:00Z"}}}}]' >"$FX/timeline.json"
+  linked 32 closed 2026-11-08T00:00:00Z MEMBER o/r "Smart Stack fixtures"
   run cd_ fixtures --issue 7
   [ "$status" -eq 0 ]
   [ "$output" = "fixtures https://github.com/o/r/pull/32" ]
@@ -97,32 +110,103 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   comment 12 "$block" COLLABORATOR
   run cd_ fixtures --issue 7
   [ "$status" -eq 5 ]
-  [[ "$output" == *"Ignored, by other authors: https://github.com/o/r/issues/7#issuecomment-11 https://github.com/o/r/issues/7#issuecomment-12 "* ]]
+  [[ "$output" == *"not counted as fixtures, the author is not an OWNER or MEMBER: https://github.com/o/r/issues/7#issuecomment-11 by pal (NONE), https://github.com/o/r/issues/7#issuecomment-12 by pal (COLLABORATOR)"* ]]
   # A member's beside them is the only one named.
   comment 13 "$block"
-  run cd_ fixtures --issue 7
+  run --separate-stderr cd_ fixtures --issue 7
   [ "$output" = "fixtures https://github.com/o/r/issues/7#issuecomment-13" ]
   # The body of a stranger's issue.
   echo '[]' >"$FX/comments.json"
   issue "Captured: $block" "" NONE
   run cd_ fixtures --issue 7
   [ "$status" -eq 5 ]
-  [[ "$output" == *"Ignored, by other authors: https://github.com/o/r/issues/7 "* ]]
-  # A pull request anyone opened counts once merged; an open one only when a member opened it.
-  linked() { # STATE MERGED_AT ASSOCIATION
-    jq -n --arg s "$1" --arg m "$2" --arg a "$3" '[{event: "cross-referenced", source: {issue: {html_url: "https://github.com/o/r/pull/32", title: "Fixtures",
-      state: $s, author_association: $a, pull_request: {merged_at: (if $m == "" then null else $m end)}}}}]' >"$FX/timeline.json"
-    run cd_ fixtures --issue 7
-  }
-  linked open "" NONE; [ "$status" -eq 5 ]
-  linked open "" MEMBER; [ "$output" = "fixtures https://github.com/o/r/pull/32" ]
-  linked closed 2026-11-08T00:00:00Z NONE; [ "$output" = "fixtures https://github.com/o/r/pull/32" ]
+  [[ "$output" == *"OWNER or MEMBER: https://github.com/o/r/issues/7 by pal (NONE)"* ]]
+  # An open pull request counts only when a member opened it.
+  issue "Parser for the captured dumps."
+  linked 32 open "" CONTRIBUTOR
+  run cd_ fixtures --issue 7
+  [ "$status" -eq 5 ]
+  [[ "$output" == *"not counted as a fixtures PR, by its author or its merge commit: https://github.com/o/r/pull/32 by pal (CONTRIBUTOR)"* ]]
+  linked 32 open "" MEMBER
+  run cd_ fixtures --issue 7
+  [ "$output" = "fixtures https://github.com/o/r/pull/32" ]
   # A stranger's comment that only mentions fixtures does not hold an issue that needs none.
   echo '[]' >"$FX/timeline.json"
   issue "Rename the flag."
   comment 14 "Needs captured fixtures!" NONE
   run cd_ fixtures --issue 7
   [ "$output" = "fixtures none" ]
+}
+
+@test "a fixtures PR in another repository never counts, open or merged: a stranger is OWNER in their own" {
+  issue "Parser for the captured dumps."
+  linked 1 open "" OWNER stranger/own
+  run cd_ fixtures --issue 7
+  [ "$status" -eq 5 ]
+  linked 1 closed 2026-11-08T00:00:00Z OWNER stranger/own
+  run cd_ fixtures --issue 7
+  [ "$status" -eq 5 ]
+  [[ "$output" != *stranger/own* ]]
+}
+
+@test "a merged PR by another author counts by its merge commit, not by a title edited later" {
+  issue "Parser for the captured dumps."
+  linked 32 closed 2026-11-08T00:00:00Z CONTRIBUTOR   # titled "Fixtures" and naming #7, now
+  merged_as 32 abc1234 "Fix a typo (#32)" main README.md
+  run cd_ fixtures --issue 7
+  [ "$status" -eq 5 ]
+  [[ "$output" == *"or its merge commit: https://github.com/o/r/pull/32 by pal (CONTRIBUTOR)"* ]]
+  merged_as 32 abc1234 "Fixtures for #70 (#32)" main fixtures/a.txt   # another issue's
+  run cd_ fixtures --issue 7
+  [ "$status" -eq 5 ]
+  merged_as 32 abc1234 "Notes for #7 (#32)" main README.md   # no fixture file
+  run cd_ fixtures --issue 7
+  [ "$status" -eq 5 ]
+  merged_as 32 abc1234 "Fixtures for #7 (#32)" side fixtures/a.txt   # not on the default branch
+  run cd_ fixtures --issue 7
+  [ "$status" -eq 5 ]
+  merged_as 32 abc1234 "Fixtures for #7 (#32)" main "fixtures/a b.txt" README.md fixtures/c.txt
+  run cd_ fixtures --issue 7
+  [ "$status" -eq 0 ]
+  [ "$output" = "fixtures https://github.com/o/r/blob/abc1234/fixtures/a%20b.txt https://github.com/o/r/blob/abc1234/fixtures/c.txt" ]
+  rm "$FX/commit-abc1234.json"
+  run cd_ fixtures --issue 7
+  [ "$status" -eq 7 ]
+}
+
+@test "fixtures by an author who may be a member are refused with a named warning, not sent as none" {
+  issue "Rename the flag."
+  for who in COLLABORATOR CONTRIBUTOR; do
+    echo '[]' >"$FX/comments.json"
+    comment 40 $'captured fixtures:\n<details>raw</details>' "$who"
+    run --separate-stderr cd_ fixtures --issue 7
+    [ "$status" -eq 5 ]
+    [ -z "$output" ]
+    [[ "$stderr" == *"OWNER or MEMBER: https://github.com/o/r/issues/7#issuecomment-40 by pal ($who)"* ]]
+  done
+  # A <details> block that says nothing of fixtures asks for none, and is still named.
+  echo '[]' >"$FX/comments.json"
+  comment 41 "<details>log</details>" CONTRIBUTOR
+  run --separate-stderr cd_ fixtures --issue 7
+  [ "$output" = "fixtures none" ]
+  [[ "$stderr" == *"issuecomment-41 by pal (CONTRIBUTOR)"* ]]
+}
+
+@test "every page of the comments and the timeline is read; a page that fails refuses" {
+  issue "Parser for the captured dumps."
+  jq -n '[range(100) | {id: ., body: "hi", author_association: "NONE", html_url: "u"}]' >"$FX/comments.json"
+  jq -n '[{id: 200, author_association: "MEMBER", body: "<details>raw</details>", html_url: "late"}]' >"$FX/comments-p2.json"
+  run cd_ fixtures --issue 7
+  [ "$output" = "fixtures late" ]
+  rm "$FX/comments-p2.json"
+  run cd_ fixtures --issue 7
+  [ "$status" -eq 7 ]
+  echo '[]' >"$FX/comments.json"
+  linked 32 open "" MEMBER
+  mv "$FX/timeline.json" "$FX/timeline-p2.json"
+  jq -n '[range(100) | {event: "labeled"}]' >"$FX/timeline.json"
+  run cd_ fixtures --issue 7
+  [ "$output" = "fixtures https://github.com/o/r/pull/32" ]
 }
 
 @test "the needs-fixtures label and --require demand fixtures without any mention" {

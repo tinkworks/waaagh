@@ -153,6 +153,22 @@ case "$cmd" in
       printf '%s' "$got" >"$tmp/more"
       issues=$(jq -c --slurpfile more "$tmp/more" '. + $more[0] | unique_by(.number)' <<<"$issues")
     done < <(jq -r '[.[].labels[]?.name | select(startswith("needs-local:"))] | unique | .[]' <<<"$listed")
+    # A list gives an issue's first 100 comments. With that many, a FAIL may be on a later page: read them
+    # all, and never call the issue done (bucket A) when that fails.
+    for n in $(jq -r '.[] | select((.comments | length) >= 100) | .number' <<<"$issues"); do
+      if orch_pages "repos/$repo/issues/$n/comments?per_page=100" >"$tmp/com"; then
+        issues=$(jq -c --argjson n "$n" --slurpfile c "$tmp/com" 'map(if .number == $n then .comments = [$c[0][]
+          | {author: {login: .user.login}, authorAssociation: .author_association, body, createdAt: .created_at}] else . end)' <<<"$issues")
+      else
+        echo "issue-candidates.sh: #$n: its comments could not all be read" >&2
+        issues=$(jq -c --argjson n "$n" 'map(if .number == $n then .partial = true else . end)' <<<"$issues")
+      fi
+    done
+    # On a public repository anyone can post a verdict line: said, not dropped.
+    jq -r "$ORCH_BY_OWNER_JQ"'.[] | .number as $n | [.comments[]? | select(by_owner | not)
+        | select((.body // "") | test("^[\\s>*_-]*device (verification|evidence)[*_]*\\s*:\\s*[*_]*\\s*(pass|fail)\\b"; "i"))
+        | "\(.author.login // "unknown") (\((.authorAssociation // "") | if . == "" then "no association" else . end))"] | select(length > 0)
+      | "issue-candidates.sh: ignored on #\($n): \(length) device verdict(s) whose author is not an OWNER or MEMBER: \(unique | join(", "))"' <<<"$issues" >&2
     prs=$(gi prs-merged --limit 1000 --merged ">=$since" --fields number,title,mergedAt,body,closingIssuesReferences) ||
       read_fail "merged PRs"
     # Commits on REF in the window: sha, commit date, message. No checkout -> PRs only.
@@ -183,7 +199,11 @@ case "$cmd" in
           closes: ([(.closingIssuesReferences // [])[].number] + ((.body // "") | closes)),
           mentions: (((.title // "") + "\n" + (.body // "")) | mentions)}]
        + [$commits[] | {ref: .sha, t: (.date | tonumber), closes: (.msg | closes), mentions: (.msg | mentions)}]) as $refs
-      | [$issues[] | .comments |= [.[]? | select(by_owner)] | .number as $n
+      | [$issues[] | (.partial // false) as $partial
+         # When an author who may be a member last said FAIL: it does not count, but the issue is not done either.
+         | ([.comments[]? | select(unclear_author) | select(any((.body // "") | split("\n")[] | capture(verdict_re; "i"); .v | ascii_upcase == "FAIL"))
+             | .createdAt | epoch] | max // 0) as $doubt
+         | .comments |= [.[]? | select(by_owner)] | .number as $n
          | ([.labels[]?.name | select(startswith("needs-local:")) | ltrimstr("needs-local:") | platform] | unique) as $need
          | [$refs[] | select(any(.closes[]; . == $n))] as $fix
          | [$refs[] | select((any(.closes[]; . == $n) | not) and any(.mentions[]; . == $n))] as $weak
@@ -202,6 +222,8 @@ case "$cmd" in
          | (if ($fix | length) > 0 then
               if any($need[]; . == "research") then ["D", "research route: confirm the measurement"]
               elif any($current[]; . == "FAIL") then ["C", "device FAIL after the fix"]
+              elif all($current[]; . == "PASS") and $partial then ["D", "PASS, but the comments could not all be read: confirm"]
+              elif all($current[]; . == "PASS") and $doubt > ([$verdicts[].t] | max) then ["D", "a later FAIL by an author who may be a member: confirm"]
               elif all($current[]; . == "PASS") then ["A", "fix merged and PASS on every platform"]
               elif any($need[]; . as $p | $current[$p] != "PASS" and any($loose[]; . == $p)) then
                 ["D", "unstructured device evidence: confirm"]

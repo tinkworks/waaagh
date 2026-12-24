@@ -26,6 +26,7 @@ case "$all" in
   "pr view 7 "*) [ ! -f "$FX/pr-fail" ] || { echo "HTTP 502" >&2; exit 1; }; cat "$FX/pr.json" ;;
   "pr view 9 "*) echo '{"state":"OPEN","mergedAt":null,"mergeCommit":null}' ;;
   "pr view 8 "*) echo '{"state":"MERGED","mergedAt":"2026-11-07T10:00:00Z","mergeCommit":{"oid":"feedface12345"}}' ;;
+  "api repos/o/r/issues/"[0-9]*"/comments"*"&page=2"*) cat "$FX/comments-p2.json" ;;
   "api repos/o/r/issues/"[0-9]*"/comments"*|"api --paginate repos/o/r/issues/"*) cat "$FX/comments.json" ;;
   "api repos/o/r/issues/"*) n=${all#api repos/o/r/issues/}; n=${n%% *}; f="$FX/issue-$n.json"
     [ -f "$f" ] || { echo "HTTP 404" >&2; exit 1; }; cat "$f" ;;
@@ -214,12 +215,18 @@ labels() { jq -r '[.labels[].name] | join(",")' "$FX/pr.json"; }
 }
 
 @test "claim-check evidence: finds the newest matching comment, honouring --since" {
-  printf '[{"author_association":"OWNER","body":"verified on Duo: pass","html_url":"u1","created_at":"2026-11-06T00:00:00Z"},{"body":"no","html_url":"u2","created_at":"2026-11-07T00:00:00Z"}]\n[{"author_association":"MEMBER","body":"verified on Duo: pass again","html_url":"u3","created_at":"2026-11-07T05:00:00Z"}]\n' >"$FX/comments.json"
+  jq -n '[{author_association: "OWNER", body: "verified on Duo: pass", html_url: "u1", created_at: "2026-11-06T00:00:00Z"},
+    (range(99) | {body: "no", html_url: "u2", created_at: "2026-11-07T00:00:00Z"})]' >"$FX/comments.json"
+  echo '[{"author_association":"MEMBER","body":"verified on Duo: pass again","html_url":"u3","created_at":"2026-11-07T05:00:00Z"}]' >"$FX/comments-p2.json"
   run "$SCRIPTS/claim-check.sh" evidence --repo o/r --pr 7 --match "verified on Duo"
   [ "$status" -eq 0 ]
   [ "$output" = "confirmed: PR 7 has the evidence comment u3 (2026-11-07T05:00:00Z)" ]
   run "$SCRIPTS/claim-check.sh" evidence --repo o/r --issue 7 --match "verified on Duo" --since 2026-11-08T00:00:00Z
   [ "$status" -eq 3 ] && [ "$output" = 'refuted: no comment on issue 7 contains "verified on Duo" since 2026-11-08T00:00:00Z' ]
+  # Comments not all read refute nothing.
+  ORCHESTRATE_COMMENT_PAGES=1 run "$SCRIPTS/claim-check.sh" evidence --repo o/r --pr 7 --match "on a Pixel"
+  [ "$status" -eq 4 ]
+  [ "$output" = "unverified: the comments of PR 7: not all read: 100 or more" ]
 }
 
 @test "claim-check evidence: a stranger's comment refutes, an unclear author's leaves it unverified, a member's still confirms" {
@@ -228,9 +235,12 @@ labels() { jq -r '[.labels[].name] | join(",")' "$FX/pr.json"; }
       body: "verified on Duo", html_url: "u\(.key + 1)", created_at: "2026-11-0\(.key + 1)T00:00:00Z"}]' --args "$@" >"$FX/comments.json"
     run "$SCRIPTS/claim-check.sh" evidence --repo o/r --pr 7 --match "verified on Duo"
   }
-  by NONE CONTRIBUTOR
+  by CONTRIBUTOR NONE
+  [ "$status" -eq 4 ]
+  [ "$output" = "unverified: PR 7 has u1 by x (CONTRIBUTOR), who may not be a member" ]
+  by NONE FIRST_TIME_CONTRIBUTOR
   [ "$status" -eq 3 ]
-  [ "$output" = 'refuted: no OWNER or MEMBER comment on PR 7 contains "verified on Duo", only u2 by x (CONTRIBUTOR)' ]
+  [ "$output" = 'refuted: no OWNER or MEMBER comment on PR 7 contains "verified on Duo", only u2 by x (FIRST_TIME_CONTRIBUTOR)' ]
   by COLLABORATOR NONE
   [ "$status" -eq 4 ]
   [ "$output" = "unverified: PR 7 has u1 by x (COLLABORATOR), who may not be a member" ]

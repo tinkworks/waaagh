@@ -17,7 +17,9 @@ case "$1 $2" in
     if [ -n "$label" ]; then jq --arg l "$label" '[.[] | select(any(.labels[]; .name == $l))]' "$FX/issues.json"
     else jq '[.[] | {number, labels}]' "$FX/issues.json"; fi ;;
   "pr list") cat "$FX/prs.json" ;;
-  *) echo "unexpected: $*" >&2; exit 1 ;;
+  "api repos/o/r/issues/1/comments?per_page=100") cat "$FX/page-1" ;;
+  "api repos/o/r/issues/1/comments?per_page=100&page=2") cat "$FX/page-2" ;;
+  *) echo "HTTP 404: Not Found: $*" >&2; exit 1 ;;
 esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
@@ -49,6 +51,25 @@ bucket_for() {
     [ "$(bucket_for 'Verified on the Pixel emulator' "$who")" = B ]
   done
   [ "$(bucket_for 'Verified on the Pixel emulator')" = D ]
+}
+
+@test "a verdict after the first 100 comments counts, and comments not all read are never bucket A" {
+  jq -n '[{author_association: "MEMBER", body: "Device verification: PASS on android", created_at: "2026-09-27T10:00:00Z", user: {login: "o"}},
+    (range(99) | {author_association: "NONE", body: "hi", created_at: "2026-09-27T10:30:00Z", user: {login: "s"}})]' >"$FX/page-1"
+  jq '[{number: 1, title: "t", labels: [{name: "needs-local:android-emulator"}],
+    comments: map({body, createdAt: .created_at, authorAssociation: .author_association, author: .user})}]' "$FX/page-1" >"$FX/issues.json"
+  sweep() { run "$SCRIPTS/issue-candidates.sh" sweep --repo o/r --checkout "$BATS_TEST_TMPDIR/repo"; }
+  sweep   # page 2 can't be read
+  [[ "$output" == *"#1: its comments could not all be read"* ]]
+  [[ "$output" == *$'D\t1\t'*"PASS, but the comments could not all be read: confirm"* ]]
+  echo '[]' >"$FX/page-2"; sweep
+  [[ "$output" == *$'A\t1\t'* ]]
+  echo '[{"author_association":"MEMBER","body":"Device verification: FAIL on android","created_at":"2026-09-27T11:00:00Z","user":{"login":"o"}}]' >"$FX/page-2"; sweep
+  [[ "$output" == *$'C\t1\t'* ]]
+  # A later FAIL by an author who may be a member: not counted, named, and not bucket A.
+  jq '.[0].author_association = "CONTRIBUTOR"' "$FX/page-2" >"$FX/p" && mv "$FX/p" "$FX/page-2"; sweep
+  [[ "$output" == *$'D\t1\t'*"a later FAIL by an author who may be a member: confirm"* ]]
+  [[ "$output" == *"ignored on #1: 1 device verdict(s) whose author is not an OWNER or MEMBER: o (CONTRIBUTOR)"* ]]
 }
 
 @test "FAIL verdicts in plain and bold/italic shapes all keep the issue open" {

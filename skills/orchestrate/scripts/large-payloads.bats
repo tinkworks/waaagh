@@ -30,7 +30,10 @@ big() { # big FILE: the fixture really is over the 128 KiB single-argument cap
     + [{id: 999, author_association: "MEMBER", body: "<details><summary>fixture</summary>dump</details>", html_url: "https://github.com/o/r/issues/7#issuecomment-999"}]' \
     >"$FX/comments.json"
   big "$FX/comments.json"
-  gh_route "api repos/o/r/issues/7/comments*" comments.json
+  jq '.[100:]' "$FX/comments.json" >"$FX/comments-2.json"
+  jq '.[:100]' "$FX/comments.json" >"$FX/comments-1.json"
+  gh_route "api repos/o/r/issues/7/comments*page=2" comments-2.json
+  gh_route "api repos/o/r/issues/7/comments*" comments-1.json
   gh_route "api repos/o/r/issues/7" issue.json
   run "$SCRIPTS/cloud-dispatch.sh" fixtures --issue 7 --repo o/r --no-blocker-check
   [ "$status" -eq 0 ] || { echo "status=$status: $output"; false; }

@@ -69,9 +69,10 @@ case "$a" in
   "api --paginate repos/o/r/commits/abc123/check-runs"*) cat "$FX/check-runs.json"; exit 0 ;;
   "api repos/o/r/commits/abc123/status"*) echo '{"statuses": []}'; exit 0 ;;
   "api --paginate repos/o/r/pulls/5/ccr/review_threads") cat "$FX/threads.json"; exit 0 ;;
-  "api --paginate repos/o/r/pulls/5/comments"*)
-    jq -n '[range(600) | {id: (1000 + .), user: {login: "bot"}, body: "c", html_url: "u", created_at: "2026-11-01T00:00:00Z"}]'; exit 0 ;;
-  "api --paginate repos/o/r/pulls/5/commits"*) echo '[{"sha": "abc123"}]'; exit 0 ;;
+  "api repos/o/r/pulls/5/comments"*)
+    p=${a##*page=}; [[ "$a" == *"&page="* ]] || p=1
+    jq -n --argjson p "$p" '[range(($p - 1) * 100; [$p * 100, 600] | min) | {id: (1000 + .), user: {login: "bot"}, body: "c", html_url: "u", created_at: "2026-11-01T00:00:00Z"}]'; exit 0 ;;
+  "api repos/o/r/pulls/5/commits"*) echo '[{"sha": "abc123"}]'; exit 0 ;;
 esac
 R
   run "$SCRIPTS/gh-rest-pr.sh" view --repo o/r --pr 5 --checks
@@ -169,10 +170,10 @@ R
 
 @test "review-followup.sh list: a page of 100 threads with long first comments" {
   jq -n --arg p "$(pad 1500)" '{data: {repository: {pullRequest: {author: {login: "me"},
-    reviews: {nodes: [{author: {login: "bot"}, state: "COMMENTED", submittedAt: "2026-11-01T00:00:00Z"}]},
+    reviews: {nodes: [{author: {login: "claude", __typename: "Bot"}, state: "COMMENTED", submittedAt: "2026-11-01T00:00:00Z"}]},
     reviewThreads: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: [range(100) | {id: "T\(.)",
       isResolved: false, isOutdated: false, path: "a.sh", line: ., originalLine: .,
-      comments: {nodes: [{author: {login: "bot"}, createdAt: "2026-11-01T00:00:00Z", url: "u\(.)", body: ("finding \(.) " + $p)}]}}]}}}}}' \
+      comments: {totalCount: 1, nodes: [{author: {login: "claude", __typename: "Bot"}, createdAt: "2026-11-01T00:00:00Z", url: "u\(.)", body: ("finding \(.) " + $p)}]}}]}}}}}' \
     >"$FX/page.json"
   big "$FX/page.json"
   gh_route "api graphql*" page.json
@@ -204,8 +205,8 @@ R
   jq -n --arg p "$(pad 600)" '{data: {repository: {pullRequests: {pageInfo: {hasNextPage: false, endCursor: null},
     nodes: [range(25) | . as $pr | {number: (100 + $pr), commits: {nodes: [{commit: {oid: "abc"}}]},
       reviewThreads: {pageInfo: {hasNextPage: false}, nodes: [range(10) | {id: "T\($pr)-\(.)", isResolved: false, isOutdated: false,
-        starter: {nodes: [{author: {login: "bot"}, url: "u"}]},
-        latest: {totalCount: 1, nodes: [{author: {login: "bot"}, body: $p}]}}]}}]}}}}' >"$FX/page.json"
+        starter: {nodes: [{author: {login: "claude", __typename: "Bot"}, url: "u"}]},
+        latest: {totalCount: 1, nodes: [{author: {login: "claude", __typename: "Bot"}, body: $p}]}}]}}]}}}}' >"$FX/page.json"
   big "$FX/page.json"
   gh_route "api graphql*" page.json
   run "$SCRIPTS/thread-sweep.sh" scan --summary --repo o/r

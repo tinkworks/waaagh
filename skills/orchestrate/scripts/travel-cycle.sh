@@ -34,7 +34,10 @@
 #               labels older than --stale-hours with no activity since; remove cloud-dispatched
 #               from an issue whose work/<N>-auto PR merged after its latest dispatch (a "Part of
 #               #N" PR leaves the issue open, cloud-ready kept), or that has no open PR on that
-#               branch or naming #N and is --stale-hours idle
+#               branch or naming #N and is --stale-hours idle. Here and in steps 7 and 7b only a PR
+#               that counts is one: from a branch of this repository, or by an OWNER, a MEMBER or the
+#               App (orch_pr_counts in _lib.sh). Any other that names such an issue gets a
+#               "pr-ignored" line and changes nothing
 #   4 merge     whether main is green, red or unknown: READY (pr-ready.sh: the PR's own checks
 #               green), App status success at the head (newer than any answered thread the row
 #               counts: pr-ready.sh answered:<time>), latest ledger verdict ship, no repair in
@@ -45,7 +48,8 @@
 #   6 repair    BLOCK PRs with a failing check or a conflict; PRs SKIP review:stale or
 #               review:fix-first, or held until review-ship (never the hold label or an owner's
 #               hold), whose judged verdict is BLOCK with a failing check or a conflict; BLOCK PRs
-#               whose only blocker is unresolved review threads (no review-ship hold); and PRs whose
+#               whose only blocker is unresolved review threads (no review-ship hold; only threads that
+#               count, _threads.sh: any other gets a "thread-ignored" line); and PRs whose
 #               App orchestrate/review at the head is failure (fix-first); with no cloud-repair
 #               label, no repair in flight and none added in the last hour (all but the first kind:
 #               none ever at that head): add it and record the repair (review-ledger.sh repair).
@@ -63,7 +67,10 @@
 #               label is taken off and added again with the next batch (#672)
 #   8 hygiene   strip Co-Authored-By and "Generated with" lines from bodies of PRs on work/*-auto
 #   9 release   journal the pass and release the lease
-# Output: progress lines, then one summary line:
+# Output: progress lines; then, when there is anything only the owner can look at (review threads and
+#   pull requests by people who don't count, replies nobody can judge), "for the owner:" and a line for
+#   each with its link, those that hold a merge first, at most 20 and then "and <n> more"; last, always,
+#   one summary line. The routine's report ends with this part (templates/routines/orchestrator.txt):
 #   pass merged=<n> reviews=<n> repairs=<n> dispatched=<n> main=<green|red|unknown> [skipped=<why>] [store=<what>]
 #   store= appears only when the store missed a write: lease-not-released (it stays held until it
 #   expires), lease-lost (it expired and another run took it), journal-rows-lost:<n>
@@ -126,8 +133,24 @@ release() {
   local rc=0; ts lease release --holder "$holder" >/dev/null || rc=$?
   case "$rc" in 0) ;; 4) store_note=lease-lost ;; *) store_note=lease-not-released ;; esac
 }
+# for_owner: print the lines on stdin and keep them for the end of the report, each once.
+owner_lines=""
+for_owner() {
+  local l
+  while IFS= read -r l; do
+    [[ -n "$l" ]] || continue
+    say "$l"
+    [[ $'\n'"$owner_lines" == *$'\n'"$l"$'\n'* ]] || owner_lines+=$l$'\n'
+  done
+}
 finish() {
   release
+  [[ -z "$owner_lines" ]] || printf '%s' "$owner_lines" |
+    sed -E "s|^(pr-ignored open PR #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|; s|^(not mergeable #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|" |
+    awk '/^(thread-(unclear|unknown|request)|not mergeable) / { hold[++h] = $0; next } { rest[++r] = $0 }
+      END { print "for the owner:"
+        for (i = 1; i <= h + r && i <= 20; i++) print (i <= h ? hold[i] : rest[i - h])
+        if (h + r > 20) print "and " (h + r - 20) " more" }'
   ((lost_rows == 0)) || store_note="${store_note:+$store_note,}journal-rows-lost:$lost_rows"
   say "pass merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main${1:+ skipped=$1}${store_note:+ store=$store_note}"
   exit 0
@@ -181,9 +204,14 @@ fi
 # The owner's PRs and Dependabot's: both pass the same readiness, review and merge rules.
 authors=(--author app/dependabot)
 if me=$(orch_author 2>/dev/null) && [[ -n "$me" ]]; then authors=(--author "$me" "${authors[@]}"); fi
-prs=$(orch_run gh-issues.sh prs-open --repo "$repo" --limit 300 \
-  --fields number,headRefName,labels,updatedAt,body,closingIssuesReferences,isDraft 2>/dev/null) ||
+prs=$(orch_run gh-issues.sh prs-open --repo "$repo" --limit 1000 \
+  --fields number,title,headRefName,labels,updatedAt,body,closingIssuesReferences,isDraft,counts,who 2>/dev/null) ||
   { echo "travel-cycle.sh: open PRs unreadable" >&2; exit 3; }
+# Only a PR that counts stops work on the issue it names (#898, orch_pr_counts in _lib.sh): a stranger's
+# is said below, for each issue this pass would otherwise have skipped. A list cut at its limit proves
+# no issue free: nothing is then dispatched or cleared.
+pr_ours=$(jq -c 'map(select(.counts != false))' <<<"$prs")
+prs_all=yes; (($(jq length <<<"$prs") < 1000)) || { prs_all=no; say "open PRs not all read (1000 or more): no dispatch, no cloud-dispatched label cleared"; }
 # orchestrate/review is what this pass asks for (step 5) and checks itself (step 4: App success at
 # the head), so it is no gate on readiness here: with the travel guard on it is a required check,
 # and counting it would leave every PR BLOCK, never labelled for review, never merged (#610).
@@ -191,7 +219,12 @@ prs=$(orch_run gh-issues.sh prs-open --repo "$repo" --limit 300 \
 # with a BLOCK's reasons, so the repair step sees a held PR's conflict or failing check.
 # --answered-threads: a thread the PR's author answered (the repair worker cannot resolve it over
 # REST) no longer blocks; the review that follows judges each answer.
-rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --judged --answered-threads "${authors[@]}" 2>/dev/null) || rows=""
+ready_err=$(mktemp)
+rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --judged --answered-threads "${authors[@]}" 2>"$ready_err") || rows=""
+# Threads that don't count block nothing and start nothing: these lines are all that tells the owner.
+for_owner < <(orch_thread_lines "$ready_err")
+rm -f "$ready_err"
+for_owner < <(awk -F'\t' '$2 == "BLOCK" && $6 ~ /(^| )conversations=[0-9]/ { print "not mergeable #" $1 ": GitHub wants every conversation resolved, and only the owner can settle the ignored ones (" $6 ")" }' <<<"$rows")
 held=$(orch_run hold.sh prs --repo "$repo" 2>/dev/null || true)
 has_label() { jq -e --argjson n "$1" --arg l "$2" '.[] | select(.number == $n) | any(.labels[]?; .name == $l)' <<<"$prs" >/dev/null 2>&1; }
 # app_state SHA: the newest orchestrate/review the App posted on SHA (success, failure, ...), or none.
@@ -275,15 +308,16 @@ dispatched_at() { # N: the latest dispatch of N (the journal, else the label's t
     and ((.label.name // "") | IN("cloud-dispatch", "cloud-dispatched"))) | .created_at] | last // empty' 2>/dev/null || true)
   printf '%s' "$t"
 }
-named_by_open_pr() { # N: an open PR's body names #N (Part of, Closes, Fixes, Refs ...)
+named_by_open_pr() { # N: the body of an open PR that counts names #N (Part of, Closes, Fixes, Refs ...)
   jq -e --argjson n "$1" 'any(.[]; any(.closingIssuesReferences[]?; .number == $n)
-    or ((.body // "") | test("(^|[^0-9A-Za-z_&])#\($n)([^0-9]|$)")))' <<<"$prs" >/dev/null 2>&1
+    or ((.body // "") | test("(^|[^0-9A-Za-z_&])#\($n)([^0-9]|$)")))' <<<"$pr_ours" >/dev/null 2>&1
 }
 cleared=""
 items=$(orch_run gh-issues.sh issues --repo "$repo" --label cloud-dispatched --fields number,labels,updatedAt --limit 100 2>/dev/null || echo '[]')
 while IFS=$'\t' read -r n upd; do
   [[ "$n" =~ ^[0-9]+$ ]] || continue
-  jq -e --arg b "work/$n-auto" 'any(.[]; .headRefName == $b)' <<<"$prs" >/dev/null 2>&1 && continue
+  [[ "$prs_all" == yes ]] || continue
+  jq -e --arg b "work/$n-auto" 'any(.[]; .headRefName == $b)' <<<"$pr_ours" >/dev/null 2>&1 && continue
   merged_prs=$(read_json "repos/$repo/pulls?state=closed&head=${repo%%/*}:work/$n-auto&per_page=10" |
     jq -c '[.[]? | select(.merged_at != null) | {number, merged_at}]' 2>/dev/null || echo '[]')
   mp=""
@@ -301,6 +335,7 @@ while IFS=$'\t' read -r n upd; do
     ((age >= stale_h)) || continue
     named_by_open_pr "$n" && continue
     say "stale cloud-dispatched on #$n (${age}h idle, no open PR): removed"
+    for_owner < <(orch_ignored_prs "$prs" "[$n]" | sed 's/^/pr-ignored /')
     remove_label "$n" cloud-dispatched
     journal label-stale "item=$n label=cloud-dispatched idle_h=$age"
   fi
@@ -409,7 +444,7 @@ while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
   elif [[ "$verdict" == SKIP ]] && judged_broken "${judged:-}" &&
     { [[ "${detail%% *}" == review:stale || "${detail%% *}" == review:fix-first ]] ||
       { [[ "${detail%% *}" == hold ]] && grep -qx "$n" <<<"$review_held"; }; }; then kind=judged
-  elif [[ "$verdict" == BLOCK && "$detail" =~ ^threads=[1-9][0-9]*$ ]]; then
+  elif [[ "$verdict" == BLOCK && "$detail" =~ ^threads=[1-9][0-9]*(\ conversations=[0-9]+)?$ ]]; then
     # Not while a review runs: its verdict could be posted after a reply it never read.
     has_label "$n" cloud-review && continue
     kind=threads
@@ -445,9 +480,11 @@ issues=$(orch_run gh-issues.sh issues --repo "$repo" --limit 1000 --fields numbe
 issues=$(jq -c --arg c "$cleared" '($c | split(" ") | map(select(. != "") | tonumber)) as $c
   | map(if (.number as $n | $c | index($n)) then .labels |= map(select(.name != "cloud-dispatched")) else . end)' <<<"$issues" 2>/dev/null) || issues='[]'
 live=$((live + $(jq '[.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name == "cloud-dispatched"))] | length' <<<"$issues")))
-closed_by=$(jq -r '[.[] | .closingIssuesReferences[]?.number] | unique | .[]' <<<"$prs")
+closed_by=$(jq -r '[.[] | .closingIssuesReferences[]?.number] | unique | .[]' <<<"$pr_ours")
+[[ "$prs_all" == yes ]] || busy=0
 candidates=$(jq -r --arg l "$ready_label" '.[] | select(any(.labels[]?; .name == $l))
   | select(all(.labels[]?; .name != "cloud-dispatch" and .name != "cloud-dispatched")) | .number' <<<"$issues" | sort -n)
+for_owner < <(orch_ignored_prs "$prs" "$(jq -Rsc 'split("\n") | map(select(. != "") | tonumber)' <<<"$candidates")" | sed 's/^/pr-ignored /')
 unavailable=0   # candidates with an open PR closing them, or found blocked
 while read -r n; do
   [[ "$n" =~ ^[0-9]+$ ]] || continue
@@ -501,7 +538,7 @@ if ((supply < route_low)); then
       sub(/.*batch=/, "", $4); gsub(/,/, "\n", $4); print $4 }' "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || asked='[]'
   # Only issues we opened: on a public repository a stranger's issue must not reach a worker unattended.
   ours=$(printf '%s\n' "$me" "${repo%%/*}" "$app" 'github-actions[bot]' | jq -R . | jq -sc .)
-  batch=$(jq -r --argjson ex "$ex_json" --argjson asked "$asked" --argjson retry "$retry" --argjson ours "$ours" --slurpfile p <(printf '%s\n' "$prs") '
+  batch=$(jq -r --argjson ex "$ex_json" --argjson asked "$asked" --argjson retry "$retry" --argjson ours "$ours" --slurpfile p <(printf '%s\n' "$pr_ours") '
       # gh names an App `app/X` over GraphQL and `X[bot]` over REST; a plain user X is neither.
       def who: (. // "") | ascii_downcase | if startswith("app/") then .[4:] + "[bot]" else . end;
       ($ours | map(who) | map(select(. != ""))) as $ours
@@ -548,7 +585,7 @@ while IFS=$'\t' read -r n; do
   if [[ "$dry" == yes ]]; then say "would strip attribution from #$n"
   else gh api -X PATCH "repos/$repo/pulls/$n" -f body="$clean" >/dev/null || continue; fi
   journal hygiene "pr=$n stripped=attribution"
-done < <(jq -r '.[] | select((.headRefName // "") | test("^work/[0-9]+-auto")) | .number' <<<"$prs")
+done < <(jq -r '.[] | select((.headRefName // "") | test("^work/[0-9]+-auto")) | .number' <<<"$pr_ours")
 
 # --- 9 release -------------------------------------------------------------------------------------
 journal pass "merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main"

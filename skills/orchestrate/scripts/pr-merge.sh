@@ -493,7 +493,10 @@ if [[ "$admin" == yes || "${ORCHESTRATE_DIRECT_MERGE:-0}" != 1 ]]; then
   flags=(--repo "$repo" --pr "$pr")
   for a in "${authors[@]}"; do flags+=(--author "$a"); done
   for c in ${ignores[@]+"${ignores[@]}"}; do flags+=(--ignore-check "$c"); done
-  row=$(orch_run pr-ready.sh "${flags[@]}" 2>/dev/null | awk 'NR == 1') || row=""
+  rerr=$(mktemp "${TMPDIR:-/tmp}/pr-merge-ready.XXXXXX")
+  row=$(orch_run pr-ready.sh "${flags[@]}" 2>"$rerr" | awk 'NR == 1') || row=""
+  orch_thread_lines "$rerr" >&2   # the review threads this merge goes past
+  rm -f "$rerr"
   IFS=$'\t' read -r _ verdict rhead _ _ detail <<<"$row"
   why=""
   if [[ -z "$row" ]]; then why=" no readiness row for PR $pr"
@@ -562,7 +565,7 @@ if [[ -z "$evidence" ]] && { ((${#ignores[@]})) || [[ "${ORCHESTRATE_DIRECT_MERG
           pending:*) pend+=",${token#pending:}" ;;
           missing-required:*) missing+=",${token#missing-required:}" ;;
           checks=unknown | policy=unknown) unread+=" $token" ;;
-          conflict | mergeable=* | behind | threads=* | ready-but-skipped | draft | fork | hold | review:* | label:* | branch | -) ;;
+          conflict | mergeable=* | behind | threads=* | conversations=* | ready-but-skipped | draft | fork | hold | review:* | label:* | branch | -) ;;
           *) unproven+=" $token" ;;   # few-checks=<n>, and anything this probe does not know
         esac
       done ;;

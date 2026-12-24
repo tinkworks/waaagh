@@ -16,13 +16,14 @@ echo "$*" >>"$FX/calls"
 page() { # N P -> reviewThreads object for page P of PR N
   jq -n --argjson nodes "$(cat "$FX/t$1-$2.json" 2>/dev/null || echo '[]')" \
     --argjson more "$([ -f "$FX/t$1-$(($2 + 1)).json" ] && echo true || echo false)" --arg c "c$(($2 + 1))" \
-    '{pageInfo: {hasNextPage: $more, endCursor: (if $more then $c else null end)}, nodes: $nodes}'
+    '{pageInfo: {hasNextPage: $more, endCursor: (if $more then $c else null end)}, nodes: $nodes}' | thread_fill
 }
 case "$*" in
   "api user") echo '{"login":"me"}' ;;
   "api repos/o/r") echo '{"default_branch":"main"}' ;;
   *rules/branches*) echo '[]' ;;
   "api repos/o/r/branches/"*) echo '{"protected":false}' ;;
+  *graphql*"nodes(ids:"*) thread_nodes "$*" "$FX"/t*.json ;;
   *graphql*"cursor=c"*)
     n=$(printf '%s\n' "$*" | sed -nE 's/.*-F pr=([0-9]+).*/\1/p')
     c=$(printf '%s\n' "$*" | sed -nE 's/.*-f cursor=(c[0-9]+).*/\1/p')
@@ -148,9 +149,10 @@ row() { printf '%s\n' "$output" | awk -F'\t' -v n="$1" '$1 == n { print $2 "\t" 
 @test "--answered-threads: a thread whose last comment is a reply from the PR author does not block; another author's still does" {
   { pr_row 7; pr_row 8; pr_row 9; pr_row 10; } | jq -s . >"$FX/prs.json"
   ans() { # STARTER LAST TOTAL [AT]
-    jq -n --arg s "$1" --arg a "$2" --argjson t "$3" --arg at "${4:-2026-09-27T02:00:00Z}" '[{isResolved: false, isOutdated: false,
+    jq -n --arg s "$1" --arg a "$2" --argjson t "$3" --arg at "${4:-2026-09-27T02:00:00Z}" '[{id: "PRRT_\($s)\($a)\($t)", isResolved: false, isOutdated: false,
       starter: {nodes: [{author: {login: $s}}]}, latest: {totalCount: $t, nodes: [{author: {login: $a}, createdAt: $at}]}}]'
   }
+  export THREAD_MEMBERS="reviewer someone coderabbitai"
   ans coderabbitai me 2 >"$FX/t7-1.json"   # a reviewer's thread, answered by the PR's author
   ans reviewer someone 2 >"$FX/t8-1.json"  # the last reply is someone else's
   ans reviewer me 1 >"$FX/t9-1.json"       # no reply at all
@@ -164,7 +166,7 @@ row() { printf '%s\n' "$output" | awk -F'\t' -v n="$1" '$1 == n { print $2 "\t" 
   # Column 7 carries the newest answer, so travel-cycle.sh can ask for a review newer than it.
   [ "$(printf '%s\n' "$output" | awk -F'\t' '$1 == 7 { print $7 }')" = "answered:2026-09-27T02:00:00Z" ]
   [ "$(printf '%s\n' "$output" | awk -F'\t' '$1 == 8 { print $7 }')" = "-" ]
-  grep -q 'starter: comments(first:1){nodes{author{login}}} latest: comments(last:1){totalCount nodes{author{login} createdAt}}' "$FX/calls"
+  grep -q 'starter: comments(first:1){nodes{author{login __typename} authorAssociation createdAt url}} latest: comments(last:1){totalCount nodes{author{login __typename} authorAssociation createdAt url}}' "$FX/calls"
   # Without the flag every unresolved thread blocks and rows keep six columns, as before.
   run ready
   [ "$(row 7)" = $'BLOCK\tthreads=1' ]

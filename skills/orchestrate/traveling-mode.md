@@ -107,6 +107,9 @@ How the lease works:
   pass stops without acting (`skipped=store-unwritable`).
 - A pass commits its journal rows locally and pushes them with the release. If another repository
   pushed meanwhile, those unpushed commits are rebased first; pushed history never changes.
+- What only the owner can look at (threads and PRs by people who don't count, unclear replies) comes
+  just before the summary line, under `for the owner:`, one line each with its link, those that hold a
+  merge first, at most 20 and then `and <n> more`. The routine ends its report with that part.
 - The summary line ends in `store=…` when a write was lost, such as `store=lease-not-released`.
 - A run renews the lease before any step that might outlast it, and releases it (`holder=none`)
   as its last push.
@@ -359,7 +362,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    label's timeline event) the label is removed and journaled (`label-cleared`), so a "Part of
    #N" PR that leaves the issue open makes it a dispatch candidate again, `cloud-ready` kept. A
    merge from before that dispatch is the previous round's and clears nothing: the new worker may
-   still be running. With no open PR on the branch and none whose body names `#N`, the label goes
+   still be running. With no open PR that counts on the branch and none whose body names `#N`, the label goes
    once the issue is idle 3 hours.
 4. **Merge.** Ask the App broker to merge each PR that meets the rule above. Journal each request,
    and journal the merge once the next read confirms it.
@@ -374,10 +377,11 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
      conflict without that exclusion (`pr-ready.sh --judged`, column 7). Without this, its hold
      or stale verdict hides the failure, and a review never sees it READY. The verdicts
      `rethink` and `fixing`, the `hold` label and any hold the owner set are never repaired;
-   - a PR whose only blocker is unresolved review threads (`threads=<n>`), with no review-ship
-     hold: the repair worker answers each thread with a change or a reason, and does not resolve
-     it. Readiness here counts a thread started by someone else (a reviewer, a bot) whose last
-     comment is a reply from the PR's author as answered (`pr-ready.sh --answered-threads`); a
+   - a PR whose only blocker is unresolved review threads that count (`threads=<n>`;
+     `thread-resolution.md`; any other is a `thread-ignored` line; `threads=unclear`, a reply that is
+     no exact answer, starts no repair and waits for the owner), with no review-ship hold: the repair worker
+     answers each thread with a change or a reason, and does not resolve it. Readiness here counts a thread started by someone else (a reviewer, a bot) whose last
+     comment that counts is a reply from the PR's author as answered (`pr-ready.sh --answered-threads`); a
      thread the author's account started never counts, whoever replies. The PR goes READY and to
      worker-review, which judges each answer: an inadequate one is fix-first. Such a PR merges
      only on an App `orchestrate/review` success newer than the newest answer (pr-ready.sh's
@@ -390,9 +394,14 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    A PR with a repair in flight (`review-ledger.sh inflight`) gets no second one. A Dependabot
    PR is never pushed to: on a conflict the pass comments `@dependabot rebase`, once per head; a
    failing check waits for the host.
-7. **Dispatch.** Add `cloud-dispatch` to `cloud-ready` issues that have no PR, branch, ledger row
+7. **Dispatch.** Add `cloud-dispatch` to `cloud-ready` issues that have no PR that counts, branch, ledger row
    or open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
    by an owner, a member or the App), up to the campaign's busy-worker target.
+   A PR counts when its branch is in this repository (only someone with write access can push one;
+   Dependabot's never counts) or its author is an `OWNER`, a `MEMBER`,
+   the App or the login the scripts run as (unreadable: a `CONTRIBUTOR`'s counts too, as it may be the owner's). Anyone can open
+   one that says "Fixes #N" (#898): any other stops neither dispatch nor worker, and the pass prints
+   `pr-ignored open PR #<pr> by <login> (<association>) names #N ...` for the owner.
    **Route.** When too few dispatchable `cloud-ready` issues are left, ask worker-triage to route
    a batch of unrouted ones (below).
 8. **Hygiene.** Strip attribution lines from PR bodies the workers opened.

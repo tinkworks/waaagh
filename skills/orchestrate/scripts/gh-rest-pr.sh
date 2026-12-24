@@ -7,12 +7,11 @@
 # Usage: gh-rest-pr.sh list    [--repo OWNER/REPO] [--limit N] [--asc]
 #        gh-rest-pr.sh view    [--repo OWNER/REPO] --pr N [--checks]
 #        gh-rest-pr.sh rollup  [--repo OWNER/REPO] --sha SHA
-#        gh-rest-pr.sh threads [--repo OWNER/REPO] --pr N
 #        gh-rest-pr.sh thread-nodes [--repo OWNER/REPO] --pr N
 #        gh-rest-pr.sh files   [--repo OWNER/REPO] --pr N
 #        gh-rest-pr.sh review  [--repo OWNER/REPO] --pr N
 #   list     open PRs, newest first (--asc: oldest first), at most --limit (default 300), from
-#            GET pulls?state=open in pages of 100: number title body state author{login}
+#            GET pulls?state=open in pages of 100: number title body state author{login} authorAssociation
 #            isDraft isCrossRepository baseRefName headRefName headRefOid labels createdAt
 #            updatedAt url closingIssuesReferences baseDefaultBranch (the repository's default
 #            branch), with mergeable and mergeStateStatus "UNKNOWN" and an empty statusCheckRollup
@@ -30,19 +29,21 @@
 #            GET commits/<sha>/status as StatusContext items (context, state, targetUrl,
 #            createdAt). workflowName comes from GET actions/runs?head_sha=<sha>, read only when a
 #            check's details URL names an Actions run; a run it does not list leaves it "".
-#   threads  the number of unresolved, current review threads, from GET
-#            pulls/<n>/ccr/review_threads (all pages). That route's response shape is not
-#            documented: a list of threads, or an object holding one under threads, review_threads,
-#            reviewThreads, nodes or data, each thread with isResolved/is_resolved/resolved and
-#            optionally isOutdated/is_outdated/outdated (absent: current). A thread without a
-#            resolved flag, or any other shape, is unreadable (exit 3), never "0".
-#   thread-nodes  the PR as the GraphQL pull request node thread-sweep.sh classifies: {number,
+#   thread-nodes  the PR as the GraphQL pull request node orch_threads (_threads.sh) and
+#            thread-sweep.sh read: {number, author{login}, isCrossRepository,
 #            commits{nodes[{commit{oid,committedDate,parents{totalCount},committer{email}}}]},
-#            reviewThreads{pageInfo{hasNextPage:false},
-#            nodes[{id, isResolved, isOutdated, starter{nodes[{author{login},url,body}]}, latest{totalCount,
-#            nodes[{author{login},body,createdAt}]}, comments{nodes[{body}]} (the last 100)}]}}. Flags come
-#            from ccr/review_threads as in threads; bodies and authors from GET pulls/<n>/comments,
-#            commits from GET pulls/<n>/commits (neither is read when the PR has no thread). A
+#            reviewThreads{pageInfo{hasNextPage:false}, nodes[{id, isResolved, isOutdated,
+#            starter{nodes[C]}, latest{totalCount,nodes[C]}, comments{nodes[C]} (all of them)}]}},
+#            a comment C being {author{login,__typename},authorAssociation,createdAt,url,body}.
+#            The threads come from GET pulls/<n>/ccr/review_threads. That route's response shape is
+#            not documented: a list of threads, or an object holding one under threads,
+#            review_threads, reviewThreads, nodes or data, each thread with
+#            isResolved/is_resolved/resolved and optionally isOutdated/is_outdated/outdated (absent:
+#            current). A thread without a resolved flag, or any other shape, is unreadable (exit 3),
+#            never "none". Bodies and authors come from GET pulls/<n>/comments, commits from GET
+#            pulls/<n>/commits (every page of both, orch_pages; an incomplete read is exit 3), the
+#            PR's author and head repository from GET pulls/<n>. None of the three is read when the
+#            PR has no thread: author is then null. A
 #            thread is tied to its comments by a comment id it carries (root_comment_id,
 #            comment_id or first_comment_id, camelCase alike, or its first comment's
 #            databaseId/database_id/id), else by any id or #discussion_r<id> link in it that is a
@@ -50,7 +51,8 @@
 #            the id POST pulls/<n>/ccr/comments/<id>/resolve takes. A resolved
 #            thread tied to no comment is left out: nothing is left to answer in it. Any other such
 #            thread, or one tied to two threads, is unreadable (exit 3), and the error names the
-#            fields the route sent (names only).
+#            fields the route sent (names only). So is a list of 30 threads or more (GitHub's
+#            smallest full page) that lacks the thread of some comment: more pages may exist.
 #   files   the changed files, [{path}], from GET pulls/<n>/files.
 #   review   the last review, {state, commit} (both null when there is none), from GET
 #            pulls/<n>/reviews.
@@ -88,7 +90,7 @@ while (($#)); do
 done
 case "$cmd" in
   list) [[ "$limit" =~ ^[1-9][0-9]*$ ]] || { echo "gh-rest-pr.sh: --limit must be a positive number" >&2; exit 2; } ;;
-  view | threads | thread-nodes | files | review) [[ "$pr" =~ ^[0-9]+$ ]] || { usage >&2; exit 2; } ;;
+  view | thread-nodes | files | review) [[ "$pr" =~ ^[0-9]+$ ]] || { usage >&2; exit 2; } ;;
   rollup) [[ "$sha" =~ ^[0-9a-fA-F]+$ ]] || { usage >&2; exit 2; } ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -105,6 +107,7 @@ shape='def pr_shape($repo):
    state: (if .merged_at != null then "MERGED" else ((.state // "open") | ascii_upcase) end),
    author: {login: (if (.user.type // "") == "Bot" then "app/" + ((.user.login // "") | sub("\\[bot\\]$"; ""))
                     else (.user.login // "") end)},
+   authorAssociation: (.author_association // ""),
    isDraft: (.draft // false),
    isCrossRepository: (((.head.repo // {}).full_name // null) != ((.base.repo // {}).full_name // $repo)),
    baseRefName: .base.ref, baseDefaultBranch: (.base.repo.default_branch // null), headRefName: .head.ref, headRefOid: .head.sha,
@@ -183,7 +186,7 @@ view_pr() {
   rollup "${one#*$'\n'}" "${one%%$'\n'*}"
 }
 
-# The ccr/review_threads parsing threads and thread-nodes share: every thread of every page, each
+# The ccr/review_threads parsing of thread-nodes: every thread of every page, each
 # with its resolved (_r, checked) and outdated (_o, absent: false) flags.
 # shellcheck disable=SC2016  # jq variables, not shell expansions
 tparse='def flag($a; $b; $c): if has($a) then .[$a] elif has($b) then .[$b] elif has($c) then .[$c] else null end;
@@ -198,32 +201,31 @@ tparse='def flag($a; $b; $c): if has($a) then .[$a] elif has($b) then .[$b] elif
    | . + {_r: flag("isResolved"; "is_resolved"; "resolved"), _o: (flag("isOutdated"; "is_outdated"; "outdated") // false)}
    | if (._r | type) != "boolean" then error("thread without a resolved flag") else . end]'
 
-threads() {
-  local out
-  out=$(ghr api --paginate "repos/$repo/pulls/$pr/ccr/review_threads") || exit 3
-  jq -se "$tparse"' | map(select((._r | not) and (._o | not))) | length' <<<"$out" 2>/dev/null ||
-    unreadable "PR $pr: review threads in an unrecognised shape"
-}
-
 thread_nodes() {
-  local out cm='[]' co='[]'
+  local out cm='[]' co='[]' who='{}' rc=0
   out=$(ghr api --paginate "repos/$repo/pulls/$pr/ccr/review_threads") || exit 3
   out=$(jq -sc "$tparse" <<<"$out" 2>/dev/null) || unreadable "PR $pr: review threads in an unrecognised shape"
   if [[ "$out" != "[]" ]]; then
-    cm=$(ghr api --paginate "repos/$repo/pulls/$pr/comments?per_page=100") || exit 3
-    co=$(ghr api --paginate "repos/$repo/pulls/$pr/commits?per_page=100") || exit 3
+    cm=$(orch_pages "repos/$repo/pulls/$pr/comments?per_page=100") || rc=$?
+    ((rc == 0)) || unreadable "PR $pr: review comments $(orch_pages_why "$rc")"
+    co=$(orch_pages "repos/$repo/pulls/$pr/commits?per_page=100") || rc=$?
+    ((rc == 0)) || unreadable "PR $pr: commits $(orch_pages_why "$rc")"
+    who=$(ghr api "repos/$repo/pulls/$pr") || exit 3
   elif [[ "$pr" =~ ^(0|[1-9][0-9]{0,14})$ ]]; then
     # No thread: the node below with nothing in it, without a jq (#174).
-    printf '{"number":%s,"commits":{"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}\n' "$pr"
+    printf '{"number":%s,"author":null,"isCrossRepository":false,"commits":{"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}\n' "$pr"
     return
   fi
-  jq -nc --argjson n "$pr" --slurpfile t <(printf '%s\n' "$out") --slurpfile cm <(printf '%s\n' "$cm") --slurpfile co <(printf '%s\n' "$co") '
+  jq -nc --argjson n "$pr" --slurpfile t <(printf '%s\n' "$out") --slurpfile cm <(printf '%s\n' "$cm") --slurpfile co <(printf '%s\n' "$co") \
+    --slurpfile who <(printf '%s\n' "$who") --arg repo "$repo" "$shape"'
     def num: if type == "number" then . elif type == "string" and test("^[0-9]+$") then tonumber else null end;
     def cmts: if type == "array" then . elif type == "object" and (.nodes | type) == "array" then .nodes else [] end;
-    def login: (.user.login // "") | sub("\\[bot\\]$"; "");
+    def comment: {author: {login: ((.user.login // "") | sub("\\[bot\\]$"; "")), __typename: (.user.type // "")},
+      authorAssociation: (.author_association // ""), createdAt: (.created_at // null), url: (.html_url // "-"), body: (.body // "")};
     def items: if type == "array" then .[] else error("not a list") end;
     [$cm[] | items] as $all
-    | {number: $n, commits: {nodes: [$co[] | items | {commit: {oid: .sha, committedDate: (.commit.committer.date // null),
+    | ($who[0] | if type == "object" and has("number") then pr_shape($repo) else error("not a pull request") end) as $me
+    | {number: $n, author: $me.author, isCrossRepository: $me.isCrossRepository, commits: {nodes: [$co[] | items | {commit: {oid: .sha, committedDate: (.commit.committer.date // null),
          parents: {totalCount: ((.parents // []) | length)}, committer: {email: (.commit.committer.email // null)}}}]},
        reviewThreads: {pageInfo: {hasNextPage: false}, nodes: [$t[0][]
          | ([.root_comment_id, .rootCommentId, .comment_id, .commentId, .first_comment_id, .firstCommentId,
@@ -236,9 +238,11 @@ thread_nodes() {
          | $roots[0] as $root
          | ([$all[] | select((.in_reply_to_id // .id) == $root)] | sort_by(.created_at // "", .id)) as $c
          | {id: ($root | tostring), isResolved: ._r, isOutdated: ._o,
-            starter: {nodes: [{author: {login: ($c[0] | login)}, url: ($c[0].html_url // "-"), body: ($c[0].body // "")}]},
-            latest: {totalCount: ($c | length), nodes: [{author: {login: ($c[-1] | login)}, body: ($c[-1].body // ""), createdAt: ($c[-1].created_at // null)}]},
-            comments: {nodes: [$c[-100:][] | {body: (.body // "")}]}}]}}' 2>/dev/null ||
+            starter: {nodes: [$c[0] | comment]}, latest: {totalCount: ($c | length), nodes: [$c[-1] | comment]},
+            comments: {nodes: [$c[] | comment]}}]}}
+    | [.reviewThreads.nodes[].id] as $tied
+    | if ($t[0] | length) >= 30 and ([$all[] | .in_reply_to_id // .id | tostring] | unique - $tied | length) > ($t[0] | length) - ($tied | length)
+      then error("a page of threads is missing") else . end' 2>/dev/null ||
     unreadable "PR $pr: review threads could not be tied to their comments (thread fields: $(
       jq -r '[.[] | del(._r, ._o) | paths | map(if type == "number" then "[]" else . end) | join(".")] | unique | .[:40] | join(" ")' <<<"$out" 2>/dev/null))"
 }
@@ -260,7 +264,6 @@ case "$cmd" in
   list) list_prs ;;
   view) view_pr ;;
   rollup) rollup "$sha" ;;
-  threads) threads ;;
   thread-nodes) thread_nodes ;;
   files) files ;;
   review) review ;;

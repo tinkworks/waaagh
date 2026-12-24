@@ -133,6 +133,7 @@ if ! orch_run pr-ready.sh "${ready_args[@]}" >"$tmp/rows" 2>"$tmp/err"; then
   echo "shepherd.sh: pr-ready.sh failed: $(tail -n 1 "$tmp/err")" >&2
   exit 3
 fi
+orch_thread_lines "$tmp/err" >&2
 # After a merge GitHub reads mergeable UNKNOWN for a few seconds: read such a row once more.
 if grep -qiE $'\t(UNKNOWN)\t|mergeable=unknown' "$tmp/rows"; then
   sleep "${ORCHESTRATE_SHEPHERD_UNKNOWN_SLEEP:-5}"

@@ -45,6 +45,8 @@
 #                  lane and no live cloud dispatch (cloud-dispatch.sh ledger; over REST a PR closes
 #                  what its body names with a closing keyword; see gh-issues.sh). list=truncated: the
 #                  issue read hit its limit, so the count may be short (#259).
+#       pr-ignored open PR #<n> by <login> (<association>) names #<issue> and does not stop work on it
+#                  an open PR by somebody who doesn't count (orch_pr_counts in _lib.sh, #898): for the owner
 #       dispatch-stale redispatch=#a,...|- capped=#b,...|- unknown=#c,...|-   live cloud dispatches
 #                  past ORCHESTRATE_DISPATCH_STALE_HOURS (6) whose issue is open with no PR
 #                  (cloud-dispatch.sh stale): redispatch ones may be expired and sent again, capped
@@ -52,11 +54,14 @@
 #       slots <type>=<busy>/<n>,... | slots none
 #       cron <none|age=<h>h expires_in=<h>h>
 #       threads none | threads unknown
-#             | threads unresolved=<n> answered=<n> resolve-now=#a,...|- repair=#b,...|- [stalled=#c,...]
+#             | threads unresolved=<n> answered=<n> resolve-now=#a,...|- repair=#b,...|- [stalled=#c,...] [ignored=#d,...] [unclear=#e,...]
+#                  (then its thread-ignored, thread-unclear, thread-request, thread-unknown and reply-ignored
+#                  lines, for the owner)
 #                  review threads on open PRs (thread-sweep.sh scan --summary): resolve-now PRs have
 #                  every unresolved thread answered (an issue link or a pushed fix in the last reply);
 #                  stalled PRs have a thread our own account answered after the head commit without
-#                  naming a fix or an issue ("agreed", nothing pushed, #209)
+#                  naming a fix or an issue ("agreed", nothing pushed, #209); ignored PRs have a
+#                  thread by somebody who doesn't count: tell the owner, repair and answer nothing
 #       host <ADMIT|HOLD|BACKOFF> cause=<indexing|lanes|other|-> free_gb=<g|unknown> load=<l> limit=<x> disk_gb=<g|unknown>
 #            | host unknown      lane admission on this host (host-load.sh --top 3 --lag-admit; the command is
 #                  ORCHESTRATE_HOST_LOAD, default host-load.sh beside this script)
@@ -362,19 +367,21 @@ esac
 # review-gate.sh check reads), and the dispatch queue (one PR read for closing references, one
 # issue read, both through gh-issues.sh: GraphQL, or REST where it is refused). Should the PR read fail
 # where GraphQL is refused, the count is the snapshot's.
-open=unknown dispatch=unknown next="-" reviews="" suspect=""
+open=unknown ignored_prs="" dispatch=unknown next="-" reviews="" suspect=""
 lanes_tsv=""
 [[ ! -f "$state/lanes.tsv" ]] || lanes_tsv=$(cat "$state/lanes.tsv")
 snap_rc=0
 snap=$(orch_run gh-snapshot.sh --repo "$repo" --limit 300 --json 2>/dev/null) || snap_rc=$?
 ((snap_rc <= 1)) && jq -e 'type == "array"' >/dev/null 2>&1 <<<"$snap" || snap=""
 pr_rc=0
-prs=$(orch_run gh-issues.sh prs-open --repo "$repo" --limit 300 --fields number,closingIssuesReferences 2>/dev/null) || pr_rc=$?
+prs=$(orch_run gh-issues.sh prs-open --repo "$repo" --limit 300 --fields number,closingIssuesReferences,counts,who 2>/dev/null) || pr_rc=$?
 if ((pr_rc != 0)) && [[ -n "$snap" ]] && [[ "$(orch_gh_api triage-tick.sh)" == rest ]]; then
   open=$(jq -r --argjson t "$snap_rc" 'if $t == 1 or length >= 300 then "300+" else length end' <<<"$snap")
 fi
 if ((pr_rc == 0)); then
   open=$(jq -r 'if length >= 300 then "300+" else length end' <<<"$prs")
+  # A stranger's PR takes no issue off the queue (#898); it is named below.
+  ignored_prs=$(orch_ignored_prs "$prs" "$(jq -c '[.[].closingIssuesReferences[]?.number]' <<<"$prs")")
   ((${#exclude[@]})) || exclude=(blocked)
   # Cloud dispatches still live in cloud-dispatch.sh's ledger (issue, run_at): in flight, so not
   # waiting; one past ORCHESTRATE_DISPATCH_STALE_HOURS with no PR closing it is checked below (#259).
@@ -388,7 +395,7 @@ if ((pr_rc == 0)); then
       --rawfile cloud <(printf '%s' "$cloud_live") --arg cut "$stale_cut" \
       --argjson ready "$(json_list ${ready[@]+"${ready[@]}"})" --argjson exclude "$(json_list "${exclude[@]}")" '
       def has_any($set): any(.[]; . as $l | $set | index($l));
-      ([$prs[0][] | (.closingIssuesReferences // [])[] | .number]) as $in_pr
+      ([$prs[0][] | select(.counts != false) | (.closingIssuesReferences // [])[] | .number]) as $in_pr
       | ([$lanes | split("\n")[] | select(length > 0 and (startswith("#") | not)) | split("\t")
           | select(length >= 6 and (.[5] | IN("done", "merged", "closed", "abandoned") | not))
           | .[2] | split(",")[] | gsub("[^0-9]"; "") | select(length > 0) | tonumber]) as $laned
@@ -629,11 +636,13 @@ if [[ -f "$cronf" ]] && c=$(sed -n 1p "$cronf") && [[ "$c" =~ ^[0-9]+$ ]]; then
 fi
 
 # Review threads on open PRs: all answered means resolve now, not a repair target (#70).
-threads="threads unknown"
+threads="threads unknown" thread_lines=""
 if [[ "$open" == 0 ]]; then
   threads="threads none"
 elif [[ "$open" != unknown ]]; then
-  t=$(orch_run thread-sweep.sh scan --summary --repo "$repo" 2>/dev/null) || true
+  terr=$(mktemp "${TMPDIR:-/tmp}/triage-threads.XXXXXX")
+  t=$(orch_run thread-sweep.sh scan --summary --repo "$repo" 2>"$terr") || true
+  thread_lines=$(orch_thread_lines "$terr"); rm -f "$terr"
   t=$(printf '%s\n' "$t" | sed -n '$p')
   [[ "$t" != "threads unresolved="* ]] || threads=$t
 fi
@@ -694,10 +703,12 @@ echo "prs open=$open${reviews:+ $reviews}"
 echo "merge_loop $loop$loop_extra $last"
 [[ -z "$shipped_lines" ]] || printf '%s\n' "$shipped_lines"
 echo "dispatch $dispatch next=$next"
+[[ -z "$ignored_prs" ]] || sed 's/^/pr-ignored /' <<<"$ignored_prs"
 [[ -z "$dstale" ]] || echo "$dstale"
 echo "slots $slots"
 echo "cron $cron"
 echo "$threads"
+[[ -z "$thread_lines" ]] || echo "$thread_lines"
 echo "$host"
 [[ -z "$orphans" ]] || echo "$orphans"
 echo "$hosto"

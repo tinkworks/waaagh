@@ -31,7 +31,7 @@ case "$all" in
   "api repos/o/r") echo '{"default_branch":"main"}' ;;
   *rules/branches*) echo '[]' ;;
   "api repos/o/r/branches/"*) echo '{"protected":false}' ;;
-  *graphql*) printf '{"data":{"repository":{"p5":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":%s}}}}}\n' "$(<"$FX/threads.json")" ;;
+  *graphql*) printf '{"data":{"repository":{"p5":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":%s}}}}}\n' "$(<"$FX/threads.json")" | thread_fill ;;
   "api repos/o/r/actions/runs?"*) jq '{workflow_runs: map({name: .workflowName, status, conclusion, head_sha: .headSha, id: .databaseId, created_at: .createdAt})}' "$FX/runs.json" ;;
   "pr list"*"--state merged"*) cat "$FX/merged-prs.json" 2>/dev/null || echo '[]' ;;
   "pr list"*--head*) b=${all##*--head }; b=${b%% *}   # the branch after --head, with no sed process (#112)

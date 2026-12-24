@@ -484,7 +484,10 @@ case "$cmd" in
       fi
       margs=(--repo "$repo" --pr "$pr" --head "$head")
       if [[ "${ORCHESTRATE_DIRECT_MERGE:-0}" != 1 ]]; then
-        row=$(ORCHESTRATE_GIT_DIR=$qwt orch_run pr-ready.sh --repo "$repo" --base "$base" --pr "$pr" 2>>"$log" | awk 'NR == 1') || row=""
+        row=$(ORCHESTRATE_GIT_DIR=$qwt orch_run pr-ready.sh --repo "$repo" --base "$base" --pr "$pr" 2>"$qdir/$qid.ready-err" | awk 'NR == 1') || row=""
+        cat "$qdir/$qid.ready-err" >>"$log" 2>/dev/null || true
+        orch_thread_lines "$qdir/$qid.ready-err" >&2   # not only in the log: the merge goes past them
+        rm -f "$qdir/$qid.ready-err"
         IFS=$'\t' read -r _ verdict rhead _ _ detail <<<"$row"
         if [[ -z "$row" ]]; then set_outcome "$qid" error "no readiness row for PR $pr"; continue; fi
         if [[ "$head" != "$rhead"* ]]; then set_outcome "$qid" waiting "readiness row is for $rhead"; continue; fi

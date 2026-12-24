@@ -25,9 +25,11 @@ setup() {
   # review-ledger: latest from $FX/ledger-<pr> (a ledger row), inflight from $FX/inflight-<pr>.
   stub review-ledger.sh 'op=$1; shift; pr=""; while (($#)); do [ "$1" = --pr ] && pr=$2; shift; done
 case "$op" in latest) cat "$FX/ledger-$pr" 2>/dev/null || exit 3 ;; inflight) cat "$FX/inflight-$pr" 2>/dev/null || true ;; *) ;; esac'
-  # gh-issues: issues filtered by --label, as GitHub does.
+  # gh-issues: issues filtered by --label, as GitHub does; open PRs with the real judgement of whose
+  # stop work (orch_pr_counts). A fixture PR is by the owner from this repository unless by() says else.
+  export LIB="$SCRIPTS/_lib.sh"
   stub gh-issues.sh 'l=""; a=("$@"); for ((i = 0; i < ${#a[@]}; i++)); do [ "${a[i]}" != --label ] || l=${a[i+1]}; done
-case "$1" in prs-open) cat "$FX/prs.json" ;; issues) { cat "$FX/issues.json" 2>/dev/null || echo "[]"; } |
+case "$1" in prs-open) ( source "$LIB"; orch_pr_counts o/r <"$FX/prs.json" ) ;; issues) { cat "$FX/issues.json" 2>/dev/null || echo "[]"; } |
   jq -c --arg l "$l" "map(select(\$l == \"\" or any(.labels[]?; .name == \$l)))" ;; esac'
   # gh-read: statuses at a head from $FX/statuses-<sha>.json, a PR from $FX/pull-<n>.json.
   stub gh-read.sh 'r=${@: -1}; case "$r" in *"/statuses"*) s=${r#*commits/}; s=${s%%/*}; cat "$FX/statuses-$s.json" 2>/dev/null || echo "[]" ;;
@@ -46,6 +48,10 @@ pr() { # N [LABEL] [BRANCH] [BODY]
   jq -c --argjson n "$1" --arg l "${2:-}" --arg b "${3:-work/$1-x}" --arg body "${4:-}" \
     '. + [{number: $n, headRefName: $b, labels: (if $l == "" then [] else [{name: $l}] end), updatedAt: "2026-11-21T00:00:00Z", body: $body, closingIssuesReferences: [], isDraft: false}]' \
     "$FX/prs.json" >"$FX/p" && mv "$FX/p" "$FX/prs.json"
+}
+by() { # N LOGIN ASSOCIATION [fork]: PR N is by LOGIN, from a fork or a branch of this repository
+  jq -c --argjson n "$1" --arg l "$2" --arg a "$3" --arg f "${4:-}" \
+    'map(if .number == $n then . + {author: {login: $l}, authorAssociation: $a, isCrossRepository: ($f == "fork")} else . end)' "$FX/prs.json" >"$FX/p" && mv "$FX/p" "$FX/prs.json"
 }
 calls() { [ -f "$FX/calls" ] || { echo 0; return; }; grep -cF -- "$1" "$FX/calls" || true; }
 

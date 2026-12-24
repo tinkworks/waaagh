@@ -90,6 +90,16 @@ snap() { "$SCRIPTS/triage-tick.sh" snapshot --repo o/r --branch main "$@"; }
   [[ "$output" == *$'\n'holds$'\n'hold-stale* ]]
 }
 
+@test "the review threads that don't count are named after the threads line, who and where" {
+  mkdir -p "$BATS_TEST_TMPDIR/st"
+  for s in "$SCRIPTS"/*.sh; do ln -s "$s" "$BATS_TEST_TMPDIR/st/"; done
+  rm "$BATS_TEST_TMPDIR/st/thread-sweep.sh"
+  printf '#!/bin/sh\necho "thread-ignored #7 u-1 by stranger (NONE)" >&2\necho "threads unresolved=0 answered=0 resolve-now=- repair=- ignored=#7"\n' >"$BATS_TEST_TMPDIR/st/thread-sweep.sh"
+  chmod +x "$BATS_TEST_TMPDIR/st/thread-sweep.sh"
+  ORCHESTRATE_SCRIPTS_DIR="$BATS_TEST_TMPDIR/st" run snap
+  [[ "$output" == *$'\nthreads unresolved=0 answered=0 resolve-now=- repair=- ignored=#7\nthread-ignored #7 u-1 by stranger (NONE)\n'* ]] || { echo "$output"; false; }
+}
+
 @test "a quiet campaign is one ok verdict with every part present" {
   echo "beat=$((ORCHESTRATE_NOW - 60)) deadline=$((ORCHESTRATE_NOW + 3600)) pid=0" >"$ST/merge-loop.beat"
   printf '2026-09-25T10:00:00Z\tpr=50\thead=abc\tmerged x\n2026-09-27T10:00:00Z\tpr=60\thead=abc\tmerged deadbeef method=squash admin=no\n2026-09-27T11:00:00Z\tpr=61\thead=abc\trefused not ready\n' >"$ST/merges.log"

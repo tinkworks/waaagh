@@ -11,6 +11,7 @@
 # first within a tier. Defaults: --since-days 7, --limit 60, bug label "bug", exclude "blocked".
 # Output (TSV): rank  number  tier  in_pr  updated  labels  title
 #   tier:  P-bug | P | bug | other      in_pr: open PR that will close it, or "-"
+#   (only a PR that counts, orch_pr_counts in _lib.sh; a stranger's is named on stderr)
 # --drop-blocked runs open-blockers.sh on the top --limit rows before anyone ranks them: a row with
 # an open blocker is dropped, and its blockers are ranked instead when routable (they pass this
 # list's filters): a blocker anywhere in the list moves up to the place of the first issue it
@@ -59,10 +60,13 @@ jq_limit=$limit
 # then come from its body's closing keywords).
 read_fail() { echo "issues-ranked.sh: $1 could not be read" >&2; exit 5; }
 # Limits above any open count we have seen (#259): gh-issues.sh warns on stderr when one is hit.
-prs=$("$here/gh-issues.sh" prs-open --repo "$repo" --limit 1000 --fields number,closingIssuesReferences) ||
+prs=$("$here/gh-issues.sh" prs-open --repo "$repo" --limit 1000 --fields number,closingIssuesReferences,counts,who) ||
   read_fail "open pull requests"
 issues=$("$here/gh-issues.sh" issues --repo "$repo" --limit 1000 --since "$since" \
   --fields number,title,labels,updatedAt) || read_fail "open issues"
+# A stranger's open PR covers no issue (#898): named, and left out.
+orch_ignored_prs "$prs" "$(jq -c '[.[].number]' <<<"$issues")" | sed 's/^/issues-ranked.sh: /' >&2
+prs=$(jq -c 'map(select(.counts != false))' <<<"$prs")
 # The PR and issue lists travel as files or stdin, not arguments: one argument is capped at 128 KiB (#121).
 rows=$(jq -r --slurpfile prs <(printf '%s\n' "$prs") --argjson priority "$(json_list ${priority[@]+"${priority[@]}"})" \
     --argjson bug "$(json_list "${bug[@]}")" --argjson exclude "$(json_list "${exclude[@]}")" \

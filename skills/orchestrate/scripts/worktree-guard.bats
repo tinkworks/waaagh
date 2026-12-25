@@ -159,42 +159,46 @@ allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
 }
 
 @test "a trap, alias, function, shell option or hook before the git command turns resolution off (#700)" {
+  # Not a one-letter name: bats' temp dir has a random suffix, and one ending in W before a / reads as
+  # naming W, which the guard then stops trusting.
   L=$T/home/worktrees.noindex/widget
   E=$T/elsewhere/x
-  for c in "trap 'W=$E' DEBUG; W=$L/a; git worktree add \"\$W\"" "W=$L/a; trap 'W=$E' DEBUG; git worktree add \"\$W\"" \
-    "alias x='W=$E'"$'\n'"W=$L/a; x; git worktree add \"\$W\"" "W=$L/a; alias x='W=$E'"$'\n'"x; git worktree add \"\$W\"" \
-    "f() { :; }; W=$L/a; f; git worktree add \"\$W\"" "W=$L/a; f() { :; }; f; git worktree add \"\$W\"" \
-    "function f { :; }; W=$L/a; f; git worktree add \"\$W\"" "set -o functrace; W=$L/a; git worktree add \"\$W\"" \
-    "W=$L/a; setopt aliases; git worktree add \"\$W\"" "W=$L/a; enable -n cd; git worktree add \"\$W\"" \
-    "W=$L/a; builtin cd .; git worktree add \"\$W\"" "W=$L/a; command_not_found_handler=1; git worktree add \"\$W\"" \
-    "W=$L/a; precmd_functions=x; git worktree add \"\$W\"" "W=$L/a; preexec_functions=x; git worktree add \"\$W\""; do
+  for c in "trap 'WT_PATH=$E' DEBUG; WT_PATH=$L/a; git worktree add \"\$WT_PATH\"" "WT_PATH=$L/a; trap 'WT_PATH=$E' DEBUG; git worktree add \"\$WT_PATH\"" \
+    "alias x='WT_PATH=$E'"$'\n'"WT_PATH=$L/a; x; git worktree add \"\$WT_PATH\"" "WT_PATH=$L/a; alias x='WT_PATH=$E'"$'\n'"x; git worktree add \"\$WT_PATH\"" \
+    "f() { :; }; WT_PATH=$L/a; f; git worktree add \"\$WT_PATH\"" "WT_PATH=$L/a; f() { :; }; f; git worktree add \"\$WT_PATH\"" \
+    "function f { :; }; WT_PATH=$L/a; f; git worktree add \"\$WT_PATH\"" "set -o functrace; WT_PATH=$L/a; git worktree add \"\$WT_PATH\"" \
+    "WT_PATH=$L/a; setopt aliases; git worktree add \"\$WT_PATH\"" "WT_PATH=$L/a; enable -n cd; git worktree add \"\$WT_PATH\"" \
+    "WT_PATH=$L/a; builtin cd .; git worktree add \"\$WT_PATH\"" "WT_PATH=$L/a; command_not_found_handler=1; git worktree add \"\$WT_PATH\"" \
+    "WT_PATH=$L/a; precmd_functions=x; git worktree add \"\$WT_PATH\"" "WT_PATH=$L/a; preexec_functions=x; git worktree add \"\$WT_PATH\""; do
     run guard "$c"
     denied
     [[ "$(reason)" == *"cannot tell where"* ]]
   done
   # What runs after the git command does not matter, and plain commands between are fine.
-  run guard "W=$L/a; mkdir -p $L; git worktree add \"\$W\" -b a && trap 'x' EXIT"
+  run guard "WT_PATH=$L/a; mkdir -p $L; git worktree add \"\$WT_PATH\" -b a && trap 'x' EXIT"
   allowed
 }
 
 @test "only known commands may run before the git command: any other turns resolution off (#700)" {
+  # Not a one-letter name: bats' temp dir has a random suffix, and one ending in W before a / reads as
+  # naming W, which the guard then stops trusting.
   L=$T/home/worktrees.noindex/widget
   E=$T/elsewhere/x
   for c in "{ eval \"\$N=$E\"; }" "! eval \"\$N=$E\"" "time eval \"\$N=$E\"" "if true; then eval \"\$N=$E\"; fi" \
     "while true; do eval \"\$N=$E\"; break; done" ">/dev/null eval \"\$N=$E\"" "</dev/null printf -v \"\$N\" %s $E" \
     "X=eval; \$X \"\$N=$E\"" "X=eval; \"\$X\" \"\$N=$E\"" "\$(echo eval) \"\$N=$E\"" "! export \"\$N=$E\"" \
     "{ trap \"\$N=$E\" DEBUG; }" "{ declare -n R=\"\$N\"; R=$E; }" "noglob eval \"\$N=$E\"" "nocorrect eval \"\$N=$E\"" \
-    "- eval \"\$N=$E\"" "repeat 1 eval \"\$N=$E\"" "printf -v W %s $E" "git status" "ls"; do
-    run guard "W=$L/a; N=W; $c; git worktree add \"\$W\""
+    "- eval \"\$N=$E\"" "repeat 1 eval \"\$N=$E\"" "printf -v WT_PATH %s $E" "git status" "ls"; do
+    run guard "WT_PATH=$L/a; N=WT_PATH; $c; git worktree add \"\$WT_PATH\""
     denied
     [[ "$(reason)" == *"cannot tell where"* ]]
   done
-  run guard "W=$L/a; N=W; { eval \"\$N=$E\"; }; jj workspace add \"\$W\""
+  run guard "WT_PATH=$L/a; N=WT_PATH; { eval \"\$N=$E\"; }; jj workspace add \"\$WT_PATH\""
   denied
   [[ "$(reason)" == *"cannot tell where"* ]]
   # Plain commands that set nothing keep it on: the issue's example, after a fetch and the like.
   for c in "git fetch -q origin" "git -C $T/widget fetch origin main" "mkdir -p $L" "true" ":" "echo start" "printf %s x" "cd $T/widget"; do
-    run guard "W=$L/fix-12; $c; git -C \"\$R\" worktree add -q \"\$W\" -b x origin/main"
+    run guard "WT_PATH=$L/fix-12; $c; git -C \"\$R\" worktree add -q \"\$WT_PATH\" -b x origin/main"
     allowed
   done
 }

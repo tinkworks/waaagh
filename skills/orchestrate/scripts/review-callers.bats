@@ -18,7 +18,7 @@ rl() { "$SCRIPTS/review-ledger.sh" "$1" --repo o/r "${@:2}"; }
 verdict_of() { rl latest --pr "$1" | cut -f3; }
 
 @test "a ship with input-meaning unchanged is recorded as ship" {
-  printf 'input-meaning: unchanged\n\nNo findings.\n' >"$F"
+  printf 'input-meaning: unchanged\ninvariant-changed: no\n\nNo findings.\n' >"$F"
   run rl record --pr 5 --verdict ship --head abc --findings "$F"
   [ "$status" -eq 0 ]
   [ "$(verdict_of 5)" = ship ]
@@ -28,6 +28,7 @@ verdict_of() { rl latest --pr "$1" | cut -f3; }
 @test "a ship with input-meaning changed and a callers section listing callers is recorded as ship" {
   cat >"$F" <<'EOF'
 - Input-Meaning: Changed
+- Invariant-Changed: No
 
 ## Callers of changed functions
 - `explore.ts:88` -> `tapAt`: passes screenshot pixels — correct
@@ -51,14 +52,14 @@ EOF
   run rl blocked
   [ "$output" = $'5\tincomplete' ]
   # A complete ship afterwards releases the hold.
-  printf 'input-meaning: unchanged\n' >"$F"
+  printf 'input-meaning: unchanged\ninvariant-changed: no\n' >"$F"
   run rl record --pr 5 --verdict ship --findings "$F"
   [ "$status" -eq 0 ]
   [ ! -s "$ST/holds" ]
 }
 
 @test "input-meaning changed without the callers section is incomplete" {
-  printf 'input-meaning: changed\n\n## Findings\nNo findings.\n' >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n\n## Findings\nNo findings.\n' >"$F"
   run rl record --pr 5 --verdict ship --findings "$F"
   [ "$status" -eq 6 ]
   [[ "$output" == *"input meaning changed but no Callers of changed functions section"* ]]
@@ -66,7 +67,7 @@ EOF
 }
 
 @test "input-meaning changed with an empty callers section is incomplete" {
-  printf 'input-meaning: changed\n\n## Callers of changed functions\n\n## Findings\nNone.\n' >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n\n## Callers of changed functions\n\n## Findings\nNone.\n' >"$F"
   run rl record --pr 5 --verdict ship --findings "$F"
   [ "$status" -eq 6 ]
   [[ "$output" == *"the Callers of changed functions section lists no caller"* ]]
@@ -77,7 +78,7 @@ EOF
   for start in '## Callers of changed functions' 'Callers of changed functions:' '**Callers of changed functions:**' \
     '**Callers of changed functions**:' '- callers of changed functions:'; do
     n=$((n + 1))
-    printf 'input-meaning: changed\n\n%s\n- `a.sh:12`: passes ms\n- foo.sh:12: passes ms\n\n## Findings\nNone.\n' "$start" >"$F"
+    printf 'input-meaning: changed\ninvariant-changed: no\n\n%s\n- `a.sh:12`: passes ms\n- foo.sh:12: passes ms\n\n## Findings\nNone.\n' "$start" >"$F"
     run rl record --pr "$n" --verdict ship --findings "$F"
     [ "$status" -eq 0 ]
     [ "$(verdict_of "$n")" = ship ]
@@ -85,22 +86,22 @@ EOF
 }
 
 @test "an inline callers label followed directly by another label or heading lists no caller (#443)" {
-  printf 'input-meaning: changed\n\nCallers of changed functions:\n**Findings:**\nNone.\n' >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n\nCallers of changed functions:\n**Findings:**\nNone.\n' >"$F"
   run rl record --pr 5 --verdict ship --findings "$F"
   [ "$status" -eq 6 ]
   [[ "$output" == *"the Callers of changed functions section lists no caller"* ]]
-  printf 'input-meaning: changed\n\n**Callers of changed functions:**\n\n## Findings\nNone.\n' >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n\n**Callers of changed functions:**\n\n## Findings\nNone.\n' >"$F"
   run rl record --pr 6 --verdict ship --findings "$F"
   [ "$status" -eq 6 ]
   [[ "$output" == *"the Callers of changed functions section lists no caller"* ]]
-  printf 'input-meaning: changed\n\nCallers of changed functions:\nFindings:\n- a.sh:1: x\n' >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n\nCallers of changed functions:\nFindings:\n- a.sh:1: x\n' >"$F"
   run rl record --pr 7 --verdict ship --findings "$F"
   [ "$status" -eq 6 ]
   [ "$(verdict_of 7)" = incomplete ]
 }
 
 @test "with no callers section the note names the expected heading (#443)" {
-  printf 'input-meaning: changed\n\n## Findings\nNone.\n' >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n\n## Findings\nNone.\n' >"$F"
   run rl record --pr 5 --verdict ship --findings "$F"
   [ "$status" -eq 6 ]
   [[ "$output" == *'expected a "## Callers of changed functions" heading followed by at least one caller'* ]]
@@ -144,7 +145,7 @@ EOF
 
 # callers TEXT: check a ship whose callers section (a heading, then TEXT) is given; sets status.
 callers() {
-  printf 'input-meaning: changed\n\n## Callers of changed functions\n\n%s\n' "$1" >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n\n## Callers of changed functions\n\n%s\n' "$1" >"$F"
   run rl check --findings "$F"
 }
 

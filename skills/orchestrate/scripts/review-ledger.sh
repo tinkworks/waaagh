@@ -27,7 +27,10 @@
 #            refused (exit 6) while a repair is in flight on the PR.
 #            --findings FILE: the reviewer's findings file. A ship verdict is then complete only
 #            when it has an `input-meaning: changed|unchanged` line and, for `changed`, a
-#            `## Callers of changed functions` section with at least one entry (#211). An
+#            `## Callers of changed functions` section with at least one entry (#211); and an
+#            `invariant-changed: yes|no` line and, for `yes`, a `## Changed invariants` section
+#            with an entry `- `<model file>` `<Invariant>`: <what it says>` (#496), each printed as
+#            an `owner sign-off:` line. That the model changed too is models/stale-guard.sh's check. An
 #            incomplete ship is recorded as verdict `incomplete`, which holds the PR, and exits 6.
 #            With ORCHESTRATE_REVIEW_POST=comment (default off), the findings file is also posted
 #            on the PR as a COMMENT review (`gh pr review --comment`; never approve or request
@@ -225,11 +228,42 @@ incomplete_ship() {
       else if (decl == "changed" && !callers) print "the Callers of changed functions section lists no caller" (led ? "; after an introducing line, name each one as file:line" : "")
     }' "$1"
 }
+# changed_invariants FILE -> `yes`, `no` or `-` (no valid `invariant-changed:` line; the first one
+# counts), then for `yes` each entry of the `## Changed invariants` section (or a line that is only
+# that label with a colon, optionally bold): `- `<model file>` `<Invariant>`: <what it says>`, the
+# backticks optional. The section ends at the next heading or whole-line label; code blocks are
+# skipped. models/stale-guard.sh reads the same format (it runs without this script).
+changed_invariants() {
+  awk '
+    { sub(/\r$/, ""); line = tolower($0) }
+    line ~ /^[[:space:]]*(```|~~~)/ { fenced = !fenced; next }
+    fenced { next }
+    decl == "" && line ~ /^[[:space:]*-]*invariant-changed:/ {
+      decl = line; sub(/.*invariant-changed:[[:space:]]*/, "", decl); sub(/[^a-z].*/, "", decl); next
+    }
+    line ~ /^(#+[[:space:]]+changed invariants|(\*\*)?changed invariants(:\*\*|\*\*:|:))[[:space:]]*$/ { insec = 1; next }
+    /^#+[[:space:]]/ || /^[^-*[:space:]].*:[[:space:]]*$/ || /^\*\*.*(:\*\*|\*\*:)[[:space:]]*$/ { insec = 0; next }
+    insec && /^[[:space:]]*[-*][[:space:]]+`?[^[:space:]`<>]+\/[^[:space:]`<>]+`?[[:space:]]+`?[A-Za-z_][A-Za-z0-9_]*`?:[[:space:]]*[^[:space:]<]/ {
+      sub(/^[[:space:]]*[-*][[:space:]]+/, ""); entry[++n] = $0
+    }
+    END {
+      print (decl == "yes" || decl == "no" ? decl : "-")
+      if (decl == "yes") for (i = 1; i <= n; i++) print entry[i]
+    }' "$1"
+}
 # ship_headers_why FILE -> why a ship's findings are incomplete, or nothing; exit 4 when unreadable.
 # The one validation `record` and `check` both run, so they cannot drift.
 ship_headers_why() {
   [[ -f "$1" && -r "$1" ]] || { echo "error: could not read findings $1" >&2; exit 4; }
-  incomplete_ship "$1"
+  local why inv
+  why=$(incomplete_ship "$1")
+  [[ -z "$why" ]] || { echo "$why"; return 0; }
+  inv=$(changed_invariants "$1")
+  # shellcheck disable=SC2016 # the backticks are Markdown, not expansions
+  case "$inv" in
+    -) echo "no invariant-changed: yes|no line" ;;
+    yes) echo 'invariant changed but no Changed invariants entry; expected a "## Changed invariants" heading followed by at least one "- `<model file>` `<Invariant>`: <what it says>"' ;;
+  esac
 }
 if [[ "$cmd" == check ]]; then
   if [[ "${verdict:-ship}" == ship ]]; then
@@ -422,6 +456,9 @@ case "$cmd" in
     fi
     append "$verdict"
     hold_after "$verdict"
+    if [[ "$cmd" == record && "$verdict" == ship && -n "$findings" ]]; then
+      changed_invariants "$findings" | sed -n '2,$s/^/owner sign-off: /p'
+    fi
     [[ "$cmd" != record || -z "$findings" || "$post" != comment ]] || post_review
     if [[ "$verdict" == incomplete ]]; then
       echo "error: $note (roles/review.md); PR $pr stays held" >&2; exit 6

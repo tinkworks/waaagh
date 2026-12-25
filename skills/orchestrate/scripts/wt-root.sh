@@ -10,7 +10,7 @@
 #   [--repo-dir DIR] before or after the command: the repository (default the working directory).
 #   Root: ORCHESTRATE_WORKTREE_ROOT, else <WAAAGH_WORKTREE_HOME, default ~/worktrees.noindex>/<repo>,
 #   <repo> being the main checkout's directory name (orch_worktree_home in _lib.sh).
-#   Create a lane worktree there: git worktree add "$(wt-root.sh path <lane>)" -b <branch>
+#   Create a lane worktree there: wt-root.sh add <lane> -b <branch> origin/<base>
 #   (or jj workspace add "$(wt-root.sh path <lane>)"); worktree-guard.sh refuses other paths.
 #   add: resolves LANE as `path LANE` does, refuses when that path exists, then runs `git -C CHECKOUT
 #   worktree add '<path>' -b BRANCH BASE` and prints the path on stdout (one line; git's own output

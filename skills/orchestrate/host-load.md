@@ -250,7 +250,7 @@ goes under one root per repository:
   `triage-tick.sh` and spectra's `--root` read the same root (`orch_worktree_root`), falling back to
   the legacy `<main checkout>/.claude/worktrees` until the new root exists.
 - **Create lane worktrees there**:
-  `git worktree add "$("$SCRIPTS/wt-root.sh" path <lane>)" -b <branch> origin/<base>`, or in jj
+  `"$SCRIPTS/wt-root.sh" add <lane> -b <branch> origin/<base>` (it prints the new path), or in jj
   `jj workspace add "$("$SCRIPTS/wt-root.sh" path <lane>)"`, never `../<repo>-<lane>` beside the
   checkout. A scratch tree (a reviewer's detached checkout) goes in a temp dir (`mktemp -d`).
 - **The guard.** The plugin's PreToolUse(Bash) hook `worktree-guard.sh` denies `git worktree add` and

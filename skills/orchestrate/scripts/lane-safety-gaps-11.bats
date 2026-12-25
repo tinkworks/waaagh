@@ -57,6 +57,34 @@ each() {
   done_
 }
 
+@test "an absolute git -C clears a directory read from the input, not a work tree or git dir (#768)" {
+  each deny "[ls-xargs-git]" "cat l | xargs -I{} git --work-tree={} -C $LANE checkout -f" "cat l | xargs -I{} git --work-tree {} -C $LANE reset --hard" \
+    "cat l | xargs -I{} env GIT_WORK_TREE={} git -C $LANE reset --hard" "cat l | xargs -I{} git --git-dir={} -C $LANE reset --hard" \
+    "cat l | xargs -I{} git -c core.worktree={} -C $LANE reset --hard" "cat l | while read -r d; do git --work-tree=\"\$d\" -C $LANE reset --hard; done" \
+    "cat l | xargs -I{} git -C $LANE -C {} reset --hard"
+  each allow "" "cat l | xargs -I{} sh -c 'cd {} && git -C $LANE reset --hard'" "cat l | xargs -I{} git -C $LANE checkout -- {}"
+  done_
+}
+
+@test "a lane that is a linked worktree of a submodule is its own work tree (#768)" {
+  local s="$T/sup"
+  git init -q "$T/lib"; git -C "$T/lib" commit -q --allow-empty -m init
+  git init -q "$s"
+  git -C "$s" -c protocol.file.allow=always submodule --quiet add "$T/lib" lib
+  git -C "$s/lib" worktree add -q "$T/slane" -b slane
+  register_lane "$T/slane"
+  # The layout: git's own config names the submodule's tree, and git ignores it here.
+  [ -n "$(git -C "$T/slane" config core.worktree)" ]
+  [ "$(git -C "$T/slane" rev-parse --show-toplevel)" = "$(cd "$T/slane" && pwd -P)" ]
+  local c
+  for c in 'git checkout -b x' 'git reset --hard' 'git stash' 'git restore .' 'git switch -c y'; do expect allow "$c" "$T/slane"; done
+  # With extensions.worktreeConfig git uses it (the lane pinned: git calls that tree the top level).
+  git -C "$s/lib" config extensions.worktreeConfig true
+  export WAAAGH_LANE_ROOT="$T/slane"
+  expect deny 'git reset --hard' "$T/slane" "[ls-write-outside]"
+  done_
+}
+
 @test "find -name with xargs's input as the pattern may empty its start (#768)" {
   each deny "[ls-rm-lane-root]" "cat l | xargs -n1 sh -c 'find . -name \"\$0\" -delete'" "cat l | xargs -n1 sh -c 'find . -iname \"\$0\" -delete'"
   each allow "" "cat l | xargs -n1 sh -c 'find . -name \"\$0\"'"
@@ -94,6 +122,20 @@ each() {
     "git config alias.x '!rm -rf ~'; git x" "git config --global alias.x '!rm -rf ~' && git x" 'git wipe' 'git -C sub wipe'
   each allow "" 'git st' "git config alias.s status; git s" 'git config alias.wipe' "git -c alias.y=status -c alias.x=y x" "git -c alias.status=status status" \
     "git -c alias.x='!echo' x 'a; rm -rf ~'" "git -c user.name='A B' -c alias.c=commit c -m 'a; rm -rf ~'"
+  done_
+}
+
+@test "a saved alias's quoted argument stays quoted, and what the shell expands stays live (#768)" {
+  git -C "$MAIN" config alias.ci commit
+  git -C "$MAIN" config alias.del '!rm -rf'
+  git -C "$MAIN" config alias.run '!sh -c'
+  each allow "" "git ci -m 'drop \`rm -rf ~\` from docs'" "git ci -m 'a \$(rm -rf ~) b'" "git ci -m 'cost \$x; rm -rf ~'" "git ci -m 'a \${x; rm -rf ~'" \
+    'git ci -m "fix $x; rm -rf ~"' 'git ci -m "a (b) $x"' 'git ci -m "say \"$x\" \\ \`rm -rf ~\`"' "git ci -m \"it's \$HOME\"" 'git ci -m "$(cat m)"' \
+    "git -c user.name='\`rm -rf ~\`' ci -m x" 'git del sub/x' "git run 'echo hi'"
+  each deny "[ls-protected]" 'git ci -m "$(rm -rf ~)"' 'git ci -m "`rm -rf ~`"' 'git del "$HOME"' 'git del $HOME/*' 'git del "${HOME}"' 'git del ~' \
+    "git run 'echo \$y; rm -rf ~'" "git run 'echo \`rm -rf ~\`'"
+  each deny "[ls-delete-outside]" 'git del "$HOME/a b"' 'git del ~/"a b"' 'git del "$HOME"/{a,b}'
+  each deny "" 'git del "$x"' 'git del {$x,~}' 'git del "a b"$x' 'git run "echo $x; ls"'
   done_
 }
 

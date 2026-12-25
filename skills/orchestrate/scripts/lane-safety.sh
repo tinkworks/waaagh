@@ -2086,32 +2086,35 @@ xin_tar() {
 # xargs) and its subcommand rewrites a tree or the index (xg_sub; xin_mayw's list) (#609).
 # So does the directory it runs in, after a `cd` to the input (`xargs sh -c 'cd "$0" && git reset
 # --hard'`), and a name a loop reads from its input (`while read d; do git -C "$d" reset --hard`; xg_how);
-# an absolute -C after it leads elsewhere. reset --soft moves the branch only (#768).
+# an absolute -C after it leads elsewhere, but for a work tree or git dir from the input (fwt, apart from
+# the directory's fdir), which no -C overrides. reset --soft moves the branch only (#768).
 xg_sub="" xg_how=""
 xin_git() {
-  local t fin=no
-  xg_sub="" xg_how="xargs"
-  if [[ "$base$cwd_lost" == *"$xin"* ]]; then fin=yes
-  elif from_read "$cwd_lost"; then fin=yes xg_how="read"; fi
-  if xin_holds "${gwt:-}" || xin_holds "${gdir:-}"; then fin=yes; fi
+  local t v fdir="" fwt=""
+  xg_sub="" xg_how=""
+  if [[ "$base$cwd_lost" == *"$xin"* ]]; then fdir="xargs"
+  elif from_read "$cwd_lost"; then fdir="read"; fi
+  if xin_holds "${gwt:-}" || xin_holds "${gdir:-}"; then fwt="xargs"; fi
   while (($#)); do
     t=$1; shift
     case "$t" in
       -C | --work-tree | --git-dir | -c)
-        if (($# == 0)); then [[ $via_xargs == no ]] || fin=yes; break; fi
+        if (($# == 0)); then [[ $via_xargs == no ]] || fwt="xargs"; break; fi
         if [[ "$t" != -c ]] || git_cwt "$1"; then
-          if xin_holds "$1"; then fin=yes
-          elif from_read "$1"; then fin=yes xg_how="read"
-          elif [[ "$t" == -C && "$1" == /* ]]; then fin=no; fi
+          v=""
+          if xin_holds "$1"; then v="xargs"; elif from_read "$1"; then v="read"; fi
+          if [[ "$t" != -C ]]; then fwt=${v:-$fwt}
+          elif [[ -n "$v" || "$1" == /* ]]; then fdir=$v; fi
         fi
         shift ;;
-      --work-tree=* | --git-dir=*) if xin_holds "${t#*=}"; then fin=yes; elif from_read "$t"; then fin=yes xg_how="read"; fi ;;
+      --work-tree=* | --git-dir=*) if xin_holds "${t#*=}"; then fwt="xargs"; elif from_read "$t"; then fwt="read"; fi ;;
       --namespace | --config-env) (($# == 0)) || shift ;;
       -*) ;;
       *) xg_sub=$t; break ;;
     esac
   done
-  [[ $fin == yes ]] || return 1
+  xg_how=${fwt:-$fdir}
+  [[ -n "$xg_how" ]] || return 1
   if [[ "$xg_sub" == reset && " $* " == *" --soft "* ]]; then return 1; fi
   case "$xg_sub" in clean | reset | checkout | restore | stash | switch | rm | mv | apply | am | rebase | merge | pull | read-tree | checkout-index | update-index | cherry-pick | revert | submodule | sparse-checkout | worktree) return 0 ;; esac
   return 1
@@ -2300,11 +2303,13 @@ git_rewrites() {
 # git_moved: from git_clean (dynamic scope), for a git command that rewrites its work tree in a lane:
 # a core.worktree in the config git reads (or given with -c) sends it to another tree than the one it
 # seems to run in. That tree is judged as a write (#768). The directory itself is not: `git -C DIR reset
-# --hard` names it, and only a forbidden root refuses it (check_git).
+# --hard` names it, and only a forbidden root refuses it (check_git). Nor is a core.worktree git ignores
+# (gc_sure): a submodule's config sets one, and a lane that is a linked worktree of it is its own tree.
 git_moved() {
   local v t top
   if ! gc_tree "$gd"; then return 0; fi
-  wts=("${gcts[@]}")
+  wts=()
+  [[ $gc_sure == no ]] || wts=("${gcts[@]}")
   # A relative -c core.worktree is left out: git 2.54 ignores a command-line one.
   for v in ${cwt[@]+"${cwt[@]}"}; do
     if [[ "$v" == /* || "$v" == '~'* || "$v" == '$'* ]]; then wts+=("$v"); fi
@@ -2362,11 +2367,12 @@ gc_rel() { if [[ "$1" == /* || "$1" == '~'* || "$1" == '$'* || -z "$w" ]]; then 
 # unparsable config, a gitfile to another gitfile.
 # With no GD, the git dir git finds itself (#609): the first .git (a directory or a gitfile) from w
 # (or the cwd) upward, or a directory that is itself a git dir (gc_found); none: w alone. gc_dirs:
-# each git dir read, its gitfile followed, for a relative core.worktree given with -c.
-gcts=() gc_found="" gc_dirs=()
+# each git dir read, its gitfile followed, for a relative core.worktree given with -c. gc_sure: yes when
+# git surely uses a core.worktree of gcts; no: it ignores each one there.
+gcts=() gc_found="" gc_dirs=() gc_sure=no
 gc_tree() {
   local gd=$1 cw l cm f rc v ext=no linked=no found=no
-  gcts=("$w")
+  gcts=("$w") gc_sure=no
   if [[ -z "$gd" ]]; then gd=$(git_find) || return 0; gc_found=$gd; fi
   gcts=()
   [[ "$gd" == /* || -z "$w" ]] || gd="$w/$gd"
@@ -2407,6 +2413,7 @@ gc_tree() {
       if [[ $ext == yes ]] || [[ $linked == no && "$f" != */config.worktree ]]; then found=yes; fi
     fi
   done
+  gc_sure=$found
   [[ $found == yes ]] || gcts+=("$w")
 }
 # git_find: prints the git dir git discovers from w (dynamic scope, with base; none: the cwd),
@@ -4484,18 +4491,34 @@ git_own() {
   esac
   return 1
 }
-# requote WORD: sets rq to WORD as shell text that reads as the same one word: one without quoted
-# characters, or holding an expansion, as it is; a leading ~ or $NAME stays bare, so its path is judged.
+# requote WORD FLAG: sets rq to WORD (its FLAG from tokenize) as shell text that reads as the same one word.
+# What the shell took as quoted stays quoted: a message holding a backquote, a `$` or a `;` is no code. What
+# it expands stays live: { } , * ^ ~ unmarked (MK), $HOME, $PWD and $TMPDIR, and with FLAG 1 every plain
+# expansion. With FLAG 1 a ${...} of another form is put back as it is, and judged as code (#768).
 rq=""
 requote() {
-  local v
-  unmark "$1"; v=$um rq=""
-  if [[ -n "$v" && "$v" == "$1" && "$v" != *[$' \t\n\035;&|<>"\'\\']* || "$v" == *['$`']* ]]; then rq=$v; return 0; fi
-  # shellcheck disable=SC2088 # the word's own text
-  if [[ "$v" == '~/'* ]]; then rq='~/' v=${v#'~/'}; fi
-  rq+="'"
-  while [[ "$v" == *"'"* ]]; do rq+=${v%%"'"*}"'\\''" v=${v#*"'"}; done
-  rq+="$v'"
+  local v=$1 x=${2:-0} out='"' c p any='[\\"`${},*^~]'
+  local re_any='^\$([A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]|\{[A-Za-z0-9_@*]+\}|\(\.\.\.\))'
+  local re_home='^\$(HOME|PWD|TMPDIR|\{(HOME|PWD|TMPDIR)\})($|[^A-Za-z0-9_])'
+  if [[ -n "$v" && "$v" != *[$MK$RG$' \t\n\035;&|<>"\'\\`']* ]] && [[ $x == 1 || "$v" != *'$'* ]]; then rq=$v; return 0; fi
+  while [[ -n "$v" ]]; do
+    # shellcheck disable=SC2295 # a pattern
+    p=${v%%$any*}
+    out+=$p v=${v:${#p}}
+    [[ -n "$v" ]] || break
+    c=${v:0:1} p=$c
+    case "$c" in
+      "\\" | '"' | '`') p="\\$c" ;;
+      '$')
+        if [[ $x == 1 && "$v" =~ $re_any ]]; then c=${BASH_REMATCH[0]} p=$c
+        elif [[ $x == 1 && "$v" == '$'[\{\(]* ]]; then unmark "$1"; rq=$um; return 0
+        elif [[ "$v" =~ $re_home ]]; then c="\$${BASH_REMATCH[1]}" p=$c
+        else p="\\$c"; fi ;;
+      *) p="\"$c\"" ;;
+    esac
+    out+=$p v=${v:${#c}}
+  done
+  unmark "$out\""; rq=$um
 }
 # git_alias: an alias git runs (#594), from analyze_simple (dynamic scope: a ax n base depth gpre):
 # `git -c alias.NAME=VALUE ... NAME ARG...` runs VALUE: `!SCRIPT` through sh -c in the directory
@@ -4544,7 +4567,7 @@ alias_dirs() {
 # the command an alias makes is judged with the same aliases. An ARG that was quoted stays one word
 # (requote). Git ignores an alias named as one of its own commands (git_own; #768).
 git_alias() {
-  local k=0 w v nm sub="" al=(${git_al[@]+"${git_al[@]}"}) alx=(${git_alx[@]+"${git_alx[@]}"}) pre=() val="" vx=0 top j saved=${#git_al[@]} d=$base tail="" ptxt=""
+  local k=0 w v nm sub="" al=(${git_al[@]+"${git_al[@]}"}) alx=(${git_alx[@]+"${git_alx[@]}"}) pre=() prex=() val="" vx=0 top j saved=${#git_al[@]} d=$base tail="" ptxt=""
   for w in ${gpre[@]+"${gpre[@]}"}; do
     case "$w" in
       GIT_CONFIG_KEY_*=[Aa][Ll][Ii][Aa][Ss].* | GIT_CONFIG_PARAMETERS=*[Aa][Ll][Ii][Aa][Ss].*)
@@ -4556,14 +4579,14 @@ git_alias() {
     case "$w" in
       -c)
         v=${a[k+1]:-}
-        if [[ "$v" == [Aa][Ll][Ii][Aa][Ss].* ]]; then al+=("$v") alx+=("${ax[k+1]:-0}"); else pre+=("$w" "$v"); fi
+        if [[ "$v" == [Aa][Ll][Ii][Aa][Ss].* ]]; then al+=("$v") alx+=("${ax[k+1]:-0}"); else pre+=("$w" "$v") prex+=(0 "${ax[k+1]:-0}"); fi
         k=$((k + 1)) ;;
       --config-env | --config-env=*)
-        v=${w#*=}; [[ "$v" != "$w" ]] || { v=${a[k+1]:-}; k=$((k + 1)); }
+        v=${w#*=} j=$k; [[ "$v" != "$w" ]] || { v=${a[k+1]:-}; k=$((k + 1)) j=$k; }
         [[ "$v" != [Aa][Ll][Ii][Aa][Ss].* ]] || { glob_refuse ls-git-alias-env "git --config-env $v" "an alias set from the environment runs a command the hook cannot follow; use git -c alias.NAME=VALUE"; return 0; }
-        pre+=("--config-env=$v") ;;
-      -C | --git-dir | --work-tree | --namespace | --super-prefix) pre+=("$w" "${a[k+1]:-}"); k=$((k + 1)) ;;
-      -*) pre+=("$w") ;;
+        pre+=("--config-env=$v") prex+=("${ax[j]:-0}") ;;
+      -C | --git-dir | --work-tree | --namespace | --super-prefix) pre+=("$w" "${a[k+1]:-}") prex+=(0 "${ax[k+1]:-0}"); k=$((k + 1)) ;;
+      -*) pre+=("$w") prex+=("${ax[k]:-0}") ;;
       *) sub=$w; k=$((k + 1)); break ;;
     esac
     k=$((k + 1))
@@ -4590,8 +4613,8 @@ git_alias() {
   fi
   [[ -n "$val" ]] || return 0
   local git_al=(${al[@]+"${al[@]}"}) git_alx=(${alx[@]+"${alx[@]}"})
-  for w in "${a[@]:k}"; do requote "$w"; tail+=" $rq"; done
-  for w in ${pre[@]+"${pre[@]}"}; do requote "$w"; ptxt+=" $rq"; done
+  for ((j = k; j < n; j++)); do requote "${a[j]}" "${ax[j]:-0}"; tail+=" $rq"; done
+  for ((j = 0; j < ${#pre[@]}; j++)); do requote "${pre[j]}" "${prex[j]}"; ptxt+=" $rq"; done
   if [[ $vx == 1 ]]; then glob_refuse ls-unspelled "git alias $sub" "its value holds an expansion the hook cannot spell out, which git runs as code; run the command directly"; return 0; fi
   if [[ "$val" == '!'* ]]; then
     if ! alias_dirs; then glob_refuse ls-git-alias-dir "git alias $sub ($adwhy)" "the hook cannot tell which directory git runs it in; run the command directly"; return 0; fi

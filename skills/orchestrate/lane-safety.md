@@ -161,14 +161,14 @@ the input. The input as the command, whole or in its name (`xargs -I{} /bin/{} -
 or inside `-c` code that writes or deletes is refused. git is judged after a `cd` to the input or to a
 name `read` filled (`while read d; do git -C "$d" reset --hard; done`); `xargs -I{} git -C {} reset --soft`
 is allowed. In a lane, git reset --hard, checkout, restore, switch and stash whose git dir sends them to a
-work tree outside it are denied. A git clean or one of those after a `.git` or a `core.worktree` written
+work tree outside it are denied (a `core.worktree` git ignores, as in a linked worktree of a submodule, is not judged). A git clean or one of those after a `.git` or a `core.worktree` written
 on the same line is refused: `git config core.worktree ../x; git clean -fdx`.
 A git alias is looked up in the line's earlier `git config` and in the saved config, and followed through
 other aliases: `git config alias.x '!rm -rf ~'; git x` is denied. A shell with no script reads the stdin
 of the group, loop, `sh -c`, `exec` or function around it: `{ sh; } <<<'rm -rf ~'` is denied. A command
 word made by braces is judged (`{rm,-rf,~}`), zsh's `=rm -rf ~` as `rm`, and one named by a glob
 (`/bin/r? -rf x`) is refused. A silenced group, loop, `sh -c` or `eval`, or a line after
-`exec 2>/dev/null`, silences what it runs: `{ rm -rf ~/y; } 2>/dev/null` is asked.
+`exec 2>/dev/null`, silences what it runs: `{ rm -rf ~/y; } 2>/dev/null` is asked, and so is a kill by pidfile there, which alone may be quiet.
 
 Left as they are (#768): a literal `curl -o`, `sort -o` or `unzip -d` path is not judged, under xargs or
 not; nor is `git -C DIR reset --hard` for a DIR it names outside the lane, but under a forbidden root.

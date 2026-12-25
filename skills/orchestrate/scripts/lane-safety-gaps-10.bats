@@ -318,7 +318,7 @@ owner() {
 
 @test "an action in a variable's value counts only as a word of its own, and not inside \$(...) (#902)" {
   mkdir -p "$LANE/sub"
-  local c d='D="$(find sub -name Cargo.toml -exec dirname {} + | head -1)"; find'
+  local c d='D="$(find sub -name Cargo.toml -exec dirname {} + | sed -n 1p)"; find'
   for c in "$d \"\$D\" -name '*.rs'" "$d \$D -name '*.rs'" 'for s in lane-delete lane-exec; do find sub/$s -name "*.md"; done' \
     'for s in x-rm-y -executable; do find sub/$s -name "*.md"; done' 'x="run with -delete"; find sub -name x; find "$x"' \
     'true && X=--delete-me; find sub/$X -name y' 'true && X=-delete-me; find sub/$X -name y'; do

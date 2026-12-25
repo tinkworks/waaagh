@@ -466,6 +466,27 @@ touched() { # N FILE: something just happened on item N
   [ "$(starts review)" -eq 4 ]
 }
 
+@test "a worker that dies before its claim: from the third label in a row that nobody took, the owner is told; a claim ends the row" {
+  setup_burst
+  pr 10
+  printf '10\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" >"$FX/rows"
+  told=""
+  for i in 1 2 3 4; do                      # each review label starts a run that never claims it
+    run cyc                                 # from the second round on this takes the stale label off
+    [[ "$output" != *"for the owner:"*"untaken cloud-review #10 https://github.com/o/r/issues/10: "* ]] || told+="$i "
+    touched 10 prs; run cyc; touched 10 prs # and this asks again
+    [[ " $(labels_of 10) " == *" cloud-review "* && "$output" != *"gave up"* ]]
+    later $((4 * 3600))
+  done
+  [ "$told" = "4 " ] || { echo "told: $told"; false; }
+  claim review 10; finish review 10         # this one worked, and posted no status
+  later 3700
+  run cyc; touched 10 prs
+  later $((4 * 3600))
+  run cyc
+  [[ "$output" == *"stale cloud-review on #10"* && "$output" != *"untaken"* ]] || { echo "$output"; false; }
+}
+
 @test "a label nobody took is no start: with the usage spent for hours, nothing is given up" {
   setup_burst
   fresh() { touched 40 issues; for n in 10 11 12; do touched "$n" prs; done; }   # GitHub does it when a label changes

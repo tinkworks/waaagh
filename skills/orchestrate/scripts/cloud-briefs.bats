@@ -78,6 +78,19 @@ old_brief() {
   sed 's/{{REPO}}/o\/r/g; s/{{BASE}}/trunk/g; s/{{GATES}}/make test/g' "$ROOT/skills/orchestrate/briefs/shipped/$1-v$2.md"
 }
 
+@test "waaagh's own briefs: the template with this repository's gates, which name the shell suites and CI's cargo checks" {
+  root="$SCRIPTS/../../.."
+  for k in implement repair; do
+    f="$root/.claude/briefs/$k.md"
+    gates=$(sed -nE 's/^[0-9]+\. Gates, all passing before you push: (.*)\. (Cheap checks first|Give the local test run).*/\1/p' "$f")
+    [[ "$gates" == *"dev/test.sh"* && "$gates" == *"scripts/prepush.sh"*cargo* ]] || { echo "$k gates: $gates"; false; }
+    mkdir -p "$BATS_TEST_TMPDIR/co"
+    run "$SCRIPTS/cloud-dispatch.sh" briefs install --dir "$BATS_TEST_TMPDIR/co" --kind "$k" --base main --gates "$gates" --repo tinkworks/waaagh
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    diff "$BATS_TEST_TMPDIR/co/.claude/briefs/$k.md" "$f"
+  done
+}
+
 @test "briefs: an earlier version nobody edited is outdated to check and replaced by install without --force" {
   D="$CO/.claude/briefs"
   mkdir -p "$D"

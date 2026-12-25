@@ -98,7 +98,9 @@ SH
 }
 
 @test "the forms of #902 are generated, and a write to a name that read fills is not" {
-  "$ORACLE" --list --cases 4000 --seed 902 >"$T/cases"
+  # Without bashcov's SHELLOPTS: this is about 500,000 traced lines of dev/, which .simplecov leaves out,
+  # and bashcov is slowest late in a suite (#684), so the shard ran past its 30 minutes.
+  env -u SHELLOPTS "$ORACLE" --list --cases 4000 --seed 902 >"$T/cases"
   [ "$(wc -l <"$T/cases")" -eq 4000 ]
   local p
   for p in 'find sub .*-fprint ' '-fprint0 ' '-fprintf ' '-fls ' 'xargs find sub -fprint' 'while read -r f; do rm' 'for f in \$\(ls' 'done < <\(ls' 'mapfile ' \

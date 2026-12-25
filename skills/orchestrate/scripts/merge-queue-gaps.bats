@@ -145,3 +145,31 @@ load merge_queue_gaps_setup
   run mq run-once
   [ "$(outcome a)" = merged ]
 }
+
+@test "a title or body with a key is not queued, and one that gets a key later opens no PR (#759)" {
+  local key; key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+  local add=(add --id a --worktree "$BATS_TEST_TMPDIR/a" --branch a --body-file "$BATS_TEST_TMPDIR/body.md")
+  wt a
+  touch "$FX/open-empty" "$FX/create-fails"
+  run mq "${add[@]}" --title "use $key"
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"title and body of a"* && "$output" != *"$key"* ]]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run mq "${add[@]}" --title t
+  [ "$status" -eq 12 ]
+  [ ! -s "$Q/queue.tsv" ]
+  enqueue a
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run mq run-once
+  [ "$(outcome a)" = waiting ]
+  [[ "$(reason a)" == *"could not be scanned with erk"* ]]
+  echo "use $key" >"$BATS_TEST_TMPDIR/body.md"
+  run mq run-once
+  [ "$(outcome a)" = error ]
+  [[ "$(reason a)" == "no PR opened: erk found"* ]]
+  run ! grep -q '^pr create' "$FX/calls"
+  run ! grep -rqF -- "$key" "$Q"
+  # Taken out, and retried: the PR is opened.
+  echo body >"$BATS_TEST_TMPDIR/body.md"
+  mq retry a
+  run mq run-once
+  grep -q '^pr create --repo o/r --head a' "$FX/calls"
+}

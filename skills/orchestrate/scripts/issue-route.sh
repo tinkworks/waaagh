@@ -22,6 +22,9 @@
 #           (for example a secondary rate limit) the labels are retried once through the REST API.
 #           With ORCHESTRATE_GH_API=rest (a cloud session, which refuses GraphQL) it reads, labels
 #           and comments over REST only; a failed GraphQL read or comment is retried over REST.
+#           The comment is scanned with erk before the first write (#759): a finding changes nothing
+#           (exit 11), as does a missing or failing erk (exit 12). Only where ORCHESTRATE_GH_API=rest
+#           and erk is not installed does it post unscanned, and says so on stderr.
 # A route label is `cloud-ready` or any label starting `needs-local:`. Issues carrying a skip label
 # are not actionable: not counted as unrouted, and `set` refuses them. Default skip labels:
 # physical-device, needs-human, blocked, desktop, epic, needs-decision, and the verify-on-main label
@@ -31,12 +34,15 @@
 # `hold` and `hive: in progress` (another engine works on the issue, #904).
 # Reads at most 1000 open issues (over REST where GraphQL is refused). Writes append to <state dir>/route-actions.log.
 # Exit: 0 ok (or would change) | 2 usage | 3 refused | 4 issues or labels could not be read |
-#       5 write failed (rerun finishes it) | 9 outcome unknown (the issue could not be read back).
+#       5 write failed (rerun finishes it) | 9 outcome unknown (the issue could not be read back) |
+#       11 erk found what looks like a secret in the comment | 12 the comment could not be scanned.
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority normal
 
 usage() { orch_usage >&2; exit 2; }
@@ -187,6 +193,13 @@ case "$cmd" in
       echo "would route $issue $route${removed:+ (remove $removed)}"
       [[ "$need_comment" == no ]] || echo "would comment: $comment"
       exit 0
+    fi
+    if [[ "$need_comment" == yes ]]; then
+      if [[ "$api" == rest ]] && ! command -v "${ORCHESTRATE_ERK:-erk}" >/dev/null 2>&1; then
+        echo "issue-route.sh: erk is not installed here, so the comment was not scanned for secrets" >&2
+      else
+        outgoing_refuse "comment on #$issue" "$comment" "route it again without the secret" || exit $?
+      fi
     fi
     rc=0
     if [[ "$has_route" != true || ${#others[@]} -gt 0 ]]; then

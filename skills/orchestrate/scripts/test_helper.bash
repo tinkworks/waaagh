@@ -58,6 +58,8 @@ unset ORCHESTRATE_GH_BUDGET GH_BUDGET_ACTIVE
 # No suite posts review comments unless it sets ORCHESTRATE_REVIEW_POST itself: waaagh's own
 # .claude/settings.json sets it to comment for every session in this repo (#362).
 unset ORCHESTRATE_REVIEW_POST
+# No suite writes to the host's real Hive pool, nor pushes fixture beats to its real state store (#934).
+unset ORCHESTRATE_HIVE_POOL ORCHESTRATE_HIVE_STORE
 # Stubbing a sibling script (#233): put an executable stub of that one name in a directory and
 # export ORCHESTRATE_SCRIPTS_DIR=<dir> (_lib.sh's orch_run); every other sibling still runs from
 # the real tree, so coverage credits it. Never copy the scripts directory: a copy is credited

@@ -119,7 +119,10 @@ SCRIPTS is the orchestrate skill's scripts directory; the repository is $repo.
 7. Device checks: device-queue.md, one line each. Report its length. Never copy them here.
    Claims nobody uses: "\$SCRIPTS/device-lock.sh" idle --repo $repo. For each line, ask the lane
    it names to release the claim or say what it measures; release nothing yourself.
-8. Report only what changed, in the order of reporting.md; one line when nothing changed.
+8. Hive, when owner-settings.md has it in use: save one hive_workers answer to a file, run
+   "\$SCRIPTS/hive-pool.sh" beat, then put its report line (hive: running ...) in the report
+   (hive-pool.md, "Each tick").
+9. Report only what changed, in the order of reporting.md; one line when nothing changed.
    History goes to tick.log, never back into this file or the prompt.
 
 Repository commands (build, test, verify): add a few lines here, nothing else.

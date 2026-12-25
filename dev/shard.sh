@@ -74,8 +74,9 @@ case "$mode" in
     (($# >= 1)) || die "merge needs BASE.tsv"
     for f in "$@"; do [[ -f "$f" ]] || die "no such file: $f"; done
     exist=$(suites_of | sed 's|.*/||')
-    awk -F'\t' -v exist="$exist" '
-      BEGIN { n = split(exist, e, "\n"); for (i = 1; i <= n; i++) keep[e[i]] = 1 }
+    # In the environment: macOS's awk refuses a newline in a -v value (#882).
+    exist=$exist awk -F'\t' '
+      BEGIN { n = split(ENVIRON["exist"], e, "\n"); for (i = 1; i <= n; i++) keep[e[i]] = 1 }
       /^[[:space:]]*(#|$)/ { next }
       $2 ~ /^[0-9]+(\.[0-9]+)?$/ { w[$1] = $2 }
       END { for (s in w) if (s in keep) print s "\t" w[s] }' "$@" | sort

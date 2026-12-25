@@ -136,8 +136,9 @@
 #   busybox/toybox ln, cp -s/-l, #389) whose link or target (a symlink's relative target
 #   from the link's directory) is out of them (#384). A glob in any path part is expanded and every
 #   match judged (`.?` and `.[.]` match `..`, as bash 3.2 globs them, #515); over 100 matches in one
-#   command is too many to judge (#384); a deletion's glob word is judged as its literal path too,
-#   as the shell passes it when it matches nothing or is quoted (#542). A brace expansion
+#   command is too many to judge (#384), but in a for loop's words, which a write or rm in its body
+#   names, the first 100 are judged and the number refuses nothing (#902); a deletion's glob word is
+#   judged as its literal path too, as the shell passes it when it matches nothing or is quoted (#542). A brace expansion
 #   ({a,b}, {1..3}) is judged word by word, a glob in a cd target by its one match; a glob with
 #   more than 2 globbed path parts, unquoted zsh glob syntax (( ), ^, **/, # after a glob character,
 #   ~ past the start), a brace around an unknown variable or beside a quoted brace or comma, and a
@@ -624,9 +625,22 @@ glob_parts() {
   set +f
 }
 # glob_expand WORD BASE LABEL: glob_words WORD BASE within the bounds above; returns 1 after refusing
-# LABEL (too many globbed parts, out of time, too many matches).
+# LABEL (too many globbed parts, out of time, too many matches). For a value a loop's name may hold
+# (loop_v, may_words) neither number refuses: gw is then the matches of the first glob_parts_max
+# globbed parts, each with the rest of WORD as written, as many as glob_left lets through.
 glob_expand() {
-  glob_parts "$1"
+  local w=$1 tail="" m l=()
+  glob_parts "$w"
+  if [[ ${loop_v:-no} == yes ]]; then
+    while ((gp > glob_parts_max)); do tail="/${w##*/}$tail"; w=${w%/*}; glob_parts "$w"; done
+    if over_time; then glob_refuse ls-out-of-time "$3" "glob left unexpanded: the hook ran out of time; name the paths"; return 1; fi
+    gw=()
+    ((glob_left > 0)) || return 0
+    glob_words "$w" "$2"
+    for m in ${gw[@]+"${gw[@]}"}; do ((${#l[@]} >= glob_max)) || l+=("$m$tail"); done
+    gw=(${l[@]+"${l[@]}"})
+    return 0
+  fi
   if ((gp > glob_parts_max)); then
     glob_refuse ls-glob-deep "$3" "glob too deep to check ($gp globbed path parts, over $glob_parts_max); name the paths"; return 1
   fi
@@ -664,7 +678,8 @@ zsh_glob() {
 # when WORD has none, 2 when it makes more than glob_max words, 3 when the hook runs out of time.
 # pre_words bounds the work first: a word over word_max characters or with over brace_max `{` is
 # refused unexpanded (`{{{...` thousands deep made the split quadratic past the hook's timeout).
-word_max=4096 brace_max=64
+# seq_max: a sequence makes at most seq_max + 1 words (pre_words lowers it for a loop's value).
+word_max=4096 brace_max=64 seq_max=$glob_max
 bw=() bs_pre="" bs_post="" bs_alts=()
 brace_words() {
   local q=("$1") k=0 w a found=no rc
@@ -713,7 +728,7 @@ brace_split() {
   bs_alts=("${alts[@]}")
 }
 # brace_seq BODY: sets bs_alts to the sequence {BODY} makes (integers, zero-padded when either end
-# is, or single letters; an optional step), at most glob_max + 1 of them; returns 1 when BODY is no
+# is, or single letters; an optional step), at most seq_max + 1 of them; returns 1 when BODY is no
 # sequence. No subshells: printf -v, so a long sequence costs no forks.
 brace_seq() {
   local x y s=1 width=0 v cx cy pv
@@ -722,13 +737,13 @@ brace_seq() {
     [[ -z "${BASH_REMATCH[4]}" ]] || s=${BASH_REMATCH[4]#-}
     # Ends too long for shell arithmetic make more words than the hook judges.
     if ((${#x} > 9 || ${#y} > 9 || ${#s} > 9)); then
-      for ((v = 0; v <= glob_max; v++)); do bs_alts+=("$v"); done
+      for ((v = 0; v <= seq_max; v++)); do bs_alts+=("$v"); done
       return 0
     fi
     [[ "$x" != 0?* && "$x" != -0?* && "$y" != 0?* && "$y" != -0?* ]] || width=$((${#x} > ${#y} ? ${#x} : ${#y}))
     dec x "$x"; dec y "$y"; s=$((10#$s)); ((s > 0)) || s=1
     v=$x
-    while ((${#bs_alts[@]} <= glob_max)); do
+    while ((${#bs_alts[@]} <= seq_max)); do
       if ((width)); then printf -v pv '%0*d' "$width" "$v"; bs_alts+=("$pv"); else bs_alts+=("$v"); fi
       if ((x <= y)); then v=$((v + s)); ((v <= y)) || break
       else v=$((v - s)); ((v >= y)) || break; fi
@@ -742,7 +757,7 @@ brace_seq() {
     ((${#s} <= 9)) || s=1
     s=$((10#$s)); ((s > 0)) || s=1
     v=$cx
-    while ((${#bs_alts[@]} <= glob_max)); do
+    while ((${#bs_alts[@]} <= seq_max)); do
       printf -v pv '%03o' "$v"
       # shellcheck disable=SC2059
       printf -v pv "\\$pv"
@@ -761,7 +776,9 @@ dec() { local n=$2 sg=""; [[ "$n" != -* ]] || { sg=-; n=${n#-}; }; printf -v "$1
 # each word instead of WORD); one around a variable the hook cannot spell out, making too many
 # words, beside a quoted or escaped brace or comma (`{hm/.ssh,'{'}`: bash keeps the quoted `{`
 # literal, so the hook's own split would differ), or in a word over word_max characters or brace_max
-# braces, is refused. Returns 1 to go on with WORD itself, 2 after refusing.
+# braces, is refused. Returns 1 to go on with WORD itself, 2 after refusing. In a value a loop's name
+# may hold (loop_v), sequences that make too many words are cut short instead ({1..150} to its first
+# 10 or 1): the words of one differ in a number or a letter, never in the directory they name.
 pre_words() {
   local w=$1 rc=0 zsh="zsh glob syntax the hook cannot expand faithfully; name the paths" lb=$3 t
   ((${#lb} <= 200)) || lb="${lb:0:200}..."
@@ -792,7 +809,14 @@ pre_words() {
     return 1
   fi
   if ((rc == 3)); then glob_refuse ls-out-of-time "$lb" "brace expansion left unexpanded: the hook ran out of time; name the paths"; return 2; fi
-  if ((rc == 0)); then glob_left=$((glob_left - ${#bw[@]})); fi
+  if [[ ${loop_v:-no} == yes ]]; then
+    local seq_max
+    for seq_max in 9 0; do
+      ((rc == 2)) || break
+      rc=0; brace_words "$w" || rc=$?
+    done
+    if ((rc == 3)); then glob_refuse ls-out-of-time "$lb" "brace expansion left unexpanded: the hook ran out of time; name the paths"; return 2; fi
+  elif ((rc == 0)); then glob_left=$((glob_left - ${#bw[@]})); fi
   if ((rc != 0 || glob_left < 0)); then glob_refuse ls-glob-many "$lb" "brace expansion makes too many paths (over $glob_max); name them"; return 2; fi
   return 0
 }
@@ -1468,6 +1492,9 @@ from_read() {
   return 1
 }
 # may_words WORD: sets maw to WORD ($NAME or ${NAME}, then a path) with each value NAME may hold (may_n).
+# `**/` is read as `*/`: a loop over `**/*.c` is no reason to refuse. Its callers judge each with
+# loop_v=yes and a glob_left of its own: a loop writes file by file, so it isn't refused for the number
+# of files; the directory and the matches listed are judged.
 maw=()
 may_words() {
   local k nm rest
@@ -1477,7 +1504,8 @@ may_words() {
   [[ "$um" =~ ^\$(\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))([/.-].*)?$ ]] || return 0
   nm=${BASH_REMATCH[2]}${BASH_REMATCH[3]} rest=${BASH_REMATCH[4]}
   for ((k = 0; k < ${#may_n[@]}; k++)); do
-    [[ "${may_n[k]}" != "$nm" ]] || lost_rel "${may_v[k]}" || maw+=("${may_v[k]}$rest")
+    [[ "${may_n[k]}" == "$nm" ]] && ! lost_rel "${may_v[k]}" || continue
+    maw+=("${may_v[k]//'**/'/*/}$rest")
   done
 }
 # check_delete WORD BASE WHAT [REC]: a deletion target; REC (default yes) is recursive (rm -r, find
@@ -1492,9 +1520,11 @@ check_delete() {
   if ((rc == 2)); then return 0; fi
   if ((rc == 0)); then
     local bl=("${bw[@]}")
+    mk="${#denies}.${#asks}"
     for m in "${bl[@]}"; do
       if over_time; then glob_refuse ls-out-of-time "$what $w" "brace words left unjudged: the hook ran out of time; name the paths"; break; fi
       [[ -z "$m" ]] || check_delete "$m" "$base" "$what" "$rec"
+      [[ ${loop_v:-no} == no || "${#denies}.${#asks}" == "$mk" ]] || break
     done
     return 0
   fi
@@ -1528,7 +1558,8 @@ check_delete() {
       glob_refuse ls-read-delete "$what $w" "it deletes the paths a loop reads from its input, which the hook cannot see; list them and delete literal paths"; return 0
     fi
     may_words "$w"
-    for m in ${maw[@]+"${maw[@]}"}; do more=yes check_delete "$m" "$base" "$what $w, which may be" "$rec"; done
+    local loop_v=yes glob_left
+    for m in ${maw[@]+"${maw[@]}"}; do glob_left=$glob_max; more=yes check_delete "$m" "$base" "$what $w, which may be" "$rec"; done
     return 0
   fi
   mk="${#denies}.${#asks}"
@@ -1714,9 +1745,11 @@ check_write() {
   if ((rc == 2)); then return 0; fi
   if ((rc == 0)); then
     local bl=("${bw[@]}")
+    mk="${#denies}.${#asks}"
     for m in "${bl[@]}"; do
       if over_time; then glob_refuse ls-out-of-time "$what $w" "brace words left unjudged: the hook ran out of time; name the paths"; break; fi
       check_write "$m" "$base" "$what"
+      [[ ${loop_v:-no} == no || "${#denies}.${#asks}" == "$mk" ]] || break
     done
     return 0
   fi
@@ -1728,7 +1761,8 @@ check_write() {
   else
     # A value it may hold (may_words): judged by each.
     may_words "$w"
-    for m in ${maw[@]+"${maw[@]}"}; do more=yes check_write "$m" "$base" "$what $w, which may be"; done
+    local loop_v=yes glob_left
+    for m in ${maw[@]+"${maw[@]}"}; do glob_left=$glob_max; more=yes check_write "$m" "$base" "$what $w, which may be"; done
     # Given more than one literal value: judged by each.
     [[ "${depth:-0}" == 0 && "$w" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?([/.-].*)?$ ]] || return 0
     local name=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]} k
@@ -1902,7 +1936,8 @@ check_ln() {
 # run before made when that leads to a directory, and writes there. Not with -n, -h or -T, which do not
 # follow it, nor with a name that is a directory now, or that an earlier mkdir makes one (mk_dir), nor
 # with one that ends in / and is no link now, nor may be one by an earlier command (link_maker):
-# `ln -s x new/` fails, so it makes no link to follow.
+# `ln -s x new/` fails, so it makes no link to follow. Nor with a target of only $$ and name characters
+# (`until ln -s "$$" .lock`, a lock): the same on every run, and no path out of the link's directory.
 ln_again() {
   local t ops=() ends=no
   [[ $via_xargs == yes && -n "$xrepl" ]] || { [[ $via_xargs == no ]] && ((${loops:-0} > 0)); } || return 1
@@ -1913,6 +1948,10 @@ ln_again() {
     else ops+=("$t"); fi
   done
   ((${#ops[@]} == 2)) || return 1
+  if [[ $via_xargs == no ]]; then
+    unmark "${ops[0]}"; t=${um//'$$'/}
+    [[ "$um" == "$t" || "$t" == *[!A-Za-z0-9_.-]* ]] || return 1
+  fi
   ln_varies "${ops[0]}" && ! ln_varies "${ops[1]}" || return 1
   if [[ "${ops[1]}" == */ ]] && [[ -z "$link_maker" ]] && t=$(expand "${ops[1]%/}" "$base") && [[ ! -L "$t" ]]; then return 1; fi
   ! dir_then "${ops[1]}"

@@ -348,3 +348,40 @@ owner() {
   expect deny "$l out/; done" "$LANE"
   done_
 }
+
+@test "a loop that writes or deletes file by file is not refused for the number of files (#902)" {
+  ways_out
+  mkdir -p "$LANE/many/d" "$LANE/deep/a/src/m" "$HOME/p"
+  touch "$LANE"/many/{1..150}.txt "$LANE/deep/a/src/m/l.rs"
+  local c
+  for c in 'for f in many/*.txt; do sed -i s/a/b/ "$f"; done' 'for f in many/*.txt; do echo x >> "$f"; cp "$f" "$f.bak"; echo y >> "$f"; done' \
+    'for f in out{1..150}.txt; do echo x > "$f"; done' 'for f in img{1..20}_{1..20}.png; do echo x > "$f"; done' 'for f in m*/*.txt; do rm "$f"; done' \
+    'for f in deep/*/src/*/*.rs; do sed -i s/a/b/ "$f"; done' 'for f in **/*.rs; do sed -i s/a/b/ "$f"; done' \
+    'for f in many/*.txt; do echo x > "$f"; done; echo y > s*/y'; do
+    expect allow "$c" "$LANE"
+  done
+  # The directory, and the matches listed, are still judged.
+  for c in 'for f in ../main/*; do echo y > "$f"; done' 'for f in ../main/{1..150}; do echo y > "$f"; done' 'for f in ../main/**/*.rs; do echo y > "$f"; done' \
+    'for f in {1..150}/{a,../../main/x}; do echo x > "$f"; done' 'for f in */*/*/f; do echo x > "$f"; done'; do
+    expect deny "$c" "$LANE" "[ls-write-outside]"
+  done
+  expect deny 'for f in hm/{1..150}; do rm "$f"; done' "$LANE" "[ls-delete-outside]"
+  # Outside a loop the number still refuses, whatever a loop before it listed.
+  for c in 'echo x > many/*.txt' 'rm -f out{1..150}.txt' 'for f in many/*.txt; do echo x > "$f"; done; echo x > many/*.txt'; do
+    expect deny "$c" "$LANE" "[ls-glob-many]"
+  done
+  done_
+}
+
+@test "ln -s \$\$ in a loop, a lock, is no changing target (#902)" {
+  ways_out
+  local c
+  for c in 'until ln -s "$$" .lock 2>/dev/null; do sleep 1; done' 'for i in 1 2 3; do ln -s "$$" .lock && break; done' \
+    'while ! ln -s pid.$$ .lock; do sleep 1; done'; do
+    expect allow "$c" "$LANE"
+  done
+  for c in 'for i in 1 2; do ln -s "$$$X" .lock; done' 'for i in 1 2; do ln -s "../$$" .lock; done' 'for i in $X; do ln -s "$i" .lock; done'; do
+    expect deny "$c" "$LANE" "[ls-ln-again]"
+  done
+  done_
+}

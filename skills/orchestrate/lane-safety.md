@@ -348,7 +348,7 @@ or rename an id.
 | `ls-xargs-rm-r` | deny | xargs rm -r |
 | `ls-xargs-delete` | refuse | xargs rm, unlink, rmdir, shred, rsync --delete, or an xargs/find script deleting its input; `xargs -I% find . -name % -delete` is `ls-rm-lane-root`, as a `*` in the input empties the lane |
 | `ls-read-delete` | refuse | rm, unlink or rmdir of a name that read, mapfile or a for loop over `$(...)` fills |
-| `ls-ln-again` | refuse | ln in a loop or under xargs -I, with a changing target and one link name, which the next run follows; an earlier `mkdir` of that name in the same subshell is not read, so write `NAME/` |
+| `ls-ln-again` | refuse | ln in a loop or under xargs -I, with a changing target and one link name, which the next run follows; a target of only the shell's PID and name characters, a lock, does not change; an earlier `mkdir` of that name in the same subshell is not read, so write `NAME/` |
 | `ls-xargs-write` | lane | xargs tee, truncate, dd, or another write of its input's paths |
 | `ls-xargs-move` | refuse | xargs mv |
 | `ls-xargs-recursive` | lane | xargs chmod/chown/chgrp/chflags -R |
@@ -358,7 +358,7 @@ or rename an id.
 | `ls-xargs-sh-inword` | refuse | xargs sh -c whose script holds the input inside a longer word |
 | `ls-xargs-sh-pass` | refuse | xargs sh -c passing the input on through another expansion |
 | `ls-glob-deep` | refuse | a glob with too many globbed path parts |
-| `ls-glob-many` | refuse | a glob or brace expansion with too many matches |
+| `ls-glob-many` | refuse | a glob or brace expansion with too many matches; not for the words of a for loop, whose directory and first matches are judged |
 | `ls-out-of-time` | refuse | globs or braces left unjudged when the time budget ran out, or a command too long to check |
 | `ls-word-long` | refuse | a word over 4096 characters |
 | `ls-zsh-glob` | refuse | unquoted zsh glob syntax |

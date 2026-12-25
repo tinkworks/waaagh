@@ -21,5 +21,4 @@ waaagh: a hook reads each Bash command before it runs and refuses what it cannot
 - After a `cd`, write and delete by absolute path: `cd /abs/dir; make > /abs/dir/out.txt`, not `cd $D; make > out.txt`.
 - Delete literal paths, one per word: `rm -r /abs/a /abs/b`, not `for n in a b; do rm -r /abs/$n; done`.
 - Record a process's PID when you start it and `kill` that number, never pkill or a `ps`/`pgrep`/`lsof` search.
-- Put a long or looping command in a script file, and run the file by its absolute path.
 HINT

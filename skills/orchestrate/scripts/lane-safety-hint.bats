@@ -7,7 +7,7 @@ load lane-safety-common
 @test "the hint is short, names each habit, and hooks.json runs it at session start" {
   run "$SCRIPTS/lane-safety-hint.sh"
   [ "$status" -eq 0 ]
-  [ "${#lines[@]}" -eq 5 ]
+  [ "${#lines[@]}" -eq 4 ]
   [ "${#output}" -lt 800 ]
   [[ "$output" == *"by absolute path"* && "$output" == *"literal paths"* && "$output" == *"PID when you start it"* ]]
   jq -e '[.hooks.SessionStart[].hooks[].command | select(endswith("/lane-safety-hint.sh"))] | length == 1' "$ROOT/hooks/hooks.json"
@@ -34,7 +34,6 @@ load lane-safety-common
   decide "D=$LANE/sub; mkdir -p \$D/a; cd \$D/a; echo x > \$D/a/out.txt"; allowed
   decide "rm -r $LANE/sub/a $LANE/sub/b"; allowed
   decide "kill 12345"; allowed
-  decide "$LANE/sub/run.sh one two"; allowed
 }
 
 @test "the guard still refuses every spelling the hint warns about" {

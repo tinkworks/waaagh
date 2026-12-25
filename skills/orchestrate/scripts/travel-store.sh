@@ -17,6 +17,9 @@
 #   lease release --holder H                 write holder=none if H holds it, journal, push
 #   journal --actor A --action X [--detail TEXT] [--push]
 #                            append `iso<TAB>A<TAB>X<TAB>TEXT` to journal.tsv and commit (and push)
+#   hive-demand N            write this repository's Hive demand (0 to 1000) to its hive-demand file, one
+#                            line `<repo><TAB>demand=N<TAB>beat=<iso>` (repo in lower case), commit
+#                            and push (hive-pool.sh beat --store calls it, #725)
 #   push [--scan]            commit any pending change under the repository's folder and push.
 #                            --scan: scan that folder first, and on a hit push nothing (exit 3)
 #   scan [DIR]               look for anything that resembles a credential under DIR (default the
@@ -41,8 +44,8 @@ case "$cmd" in -h | --help) orch_usage; exit 0 ;; esac
 shift
 sub=""
 if [[ "$cmd" == lease ]]; then sub=${1:-}; shift || true; fi
-store=${ORCHESTRATE_STATE_DIR:-} repo="" holder="" ttl=5400 actor="" action="" detail="" push=no mode_arg="" scan_dir="" scan=no
-case "$cmd" in set-mode) mode_arg=${1:-}; shift || true ;; scan) [[ "${1:-}" == -* || -z "${1:-}" ]] || { scan_dir=$1; shift; } ;; esac
+store=${ORCHESTRATE_STATE_DIR:-} repo="" holder="" ttl=5400 actor="" action="" detail="" push=no mode_arg="" demand="" scan_dir="" scan=no
+case "$cmd" in set-mode) mode_arg=${1:-}; shift || true ;; hive-demand) demand=${1:-}; shift || true ;; scan) [[ "${1:-}" == -* || -z "${1:-}" ]] || { scan_dir=$1; shift; } ;; esac
 while (($#)); do
   case "$1" in
     --store) store=${2:-}; shift 2 ;;
@@ -58,10 +61,15 @@ while (($#)); do
     *) echo "travel-store.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-case "$cmd" in mode | set-mode | lease | journal | push | scan) ;; *) usage ;; esac
+case "$cmd" in mode | set-mode | lease | journal | hive-demand | push | scan) ;; *) usage ;; esac
 [[ "$scan" == no || "$cmd" == push ]] || { echo "travel-store.sh: --scan goes with push" >&2; exit 2; }
 [[ "$cmd" != lease ]] || case "$sub" in show | take | renew | release) ;; *) usage ;; esac
 [[ "$cmd" != set-mode ]] || case "$mode_arg" in local | traveling) ;; *) echo "travel-store.sh: set-mode needs local or traveling" >&2; exit 2 ;; esac
+if [[ "$cmd" == hive-demand ]]; then
+  # Bounded before any arithmetic, like hive-pool.sh's --demand.
+  [[ "$demand" =~ ^[0-9]{1,4}$ ]] && ((10#$demand <= 1000)) || { echo "travel-store.sh: hive-demand needs a whole number up to 1000" >&2; exit 2; }
+  [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "travel-store.sh: --repo takes OWNER/REPO, not: $repo" >&2; exit 2; }
+fi
 [[ "$ttl" =~ ^[1-9][0-9]*$ ]] || { echo "travel-store.sh: bad --ttl: $ttl" >&2; exit 2; }
 [[ "$repo" == */* ]] || { echo "travel-store.sh: --repo OWNER/REPO is required" >&2; exit 2; }
 [[ -n "$store" && -d "$store/.git" ]] || { echo "travel-store.sh: --store must be a git checkout of the state store" >&2; exit 2; }
@@ -78,13 +86,14 @@ tries=${ORCHESTRATE_STORE_TRIES:-8} out="" push_err=""
 [[ "$tries" =~ ^[1-9][0-9]*$ ]] || { echo "travel-store.sh: bad ORCHESTRATE_STORE_TRIES: $tries" >&2; exit 2; }
 
 # local_rules: this checkout's own git rules, never committed. Both sides' rows are kept when two
-# writers append to a journal, and _lib.sh's .author cache is not an untracked file (a cloud
-# session's stop hook asks the agent to commit those).
+# writers append to a journal, and _lib.sh's .author cache and hive-pool.sh's own pool directory
+# (tokens, locks) are not untracked files (a cloud session's stop hook asks the agent to commit those).
 local_rules() {
   local info="$store/.git/info"
   mkdir -p "$info"
   grep -qxF '*/journal.tsv merge=union' "$info/attributes" 2>/dev/null || echo '*/journal.tsv merge=union' >>"$info/attributes"
   grep -qxF '/.author*' "$info/exclude" 2>/dev/null || echo '/.author*' >>"$info/exclude"
+  grep -qxF '/hive-pool/' "$info/exclude" 2>/dev/null || echo '/hive-pool/' >>"$info/exclude"
 }
 
 sync() {
@@ -175,6 +184,10 @@ apply() {
       journal_row "$actor" "$action" "$detail"
       commit "journal: $actor $action"
       out=journaled ;;
+    hive-demand)
+      printf '%s\tdemand=%d\tbeat=%s\n' "$(tr '[:upper:]' '[:lower:]' <<<"$repo")" "$((10#$demand))" "$iso" >"$dir/hive-demand"
+      commit "hive demand $((10#$demand)) for $repo"
+      out="hive demand $((10#$demand)) at $iso" ;;
     lease)
       read_lease
       if [[ "$sub" == take ]]; then

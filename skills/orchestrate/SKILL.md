@@ -129,6 +129,11 @@ under-use. But issues are assigned to only one engine. Record which engine owns 
 state dir (`lanes.tsv`, external agents included as `ext:<session>` rows; cloud: `cloud-sessions.tsv`; Hive: `hive-watch.tsv`). Check every
 engine's claims before dispatching, so that two engines never take the same issue or file.
 
+**Hive's slots are shared by every orchestrator on the account.** Each tick, publish this
+repository's demand and read its fair share with `"$SCRIPTS/hive-pool.sh"` (`beat`, `free`,
+`report`), plan with `engine-route.sh plan --free hive=auto`, and take a token before each launch.
+The tick report carries its `hive:` line (`hive-pool.md`).
+
 **Hive, as it actually behaves.**
 - `hive_message_session` takes `to` and `text` (not `sessionId` and `message`; 10 failed calls).
   Load its schema before the first call.

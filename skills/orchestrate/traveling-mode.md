@@ -47,7 +47,8 @@ so the orchestrator also has three GitHub event triggers (`routines.sh hook --ro
 - `pull_request.labeled` with `cloud-tick`. A routine has no trigger for CI finishing, so each
   repository carries `.github/workflows/ci-tick.yml` (`routines.sh ci-tick`): when a run of one of
   its pull-request workflows completes and none of the others is still running on that head, it removes and re-adds `cloud-tick` on that PR (never on a fork's, nor for a run that waits for
-  approval: anyone can open one, and each label starts a paid run). A pass
+  approval: anyone can open one, and each label starts a paid run). It leaves out a workflow that
+  `labeled` or `unlabeled` starts, which would tick without end. A pass
   starts minutes after CI turns a PR READY or red.
 - `pull_request.closed` when merged: main moved.
 - `pull_request_review.submitted`: new threads.
@@ -94,8 +95,9 @@ request and ten workers in three minutes (#904). The order of the labels now kee
 - **A worker that answers.** One that finds nothing it can do opens no PR and says why in a comment on the
   issue. That issue is not dispatched again: the pass lists it under `for the owner:` ("answered dispatch
   ...", with the link) until a newer comment by an owner, a member or the App (a refill routine that is backing off sees
-  one up to 4 hours later; `cloud-dispatch` by hand is immediate). A worker writes with the owner's login, so an owner's comment
-  during a run whose worker says nothing is taken for the answer; the line shows its link. A merged `work/<N>-auto` PR frees
+  one up to 4 hours later; `cloud-dispatch` by hand is immediate). A worker writes with the owner's login, so when a
+  worker says nothing, an owner's one comment made before a pass finds the run ended (3 hours without activity, and
+  the comment is activity) is taken for the answer; the line shows its link. A merged `work/<N>-auto` PR frees
   it too. "Blocked by #N" is no answer: the issue goes again once #N is closed. The `main-red` issue is never
   held up this way. By the journals and comments of `tinkworks` (2026-12-24 23:40 to 2026-12-25 15:30 UTC) this
   would have stopped 38 dispatches; of the 24 of them that had ended, 1 led to a merged PR.
@@ -183,13 +185,14 @@ Its root is a state root:
 - files of a repository-specific loop that predates these scripts may sit in a subdirectory of
   that folder.
 
-Each repository's folder adds three files, so each target repository has its own lease:
+Each repository's folder adds these files, so each target repository has its own lease:
 
 | File | Format | Rule |
 |---|---|---|
 | `MODE` | `local` or `traveling` | The orchestrator acts only on `traveling`. Only the host's toggle writes it. |
 | `LEASE` | `holder=<host\|none\|cloud-run:<id>\|cloud-refill:<id>> expires=<epoch> since=<iso>` | One writer. Details below. |
 | `journal.tsv` | `iso<TAB>actor<TAB>action<TAB>detail` | Append-only. Every merge, label, verdict and lease change gets a row. |
+| `hive-demand` | `<owner>/<repo><TAB>demand=<n><TAB>beat=<iso>` | Only where an orchestrator launches Hive workers: its demand on the account's slots, replaced each tick by `hive-pool.sh beat --store` and needing no lease (`hive-pool.md`). |
 
 How the lease works:
 

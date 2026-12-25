@@ -227,6 +227,31 @@ remote_file() { git -C "$T/store.git" show "main:$1"; }
   [ "$status" -eq 2 ]
 }
 
+@test "hive-demand: one line per repository, made again after a lost race, with no lease (#725)" {
+  run ts b lease take --holder cloud-run:1
+  [ "$status" -eq 0 ]
+  run ts a hive-demand 007
+  [ "$status" -eq 0 ]
+  [ "$output" = "hive demand 7 at $(date -u -d "@$ORCHESTRATE_NOW" +%FT%TZ 2>/dev/null || date -u -r "$ORCHESTRATE_NOW" +%FT%TZ)" ]
+  # b has not seen a's commit: the same file, written from an old checkout, still lands and does not conflict.
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 60)) run ts b hive-demand 2
+  [ "$status" -eq 0 ]
+  run git -C "$T/store.git" show main:kaeawc__waaagh/hive-demand
+  [ "${#lines[@]}" -eq 1 ]
+  [[ "$output" == $'kaeawc/waaagh\tdemand=2\tbeat='* ]]
+  [[ "$(git -C "$T/store.git" show main:kaeawc__waaagh/LEASE)" == "holder=cloud-run:1 "* ]]
+  for n in 1001 99999999999999999999 -1 x ""; do
+    run ts a hive-demand "$n"
+    [ "$status" -eq 2 ]
+  done
+}
+
+@test "a pool directory inside the store checkout is not an untracked file (#725)" {
+  ts a mode
+  mkdir -p "$T/a/hive-pool" && echo x >"$T/a/hive-pool/demand"
+  [ -z "$(git -C "$T/a" status --porcelain)" ]
+}
+
 @test "usage" {
   run "$SCRIPTS/travel-store.sh" lease take --store "$T/a" --repo kaeawc/waaagh
   [ "$status" -eq 2 ]

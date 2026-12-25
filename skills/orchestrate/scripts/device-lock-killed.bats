@@ -78,6 +78,64 @@ quiet_since() { perl -e 'my $t = time - $ARGV[1]; utime($t, $t, $ARGV[0]) or exi
   [ -z "$(ls "$L.d")" ]
 }
 
+# set_aside_by PID: a's claim on emulator-5554, as a re-claim run with that pid left it when killed
+# after its rm: only the set-aside file.
+set_aside_by() {
+  dl claim --name a --no-pid --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+  f="$L.d/emulator-5554.lock"
+  mv "$f" "$f.old.$1"
+}
+
+@test "a set-aside lock never goes over another name's live lock" {
+  set_aside_by 2147483646
+  mv "$f.old.2147483646" "$BATS_TEST_TMPDIR/aside"
+  dl claim --name b --no-pid --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+  before=$(cat "$f")
+  mv "$BATS_TEST_TMPDIR/aside" "$f.old.2147483646"
+  dl release --name nobody --path "$L"
+  [ "$(cat "$f")" = "$before" ]
+  run ls "$L.d"
+  [ "$output" = emulator-5554.lock ]
+  dl check --name a --device emulator-5554 --path "$L"
+  [ "$status" -eq 4 ]
+  dl check --name b --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+}
+
+@test "a set-aside lock never comes back beside a live host claim, its own name's included" {
+  for who in a b; do
+    for at in "--path $L" "--path $L --host-path $BATS_TEST_TMPDIR/locks/host.lock"; do
+      set_aside_by $$   # the pid was reused: the sweep leaves the file
+      # shellcheck disable=SC2086 # $at is a list of flags
+      dl claim --name "$who" --no-pid --host $at
+      [ "$status" -eq 0 ]
+      [ -e "$f.old.$$" ]
+      mv "$f.old.$$" "$f.old.2147483646"   # that process is gone
+      # shellcheck disable=SC2086
+      dl release --name nobody $at
+      [ -z "$(ls "$L.d")" ]
+      # shellcheck disable=SC2086
+      dl release --name "$who" $at
+      [ "$output" = released ]
+    done
+  done
+}
+
+@test "a claim supersedes a set-aside lock whose pid was reused" {
+  for who in a b; do
+    set_aside_by $$
+    dl claim --name "$who" --no-pid --device emulator-5554 --path "$L"
+    [ "$status" -eq 0 ]
+    t=$(sed -n 's/^token //p' <<<"$output")
+    run ls "$L.d"
+    [ "$output" = emulator-5554.lock ]
+    dl release --token "$t" --path "$L"
+    [ "$output" = released ]
+  done
+}
+
 @test "a host re-claim never leaves the caller's host claim without a lock (DeviceClaims_hostrm)" {
   dl claim --name a --no-pid --host --repo o/a
   [ "$status" -eq 0 ]

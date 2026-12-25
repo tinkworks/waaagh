@@ -102,10 +102,14 @@
 # "marker per-device-locks" line that says how to clear it. (An older copy blocked by it prints
 # "held by per-device-locks (pid 0, -<n>s)": the negative age is the marker's future timestamp.)
 # Every guarded run first ends what a killed claim left: a <path>.d/<ID>.lock.old.<pid> file whose
-# pid is dead is the earlier lock that claim set aside, put back while its holder is live, else
-# removed. A live host claim its own name claims again, and an out-of-date marker or copy in <path>,
-# are replaced by a rename, so a run killed at any step never leaves a held device or host with no
-# lock (DeviceClaims.tla, #616).
+# pid is dead is the earlier lock that claim set aside, put back while its holder is live (never over
+# another name's live lock, nor beside a live host claim), else removed. While that pid is reused by
+# another process the file waits, and the device reads as free. A live host claim its own name claims
+# again, and an out-of-date marker or copy in <path>, are replaced by a rename. So, that PID reuse
+# aside, a run killed at any step never leaves a held device or host with no lock (DeviceClaims.tla, #616).
+# Residual: a re-claim of several devices killed while it removes its set-aside locks leaves two tokens
+# under WHO's name: the devices it had passed keep the new one, never printed; the rest get the
+# earlier one back. Other names stay out of all of them; release by --name, not --token, frees all.
 # Residuals with an older copy (models/device-lock, DeviceLock_flock_mixed.cfg); between older
 # copies the same races were there before. Update every copy together.
 # - An older copy breaks a guard on a kill -0 verdict that may be out of date: one that judged a
@@ -409,10 +413,25 @@ take_guard() {
   echo "device-lock.sh: could not take $guard" >&2
   return 1
 }
+# old_restorable OLD FILE: the set-aside lock OLD may go back to FILE: its holder is live, and nobody
+# claimed since. While OLD's pid was reused, sweep_old left it alone, so another name may hold FILE
+# by now, or anyone (OLD's holder too) the whole host; OLD must not go over or beside those.
+old_restorable() {
+  local n
+  [[ ! -d "$2" ]] || return 1
+  lk=$1
+  read_lock && [[ "$live" == yes && -n "$h_token" ]] || return 1
+  n=$h_name
+  if read_host && [[ "$live" == yes ]]; then return 1; fi
+  lk=$path
+  if read_lock && ! is_stand_in && [[ "$live" == yes ]]; then return 1; fi
+  lk=$2
+  if read_lock && [[ "$live" == yes && "$h_name" != "$n" ]]; then return 1; fi
+}
 # sweep_old (holding the guard): each <ID>.lock.old.<pid> whose pid is dead is the earlier lock a
 # claim killed mid-way set aside (take_device). That claim was never reported, so the earlier lock
-# goes back in place of whatever the claim left there, while its holder is live; else it is removed.
-# A live pid's file is its claim's.
+# goes back in place of whatever the claim left there, when old_restorable says so; else it is
+# removed. A live pid's file is its claim's, or its pid was reused: it is left until that pid is gone.
 sweep_old() {
   local f p t
   for f in "$ddir"/*.lock.old.*; do
@@ -421,8 +440,7 @@ sweep_old() {
     [[ "$p" =~ ^[0-9]+$ ]] || continue
     if holder_alive "$p" "" ""; then continue; fi
     t=${f%.old.*}
-    lk=$f
-    if [[ ! -d "$t" ]] && read_lock && [[ "$live" == yes && -n "$h_token" ]]; then mv -f "$f" "$t" 9>&- 2>/dev/null || true; fi
+    if old_restorable "$f" "$t"; then mv -f "$f" "$t" 9>&- 2>/dev/null || true; fi
     rm -f "$f" 9>&-   # also when both names were one file: rename(2) then leaves both
   done
 }
@@ -735,7 +753,9 @@ case "$cmd" in
         for f in ${taken[@]+"${taken[@]}"} "$f"; do give_back "$f"; done
         echo "lost the race for $d"; exit 3
       done
-      for f in ${taken[@]+"${taken[@]}"}; do rm -f "$f.old.$$" 9>&-; done
+      # This run's set-aside locks, and any older one sweep_old left for a reused pid: this claim
+      # supersedes it, so no later sweep may put it back.
+      for f in ${taken[@]+"${taken[@]}"}; do rm -f "$f".old.* 9>&-; done
       echo "claimed"
       echo "token $new_token"
       exit 0

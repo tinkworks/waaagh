@@ -52,7 +52,9 @@
 (* locks (DeviceLock.tla has them); a stand-in that cannot be written;     *)
 (* several repos under one state root; check, which refuses when the lock  *)
 (* is gone, so it can only narrow what is shown here; a set-aside file     *)
-(* whose dead run's PID was reused (it is left, not put back).             *)
+(* whose dead run's PID was reused: it is left while that process lives,   *)
+(* the device reading as free; later it is put back only where no other    *)
+(* name's lock and no host claim is live (device-lock-killed.bats).        *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 

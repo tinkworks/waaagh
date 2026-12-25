@@ -144,7 +144,7 @@ h() { "$SCRIPTS/hold.sh" "$1" --repo o/r "${@:2}"; }
   wait "$dead"
   mkdir "$ST/holds.lock"
   echo "$dead" >"$ST/holds.lock/pid"
-  echo "Thu Jan 1 00:00:00 2026" >"$ST/holds.lock/start"
+  echo "Mon Jan 1 00:00:00 1990" >"$ST/holds.lock/start"
   run h add --pr 12 --until owner
   [ "$status" -eq 0 ]
   [[ "$output" == *"held: PR 12 until:owner"* ]]
@@ -158,7 +158,7 @@ h() { "$SCRIPTS/hold.sh" "$1" --repo o/r "${@:2}"; }
   # A live pid with another start time is a reused pid: its holder is dead.
   mkdir "$ST/holds.lock"
   echo "$$" >"$ST/holds.lock/pid"
-  echo "Thu Jan 1 00:00:00 2026" >"$ST/holds.lock/start"
+  echo "Mon Jan 1 00:00:00 1990" >"$ST/holds.lock/start"
   run h add --pr 14 --until owner
   [ "$status" -eq 0 ]
   [ ! -d "$ST/holds.lock" ]

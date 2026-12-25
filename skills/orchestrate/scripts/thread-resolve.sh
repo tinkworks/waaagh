@@ -16,17 +16,23 @@
 #             saves the read that finds the PR)
 #   --reply   posted once as a thread reply before resolving; it carries a hidden marker keyed by
 #             its text, so a rerun never posts the same reply twice, and as its last line the one
-#             that says it is an answer (<!-- waaagh:answer -->, _threads.sh)
+#             that says it is an answer (<!-- waaagh:answer -->, _threads.sh). It is scanned with
+#             erk before the first write (#759): a finding, or an erk that is missing or fails, posts
+#             and resolves nothing. Only where ORCHESTRATE_GH_API=rest is set (a cloud session) and
+#             erk is not installed does it post unscanned, and says so on stderr
 # Prints one line: `resolved <id> pr=<n>`, `unchanged <id> pr=<n>` (already resolved, reply
 # already there), or `would resolve <id> pr=<n> [reply]` with --dry-run.
 # Exit: 0 ok | 2 usage | 3 refused (not a review thread, or not on --pr) | 4 the thread could not
-#       be read | 5 a write failed (rerun finishes it) | 9 outcome unknown (no readback).
+#       be read | 5 a write failed (rerun finishes it) | 9 outcome unknown (no readback) |
+#       11 erk found what looks like a secret in the reply | 12 the reply could not be scanned.
 # Appends one line per completed resolve to <state dir>/thread-actions.log.
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority normal
 
 repo="" thread="" pr="" reply="" dry=no
@@ -103,6 +109,10 @@ read -r resolved num has_reply <<<"$st"
 if [[ "$resolved" == true && "$has_reply" == yes ]]; then echo "unchanged $thread pr=$num"; exit 0; fi
 if [[ "$dry" == yes ]]; then
   echo "would resolve $thread pr=$num${marker:+$([[ "$has_reply" == no ]] && echo " reply")}"; exit 0
+fi
+
+if [[ "$has_reply" == no ]]; then
+  outgoing_refuse_cloud "reply on thread $thread" "$reply" "reply again without the secret" || exit $?
 fi
 
 # shellcheck disable=SC2016  # GraphQL variables, not shell expansions

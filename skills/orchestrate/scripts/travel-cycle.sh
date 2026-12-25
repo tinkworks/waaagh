@@ -121,6 +121,8 @@ set -euo pipefail
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority normal
 
 op=${1:-}
@@ -349,6 +351,9 @@ if [[ "$main" == red ]]; then
     links=$(tr ',' '\n' <<<"$red_runs" | sed "s|^|- https://github.com/$repo/actions/runs/|")
     if [[ -n "$mek_red" ]]; then
       links=$(orch_run mek-check.sh why --repo "$repo" --sha "$mek_red" --line 2>/dev/null) || links="mek's reason could not be read"
+      # It can quote a log line, so erk reads it first (#759). The issue is filed either way.
+      outgoing_refuse_cloud "reason mek gives" "$links" "read it in the commit's checks" ||
+        links="mek's reason is left out: erk found what looks like a secret in it, or could not scan it. Read it in the checks."
       links=$(printf -- '- https://github.com/%s/commit/%s/checks\n\n```text\n%s\n```' "$repo" "$mek_red" "$(tr '`' "'" <<<"$links")")
     fi
     text=$(printf 'The default branch is red (main-health.sh, traveling mode):\n\n`%s`\n\nRed runs:\n%s\n\nworker-triage reads these runs and comments with a diagnosis.' "$health" "$links")

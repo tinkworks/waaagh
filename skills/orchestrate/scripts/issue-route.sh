@@ -195,11 +195,7 @@ case "$cmd" in
       exit 0
     fi
     if [[ "$need_comment" == yes ]]; then
-      if [[ "$api" == rest ]] && ! command -v "${ORCHESTRATE_ERK:-erk}" >/dev/null 2>&1; then
-        echo "issue-route.sh: erk is not installed here, so the comment was not scanned for secrets" >&2
-      else
-        outgoing_refuse "comment on #$issue" "$comment" "route it again without the secret" || exit $?
-      fi
+      outgoing_refuse_cloud "comment on #$issue" "$comment" "route it again without the secret" || exit $?
     fi
     rc=0
     if [[ "$has_route" != true || ${#others[@]} -gt 0 ]]; then

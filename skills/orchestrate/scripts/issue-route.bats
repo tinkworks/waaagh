@@ -273,6 +273,12 @@ JSON
   [ "$status" -eq 11 ]
   ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ir "${set[@]}" --what "archive it"
   [ "$status" -eq 12 ]
+  # A GraphQL refusal remembered on this state root reads over REST too, but is no cloud session.
+  local memo="$ORCHESTRATE_STATE_DIR/gh-no-graphql"
+  mkdir -p "${memo%/*}"; echo "${ORCHESTRATE_NOW:-$(date +%s)}" >"$memo"
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ir "${set[@]}" --what "archive it"
+  [ "$status" -eq 12 ]
+  rm "$memo"
   ERK_STUB_FAIL=1 ORCHESTRATE_GH_API=rest run ir "${set[@]}" --what "archive it"
   [ "$status" -eq 12 ]
   [ "$(cat "$FX/labels")" = cloud-ready ]

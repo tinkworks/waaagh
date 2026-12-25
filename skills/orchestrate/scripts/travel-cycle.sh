@@ -737,7 +737,7 @@ fi
 
 if [[ "$dry" == yes ]]; then
   least() { local m=$1 v; for v in "$@"; do ((v >= m)) || m=$v; done; echo $((m < 0 ? 0 : m)); }
-  say "workers: limit $wlimit, $in_flight in flight; this pass could start $dispatched, the next $(least $((wlimit - inflight)) $((supply + coming))), or up to $(least "$wlimit" $((supply + coming))) if running ones end first ($supply ready now, $coming more once routed)"
+  say "workers: limit $wlimit, $in_flight in flight; this pass could start $dispatched, the next $(least $((wlimit - inflight)) $((busy - live)) $((supply + coming))), or up to $(least "$wlimit" "$busy" $((supply + coming))) if running ones end first ($supply ready now, $coming more once routed)"
 fi
 
 # --- 8 hygiene -------------------------------------------------------------------------------------

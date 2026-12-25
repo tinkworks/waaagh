@@ -44,6 +44,14 @@ label() { # N LABEL: issue N gets LABEL
   [ "$status" -eq 2 ]
 }
 
+@test "--dry-run: the workers line keeps to --busy, which counts reviews and repairs too" {
+  ready_issues 1 9
+  pr 50 cloud-reviewing; pr 51 cloud-repairing
+  run cyc --dry-run --busy 4 --workers 8
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"workers: limit 8, 0 in flight; this pass could start 2, the next 0, or up to 4 if running ones end first ("* ]] || { echo "$output"; false; }
+}
+
 @test "workers: dispatched, claimed and running ones count; an open PR's stops counting once its dispatch is old" {
   # 1 dispatched and not claimed, 2 claimed, 3 with an open PR and a fresh dispatch: three in flight.
   ready_issues 1 6

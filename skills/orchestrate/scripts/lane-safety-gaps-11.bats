@@ -135,7 +135,7 @@ each() {
   each deny "[ls-protected]" 'git ci -m "$(rm -rf ~)"' 'git ci -m "`rm -rf ~`"' 'git del "$HOME"' 'git del $HOME/*' 'git del "${HOME}"' 'git del ~' \
     "git run 'echo \$y; rm -rf ~'" "git run 'echo \`rm -rf ~\`'"
   each deny "[ls-delete-outside]" 'git del "$HOME/a b"' 'git del ~/"a b"' 'git del "$HOME"/{a,b}'
-  each deny "" 'git del "$x"' 'git del {$x,~}' 'git del "a b"$x' 'git run "echo $x; ls"'
+  each deny "" 'git del "$x"' 'git del {$x,~}' 'git del "a b"$x' 'git run "echo $x; ls"' 'git run "echo $*"'
   done_
 }
 

@@ -4498,7 +4498,8 @@ git_own() {
 rq=""
 requote() {
   local v=$1 x=${2:-0} out='"' c p any='[\\"`${},*^~]'
-  local re_any='^\$([A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]|\{[A-Za-z0-9_@*]+\}|\(\.\.\.\))'
+  # \031: the star of a quoted "$*" (MK).
+  local re_any='^\$([A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]|'$'\031''|\{[A-Za-z0-9_@*]+\}|\(\.\.\.\))'
   local re_home='^\$(HOME|PWD|TMPDIR|\{(HOME|PWD|TMPDIR)\})($|[^A-Za-z0-9_])'
   if [[ -n "$v" && "$v" != *[$MK$RG$' \t\n\035;&|<>"\'\\`']* ]] && [[ $x == 1 || "$v" != *'$'* ]]; then rq=$v; return 0; fi
   while [[ -n "$v" ]]; do

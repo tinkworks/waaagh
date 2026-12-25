@@ -39,6 +39,8 @@ pull requests. Already-done and needs-decision issues are reported, not acted on
 4. **Rate limits.** `issue-route.sh set` already falls back to the REST API. Exit 5 means the
    write did not finish: rerun the same command once. Exit 9: re-run `status` before going on.
    Two consecutive rate-limit failures: stop and report how far you got.
+   Exit 11: erk found what looks like a secret in the comment; route it again without the secret.
+   Exit 12: the comment could not be scanned (no erk, or it failed); report it. Neither changed anything.
 5. **Check.** Re-run `issue-route.sh status`. `multi` must be 0; every remaining `unrouted` row must
    be in your already-done, needs-decision or skip list.
 

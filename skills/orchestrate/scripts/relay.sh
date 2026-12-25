@@ -20,6 +20,7 @@
 #             the same peer that was held, once released (outgoing.sh)
 #             Every send and resend is scanned with erk first. A finding holds it: nothing is
 #             recorded or printed to pass on, and stderr has the report for the owner (exit 11).
+#             A decision question is refused, not held: ask again without the secret.
 #   resend --id ID   the resend-once rule for a queued Hive message past its window: prints the
 #             call again with a "same as before; ignore duplicates" note and restarts the window;
 #             a second resend is refused (exit 3): tell the owner the worker may be stuck.

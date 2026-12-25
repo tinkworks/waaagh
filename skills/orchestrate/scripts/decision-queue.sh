@@ -258,6 +258,7 @@ ask() {
     rid=here
   elif ((rc != 0)) || [[ ! "$rid" =~ ^r[0-9]+$ ]]; then
     printf '%s\n' "$out" >&2
+    case "$rc" in 11 | 12) hint="" ;; esac # erk stopped it (#759), and stops --here too
     echo "decision-queue.sh: $r not marked: decision.sh send did not send it (exit $rc)$hint" >&2
     exit $((rc == 0 ? 5 : rc))
   fi

@@ -392,6 +392,8 @@ send_question() {
     msg+=$'\n\n'"This step can't be undone or reaches outsiders, so a relayed answer is not enough: do it yourself after the owner's yes, at a commit you name, or ask the owner to say it in the working session."
   fi
   if [[ "$ask_here" == yes ]]; then
+    # relay.sh scans a question it sends; this one goes to decisions.md and the screen (#759).
+    outgoing_refuse "decision question" "$msg" "ask again without the secret (decision.sh send)" || exit $?
     out=$'here\n'"$msg"
     line+=" — asked here ($(today))"
   else

@@ -52,7 +52,9 @@ load lane-safety-gaps-common
     "gh api x | xargs -I{} python3 -c '{}'" "gh api x | xargs -I{} python3 -Ic'{}'" "gh api x | xargs -I{} node -e '{}'" \
     "gh api x | xargs -I{} node --eval='{}'" "gh api x | xargs -I% perl -ne '%'" "gh api x | xargs -I{} php -r '{}'" \
     "gh api x | xargs -I{} sh -c 'python3 -c \"{}\"'" "gh api x | xargs sh -c 'ruby -e \"\$0\"'" \
-    "gh api x | xargs bash -c 'a=(\"\$@\"); \"\$@\"' _" "gh api x | xargs sh -c 'case x in a) ;; esac; \"\$0\"'"; do
+    "gh api x | xargs bash -c 'a=(\"\$@\"); \"\$@\"' _" "gh api x | xargs sh -c 'case x in a) ;; esac; \"\$0\"'" \
+    "gh api x | xargs sh -c 'case x in a) ;; esac | \"\$0\"'" "gh api x | xargs sh -c '(case x in a) ;; esac || \"\$0\")'" \
+    "gh api x | xargs sh -c '(echo \";;\" | \"\$0\")'"; do
     expect ask "$c" "$MAIN" "read from"
     expect deny "$c" "$LANE" "read from"
   done

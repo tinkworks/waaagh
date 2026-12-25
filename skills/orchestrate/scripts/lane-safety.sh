@@ -3287,16 +3287,18 @@ xargs_sh() {
 }
 # xin_data: the input as the first word of an array or as a case pattern is data, but analyze reads
 # the words there as a command. Puts `:` before it in xargs_sh's script (t), so it is judged as an
-# argument (#890 review). After `;;` a shell reads only a pattern or esac.
+# argument (#890 review). After `;;` a shell reads only a pattern or esac: a pattern ends at a `)`,
+# and what follows an esac (`esac | "$0"`) is a command.
 xin_data() {
-  local out="" rest=$t re_arr re_pat
+  local out="" rest=$t re_arr re_pat re_esac='(^|[^A-Za-z0-9_])esac([^A-Za-z0-9_]|$)'
   re_arr="[A-Za-z0-9_]\\+?=\\([[:space:]]*[\"']?$xin"
-  re_pat="(;;&?|;&)[[:space:]]*\\(?([^;()]*\\|)?[[:space:]]*[\"']?$xin"
+  re_pat="(;;&?|;&)[[:space:]]*\\(?([^;()\"']*\\|)?[[:space:]]*[\"']?${xin}[^;()]*\\)"
   while [[ "$rest" =~ $re_arr || "$rest" =~ $re_pat ]]; do
     local m=${BASH_REMATCH[0]} q=""
-    out+=${rest%%"$m"*}
-    rest=${rest#*"$m"}
-    m=${m%"$xin"}
+    q=${rest%%"$m"*}
+    out+=$q rest=${rest:${#q}} q="" m=${m%%"$xin"*}
+    rest=${rest#"$m$xin"}
+    if [[ "$m" =~ $re_esac ]]; then out+=$m$xin; continue; fi
     case "$m" in *[\"\']) q=${m: -1} m=${m%?} ;; esac
     out+="$m: $q$xin"
   done

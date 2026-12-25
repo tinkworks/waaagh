@@ -126,4 +126,5 @@ delete() {
 }
 
 mkdir -p "$records"
-ledger_locked "$records" "$op"
+# In a dot directory: no NAME starts with a dot, so no record can be the lock.
+ledger_locked "$records/.lock" "$op"

@@ -193,6 +193,18 @@ create() { mkdir -p "$AVDS/$1.avd"; echo "hw=1" >"$AVDS/$1.avd/config.ini"; prin
   [ -f "$T/state/avds/stuck" ]
 }
 
+@test "an AVD named like the lock directory is recorded and deleted like any other" {
+  run avd lane --record ledger-lock
+  [ "$status" -eq 0 ]
+  [ -f "$T/state/avds/ledger-lock" ]
+  create ledger-lock
+  run avd lane ledger-lock
+  [ "$status" -eq 0 ]
+  [ "$output" = "deleted ledger-lock" ]
+  [ ! -e "$AVDS/ledger-lock.avd" ]
+  [ ! -e "$T/state/avds/ledger-lock" ]
+}
+
 @test "a name that could be a path or an option is a usage error" {
   for n in "" ../x a/b . .. .hid "a b" "x*"; do
     run avd lane "$n"

@@ -23,6 +23,7 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 # shellcheck source=_outgoing.sh
 source "$here/_outgoing.sh"
+orch_gh_priority normal
 
 usage() { orch_usage >&2; exit 2; }
 cmd=${1:-}

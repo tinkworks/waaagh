@@ -156,7 +156,7 @@ no_key() {
   [ "$status" -eq 11 ]
   [[ "$output" == *"message to decisions"* ]]
   no_key
-  ! grep -q Rotate "$STATE/decisions.md" 2>/dev/null
+  [ "$(cat "$STATE/decisions.md" 2>/dev/null | grep -c Rotate || true)" -eq 0 ]
   [ ! -s "$STATE/relay.tsv" ]
 }
 

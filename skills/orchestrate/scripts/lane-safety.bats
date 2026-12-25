@@ -161,6 +161,21 @@ load lane-safety-common
   decide "adb -s emulator-5556 emu kill"; allowed
 }
 
+@test "adb: a private server is stopped by its recorded PID, not with kill-server -P (#669)" {
+  decide "adb -P 5038 kill-server"; denied "adb kill-server"
+  decide 'adb -P 5038 nodaemon server >adb.log 2>&1 & echo $! >adb.pid'; allowed
+  decide "kill 4242"; allowed
+}
+
+@test "an AVD is deleted with delete-avd.sh, never with rm; a path restore is for the lane, not the checkout (#669)" {
+  decide "$SCRIPTS/delete-avd.sh --record cs-r2"; allowed
+  decide "$SCRIPTS/delete-avd.sh cs-r2"; allowed
+  decide "rm -r ~/.android/avd/cs-r2.avd"; denied "protected path"
+  echo "$MAIN" >>"$ORCHESTRATE_STATE_DIR/lane-forbidden"
+  decide "git checkout -- src/gen.txt"; allowed
+  decide "git -C $MAIN checkout -- src/gen.txt"; denied "orchestrator's checkout"
+}
+
 @test "gradle --stop stops every lane's daemons: denied in a lane, asked in the owner's worktree" {
   decide "./gradlew --stop"; denied "stops every lane's Gradle daemons"
   decide "cd android && gradle --stop"; denied "stops every lane's Gradle daemons"

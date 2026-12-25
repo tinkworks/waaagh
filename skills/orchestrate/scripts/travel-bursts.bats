@@ -429,7 +429,7 @@ round() {
   round 40 me CONTRIBUTOR "Blocked: the owner's key"   # a token that can't see the membership
   [ "$(starts implement)" -eq 2 ]
   run cyc --dry-run
-  [[ "$output" == *"answered dispatch #40 "*"#issuecomment-2: "* && "$output" != *" dispatch #40"$'\n'* ]]
+  [[ "$output" == *"answered dispatch #40 "*"#issuecomment-2: "* && "$output" != *$'\n'"dispatch #40"* ]]
   run cyc
   [[ "$output" == *"answered dispatch #40 "*"#issuecomment-2: "* ]]
   later 60; add_by_hand 40 cloud-dispatched; add_by_hand 40 cloud-dispatch

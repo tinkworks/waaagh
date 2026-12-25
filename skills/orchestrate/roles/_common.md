@@ -29,7 +29,8 @@
    zsh one-liner, and quote every list expansion (#442). Never edit a running shell script in place; write it beside and `mv`.
    The safety hooks refuse what they cannot read, and each refusal costs a turn. After a
    `cd`, write and delete by absolute path (`cd $D; make > out.txt` is refused, `> /abs/out.txt` is
-   not), delete literal paths rather than a loop's variable, keep no command in a variable
+   not) and use `git -C /abs/dir` (`cd $W && git commit` is refused in a lane), delete literal
+   paths rather than a loop's variable, keep no command in a variable
    (`G="git -C $W"; $G log`), and spell out every `git worktree add` path (#701).
    Work only in the checkout or worktree your prompt names. `{{FORBIDDEN}}` is the orchestrator's
    own checkout: you may start there, but never edit, check out, pull, commit, stash or build in it;

@@ -43,3 +43,10 @@ load lane-safety-common
   decide "pkill node"; [ -n "$output" ]
   decide "kill \$(pgrep node)"; [ -n "$output" ]
 }
+
+# A campaign lists the orchestrator's checkout as forbidden, so this is every lane's case.
+@test "in a lane with a forbidden root, git after a cd to a variable is refused as roles/_common.md says" {
+  export WAAAGH_LANE_FORBID="$MAIN"
+  decide "W=$LANE; cd \$W && git commit -m x"; denied ls-cwd-lost
+  decide "git -C $LANE commit -m x"; allowed
+}

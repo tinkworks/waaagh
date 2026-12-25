@@ -29,7 +29,9 @@ fully specified work and on Opus for judgment work; the orchestrator chose the m
    Touch no file another lane owns.
 3. **Interfaces** — public shapes unchanged unless the issue requires it.
 4. **Constraints** — the repo's `CLAUDE.md` and `lane-rules.md`; search for an existing helper
-   before adding one; no new dependencies; no mutating VCS commands; no devices unless your prompt
+   before adding one; no new dependencies; no mutating VCS commands, except that
+   `git checkout -- <path>` is allowed inside the lane's own worktree, to undo your own uncommitted
+   change such as a generator's output (`lane-safety.md` rule 8); no devices unless your prompt
    hands you one.
 5. **Tests first** — the issue's cases as tests that fail before the fix (run them and keep the
    failing output), then the fix, then the same tests passing. Plus one pin for neighbouring

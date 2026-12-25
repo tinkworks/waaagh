@@ -29,6 +29,9 @@ case "$a" in
   "api repos/o/r/branches/main/protection"*) [ -f "$FX/protection.json" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }; cat "$FX/protection.json" ;;
   "api repos/o/r/branches/"*) cat "$FX/branch.json" ;;
   "pr list"*) cat "$FX/prs.json" ;;
+  "api repos/o/r/pulls/"*"/commits?per_page=100"*) [ ! -f "$FX/commits-fail" ] || fail
+    n=${a#api repos/o/r/pulls/}; n=${n%%/*}
+    jq -c --argjson n "$n" '[.[] | select(.number == $n) | .commits.nodes[].commit | {sha: .oid}]' "$FX/nodes.json" ;;
   "api graphql"*"nodes(ids:"*) [ ! -f "$FX/bodies-fail" ] || fail
     if [ -f "$FX/long" ]; then thread_nodes "$a" "$FX/nodes.json" | jq '.data.nodes[].comments.pageInfo = {hasNextPage: true, endCursor: "C2"}'
     else thread_nodes "$a" "$FX/nodes.json"; fi ;;
@@ -364,6 +367,57 @@ REAL=("Optional, but please fix the leak" "Disagree: this loses data" "Fixed in 
       [[ " $w " == *" $(awk -F'\t' -v n="$i" '$1 == n { print $3 }' <<<"$output") "* ]] || { echo "$path $i (${want[i]}): $output"; false; }
     done
     [ "$(awk -F'\t' -v n="$exact" '$1 <= n { printf "%s ", $3 }' <<<"$output")" = "fix fix fix fix fix fix fix fix fix fix fix issue issue " ]
+  done
+}
+
+@test "an answer clears every request before it, a request its writer never saw too: the briefs and the repair prompt say to read again first, and which replies need the marker" {
+  pr 1 "$(th T1 "stranger:rename it" "owner:please do" "owner:and keep the old name as an alias" "dev:Fixed in abc1234")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    [ "$(row 1)" = "READY -" ] || { echo "$path: $output"; false; }
+  done
+  for k in implement repair; do
+    f="$SCRIPTS/../briefs/$k.md"
+    grep -qE 'Reread, then answer each thread that counts' "$f" || { echo "$k: no second read"; false; }
+    # "Disagree: why" is one of them: "Other words need ..." could be read as if it were not.
+    grep -qE 'All but a SHA( or follow-up)? end with the line <!-- waaagh:answer -->' "$f" || { echo "$k: marker"; false; }
+  done
+  grep -qF 'read the thread again and reply at once' "$SCRIPTS/../templates/routines/repair.txt"
+}
+
+@test "a stranger's thread: a SHA answers it only when it is a commit of the pull request; else a person has to look" {
+  pr 1 "$(th T1 "stranger:rename it" "owner:please do" "dev:Fixed in fffffff")"
+  pr 2 "$(th T2 "stranger:rename it" "owner:please do" "dev:Fixed in abc1234")"
+  pr 3 "$(th T3 "stranger:rename it" "owner:please do" "dev:Fixed in fffffff on main$MARK")"   # the marker is an answer by itself
+  pr 4 "$(th T4 "stranger:rename it" "owner:please do" "dev:Follow-up #1234567")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr ready
+    [ "$(row 1)" = "BLOCK threads=unclear" ] || { echo "$path: $output $stderr"; false; }
+    for n in 2 3 4; do [ "$(row "$n")" = "READY -" ] || { echo "$path $n: $output"; false; }; done
+    [[ "$stderr" == *"thread-unclear #1 u-T1 by stranger (NONE): dev (CONTRIBUTOR) replied u-T1, which names a commit this pull request doesn't have; it holds the merge"* ]] || { echo "$path: $stderr"; false; }
+    run --separate-stderr sweep scan --summary
+    [[ "$output" == *" repair=- "*"unclear=#1" ]] || { echo "$path: $output"; false; }
+  done
+  graphql; touch "$FX/commits-fail"
+  run --separate-stderr ready
+  [ "$(row 2)" = "BLOCK threads=unclear" ]
+  [[ "$stderr" == *"thread-unclear #2 "*"commits could not all be read"* ]]
+}
+
+@test "thread-sweep: a reply that names the fix and says what still fails answers no thread, whoever started it" {
+  pr 1 "$(th T1 "bot:off by one" "dev:Fixed in abc1234 but Windows still fails")"
+  pr 2 "$(th T2 "owner:off by one" "app:Filed as #12, but this one still loses data")"
+  pr 3 "$(th T3 "bot:off by one" "dev:Fixed in \`abc1234\`: a missing cursor is unknown now, but not an error.")"   # how most answers read
+  pr 4 "$(th T4 "bot:off by one" "dev:Fixed in abc1234, but by another way than you proposed.$MARK")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr sweep scan
+    [ "$(awk -F'\t' '{ print $1, $3 }' <<<"$output")" = "1 open
+2 open
+3 fix
+4 fix" ] || { echo "$path: $output"; false; }
   done
 }
 

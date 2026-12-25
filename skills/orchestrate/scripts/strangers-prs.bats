@@ -39,7 +39,7 @@ named() {
   ready_issues 30 40
   each 30 x Fixes
   for i in 0 1 2 3 4 5 6 7 8 9 10; do closing "$((100 + i))" "$((30 + i))"; done
-  run cyc --busy 50
+  run cyc --busy 50 --workers 50
   [ "$status" -eq 0 ]
   for i in 0 1 2 3; do
     grep -qxF "gh api -X POST repos/o/r/issues/$((30 + i))/labels -f labels[]=cloud-dispatch" "$FX/calls" || { echo "${STRANGERS[$i]}: $output"; false; }
@@ -80,7 +80,7 @@ named() {
   pr 102 "" x "Fixes #32"; closing 102 32; by 102 stranger NONE fork
   ORCHESTRATE_AUTHOR=boss run cyc
   [ "$(calls 'issues/30/labels')" -eq 0 ] || { echo "$output"; false; }
-  [ "$(calls 'issues/31/labels')" -eq 1 ]
+  [ "$(calls 'issues/31/labels')" -eq 2 ]   # its mark and its label
   [[ "$output" != *"by boss"* ]]
   : >"$FX/calls"; rm -rf "$ORCHESTRATE_STATE_DIR/.author"
   printf '#!/bin/sh\nexit 1\n' >"$FX/no-user"
@@ -135,6 +135,17 @@ thread-ignored #92 https://x/1 by stranger (NONE)\nthread-ignored #92 https://x/
   run cyc
   [[ "$output" != *"for the owner:"* ]]
   grep -qF 'from its line "for the owner:" on' "$SCRIPTS/../templates/routines/orchestrator.txt"
+}
+
+@test "the owner's part: somebody who may be a member comes before other ignored lines, so 25 strangers can't hide them" {
+  printf '90\tBLOCK\t%s\tMERGEABLE\t3\tthreads=unclear\n' "${H40:0:9}" >"$FX/rows"
+  stub pr-ready.sh 'cat "$FX/rows"; for i in $(seq 25); do echo "thread-ignored #92 https://x/$i by stranger (NONE)" >&2; done
+    echo "thread-ignored #93 https://z by maybe (CONTRIBUTOR), who may be a member whose membership this token does not show" >&2
+    echo "thread-unclear #90 https://y by stranger (NONE): dev (OWNER) replied https://y2, which begins like an answer" >&2'
+  pr 90
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\nfor the owner:\nthread-unclear #90 '*$'\nthread-ignored #93 https://z by maybe (CONTRIBUTOR), '*$'\nthread-ignored #92 https://x/1 '*$'\nand 7 more\npass merged='* ]] || { echo "$output"; false; }
 }
 
 # --- the readers of open PRs, against a gh that answers `gh pr list` (no association there) and REST

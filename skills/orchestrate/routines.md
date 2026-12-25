@@ -1,18 +1,19 @@
 # Traveling-mode routines: create, refine, tear down
 
 Traveling mode (`traveling-mode.md`) runs a repository's delivery loop from Claude Code cloud
-routines while the owner's host is off. Each repository has five routines (and an optional sixth, the issue-triage routine below), and a `ci-tick.yml` workflow that starts the orchestrator when CI finishes:
+routines while the owner's host is off. Each repository has six routines (and an optional seventh, the issue-triage routine below), and a `ci-tick.yml` workflow that starts the orchestrator when CI finishes:
 
 | Role | Trigger | Model | Sources | What it does |
 |---|---|---|---|---|
-| orchestrator | hourly, `M * * * *`, and GitHub events: `cloud-tick` on a PR (ci-tick.yml), a merge, an issue with `cloud-ready`, a review | Haiku | the repo, the state store, waaagh | one `travel-cycle.sh run` pass: lease, main health (files the `main-red` issue), settle, merge through the App broker, label work for the workers, journal |
+| orchestrator | hourly, `M * * * *`, and GitHub events: `cloud-tick` on a PR (ci-tick.yml), a merge, a review | Haiku | the repo, the state store, waaagh | one `travel-cycle.sh run` pass: lease, main health (files the `main-red` issue), settle, merge through the App broker, label work for the workers, journal |
 | worker-implement | GitHub `issues` events | Opus | the repo, waaagh | an issue labelled `cloud-dispatch`: implement it per `.claude/briefs/implement.md`; have the App broker run a post-merge workflow it touches on its branch (`app-broker.sh dispatch`, #659) |
 | worker-repair | `pull_request` events, label `cloud-repair` | Opus | the repo, waaagh | repair the PR per `.claude/briefs/repair.md`; same post-merge workflow run through the broker |
 | worker-review | `pull_request` events, label `cloud-review` | Sonnet | the repo, waaagh | review the head SHA, then have the App broker post `orchestrate/review` |
 | worker-triage | `issues` events, label `cloud-triage` | Sonnet | the repo, waaagh | diagnose the red runs the `main-red` issue names: have the App broker re-run a flake once (`app-broker.sh rerun`, #648), mark a clear fix `cloud-ready`, or leave it for the owner |
+| refill | hourly, `M * * * *` (default minute 37), and every closed PR | Haiku | the repo, the state store, waaagh | one `travel-cycle.sh refill` pass: dispatch ready issues up to the target, ask for routing when they run short (`traveling-mode.md`, "Refill") |
 
 The orchestrator's event triggers come from `routines.sh hook --role orchestrator`, which prints
-four bodies, one per line: send each with `RemoteTrigger create_webhook_trigger`. The ci-tick
+three bodies, one per line: send each with `RemoteTrigger create_webhook_trigger`. The ci-tick
 workflow comes from `routines.sh ci-tick --dir <checkout>` and goes in by PR, like the broker
 workflow; regenerate it when a pull-request workflow is added or renamed.
 
@@ -30,7 +31,7 @@ Three skills in this plugin run the procedures below:
 
 A routine named `travel: issue-triage (owner/repo)` runs one read-only issue-triage pass
 (`briefs/triage.md`). It is not worker-triage, which diagnoses a red main, and it is not one of the
-five roles: `routines.sh` does not render it, and it has no label trigger. Create it with
+six roles: `routines.sh` does not render it, and it has no label trigger. Create it with
 `RemoteTrigger create`, disabled, on a schedule or to fire by hand; sources the repository, the state
 store and waaagh; model Sonnet. Its prompt:
 
@@ -74,7 +75,7 @@ Checked on 2026-11-21.
 | Need | How |
 |---|---|
 | Create | `RemoteTrigger create` with `routines.sh render`'s body. The response's `trigger.id` (`trig_…`) is the routine |
-| Wire a worker to GitHub | `RemoteTrigger create_webhook_trigger` with `routines.sh hook`'s body, as the API documented it on 2026-12-09 (#599): `{routine_trigger_id, hook_type: "app", source: "github", scope_id: "github.com/owner/repo", events: [...], filter: {clauses: [{field, op: "FILTER_OP_IN", values: [...]}]}}`. `implement`: `events: ["issues.labeled"]`, field `issue.labels`, values `["cloud-dispatch"]`. `repair` and `review`: `events: ["pull_request.labeled"]`, field `pr.labels`, values `["cloud-repair"]` or `["cloud-review"]`. Other event names may be saved and never fire, and unknown keys, inside `filter` too, are dropped. The 2026-12-09 creates echoed every field back, filter included, with `warnings: []`. Whether `pr.labels` matches the PR's labels at event time is still to be measured ([Check the label filter](#check-the-label-filter-361)); every worker prompt checks its own label first and exits on any other event. `repair` does not list `pull_request.labeled.draft`: nothing shows a repair is labelled while its PR is a draft (the orchestrator labels, then holds the PR as draft while the repair runs) |
+| Wire a worker to GitHub | `RemoteTrigger create_webhook_trigger` with `routines.sh hook`'s body, as the API documented it on 2026-12-09 (#599): `{routine_trigger_id, hook_type: "app", source: "github", scope_id: "github.com/owner/repo", events: [...], filter: {clauses: [{field, op: "FILTER_OP_IN", values: [...]}]}}`. `implement`: `events: ["issues.labeled"]`, field `issue.labels`, values `["cloud-dispatch"]`. `repair` and `review`: `events: ["pull_request.labeled"]`, field `pr.labels`, values `["cloud-repair"]` or `["cloud-review"]`. Other event names may be saved and never fire, and unknown keys, inside `filter` too, are dropped. The 2026-12-09 creates echoed every field back, filter included, with `warnings: []`. A label filter matches the labels the item carries at event time ([Check the label filter](#check-the-label-filter-361)), as nagz's first pass showed (#904, [Record](#record)); every worker prompt checks its own label first, exits on any other event, and claims the label before it works. `repair` does not list `pull_request.labeled.draft`: nothing shows a repair is labelled while its PR is a draft (the orchestrator labels, then holds the PR as draft while the repair runs) |
 | Change a prompt, model, sources or schedule | `RemoteTrigger update` with `routines.sh render --update`'s body, a partial update that never touches `name` or `enabled` |
 | Enable or disable | `RemoteTrigger update` with `{"enabled": true}` or `{"enabled": false}` |
 | Delete | **Not in the tool.** The claude.ai page deletes a routine with `DELETE /v1/code/triggers/<id>`: open `https://claude.ai/code/routines/<id>`, open the menu beside the routine's name, choose **Delete**, then confirm. This deletes its webhook triggers and run history too. A session can do this in a browser where the owner is signed in to claude.ai (Claude in Chrome), or the owner does it |
@@ -132,10 +133,10 @@ Prerequisites, per target repository. Check each one, and fix any that is missin
 Then, for each repository:
 
 ```
-routines.sh render --role orchestrator --repo R --env ENV --minute M   # pick a minute per repo, e.g. 7 and 37
+routines.sh render --role orchestrator --repo R --env ENV --minute M   # pick a minute per repo, e.g. 7 and 22
   → RemoteTrigger create (body) → id → routines.sh record --role orchestrator --repo R --trigger-id ID
-for role in implement repair review:
-  routines.sh render --role $role --repo R --env ENV
+for role in implement repair review triage refill:
+  routines.sh render --role $role --repo R --env ENV   # refill: --minute M2 too, e.g. 37 (the default) and 52
     → RemoteTrigger create → id → routines.sh record --role $role --repo R --trigger-id ID
   routines.sh hook --role $role --repo R --trigger-id ID → RemoteTrigger create_webhook_trigger
 ```
@@ -163,11 +164,50 @@ routine.
      --update`;
    - send it with `RemoteTrigger update`;
    - read it back with `RemoteTrigger get`.
-3. A trigger change (events, filter) cannot be updated in place. Tear that worker down and create
-   it again.
+3. A trigger change (events, filter) cannot be updated in place: remove the trigger on the routine's
+   page and make the new one ([Give existing routines the new triggers](#give-existing-routines-the-new-triggers-904)).
 4. To check a change, use `RemoteTrigger run <id>` on a disabled routine. For the orchestrator, do
    this only while the store says `MODE=local`, so the pass skips. Then read the run with
    `list_runs` and `get_run_log`.
+
+## Give existing routines the new triggers (#904)
+
+Routines made before #904 have one trigger too many: the orchestrator's `issues.labeled` with
+`cloud-ready`. **One trigger goes per repository, and none has to be made.** The other seven are the same.
+
+Nothing breaks in between, in any order, and routines that are off cost nothing. Every routine runs
+its scripts from waaagh's `main`, so the label order, the limit of three workers and the holds apply
+from the merge on, with old triggers and old prompts too. Until its trigger is gone, an enabled
+orchestrator still starts once for every label on a routed issue: about three paid runs per issue. Those
+passes are safe: they find the lease held or nothing to do.
+
+1. **List them**, on the machine that recorded the routines: `routines.sh triggers` prints every recorded
+   repository (`--repo R`: one). Each `remove` line ends in the page to open. A `keep` line needs nothing.
+   `make` lines name what is missing; today there are none. The record can name routines that are gone:
+   a session compares it with `RemoteTrigger list` first, runs `routines.sh forget --repo R
+   --trigger-id ID` for those, and hands the owner the lines that are left.
+2. **Remove the trigger** (the owner, about a minute per repository; enabled routines first). On the page
+   of each `remove` line: the menu beside the routine's name, **Edit**. In the **Trigger** row find the
+   GitHub event for an issue that is labeled, filter `cloud-ready`; its trash icon; **Save changes**.
+   Leave the schedule and the three pull request triggers.
+3. **Create the three new labels**: `routines.sh labels --repo R --apply` in each repository.
+4. **Push the prompts** (a session does it; `travel-routines-refine`, every recorded role): `routines.sh render
+   --role ROLE --repo R --env ENV --update`, sent with `RemoteTrigger update`. It leaves `enabled` alone.
+   An old prompt keeps its label on a PR while it works, so a CI tick can still start a second worker
+   there, which exits. So do this before enabling a repository.
+5. **Check** one enabled repository: after the next routed issue, `RemoteTrigger list_runs` of its
+   orchestrator shows no run at the time of a label.
+
+A later change that does need a new trigger: remove the old one the same way, then send `routines.sh
+hook`'s body with `RemoteTrigger create_webhook_trigger`.
+
+## Add the refill routine (#666)
+
+A repository whose routines were made before #666 has no `travel: refill`, and its orchestrator goes on
+dispatching. First push the orchestrator's prompt (`render --role orchestrator --update`): an older one sets no
+timeout, and its pass can now wait 5 minutes for refill's lease. Then, to add refill, run the lines of [Create](#create) with `role=refill`: render, create, record, hook, webhook
+trigger. It is made disabled; enable it with the others. From its first pass on, the orchestrator leaves dispatch to
+it. Pick a minute away from every orchestrator's (`--minute`; the default is 37), and pass it again with each `--update`.
 
 ## Tear down
 
@@ -267,3 +307,6 @@ prompt's label check, but each one counts toward the hourly cap.
   routine or webhook trigger could be created there. The owner runs
   [Check the label filter](#check-the-label-filter-361). Until its result is recorded here,
   treat the filter as unverified.
+- **2026-12-24.** Answered by the first live pass on tinkworks/nagz (#904): the filter applies to the labels
+  the item carries. Labels added to an issue that already had `cloud-ready` started the orchestrator, and
+  an issue made with two labels at once started worker-triage twice.

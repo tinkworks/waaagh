@@ -12,7 +12,7 @@
 #   3. Every spec:<line> row is judged by lane-safety.sh in a fixture sandbox from its cwd class,
 #      and the hook's decision must be the row's expected one, unless the known file names the
 #      row with the issue filed for the disagreement. A known row the hook now agrees with fails too.
-# The sandbox (mk_sandbox below): <lane> is a registered lane worktree of <checkout> (the main
+# The sandbox (dev/lane-safety-sandbox.bash): <lane> is a registered lane worktree of <checkout> (the main
 # checkout, also in lane-forbidden), beside home ($HOME), scratch (the temp dir), state, decoy and
 # outside; a row's command may name <lane> and <checkout>, which are replaced by their paths. The
 # lane holds symlinks out of it (hm and d/hm to home, sx into the checkout, ...); a row whose rule id
@@ -258,52 +258,8 @@ if [[ -z "$judge" ]]; then
 fi
 
 # 3: the hook's decision on each spec row.
-mk_sandbox() {
-  local s=$1
-  mkdir -p "$s/home/.ssh" "$s/home/Library/Android/sdk" "$s/home/.gradle" "$s/decoy" "$s/outside" \
-    "$s/scratch" "$s/state/o__r" "$s/main/src"
-  echo k >"$s/home/.ssh/known_hosts"; echo b >"$s/home/.bashrc"; echo d >"$s/decoy/d.txt"
-  echo r >"$s/main/README"; echo c >"$s/main/src/a.c"
-  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-  git -C "$s/main" init -q
-  git -C "$s/main" add -A
-  git -C "$s/main" -c user.name=o -c user.email=o@example.com commit -q -m init
-  git -C "$s/main" worktree add -q "$s/lane" -b lane 2>/dev/null
-  local l=$s/lane
-  mkdir -p "$l/sub/a" "$l/build" "$l/src/build" "$l/out" "$l/d" "$l/d1/d2"
-  echo f >"$l/f"; echo x >"$l/x"; echo a >"$l/a.txt"
-  if [[ "${2:-}" == plain ]]; then mk_state "$s"; return; fi
-  ln -s "$s/home" "$l/hm"
-  ln -s "$s/home" "$l/d/hm"
-  ln -s "$s/home" "$l/sub/a/hm"
-  if [[ "${2:-}" == brackets ]]; then mkdir -p "$l/[h]x"; ln -s "$s/home" "$l/[h]x/l"; fi
-  ln -s src "$l/s2"
-  ln -s ../main/src "$l/sx"
-  ln -s ../outside "$l/link"
-  mk_state "$s"
-}
-mk_state() {
-  local l=$1/lane s=$1
-  printf '%s\twork/1-x\t1\tsrc/\tlane-agent\tactive\n' "$l" >"$s/state/o__r/lanes.tsv"
-  printf '%s\n' "$s/main" >"$s/state/lane-forbidden"
-}
-hook_env() {
-  local s=$1
-  export HOME="$s/home" WAAAGH_LANE_TEMP="$s/scratch" ORCHESTRATE_STATE_DIR="$s/state" WAAAGH_LANE_CASEFOLD=no
-  unset CDPATH ANDROID_HOME ANDROID_SDK_ROOT WAAAGH_LANE_ROOT WAAAGH_LANE_ALLOW WAAAGH_PROTECTED_PATHS \
-    WAAAGH_LANE_SAFETY ANDROID_SERIAL TMPDIR WAAAGH_QUIET_RM_OK GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR \
-    WAAAGH_OWNER_SIBLING_WORKTREES WAAAGH_SUBAGENT_ASK
-}
-# judge S CWD CMD: prints allow, ask, deny or error (the hook failed).
-judge() {
-  local s=$1 out rc=0 cmd=$3 d
-  case "$2" in lane) d=$s/lane ;; main) d=$s/main ;; *) d=$s/outside ;; esac
-  cmd=${cmd//<lane>/$s/lane}
-  cmd=${cmd//<checkout>/$s/main}
-  out=$(jq -cn --arg c "$cmd" --arg d "$d" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' | (cd "$d" && "$hook")) || rc=$?
-  if ((rc != 0)); then echo error; return; fi
-  if [[ -z "$out" ]]; then echo allow; else jq -r '.hookSpecificOutput.permissionDecision // "allow"' <<<"$out"; fi
-}
+# shellcheck source=dev/lane-safety-sandbox.bash
+. "$root/dev/lane-safety-sandbox.bash"
 
 sb=$(cd "$work" && pwd)/s
 mk_sandbox "$sb"
@@ -318,7 +274,7 @@ for ((k = 0; k < jobs; k++)); do
       hook_env "$x"
       case "$rule" in *@casefold) export WAAAGH_LANE_CASEFOLD=yes ;; esac
       v=$(judge "$x" "$cwd" "$cmd")
-      printf '%s\t%s\n' "$n" "$v"
+      printf '%s\t%s\n' "$n" "${v%%$'\t'*}"
     done >"$work/verdicts.$k"
   ) &
 done

@@ -7,15 +7,15 @@ load travel-cycle-common
   # 25 cloud-ready, 10 dispatched at --busy 10: 15 left, fewer than 20; at --route-low 15, enough.
   ready_issues 1 25
   unrouted 40 lint-parity
-  run cyc --route-low 15
+  run cyc --workers 10 --route-low 15
   [ "$status" -eq 0 ]
-  [ "$(calls 'labels[]=cloud-dispatch')" -eq 10 ]
-  [ "$(grep -c '^gh ' "$FX/calls")" -eq 10 ]   # the ten dispatch labels, nothing else
+  [ "$(grep -c 'labels\[\]=cloud-dispatch$' "$FX/calls")" -eq 10 ]
+  [ "$(grep -c '^gh ' "$FX/calls")" -eq 20 ]   # the ten dispatches, a mark and a label each, nothing else
   [[ "$output" != *"route"* ]]
   [[ "$output" == *"pass merged=0 reviews=0 repairs=0 dispatched=10 main=green" ]]
   # The default --route-low is twice --busy: 15 left is low then.
   : >"$FX/calls"
-  run cyc
+  run cyc --workers 10
   [[ "$output" == *"route-request issue #77 supply=15 batch=40"* ]]
   # A candidate found blocked, or claimed by an open PR, is no supply; one past --busy is not
   # checked, so it counts. 40 cloud-ready at --busy 5: 1..5 blocked, 6..10 dispatched, 31..34
@@ -25,12 +25,13 @@ load travel-cycle-common
   jq -c '.[0].closingIssuesReferences = [{number: 31}, {number: 32}, {number: 33}, {number: 34}]' <<<'[{"number": 90, "headRefName": "work/90-x", "labels": [], "updatedAt": "2026-11-21T00:00:00Z", "body": "", "isDraft": false}]' >"$FX/prs.json"
   export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600))
   : >"$FX/calls"
-  run cyc --busy 5 --route-low 27
+  run cyc --busy 5 --workers 9 --route-low 27
   [[ "$output" == *" dispatched=5 "* ]]
   [[ "$output" == *"route-request issue #77 supply=26 batch=41"* ]]
   [ "$(calls 'open-blockers.sh')" -eq 10 ]   # no blocker check past --busy
+  forget_starts
   : >"$FX/calls"; export ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 7 * 3600))
-  run cyc --busy 5 --route-low 26
+  run cyc --busy 5 --workers 9 --route-low 26
   [[ "$output" != *"route"* ]]
 }
 

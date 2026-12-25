@@ -40,6 +40,7 @@ dev-coverage-shard.bats	5
 dev-coverage-sourced.bats	3
 dev-coverage.bats	10
 dev-lane-safety-ast-diff.bats	5
+dev-lane-safety-corpus.bats	10
 dev-lane-safety-mutants.bats	12
 dev-lane-safety-spec-2.bats	26
 dev-lane-safety-spec.bats	6

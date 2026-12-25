@@ -25,9 +25,9 @@ The full reference is `../orchestrate/routines.md` (the "Refine" section). Read 
    - Run `"$SCRIPTS/routines.sh" list --repo R` for the recorded IDs.
    - Run `RemoteTrigger list` to cross-check by name: `travel: <role> (R)`.
    - If a routine exists but is not recorded, record it.
-2. Find the environment ID (`job_config.ccr.environment_id`) and, for the orchestrator, the minute
-   (`cron_expression`), with `RemoteTrigger get <id>`. Keep both unless the user asked to change
-   them.
+2. Find the environment ID (`job_config.ccr.environment_id`) and, for the orchestrator and refill, the
+   minute (`cron_expression`), with `RemoteTrigger get <id>`. Keep both unless the user asked to change
+   them: without `--minute`, `render` sends the default (7, refill 37) over the routine's own.
 3. Render the update body with `"$SCRIPTS/routines.sh" render --role ROLE --repo R --env ENV
    [--minute M] [--model M] --update`. It leaves the name and `enabled` alone.
 4. Send it with `RemoteTrigger update <id>`.
@@ -36,8 +36,18 @@ The full reference is `../orchestrate/routines.md` (the "Refine" section). Read 
 
 ## Change a trigger
 
-A webhook trigger cannot be updated in place. Tear that one worker down (`travel-routines-teardown`
-with that role only), then create it again (`travel-routines-create`, that role only).
+A webhook trigger cannot be updated in place, and only the owner can remove one, on the routine's page.
+
+1. Run `"$SCRIPTS/routines.sh" triggers [--repo R]`: a `remove` line for each trigger that must go, with
+   its page, and a `make` line for each one to add.
+2. Give the owner the `remove` lines and the clicks: the menu beside the routine's name, **Edit**, the
+   trigger's trash icon in the **Trigger** row, **Save changes**. Enabled routines first.
+3. For a `make` line, once the old trigger is gone, send the matching body of
+   `"$SCRIPTS/routines.sh" hook --role ROLE --repo R --trigger-id ID` with `RemoteTrigger
+   create_webhook_trigger`.
+
+Routines from before #904 lose one trigger per repository and get none: follow "Give existing routines the
+new triggers" in `routines.md`, which also covers the labels and the prompts.
 
 ## Enable or disable
 

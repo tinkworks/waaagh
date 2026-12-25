@@ -32,8 +32,8 @@
 #   --limit    open issues read from GitHub (default 300)
 # Rules, checked in this order for each issue:
 #   1. not actionable: a label from issue-route.sh's skip list (physical-device, needs-human,
-#      blocked, desktop, epic, needs-decision, the verify-on-main label), route:parked, or a label
-#      in <state dir>/route-exclude. Held.
+#      blocked, desktop, epic, needs-decision, the verify-on-main label), route:parked, hold,
+#      `hive: in progress`, or a label in <state dir>/route-exclude. Held.
 #   2. route: no route label, or both a needs-local:* label and cloud-ready, is held (route it with
 #      issue-route.sh). needs-local:* (device, macOS, measurement work) goes only to local;
 #      cloud-ready (Linux-able, code-only work) only to Hive or the cloud.
@@ -143,7 +143,7 @@ jq -c 'map(select(.counts != false))' "$work/prs.json" >"$work/prs.new" && mv "$
 
 # list_file FILE: its lines with `#` comments, blank lines and surrounding blanks dropped.
 list_file() { [[ ! -f "$1" ]] || sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$1" | grep -v -e '^$' -e '^#' || true; }
-skip=(physical-device needs-human blocked desktop epic needs-decision "${ORCHESTRATE_VERIFY_ON_MAIN_LABEL:-verify-on-main}" route:parked)
+skip=(physical-device needs-human blocked desktop epic needs-decision "${ORCHESTRATE_VERIFY_ON_MAIN_LABEL:-verify-on-main}" route:parked hold "hive: in progress")
 { printf '%s\n' "${skip[@]}"; list_file "$state/route-exclude"; } >"$work/skip"
 if [[ "$order_set" == yes ]]; then tr ',' '\n' <<<"$order" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$' >"$work/order" || true
 else list_file "$state/milestone-order" >"$work/order"; fi

@@ -43,6 +43,11 @@ STUB
 }
 ab() { "$SCRIPTS/app-broker.sh" "$@" --repo o/r; }
 tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
+# review_by LOGIN: a ship review of SHA by LOGIN on the PR, the proof op=status needs (#675).
+review_by() {
+  jq -cn --arg l "$1" --arg b "<!-- waaagh:review $SHA ship -->" \
+    '[{id: 1, user: {login: $l}, created_at: "2026-12-01T00:00:00Z", body: $b}]' >>"$FX/comments.json"
+}
 
 @test "status and merge send a repository_dispatch with the request as its payload" {
   run ab status --pr 5 --sha "$SHA" --description "ship at head"
@@ -270,16 +275,18 @@ tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
 #!/usr/bin/env bash
 case "$*" in
   *"/files?"*) [[ ! -e "$FX/files-fail" ]] || exit 1; jq -r "${@: -1}" "$FX/files.json" ;;
+  *"/issues/5/comments?"*) cat "$FX/comments.json" ;;
   *) cat "$FX/pr.json" ;;
 esac
 EOF
   chmod +x "$FX/rbin/gh"
   export FX
+  review_by o
   request() { # op changed_files files-json
     jq -n --arg s "$SHA" --argjson n "$2" '{state: "open", changed_files: $n, head: {sha: $s, repo: {full_name: "o/r"}}}' >"$FX/pr.json"
     echo "$3" >"$FX/files.json"; : >"$FX/out"
     run env PATH="$FX/rbin:$PATH" GH_REPO=o/r ACTOR=o OWNER=o OWNER_TYPE=User ALLOWED="" OP="$1" PR=5 SHA="$SHA" STATE=success \
-      DESCRIPTION="" METHOD="" RUN="" FULL="" WORKFLOW="" REF="" GITHUB_OUTPUT="$FX/out" RUNNER_TEMP="$FX" bash "$FX/request.sh"
+      DESCRIPTION="" METHOD="" RUN="" FULL="" WORKFLOW="" REF="" GITHUB_OUTPUT="$FX/out" ACTION_PATH="${a%/*}" RUNNER_TEMP="$FX" bash "$FX/request.sh"
   }
   request merge 1 '[{"filename": "src/a.sh"}, {"filename": "docs/.github/workflows/x.yml"}, {"filename": ".github/dependabot.yml"}]'
   [ "$status" -eq 0 ]; grep -qx workflows=false "$FX/out"
@@ -310,17 +317,19 @@ EOF
 printf '%s\n' "$*" >>"$FX/rcalls"
 case "$*" in
   "api repos/tinkworks/r --jq .owner.type") [[ ! -e "$FX/owner-fail" ]] || exit 1; echo "${API_OWNER_TYPE:?}" ;;
+  *"/issues/5/comments?"*) cat "$FX/comments.json" ;;
   *) cat "$FX/pr.json" ;;
 esac
 EOF
   chmod +x "$FX/rbin/gh"
   export FX
+  review_by kaeawc; review_by tinkworks
   jq -n --arg s "$SHA" '{state: "open", changed_files: 1, head: {sha: $s, repo: {full_name: "tinkworks/r"}}}' >"$FX/pr.json"
   request() { # actor allowed owner-type
     : >"$FX/out"
     run env PATH="$FX/rbin:$PATH" GH_REPO=tinkworks/r ACTOR="$1" OWNER=tinkworks OWNER_TYPE="$3" ALLOWED="$2" OP=status PR=5 \
       SHA="$SHA" STATE=success DESCRIPTION="" METHOD="" RUN="" FULL="" WORKFLOW="" REF="" GITHUB_OUTPUT="$FX/out" \
-      RUNNER_TEMP="$FX" bash "$FX/request.sh"
+      ACTION_PATH="${a%/*}" RUNNER_TEMP="$FX" bash "$FX/request.sh"
   }
   for allowed in "" " " " , "; do
     request kaeawc "$allowed" Organization
@@ -376,6 +385,7 @@ case "$*" in
   "api repos/tinkworks/r/actions/variables/APP_BROKER_ACTORS --jq .value"*)
     [[ ! -e "$t/actors-forbidden" ]] || { echo "HTTP 403: Resource not accessible" >&2; exit 1; }
     [[ -e "$t/actors" ]] || { echo "HTTP 404: Not Found" >&2; exit 1; }; cat "$t/actors" ;;
+  "api --paginate repos/tinkworks/r/actions/organization-variables?per_page=100 --jq "*) answer org-variables ;;
   "api repos/tinkworks/r/contents/.github/workflows/app-broker.yml --jq "*)
     [[ -e "$t/app-broker.yml" ]] || { echo "HTTP 404: Not Found" >&2; exit 1; }; cat "$t/app-broker.yml" ;;
   "api repos/tinkworks/waaagh/commits/v0.1.5 --jq .sha"*) echo 1111111111111111111111111111111111111111 ;;
@@ -396,6 +406,7 @@ STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   printf 'tinkworks\tOrganization\tmain\n' >"$FX/t/repo"
   echo kaeawc >"$FX/t/me"
+  org_actors
   environment main; holds env-secrets; holds repo-secrets; holds org-secrets GH_APP_ID GH_APP_PRIVATE_KEY
 }
 # environment POLICY...: app-broker exists and allows the branches named (tag:NAME for a tag).
@@ -406,6 +417,8 @@ environment() {
   echo '{"total_count": 0, "custom_deployment_protection_rules": []}' >"$FX/t/custom"
   jq -n '{branch_policies: [$ARGS.positional[] | if startswith("tag:") then {type: "tag", name: .[4:]} else {type: "branch", name: .} end]}' --args "$@" >"$FX/t/policies"
 }
+# org_actors [VALUE]: the organization's variables this repository sees, APP_BROKER_ACTORS among them when given.
+org_actors() { jq -n '{variables: ([{name: "OTHER", value: "x"}] + [$ARGS.positional[] | {name: "APP_BROKER_ACTORS", value: .}])}' --args "$@" >"$FX/t/org-variables"; }
 # holds WHERE NAME...: the secret names a listing answers with.
 holds() { local w=$1; shift; jq -n '{secrets: [$ARGS.positional[] | {name: .}]}' --args "$@" >"$FX/t/$w"; }
 doctor() { run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r; }
@@ -516,6 +529,47 @@ move: a workflow on any branch can still read the key: delete the organization s
   [ "$status" -eq 3 ]
   run "$SCRIPTS/app-broker.sh" doctor --repo tinkworks/r --sha "$SHA"
   [ "$status" -eq 2 ]
+}
+
+@test "doctor: with no repository variable the organization's APP_BROKER_ACTORS counts, as it does in the job" {
+  target; installed; perms "$ALL"
+  org_actors "kaeawc"
+  doctor
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *$'\n'"callers: kaeawc (the organization's variable)"$'\n'* && "$output" != *"unset"* ]]
+  # Without the login that dispatches, the fix is still printed, with the organization's names kept.
+  org_actors "someone"
+  doctor
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'problem: APP_BROKER_ACTORS on tinkworks/r is "someone" (the organization'"'"'s variable), without kaeawc'* && "$output" == *'--body "someone,kaeawc"' ]]
+  # The repository's own variable wins.
+  echo kaeawc >"$FX/t/actors"
+  doctor
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\n''callers: kaeawc'$'\n'* ]]
+  # A list that can't be read is unknown, never unset.
+  rm "$FX/t/actors" "$FX/t/org-variables"
+  doctor
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"callers: unknown (APP_BROKER_ACTORS unreadable)"* ]]
+}
+
+@test "workflow --repo says when the list is the organization's, and that the fix overrides it" {
+  target
+  org_actors "kaeawc"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --repo tinkworks/r
+  [ "$status" -eq 0 ]
+  [ "$stderr" = "app-broker.sh: APP_BROKER_ACTORS on tinkworks/r: kaeawc (the organization's variable)" ]
+  org_actors "someone"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --repo tinkworks/r
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"is \"someone\" (the organization's variable), without kaeawc"* ]]
+  [[ "$stderr" == *"the fix sets a repository variable, which then overrides the organization's. Set it"* ]]
+  [[ "$stderr" == *'--body "someone,kaeawc"' ]]
+  # The repository's own list is not called the organization's.
+  echo "someone" >"$FX/t/actors"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --repo tinkworks/r
+  [[ "$stderr" == *'is "someone", without kaeawc'* && "$stderr" != *"the organization's"* ]]
 }
 
 @test "doctor says where the App's key can be read, and what is left to move (#673)" {

@@ -22,6 +22,14 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   has "$ROLES/_common.md" "Keep your final report short"
 }
 
+@test "the worktree recipe is wt-root.sh add, never git worktree add of a computed path (#670)" {
+  for f in "$SKILL" "$ROLES/README.md" "$ROOT/skills/orchestrate/host-load.md"; do
+    has "$f" '"$SCRIPTS/wt-root.sh" add <lane> -b <branch> origin/<base>'
+    run grep -nF 'git worktree add "$(' "$f"
+    [ "$status" -eq 1 ]
+  done
+}
+
 @test "an interim 'waiting on background work' stop is not acted on, and gates run inline (#22)" {
   has "$SKILL" "An interim stop is not a result."
   has "$SKILL" "no merge, no relaunch, no verdict"
@@ -116,6 +124,7 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   has "$RT/repair.txt" "Exit at once, with no changes, unless it added the label cloud-repair"
   has "$RT/review.txt" "Exit at once unless it added the label cloud-review"
   has "$RT/review.txt" "--sha <that SHA>"
+  has "$RT/review.txt" "<!-- waaagh:review <that SHA, all 40 characters> <verdict> -->"
   has "$RT/review.txt" "Never post that status with your own identity."
   has "$RT/orchestrator.txt" "merges only through the App broker"
   has "$RT/orchestrator.txt" "Never merge or post orchestrate/review with your own identity"
@@ -160,4 +169,12 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   [ "$status" -eq 0 ]
   has "$ORCHESTRATE_STATE_DIR/o__r/tick.md" "roles/pr-shepherd.md"
   ! grep -q "READY rows go to the merge bot" "$ORCHESTRATE_STATE_DIR/o__r/tick.md"
+}
+
+@test "lane-safety.md and the implementation lane's brief allow the same path restore (#669)" {
+  local f text
+  for f in "$ROOT/skills/orchestrate/lane-safety.md" "$ROLES/implementation-lane.md"; do
+    text=$(tr -s ' \n' ' ' <"$f")
+    [[ "$text" == *"\`git checkout -- <path>\` is allowed inside the lane's own worktree, to undo your own uncommitted change"* ]] || { echo "not said in $f"; return 1; }
+  done
 }

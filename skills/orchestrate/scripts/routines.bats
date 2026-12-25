@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# routines.sh (../routines.md): the RemoteTrigger bodies for the four traveling-mode routines, the
+# routines.sh (../routines.md): the RemoteTrigger bodies for the six traveling-mode routines, the
 # record a teardown reads, and the labels. gh is stubbed. Run: bats routines.bats
 
 setup() {
@@ -37,7 +37,8 @@ ENV=env_0123abc
   [ "$(jq -r '[.job_config.ccr.session_context.sources[].git_repository.url] | join(" ")' <<<"$output")" = \
     "https://github.com/o/r https://github.com/o/orchestrate-state https://github.com/tinkworks/waaagh" ]
   p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
-  [[ "$p" == *'"$SCRIPTS/travel-cycle.sh" run --repo o/r --store "$STORE"'* ]]
+  # A pass can wait 5 minutes for refill's lease, longer than a command may run by default.
+  [[ "$p" == *'with a timeout of 10 minutes: "$SCRIPTS/travel-cycle.sh" run --repo o/r --store "$STORE"'* ]]
   [[ "$p" != *"{{"* ]]
   [[ "$(jq -r '.job_config.ccr.events[0].data.uuid' <<<"$output")" =~ ^[0-9a-f-]{36}$ ]]
   run rt render --role orchestrator --repo o/r --env "$ENV" --minute 37 --store o/s --waaagh me/w --model claude-opus-5-5
@@ -66,7 +67,7 @@ ENV=env_0123abc
   [ "$(jq -r '.job_config.ccr.session_context.model' <<<"$output")" = claude-sonnet-5-5 ]
 }
 
-@test "hook: workers get github.com scope_id, a labeled event and a filter clause on their label; the orchestrator four events" {
+@test "hook: workers get github.com scope_id, a labeled event and a filter clause on their label; the orchestrator three events, none on an issue (#904)" {
   run rt hook --role implement --repo o/r --trigger-id trig_01A
   [ "$(jq -r '.scope_id' <<<"$output")" = github.com/o/r ]
   [ "$(jq -c '[.routine_trigger_id, .hook_type, .source]' <<<"$output")" = '["trig_01A","app","github"]' ]
@@ -86,10 +87,10 @@ ENV=env_0123abc
   # The orchestrator: one compact body per line, every one scoped and wired to the same routine.
   run rt hook --role orchestrator --repo o/r --trigger-id trig_01D
   [ "$status" -eq 0 ]
-  [ "$(wc -l <<<"$output" | tr -d ' ')" -eq 4 ]
+  [ "$(wc -l <<<"$output" | tr -d ' ')" -eq 3 ]
   [ "$(jq -sc '[.[] | .routine_trigger_id + " " + .scope_id] | unique' <<<"$output")" = '["trig_01D github.com/o/r"]' ]
-  [ "$(jq -sc '[.[] | .events[0]]' <<<"$output")" = '["pull_request.labeled","pull_request.closed","issues.labeled","pull_request_review.submitted"]' ]
-  [ "$(jq -sc '[.[] | .filter.clauses[0].values[0] // null]' <<<"$output")" = '["cloud-tick","true","cloud-ready",null]' ]
+  [ "$(jq -sc '[.[] | .events[0]]' <<<"$output")" = '["pull_request.labeled","pull_request.closed","pull_request_review.submitted"]' ]
+  [ "$(jq -sc '[.[] | .filter.clauses[0].values[0] // null]' <<<"$output")" = '["cloud-tick","true",null]' ]
   [ "$(jq -sc '.[1].filter.clauses[0] | [.field, .op]' <<<"$output")" = '["pr.merged","FILTER_OP_EQ"]' ]
 }
 
@@ -108,6 +109,24 @@ ENV=env_0123abc
   # waaagh's own triage routine lists it once.
   run rt render --role triage --repo tinkworks/waaagh --env "$ENV"
   [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/tinkworks/waaagh"]' ]
+}
+
+@test "refill: hourly on its own minute and on every closed PR, on Haiku, with the store and the refill command (#666)" {
+  run rt render --role refill --repo o/r --env "$ENV"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .name <<<"$output")" = "travel: refill (o/r)" ]
+  [ "$(jq -r .enabled <<<"$output")" = false ]
+  [ "$(jq -r .cron_expression <<<"$output")" = "37 * * * *" ]
+  [ "$(jq -r .job_config.ccr.session_context.model <<<"$output")" = claude-haiku-5-5 ]
+  [ "$(jq -r '[.job_config.ccr.session_context.sources[].git_repository.url] | join(" ")' <<<"$output")" = \
+    "https://github.com/o/r https://github.com/o/orchestrate-state https://github.com/tinkworks/waaagh" ]
+  p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
+  # The holder's prefix is what travel-cycle.sh tells the two routines apart by.
+  [[ "$p" == *'"$SCRIPTS/travel-cycle.sh" refill --repo o/r --store "$STORE" --holder "cloud-refill:'* && "$p" != *"{{"* ]]
+  run rt render --role refill --repo o/r --env "$ENV" --minute 5
+  [ "$(jq -r .cron_expression <<<"$output")" = "5 * * * *" ]
+  run rt hook --role refill --repo o/r --trigger-id trig_01G
+  [ "$(jq -c '[.scope_id, .events, .filter]' <<<"$output")" = '["github.com/o/r",["pull_request.closed"],null]' ]
 }
 
 @test "ci-tick: names every pull_request workflow, none twice, never itself or the broker; no PR code runs" {
@@ -132,6 +151,49 @@ ENV=env_0123abc
   [ "$status" -eq 2 ]
 }
 
+@test "ci-tick: five workflows on one head are one tick, by the last to finish; runs that don't count hold nothing back" {
+  f="$SCRIPTS/../templates/ci-tick.yml"
+  cat >"$T/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  "api repos/o/r/actions/runs?head_sha=abc&event=pull_request&per_page=100 --jq "*) [ ! -f "$FX/runs-fail" ] || exit 1; jq -r "$4" "$FX/runs" ;;
+  "api repos/o/r/commits/abc/pulls --jq "*) jq -r "$4" <<<'[{"number":1,"state":"open","head":{"sha":"abc","repo":{"full_name":"o/r"}}}]' ;;
+  "api -X POST "*) echo tick >>"$FX/ticks" ;;
+  "api -X DELETE "*) ;;
+  *) exit 9 ;;
+esac
+STUB
+  chmod +x "$T/bin/gh"; : >"$FX/ticks"
+  sed -n '/^        run: |$/,$p' "$f" | sed '1d; s/^          //' >"$T/step.sh"
+  names='["CI","Coverage","Lint","Test","bazel"]'
+  step() { REPO=o/r HEAD_SHA=abc WORKFLOWS=$names run bash "$T/step.sh"; [ "$status" -eq 0 ] || { echo "$output"; false; }; }
+  runs() { jq -n --argjson w "$names" --argjson done "$1" '{workflow_runs: [$w | to_entries[] | {name: .value, status: (if .key < $done then "completed" else "in_progress" end), head_repository: {full_name: "o/r"}}]}' >"$FX/runs"; }
+  for i in 1 2 3 4 5; do runs "$i"; step; done   # they finish one after another
+  [ "$(grep -c tick "$FX/ticks")" -eq 1 ] || { echo "$(grep -c tick "$FX/ticks") ticks"; false; }
+  # A fork's run at the same commit, a workflow that ci-tick isn't told about and one that waits for an approval.
+  jq '.workflow_runs += [{name: "CI", status: "in_progress", head_repository: {full_name: "x/r"}}, {name: "Other", status: "queued", head_repository: {full_name: "o/r"}},
+    {name: "Lint", status: "waiting", head_repository: {full_name: "o/r"}}]' "$FX/runs" >"$FX/r" && mv "$FX/r" "$FX/runs"
+  step
+  [ "$(grep -c tick "$FX/ticks")" -eq 2 ]
+  runs 2; touch "$FX/runs-fail"
+  step
+  [ "$(grep -c tick "$FX/ticks")" -eq 3 ]
+  grep -qx '      actions: read .*' "$f"
+}
+
+@test "ci-tick: a run that timed out (cancelled) or was skipped still ticks: it can be the head's last" {
+  for w in "$SCRIPTS/../templates/ci-tick.yml" "$SCRIPTS/../../../.github/workflows/ci-tick.yml"; do
+    # The job's condition, evaluated for each conclusion of a run of our own pull request.
+    cond=$(sed -n 's/^    if: //p' "$w" | sed 's/github\.event\.workflow_run\./$run./g; s/github\.repository/"o\/r"/g; s/&&/and/g')
+    cond=${cond//\'/\"}
+    for c in success failure timed_out cancelled skipped action_required; do
+      want=true; [ "$c" != action_required ] || want=false
+      got=$(jq -n --arg c "$c" '{event: "pull_request", conclusion: $c, head_repository: {full_name: "o/r"}} as $run | '"$cond")
+      [ "$got" = "$want" ] || { echo "$w: $c: $got"; false; }
+    done
+  done
+}
+
 @test "ci-tick: a fork's pull request and a run that waits for approval get no label" {
   f="$SCRIPTS/../templates/ci-tick.yml"
   cond=$(grep '^    if: ' "$f")
@@ -141,14 +203,16 @@ ENV=env_0123abc
   for w in "$f" "$SCRIPTS/../../../.github/workflows/ci-tick.yml"; do
     [[ "$(grep '^  group: ' "$w")" == *'${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_sha }}' ]]
   done
-  # The step itself, on a commit that is the head of our own PR 1, a fork's PR 2, a deleted fork's PR 3 and a closed PR 4.
+  # The step itself, on a commit that is the head of our own PR 1, a fork's PR 2, a deleted fork's PR 3 and a closed PR 4,
+  # and that our PR 5 has moved on from: the newer push cancelled this head's runs.
   cat >"$T/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 echo "gh $*" >>"$FX/calls"
 case "$*" in
   "api repos/o/r/commits/abc/pulls --jq "*)
-    jq -r "$4" <<<'[{"number":1,"state":"open","head":{"repo":{"full_name":"o/r"}}},{"number":2,"state":"open","head":{"repo":{"full_name":"x/r"}}},
-      {"number":3,"state":"open","head":{"repo":null}},{"number":4,"state":"closed","head":{"repo":{"full_name":"o/r"}}}]' ;;
+    jq -r "$4" <<<'[{"number":1,"state":"open","head":{"sha":"abc","repo":{"full_name":"o/r"}}},{"number":2,"state":"open","head":{"sha":"abc","repo":{"full_name":"x/r"}}},
+      {"number":3,"state":"open","head":{"sha":"abc","repo":null}},{"number":4,"state":"closed","head":{"sha":"abc","repo":{"full_name":"o/r"}}},
+      {"number":5,"state":"open","head":{"sha":"def","repo":{"full_name":"o/r"}}}]' ;;
   "api -X "*) ;;
   *) exit 9 ;;
 esac
@@ -157,7 +221,7 @@ STUB
   REPO=o/r HEAD_SHA=abc run bash "$T/step.sh"
   [ "$status" -eq 0 ]
   [ "$output" = "cloud-tick on #1" ]
-  run ! grep -qE 'issues/[234]/' "$FX/calls"
+  run ! grep -qE 'issues/[2345]/' "$FX/calls"
 }
 
 @test "hook #599: no bare owner/repo scope, no bare event name, no old labels filter, no draft event on repair" {
@@ -186,6 +250,29 @@ STUB
   [[ "$output" == review$'\t'trig_01B* ]]
 }
 
+@test "triggers: what routines that exist must lose and keep, for every recorded repository or one (#904)" {
+  run rt triggers
+  [ "$output" = "none recorded" ]
+  for r in o/a__b o/r; do
+    for role in orchestrator implement repair review triage refill; do rt record --role "$role" --repo "$r" --trigger-id "trig_${role}1" >/dev/null; done
+  done
+  run rt triggers
+  [ "$status" -eq 0 ]
+  # One trigger per repository goes, eight stay, none is made.
+  [ "$(grep -c '^remove' <<<"$output") $(grep -c '^keep' <<<"$output") $(grep -c '^make' <<<"$output")" = "2 16 1" ]
+  [[ "$output" == *$'remove\to/a__b\torchestrator\ttrig_orchestrator1\tissues.labeled\tissue.labels IN cloud-ready\thttps://claude.ai/code/routines/trig_orchestrator1'* ]]
+  [[ "$output" == *$'keep\to/r\timplement\ttrig_implement1\tissues.labeled\tissue.labels IN cloud-dispatch\t'* ]]
+  [[ "$output" == *$'keep\to/r\torchestrator\ttrig_orchestrator1\tpull_request.closed\tpr.merged EQ true\t'* ]]
+  [[ "$output" == *$'\tpull_request_review.submitted\t-\t'* ]]
+  # What is to be removed is no longer in hook's bodies.
+  [[ "$(rt hook --role orchestrator --repo o/r --trigger-id trig_orchestrator1)" != *cloud-ready* ]]
+  run rt triggers --repo o/r
+  [ "$(grep -c '^remove' <<<"$output")" -eq 1 ]
+  [[ "$output" != *a__b* ]]
+  run rt triggers --repo bad
+  [ "$status" -eq 2 ]
+}
+
 @test "render: a source is listed once when the target repository is the waaagh checkout itself" {
   for role in orchestrator review; do
     run rt render --role "$role" --repo tinkworks/waaagh --env "$ENV"
@@ -204,7 +291,7 @@ STUB
   [[ "$output" == *"have cloud-ready"*"would create cloud-dispatch"*"have cloud-review"* ]]
   [ -z "$(grep -- "-X POST" "$FX/calls" 2>/dev/null)" ]
   run rt labels --repo o/r --apply
-  [ "$(grep -c -- '-X POST' "$FX/calls")" -eq 8 ]
+  [ "$(grep -c -- '-X POST' "$FX/calls")" -eq 11 ]
   grep -q 'api -X POST repos/o/r/labels -f name=cloud-dispatched' "$FX/calls"
   grep -vq 'label list' "$FX/calls"
   touch "$FX/labels-two-pages"
@@ -225,7 +312,7 @@ setup_line() {
 
 @test "render: every role sets SCRIPTS up the same way, once, before the first script runs" {
   want=$(setup_line orchestrator)
-  for r in orchestrator implement repair review triage; do
+  for r in orchestrator implement repair review triage refill; do
     [ "$(setup_line "$r")" = "$want" ]
     p=$(rt render --role "$r" --repo o/r --env "$ENV" | jq -r '.job_config.ccr.events[0].data.message.content')
     [[ "${p%%'D="$(mktemp -d)'*}" != *'"$SCRIPTS/'* ]]
@@ -265,7 +352,7 @@ setup_line() {
 
 @test "usage" {
   run rt roles
-  [ "$output" = $'orchestrator\nimplement\nrepair\nreview\ntriage' ]
+  [ "$output" = $'orchestrator\nimplement\nrepair\nreview\ntriage\nrefill' ]
   run rt render --role orchestrator --repo o/r
   [ "$status" -eq 2 ]
   run rt render --role nope --repo o/r --env "$ENV"

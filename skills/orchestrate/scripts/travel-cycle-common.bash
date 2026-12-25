@@ -65,4 +65,11 @@ unrouted() { # N [LABEL]...: an open issue with these labels and no route
   jq --argjson n "$n" '. + [{number: $n, author: {login: "me"}, assignees: [], labels: ($ARGS.positional | map({name: .}))}]' --args "$@" <"$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"
 }
 
+# forget_starts: drop the journaled labels, so a fixture passed again and again never meets the cap on starts.
+forget_starts() {
+  local j="$T/store/o__r/journal.tsv"
+  awk -F'\t' '$3 != "label"' "$j" >"$FX/j" && cp "$FX/j" "$j"
+  git -C "$T/store" commit -qam "forget starts" && git -C "$T/store" push -q origin HEAD:main
+}
+
 set_issue() { jq "(.[] | select(.number == $1)) |= ($2)" "$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"; }

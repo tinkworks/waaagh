@@ -48,7 +48,8 @@ Deleting a routine is permanent: its run history and its webhook triggers go wit
 6. **Optional cleanup.** Do this only if the user asked, and if the repository will not travel
    again:
    - delete the labels: `gh label delete <name> --repo R --yes`, for `cloud-ready`,
-     `cloud-dispatch`, `cloud-dispatched`, `cloud-repair` and `cloud-review`;
+     `cloud-dispatch`, `cloud-dispatched`, `cloud-repair`, `cloud-repairing`, `cloud-review`,
+     `cloud-reviewing` and `cloud-triaging`;
    - remove `.claude/briefs/` and `.github/workflows/app-broker.yml` by PR;
    - make sure `travel-guard.sh status --repo R` reports off.
 7. **Report.** List what was disabled, deleted and verified, and anything left in place.

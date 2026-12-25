@@ -17,7 +17,10 @@
 #        app-broker.sh workflow [--ref REF | --sha SHA] [--repo OWNER/REPO]
 #        app-broker.sh doctor [--repo OWNER/REPO]
 #   status  dispatch op=status: the App posts orchestrate/review=STATE (default success) on SHA,
-#           which must still be the PR's head when the run starts
+#           which must still be the PR's head when the run starts. The run refuses without proof of a
+#           review of SHA (#675): a comment on PR N by a broker caller with a line of its own
+#           `<!-- waaagh:review SHA VERDICT -->`, whose newest VERDICT matches STATE (success: ship;
+#           failure: fix-first or rethink)
 #   merge   dispatch op=merge: the run merges PR N at SHA only if the newest orchestrate/review on
 #           SHA is success and was posted by the App itself
 #   rerun   dispatch op=rerun: the App re-runs the failed jobs of workflow run ID (--full: every
@@ -100,7 +103,8 @@ bad() { echo "app-broker.sh: $1" >&2; exit 2; }
 [[ -z "$repo" || "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || bad "--repo must be OWNER/REPO"
 rd() { "$here/gh-read.sh" -- "$@" 2>/dev/null; }
 
-# actors_read REPO: reads into owner, owner_type, actors (the value; empty when unset), actors_state
+# actors_read REPO: reads into owner, owner_type, actors (the value, the repository's or else the
+# organization's, which actors_from then says; empty when neither is set), actors_state
 # (set, unset or unreadable) and me (the login running this, the one that dispatches). The fix, if
 # one is needed, goes into actors_fix (a gh variable set command) and actors_note says why.
 actors_read() {
@@ -111,11 +115,19 @@ actors_read() {
   me=$(rd api user --jq .login) || me=""
   actors=$(rd api "repos/$r/actions/variables/APP_BROKER_ACTORS" --jq .value) || rc=$?
   if ((rc == 0)); then actors_state="set"; elif ((rc == 3)); then actors_state=unset actors=""; else actors_state=unreadable actors=""; fi
+  # The job reads vars.APP_BROKER_ACTORS: without a repository variable that is the organization's.
+  actors_from=""
+  if [[ "$actors_state" == unset && "$owner_type" != User ]]; then
+    if actors=$(rd api --paginate "repos/$r/actions/organization-variables?per_page=100" --jq '.variables[] | select(.name == "APP_BROKER_ACTORS") | .value'); then
+      [[ -z "$actors" ]] || actors_state="set" actors_from=" (the organization's variable)"
+    else actors_state=unreadable actors=""; fi
+  fi
   want=${me:-LOGIN} actors_fix="" actors_note=""
   case "$actors_state" in
     set)
       if [[ -n "$me" && ",${actors// /}," != *",$me,"* ]]; then
-        actors_note="APP_BROKER_ACTORS on $r is \"$actors\", without $me, the login that dispatches (the owner's, as cloud routines and Hive workers do)"
+        actors_note="APP_BROKER_ACTORS on $r is \"$actors\"$actors_from, without $me, the login that dispatches (the owner's, as cloud routines and Hive workers do)"
+        [[ -z "$actors_from" ]] || actors_note+="; the fix sets a repository variable, which then overrides the organization's"
         actors_fix="gh variable set APP_BROKER_ACTORS --repo $r --body \"${actors// /},$me\""
       fi ;;
     unset)
@@ -159,7 +171,7 @@ if [[ "$op" == workflow ]]; then
     if [[ -n "$actors_note" ]]; then
       { echo "app-broker.sh: $actors_note. Set it (the owner's step):"; echo "  $actors_fix"; } >&2
     else
-      echo "app-broker.sh: APP_BROKER_ACTORS on $repo: ${actors:-unset (the owner, $owner)}" >&2
+      echo "app-broker.sh: APP_BROKER_ACTORS on $repo: ${actors:-unset (the owner, $owner)}$actors_from" >&2
     fi
   fi
   exit 0
@@ -208,7 +220,7 @@ if [[ "$op" == doctor ]]; then
     problems+=("the broker workflow does not pin actions/app-broker to a commit")
   fi
   case "$actors_state" in
-    set) echo "callers: $actors" ;;
+    set) echo "callers: $actors$actors_from" ;;
     unset) [[ "$owner_type" == User ]] && echo "callers: unset: the owner ($owner) only" || echo "callers: unset: refused on an organization" ;;
     unreadable) echo "callers: unknown (APP_BROKER_ACTORS unreadable)" ;;
   esac

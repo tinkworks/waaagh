@@ -21,6 +21,9 @@ is the whole gate. The state of the default branch is not part of it:
   report. `pr-merge.sh --main-fix` is accepted and does nothing; exit 4 is no longer used.
 - A PR whose own checks are red never merges, main green or red. Fixing main does not lower that bar.
 - Post-merge workflows (push to main) are never required checks on a PR.
+- On a repository mek judges (`<state dir>/ci-judge`, `mek-check.sh`), a PR's own checks are `mek`, plus
+  any other check GitHub requires. Main is red when mek's check on its newest commit is; mek posts none
+  for a push to main, so without one main is judged by its workflow runs, as elsewhere.
 
 ## Exactly one worklane owns a red main
 

@@ -20,6 +20,11 @@
 #                      (unknown or unclassified) is also rerunnable when the log tail of each of its
 #                      failed jobs shows a package-mirror fetch failure (#297). Also on with
 #                      ORCHESTRATE_MAIN_AUTO_RERUN=1.
+# A repository mek judges (<state dir>/ci-judge, mek-check.sh; #755): mek's own `mek` check on the
+# branch's newest commit is the verdict, green or red, and no workflow run is read (--workflow and
+# --auto-rerun do nothing then). mek posts none for a push to the default branch, only for a pull
+# request or a merge group, whose commit the branch may now be at: with no check there, the branch is
+# judged by its workflow runs as below, and one line on stderr says so.
 # Policy: each workflow is judged by its newest COMPLETED run (cancelled and skipped runs aside),
 # not by a run on the current head; the output names the SHA each verdict comes from. A run is
 # judged by its newest attempt. A rerun still going (run_attempt > 1, queued or in progress) that
@@ -36,7 +41,9 @@
 #         rerun-failed after a rerun failed again, rerun-pending while the requested rerun has not
 #         started; surface it, a fix lane takes it) or error (<what> requested, full, refused,
 #         failed or unverified per run: `triage-tick.sh rerun`'s answer)
-#       | "unknown <reason>": no completed run yet, the run list could not be read, or a workflow
+#       | "green <sha> mek@<sha>" | "red <sha> mek=failure": mek's verdict (`mek-check.sh why` says why)
+#       | "unknown <reason>": mek is still judging the commit or its check could not be read,
+#         no completed run yet, the run list could not be read, or a workflow
 #         has no usable evidence: missing=<name>(pending|rerun-in-progress|startup-failure-only|
 #         not-in-window|no-run),...
 # Exit: 0 green (MAIN_RED cleared) | 1 red (MAIN_RED written) | 2 unknown (MAIN_RED left as it was)
@@ -66,6 +73,22 @@ done
 repo=$(orch_repo "$repo")
 [[ -n "$branch" ]] || branch=$(orch_default_branch "$repo")
 state=$(orch_state_dir "$repo")
+
+# mek judges (#755): its check on the branch's newest commit, when there is one, is the verdict.
+jrc=0; orch_ci_judge "$repo" >/dev/null || jrc=$?
+((jrc != 2)) || { echo "unknown the ci-judge setting is not understood (mek-check.sh -h)"; exit 2; }
+if ((jrc == 0)); then
+  said=$(orch_run mek-check.sh state --repo "$repo" --branch "$branch" 2>/dev/null) || said=unreadable
+  read -r mstate msha _ <<<"$said"
+  case "$mstate" in
+    success) echo "green ${msha:0:9} mek@${msha:0:9}"; rm -f "$state/MAIN_RED"; exit 0 ;;
+    failure) verdict="red ${msha:0:9} mek=failure"; echo "$verdict"
+      printf '%s\n%s\n' "$verdict" "$(orch_iso "$(orch_now)")" >"$state/MAIN_RED"; exit 1 ;;
+    pending) echo "unknown missing=mek(pending)"; exit 2 ;;
+    none) echo "main-health.sh: mek posted no check on the newest commit of $branch; judged by its workflow runs" >&2 ;;
+    *) echo "unknown mek's check on $branch could not be read"; exit 2 ;;
+  esac
+fi
 json_list() { if (($#)); then printf '%s\n' "$@" | jq -R . | jq -sc .; else echo '[]'; fi; }
 
 # actions/runs directly, one page: `gh run list` also calls actions/workflows to resolve names,

@@ -69,6 +69,13 @@
 # job id (a rerun attempt); across runs of the same workflow and check, only a CANCELLED result,
 # by a newer run; a legacy status context, by its own newer status. Without a run id nothing is
 # superseded, so every instance counts. A cancelled check otherwise counts as failed.
+# A repository mek judges (<state dir>/ci-judge, mek-check.sh; #755): mek's own `mek` check on the head
+# is the CI answer. Of the other checks only those GitHub requires on the base still count (it refuses
+# the merge without them); every other one is dropped, red or not. A head mek has not answered on is
+# WAIT pending:mek, a `mek` that ended in anything but success is fail:mek, one that can't be read is
+# checks=unknown, and a check named `mek` by anyone but mek's App is no answer. --min-pass is then at
+# most 1. One read per candidate PR, PR_READY_REST_JOBS at a time. Without the setting nothing changes;
+# with one that is not understood there are no verdicts (exit 3).
 # --author defaults to the authenticated gh user; repeat it to add e.g. app/dependabot.
 # --ignore-check drops an advisory check from every count (repeatable); --advisory-file adds the
 # names in <state dir>/advisory-checks the same way (#412). Only callers that pass it are affected. --min-pass (default 1)
@@ -153,6 +160,9 @@ fi
 if [[ "$advisory" == yes ]]; then
   while IFS= read -r c; do [[ -z "$c" ]] || ignores+=("$c"); done < <(orch_advisory_checks "$repo")
 fi
+judge_rc=0; judge=$(orch_ci_judge "$repo") || judge_rc=$?
+((judge_rc != 2)) || { echo "pr-ready: the ci-judge setting of $repo is not understood; no verdicts (mek-check.sh -h)" >&2; exit 3; }
+[[ -z "$judge" ]] || ((min_pass <= 1)) || min_pass=1
 # The hold file (hold.sh) is the merge loop's list of holds: each one is skipped like --hold (#196).
 while IFS= read -r h; do [[ -z "$h" ]] || holds+=("$h"); done < <("$here/hold.sh" prs --repo "$repo" 2>/dev/null || true)
 # The latest internal review verdict gates selection too (#206): {"<pr>": "<verdict>"} for non-ship.
@@ -288,14 +298,16 @@ rest_each() {
     sh "$rest" "$sub" "$repo" {} "$( [[ "$sub" == view ]] && echo --checks)" "$restdir"
 }
 unread=""
-if [[ "$api" == rest ]]; then
-  restdir="$diag_dir/.rest-$$"; mkdir -p "$restdir"
-  trap 'rm -rf "$restdir" "${tfile:-}" "${tfile:-}.in"' EXIT
-  cands=()
+cands=()
+if [[ "$api" == rest || -n "$judge" ]]; then
   while IFS= read -r n; do [[ -z "$n" ]] || cands+=("$n"); done < <(jq -r --argjson authors "$authors_json" \
     --arg base "$base" --arg only_pr "$only_pr" '.[] | select($only_pr == "" or (.number | tostring) == $only_pr)
       | select((.author.login as $a | $authors | index($a)) and .baseRefName == $base
                and (.isDraft | not) and (.isCrossRepository | not)) | .number' <<<"$prs")
+fi
+if [[ "$api" == rest ]]; then
+  restdir="$diag_dir/.rest-$$"; mkdir -p "$restdir"
+  trap 'rm -rf "$restdir" "${tfile:-}" "${tfile:-}.in"' EXIT
   rest_each view ${cands[@]+"${cands[@]}"}
   for n in ${cands[@]+"${cands[@]}"}; do
     [[ -f "$restdir/view-$n.bad" ]] || continue
@@ -306,6 +318,28 @@ if [[ "$api" == rest ]]; then
   prs=$({ cat "$restdir"/view-*.out 2>/dev/null || true; } | jq -sc --slurpfile prs <(printf '%s\n' "$prs") '
     $prs[0] as $prs | (map(select(type == "object" and has("number")) | {key: (.number | tostring), value: del(.state)}) | from_entries) as $by
     | $prs | map($by[.number | tostring] // .)')
+fi
+# mek judges (#755): each candidate's roll-up becomes mek's own answer on its head plus the checks
+# GitHub requires. The roll-up names no App, so mek's check is read on its own (mek-check.sh state).
+if [[ -n "$judge" ]] && ((${#cands[@]})); then
+  # shellcheck disable=SC2016  # expanded by the sh that xargs starts
+  mek_said=$(jq -r --args '.[] | select(.number | tostring | IN($ARGS.positional[])) | "\(.number) \(.headRefOid)"' "${cands[@]}" <<<"$prs" |
+    xargs -P "${PR_READY_REST_JOBS:-4}" -L 1 sh -c \
+      's=$("$1" state --repo "$2" --sha "$4" 2>/dev/null </dev/null) || s=unreadable; printf "%s\t%s\n" "$3" "${s%% *}"' \
+      sh "$(orch_script_path mek-check.sh)" "$repo") || mek_said=""
+  for n in "${cands[@]}"; do
+    case "$(awk -F'\t' -v n="$n" '$1 == n { print $2 }' <<<"$mek_said")" in
+      success | failure | pending | none) ;;
+      *) note "PR $n: mek's check could not be read"; [[ " $unread" == *" $n "* ]] || unread+="$n " ;;
+    esac
+  done
+  prs=$(jq -c --arg said "$mek_said" --argjson required "$required" '
+    ($said | split("\n") | map(select(. != "") | split("\t") | {key: .[0], value: .[1]}) | from_entries) as $mek
+    | map(if $mek[.number | tostring] == null then . else
+        $mek[.number | tostring] as $s
+        | .statusCheckRollup = [(.statusCheckRollup // [])[] | select((.name // .context) as $n | $n != "mek" and ($required | index($n)) != null)]
+          + [{__typename: "CheckRun", name: "mek", status: (if $s == "success" or $s == "failure" then "COMPLETED" else "IN_PROGRESS" end),
+              conclusion: (if $s == "success" then "SUCCESS" elif $s == "failure" then "FAILURE" else "" end)}] end)' <<<"$prs")
 fi
 # A ship verdict pinned to another head than the PR's holds it as review:stale, unless only
 # GitHub-made update-branch merges came after the reviewed head (orch_review_covers, #210).

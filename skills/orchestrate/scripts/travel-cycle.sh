@@ -339,9 +339,18 @@ fi
 triage_asked=0   # the main-red issue, once this pass asked for its triage: step 7 leaves it alone
 if [[ "$main" == red ]]; then
   red_runs=$(grep -oE '\([0-9]+\)' <<<"$health" | tr -d '()' | sort -u | paste -sd, - || true)
+  # mek's verdict (#755) names a commit, not a run: that commit's checks, and mek's reason, stand for the runs.
+  mek_red=""
+  if [[ -z "$red_runs" && "$health" =~ ^red\ ([0-9a-f]{7,40})\ mek=failure ]]; then
+    mek_red=${BASH_REMATCH[1]}; red_runs="mek@$mek_red"
+  fi
   seen=$(awk -F'\t' '$3 == "main-red" { d = $4 } END { print d }' "$sdir/journal.tsv" 2>/dev/null || true)
   if [[ -n "$red_runs" && "$seen" != *"runs=$red_runs" ]]; then
     links=$(tr ',' '\n' <<<"$red_runs" | sed "s|^|- https://github.com/$repo/actions/runs/|")
+    if [[ -n "$mek_red" ]]; then
+      links=$(orch_run mek-check.sh why --repo "$repo" --sha "$mek_red" --line 2>/dev/null) || links="mek's reason could not be read"
+      links=$(printf -- '- https://github.com/%s/commit/%s/checks\n\n```text\n%s\n```' "$repo" "$mek_red" "$(tr '`' "'" <<<"$links")")
+    fi
     text=$(printf 'The default branch is red (main-health.sh, traveling mode):\n\n`%s`\n\nRed runs:\n%s\n\nworker-triage reads these runs and comments with a diagnosis.' "$health" "$links")
     red=$(orch_run gh-issues.sh issues --repo "$repo" --label main-red --fields number,labels,updatedAt --limit 20 2>/dev/null |
       jq -c '[.[] | select(any(.labels[]?; .name == "main-red"))] | first // empty' 2>/dev/null || true)

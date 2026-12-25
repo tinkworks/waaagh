@@ -296,3 +296,15 @@ load travel-cycle-common
   grep -qxF 'gh api -X POST repos/o/r/issues/50/labels -f labels[]=cloud-repair' "$FX/calls"
   [[ "$output" == *"repairs=1 "* ]]
 }
+
+@test "mek's red main files one main-red issue with the commit's checks and mek's reason (#755)" {
+  echo 1 >"$FX/main-rc"; echo 'red aaaaaaaaa mek=failure' >"$FX/health"
+  stub mek-check.sh 'echo "mek red aaaaaaaaa: Failed: \`test\`: exit 101"'
+  cyc
+  grep -q 'title=main is red: mek' "$FX/calls"
+  grep -qF -- '- https://github.com/o/r/commit/aaaaaaaaa/checks' "$FX/calls"
+  grep -qF "mek red aaaaaaaaa: Failed: 'test': exit 101" "$FX/calls"
+  grep -q 'runs=mek@aaaaaaaaa' "$T/store/o__r/journal.tsv"
+  : >"$FX/calls"; cyc
+  [ "$(calls 'issues -f title=')" -eq 0 ]
+}

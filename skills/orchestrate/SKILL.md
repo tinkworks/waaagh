@@ -941,6 +941,9 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
   milestone's issues, use its title (`gh issue list --milestone "Debugging tools"`); look the title
   up by number with `gh api repos/O/R/milestones/N --jq .title`. Wrap every gh call in a loop with
   `timeout`.
+- **mek as the CI gate.** With the line `mek` in `<state dir>/ci-judge` (written on the owner's word, once
+  mek's pipeline covers what CI does), `pr-ready.sh` and `main-health.sh` take mek's one check as the
+  answer, and `"$SCRIPTS/mek-check.sh" why` says why it is red. Without the file nothing changes.
 - A classifier that reads only PR workflows misses push and default-branch runs; feed it both.
 - On slow platforms, setup and hook timeouts often surface as unnamed or anonymous failures:
   triage them as timeout headroom, not regression.

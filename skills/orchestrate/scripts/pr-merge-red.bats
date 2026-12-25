@@ -399,3 +399,18 @@ STUB
   [ "$(latest)" = ship ]
   grep -q $'\tred: repair not recorded (review-ledger.sh exit 5)' "$STATE/merges.log"
 }
+
+@test "a red mek goes to repair with mek's own reason, and with no reason nothing is recorded (#755)" {
+  printf '1\tBLOCK\tabcdef012\tMERGEABLE\t0\tfail:mek\n' >"$FX/row"
+  printf '#!/usr/bin/env bash\necho "mek-check $*" >>"$FX/calls"\n[ ! -f "$FX/mek-rc" ] || exit 9\necho "mek red abcdef012: Failed: test: Failed with exit code 101"\n' >"$STUBS/mek-check.sh"
+  chmod +x "$STUBS/mek-check.sh"
+  echo mek >"$STATE/ci-judge"
+  touch "$FX/mek-rc"; red
+  [ "$status" -eq 9 ]; [ "$(latest)" = ship ]
+  rm "$FX/mek-rc"; red
+  [ "$status" -eq 16 ]
+  [ "$(latest)" = fix-first ]
+  [[ "$("$SCRIPTS/review-ledger.sh" latest --repo o/r --pr 1)" == *"red: mek: mek red abcdef012: Failed: test: Failed with exit code 101"* ]]
+  [ "$(count "mek-check why --repo o/r --sha $HEAD --line")" -eq 2 ]
+  [ "$(count job-log)" -eq 0 ]
+}

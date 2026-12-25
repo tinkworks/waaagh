@@ -1082,9 +1082,11 @@ forbid_why() { printf '%s' "$1 is in the orchestrator's checkout $2 ($state_root
 
 # deny ID MSG, ask ID MSG: record a decision. ID is the rule's stable id (#638; the table in
 # lane-safety.md): it ends MSG in the reason as [ID] and goes to the decision log.
-denies="" asks="" line_bg=no deny_ids=() ask_ids=()
+# more (dynamic scope): yes while a finding is one more on a line that may be refused for a rewrite
+# anyway (#704): it does not turn that refusal into a question (own_ids: the ask_ids without it).
+denies="" asks="" line_bg=no deny_ids=() ask_ids=() own_ids=()
 deny() { denies="${denies:+$denies; }$2 [$1]"; deny_ids+=("$1"); }
-ask() { asks="${asks:+$asks; }$2 [$1]"; ask_ids+=("$1"); }
+ask() { asks="${asks:+$asks; }$2 [$1]"; ask_ids+=("$1"); [[ "${more:-no}" == yes ]] || own_ids+=("$1"); }
 # lane_deny ID MSG: a lane-mode rule; denied in a known lane, asked in the owner's own worktree session.
 lane_deny() {
   if is_known; then deny "$1" "$2"
@@ -1494,7 +1496,7 @@ check_delete() {
       glob_refuse ls-read-delete "$what $w" "it deletes the paths a loop reads from its input, which the hook cannot see; list them and delete literal paths"; return 0
     fi
     may_words "$w"
-    for m in ${maw[@]+"${maw[@]}"}; do check_delete "$m" "$base" "$what $w, which may be" "$rec"; done
+    for m in ${maw[@]+"${maw[@]}"}; do more=yes check_delete "$m" "$base" "$what $w, which may be" "$rec"; done
     return 0
   fi
   mk="${#denies}.${#asks}"
@@ -1573,7 +1575,7 @@ judge_delete() {
   local w=$1 base=$2 what=$3 rec=$4 t glob=no prefix="" r
   t=$(expand "$w" "$base") || return 0
   # A path read from xargs's input (xargs_sh, #580).
-  if [[ "$t" == "$xin"* ]]; then glob_refuse ls-xargs-delete "$what" "it deletes the paths read from xargs's input, which the hook cannot see; list them and delete literal paths"; return 0; fi
+  if [[ "$t" == "$xin"* ]]; then more=${xmore:-no} glob_refuse ls-xargs-delete "$what" "it deletes the paths read from xargs's input, which the hook cannot see; list them and delete literal paths"; return 0; fi
   # A glob is judged by the directory it lists (t) and the literal start of the globbed name
   # (prefix): "dir/*" empties dir, "dir/x*" reaches only the entries starting with x.
   case "${5:-}:$t" in
@@ -1694,7 +1696,7 @@ check_write() {
   else
     # A value it may hold (may_words): judged by each.
     may_words "$w"
-    for m in ${maw[@]+"${maw[@]}"}; do check_write "$m" "$base" "$what $w, which may be"; done
+    for m in ${maw[@]+"${maw[@]}"}; do more=yes check_write "$m" "$base" "$what $w, which may be"; done
     # Given more than one literal value: judged by each.
     [[ "${depth:-0}" == 0 && "$w" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?([/.-].*)?$ ]] || return 0
     local name=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]} k
@@ -1722,7 +1724,7 @@ judge_write() {
   local t f rt why=${4:-"writes outside the lane worktree $lane; enter the worktree (EnterWorktree) and use the edit tools"}
   t=$(expand "$1" "$2") || return 0
   # A path read from xargs's input (xargs_sh, #580): in a lane, refused, as `xargs tee` is.
-  if [[ "$t" == "$xin"* ]]; then [[ -z "$lane" ]] || lane_deny ls-xargs-write "$3: it writes the paths read from xargs's input, which the hook cannot see; name literal paths"; return 0; fi
+  if [[ "$t" == "$xin"* ]]; then [[ -z "$lane" ]] || more=${xmore:-no} lane_deny ls-xargs-write "$3: it writes the paths read from xargs's input, which the hook cannot see; name literal paths"; return 0; fi
   if f=$(forbidden "$t"); then deny ls-forbidden "$3: $(forbid_why "$t" "$f")"; return 0; fi
   [[ -n "$lane" ]] || return 0
   if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t" || { claude_user_dir "$t" && ! is_known; }; }; then lane_deny ls-write-outside "$3: $why"; return 0; fi
@@ -5077,7 +5079,7 @@ analyze_simple() {
       # Start paths (find_starts), wherever they stand: of the words as typed, and of those with a variable's value split.
       local fg_done=no fw_wide=no fvals=() gargs=() typed=("${a[@]}")
       find_words
-      local u k starts=() del=no xdel=no fl=no fh=no maxd=-1 fl_done=no fl_why="" fls=() fla=() flx=()
+      local u k xmore=no starts=() del=no xdel=no fl=no fh=no maxd=-1 fl_done=no fl_why="" fls=() fla=() flx=()
       find_starts ${typed[@]+"${typed[@]}"}
       if [[ "${typed[*]:-}" != "${a[*]:-}" ]]; then
         local ty=("${starts[@]}") tfl=$fl tfh=$fh
@@ -5095,7 +5097,7 @@ analyze_simple() {
         u=no t=${xrepl//$'\021\022'/'{}'}
         [[ -n "$t" ]] || u=yes
         [[ -z "$t" ]] || for ((k = 0; k < n; k++)); do [[ "${a[k]//$'\021\022'/'{}'}" != *"$t"* ]] || u=yes; done
-        [[ $u == no ]] || starts+=("$xin")
+        [[ $u == no ]] || { starts+=("$xin"); xmore=yes; }
       fi
       # Commands judged from here on run inside this find (#566): no link_maker of theirs counts.
       local find_lvl=$((${find_lvl:-0} + 1))
@@ -5145,7 +5147,7 @@ analyze_simple() {
         case "${a[k]}" in -fprint | -fprint0 | -fprintf | -fls)
           t=${a[k+1]:-}
           [[ $via_xargs == no ]] || { [[ -n "$xrepl" && "${t//$'\021\022'/'{}'}" != *"${xrepl//$'\021\022'/'{}'}"* ]] || [[ -z "$xrepl" && -n "$t" ]]; } || t=$xin
-          check_write "$t" "$base" "find ${a[k]}" ;;
+          more=yes check_write "$t" "$base" "find ${a[k]}" ;;
         esac
         case "${a[k]}" in -exclude | -o | -or | '!' | -not | , | '(' | ')' | $'\024'* | $'\025'*) fcx=yes ;; esac
         if [[ $fact == no ]]; then
@@ -5454,7 +5456,7 @@ analyze_simple() {
           { ! xs=$(expand "$t" "$base") || [[ -L "$xs" || ! -d "$xs" ]]; }; then
           find_links || ask ls-find-links "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"
           for ((xf = 0; xf < ${#fls[@]}; xf++)); do
-            [[ ${flx[xf]} == no ]] || check_write "${fla[xf]}" "$base" "find ${a[j]} $xw (a link the next run follows)"
+            [[ ${flx[xf]} == no ]] || more=yes check_write "${fla[xf]}" "$base" "find ${a[j]} $xw (a link the next run follows)"
           done
         fi
         if [[ $fl == yes || $xsf == yes || $xdir == yes || $xsl == yes ]] || ((xdi >= 0)); then
@@ -5864,7 +5866,8 @@ elif [[ -n "$asks" ]]; then
   decision=ask reason="lane safety (lane-safety.md): $asks"
   # Text the hook cannot read is refused once per session, for a rewrite, before the owner is asked
   # (#704): a deny stops more than an ask. WAAAGH_LANE_SAFETY_REWRITE=ask asks at once.
-  if [[ "${WAAAGH_LANE_SAFETY_REWRITE:-deny}" != ask ]] && rewritable "$(rule_ids "${ask_ids[@]}")" && rewrite_first; then
+  ((${#own_ids[@]})) || own_ids=("${ask_ids[@]}")
+  if [[ "${WAAAGH_LANE_SAFETY_REWRITE:-deny}" != ask ]] && rewritable "$(rule_ids "${own_ids[@]}")" && rewrite_first; then
     decision=deny reason="lane safety (lane-safety.md; write the command so the hook can read it: literal absolute paths, the program named, one step per call; the same command again asks the owner): ${asks// (this worktree is no registered lane: approve only if you are the owner)/}"
   fi
 fi

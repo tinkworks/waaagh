@@ -170,3 +170,23 @@ ways_out() {
   expect allow 'rm -f $X/{a}/keep' "$LANE"
   done_
 }
+
+# owner CMD: the verdict in a worktree that is no registered lane, with a session id.
+owner() {
+  local out
+  out=$(jq -cn --arg c "$1" --arg d "$T/own" '{session_id: "s1", tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
+    ORCHESTRATE_STATE_DIR="$T/state2" "$SCRIPTS/lane-safety.sh")
+  jq -r '.hookSpecificOutput.permissionDecision' <<<"$out"
+}
+
+@test "a finding of #902 beside a refusal for a rewrite leaves it a refusal (#704)" {
+  git -C "$MAIN" worktree add -q "$T/own" -b own
+  mkdir -p "$T/own/sub"
+  local c
+  for c in 'find sub -fprint ../main/zz -name x $OPTS' 'find sub -fprint ../main/zz; rm -rf $Y' 'rm -rf $Y; true && F=../main/x; echo y > $F' \
+    'rm -rf $Y; echo a | xargs find sub -delete' 'rm -rf $Y; find sub | while read -r f; do rm "$f"; done'; do
+    [ "$(owner "$c")" = deny ] || { echo "[$c]: not deny"; return 1; }
+    [ "$(owner "$c")" = ask ] || { echo "[$c] again: not ask"; return 1; }
+  done
+  [ "$(owner 'find sub -fprint ../main/zz')" = ask ]
+}

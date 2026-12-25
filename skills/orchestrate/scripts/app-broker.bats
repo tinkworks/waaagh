@@ -532,7 +532,7 @@ move: a workflow on any branch can still read the key: delete the organization s
   org_actors "someone"
   doctor
   [ "$status" -eq 1 ]
-  [[ "$output" == *'problem: APP_BROKER_ACTORS on tinkworks/r is "someone", without kaeawc'* && "$output" == *'--body "someone,kaeawc"' ]]
+  [[ "$output" == *'problem: APP_BROKER_ACTORS on tinkworks/r is "someone" (the organization'"'"'s variable), without kaeawc'* && "$output" == *'--body "someone,kaeawc"' ]]
   # The repository's own variable wins.
   echo kaeawc >"$FX/t/actors"
   doctor
@@ -543,6 +543,24 @@ move: a workflow on any branch can still read the key: delete the organization s
   doctor
   [ "$status" -eq 0 ]
   [[ "$output" == *"callers: unknown (APP_BROKER_ACTORS unreadable)"* ]]
+}
+
+@test "workflow --repo says when the list is the organization's, and that the fix overrides it" {
+  target
+  org_actors "kaeawc"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --repo tinkworks/r
+  [ "$status" -eq 0 ]
+  [ "$stderr" = "app-broker.sh: APP_BROKER_ACTORS on tinkworks/r: kaeawc (the organization's variable)" ]
+  org_actors "someone"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --repo tinkworks/r
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"is \"someone\" (the organization's variable), without kaeawc"* ]]
+  [[ "$stderr" == *"the fix sets a repository variable, which then overrides the organization's. Set it"* ]]
+  [[ "$stderr" == *'--body "someone,kaeawc"' ]]
+  # The repository's own list is not called the organization's.
+  echo "someone" >"$FX/t/actors"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --repo tinkworks/r
+  [[ "$stderr" == *'is "someone", without kaeawc'* && "$stderr" != *"the organization's"* ]]
 }
 
 @test "doctor says where the App's key can be read, and what is left to move (#673)" {

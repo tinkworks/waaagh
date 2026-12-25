@@ -123,7 +123,8 @@ actors_read() {
   case "$actors_state" in
     set)
       if [[ -n "$me" && ",${actors// /}," != *",$me,"* ]]; then
-        actors_note="APP_BROKER_ACTORS on $r is \"$actors\", without $me, the login that dispatches (the owner's, as cloud routines and Hive workers do)"
+        actors_note="APP_BROKER_ACTORS on $r is \"$actors\"$actors_from, without $me, the login that dispatches (the owner's, as cloud routines and Hive workers do)"
+        [[ -z "$actors_from" ]] || actors_note+="; the fix sets a repository variable, which then overrides the organization's"
         actors_fix="gh variable set APP_BROKER_ACTORS --repo $r --body \"${actors// /},$me\""
       fi ;;
     unset)
@@ -167,7 +168,7 @@ if [[ "$op" == workflow ]]; then
     if [[ -n "$actors_note" ]]; then
       { echo "app-broker.sh: $actors_note. Set it (the owner's step):"; echo "  $actors_fix"; } >&2
     else
-      echo "app-broker.sh: APP_BROKER_ACTORS on $repo: ${actors:-unset (the owner, $owner)}" >&2
+      echo "app-broker.sh: APP_BROKER_ACTORS on $repo: ${actors:-unset (the owner, $owner)}$actors_from" >&2
     fi
   fi
   exit 0

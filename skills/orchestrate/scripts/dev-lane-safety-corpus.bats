@@ -71,6 +71,25 @@ replay() { run "$CORPUS" --corpus "$T/c.tsv" --hook "$T/hook" -j 2; echo "$outpu
   [[ "$output" == *"2 agree; 1 findings"* ]]
 }
 
+@test "a row with several rule ids: the hook must refuse by each, in any order (as the decision log has them)" {
+  printf 'rm a\tlane\tdeny\tls-silenced,ls-rm-var\tbats:x\nrm b\tlane\tdeny\tls-rm-var,ls-protected\tbats:x\n' >"$T/c.tsv"
+  stub deny "one [ls-silenced]; two [ls-rm-var]"
+  replay
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"corpus.tsv:2: "*"deny as expected, but by [ls-rm-var,ls-silenced], not [ls-rm-var,ls-protected]"* ]]
+  [[ "$output" == *"2 rows replayed, 1 agree; 1 findings"* ]]
+}
+
+@test "the caller's lane-safety settings do not reach the hook: its decision log gets no corpus row" {
+  printf 'ls\tlane\tallow\t-\tbats:x\n' >"$T/c.tsv"
+  printf '#!/bin/sh\ncat >/dev/null\nenv | grep "^WAAAGH_LANE_SAFETY\|^WAAAGH_LANE_FORBID" >"%s"\nexit 0\n' "$T/env" >"$T/hook"; chmod +x "$T/hook"
+  export WAAAGH_LANE_SAFETY_LOG=$T/mine.tsv WAAAGH_LANE_SAFETY_REWRITE=off WAAAGH_LANE_FORBID=$T
+  replay
+  [ "$status" -eq 0 ]
+  [ -f "$T/env" ]
+  [ ! -s "$T/env" ] || { cat "$T/env"; return 1; }
+}
+
 @test "a hook that crashes is a finding, not an allow" {
   printf 'ls\tlane\tallow\t-\tbats:x\n' >"$T/c.tsv"
   printf '#!/bin/sh\ncat >/dev/null\nexit 1\n' >"$T/hook"; chmod +x "$T/hook"

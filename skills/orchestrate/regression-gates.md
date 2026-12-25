@@ -153,6 +153,13 @@ The TLA+ models under `models/` (#478) are a gate, in `.github/workflows/models.
   An empty reason, or the literal `<reason>`, does not count. The check is its own workflow
   (`model-guard.yml`) and re-runs when the body is edited. A lane that touches a covered script
   writes that line, or the model change, in its PR before review.
+- **A changed invariant comes with its model.** The reviewer answers `invariant-changed: yes|no`
+  (`roles/review.md`, #496). A `yes` needs the covering model updated and checked in the same PR, and
+  each new invariant listed under `## Changed invariants` for owner sign-off. `review-ledger.sh`
+  records a ship without the line or the list as `incomplete`. `stale-guard.sh` reads the same lines
+  from the PR body or the reviewer's findings file and fails when a listed model file did not change;
+  `model-unaffected:` does not excuse that. A lane that knows it changes an invariant writes both
+  in its PR body, so CI checks it before review.
 - **Review rule, not a CI check.** A new script that takes a lock or mutates shared state should
   get a `coverage.tsv` row and a model, or a PR line saying why not. Nothing enforces this:
   `stale-guard.sh` looks only at scripts already listed in `coverage.tsv`.

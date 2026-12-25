@@ -6,8 +6,8 @@
 #
 # A row: cmd<TAB>cwd class (lane, main, outside)<TAB>expected decision<TAB>rule id<TAB>source; `#`
 # lines are comments. In cmd, <lane> and <checkout> stand for the sandbox's paths and <nl> for a
-# newline. When the rule id is an ls- id, the hook must also refuse by that rule (not checked for a
-# hook from before the ids, #638); an allow's is `-`.
+# newline. When the rule id is an ls- id, or several joined by commas in any order, the hook must also
+# refuse by each of them (not checked for a hook from before the ids, #638); an allow's is `-`.
 #
 # The corpus is public, so every row it replays must already be scrubbed: home is $HOME, and there is
 # no token, email address, or session or scratchpad id. One that is not is a finding, named by its
@@ -130,6 +130,13 @@ hook=$(cd "$(dirname "$hook")" && pwd)/${hook##*/}
 
 findings=0
 finding() { printf '%s\n' "$1"; findings=$((findings + 1)); }
+# has_ids WANT GOT: every id of the comma-separated WANT is in GOT. The decision log keeps the order the
+# rules were met in, judge sorts them.
+has_ids() {
+  local id want
+  IFS=, read -ra want <<<"$1"
+  for id in "${want[@]}"; do [[ ",$2," == *",$id,"* ]] || return 1; done
+}
 
 # rows: n US cmd US cwd US expected US rule US source, for the well-formed rows this replays.
 : >"$work/malformed"
@@ -182,7 +189,7 @@ while IFS=$'\037' read -r l cmd cwd exp rule src && IFS=$'\037' read -r _ got by
   if [[ "$got" != "$exp" ]]; then
     finding "corpus.tsv:$l: $src ($cwd) \`$cmd\`: expected $exp [$rule], the hook says $got${by:+ [$by]}"
     echo "$exp -> $got" >>"$work/changed"
-  elif [[ "$ids" == yes && "$rule" == ls-* && ",$by," != *",$rule,"* ]]; then
+  elif [[ "$ids" == yes && "$rule" == ls-* ]] && ! has_ids "$rule" "$by"; then
     finding "corpus.tsv:$l: $src ($cwd) \`$cmd\`: $got as expected, but by [$by], not [$rule]"
     echo "$got by another rule" >>"$work/changed"
   else

@@ -93,8 +93,8 @@ replay() { run "$CORPUS" --corpus "$T/c.tsv" --hook "$T/hook" -j 2; echo "$outpu
   replay
   [ "$status" -eq 1 ]
   [[ "$output" == *"corpus.tsv:1: not 5 tab-separated columns"* ]]
-  [[ "$output" == *"corpus.tsv:2: unknown cwd class 'home'"* ]]
-  [[ "$output" == *"corpus.tsv:3: unknown decision 'maybe'"* ]]
+  [[ "$output" == *"corpus.tsv:2: unknown cwd class (lane, main or outside)"* ]]
+  [[ "$output" == *"corpus.tsv:3: unknown decision (allow, ask or deny)"* ]]
   [[ "$output" == *"corpus.tsv:4: an empty column"* ]]
   [[ "$output" == *"corpus.tsv:6: the same command and cwd class as line 5"* ]]
   printf 'a\tlane\tallow\trm\tspec:1\n' >"$T/c.tsv"
@@ -106,15 +106,16 @@ replay() { run "$CORPUS" --corpus "$T/c.tsv" --hook "$T/hook" -j 2; echo "$outpu
 @test "a row that is not scrubbed is a finding that does not print it" {
   stub allow
   local tok="gh""p_abcdefghijklmnop"
+  # Some also expect the wrong decision: the diff report must not print them either.
   {
     printf 'cat $HOME/x ~/y /tmp/z <lane>/home/f\tlane\tallow\t-\tbats:x\n'
-    printf 'cat /Users/someone/x\tlane\tallow\t-\tbats:x\n'
+    printf 'cat /Users/someone/x\tlane\tdeny\tls-protected\tbats:x\n'
     printf 'cc -I/home/someone/x\tlane\tallow\t-\tbats:x\n'
     printf 'echo x >/root/x\tlane\tallow\t-\tbats:x\n'
-    printf 'echo %s\tlane\tallow\t-\tbats:x\n' "$tok"
+    printf 'echo %s\tlane\task\tls-silenced\tbats:x\n' "$tok"
     printf 'cat 0a1b2c3d-0000-1111-2222-333344445555\tlane\tallow\t-\tbats:x\n'
     printf 'ls /private/tmp/claude-501/p/s/scratchpad/f\tlane\tallow\t-\tbats:x\n'
-    printf 'git log --author=a@corp.dev\tlane\tallow\t-\tbats:x\n'
+    printf 'git log --author=a@corp.dev\tlane\tdeny\tls-protected\tbats:x\n'
   } >"$T/c.tsv"
   replay
   [ "$status" -eq 1 ]
@@ -122,6 +123,12 @@ replay() { run "$CORPUS" --corpus "$T/c.tsv" --hook "$T/hook" -j 2; echo "$outpu
   local n
   for n in 2 3 4 5 6 7 8; do [[ "$output" == *"corpus.tsv:$n: not scrubbed"* ]] || { echo "line $n passed"; return 1; }; done
   [[ "$output" != *someone* && "$output" != *"$tok"* && "$output" != *corp.dev* ]]
+  [[ "$output" == *"1 rows replayed, 1 agree; 7 findings"* ]]
+  # Nor is a malformed row's text, whichever column it is in.
+  printf 'x\t%s\tallow\t-\tbats:x\nx\tlane\t%s\t-\tbats:x\n' "$tok" "$tok" >"$T/c.tsv"
+  replay
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"corpus.tsv:1: "*"corpus.tsv:2: "* && "$output" != *"$tok"* ]]
 }
 
 @test "--harvest: asks and denies become scrubbed rows; secrets, addresses and cut commands are left out" {

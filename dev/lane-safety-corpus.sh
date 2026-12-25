@@ -11,7 +11,7 @@
 #
 # The corpus is public, so every row it replays must already be scrubbed: home is $HOME, and there is
 # no token, email address, or session or scratchpad id. One that is not is a finding, named by its
-# line number only.
+# line number only, and not replayed.
 #
 # Usage: dev/lane-safety-corpus.sh [--corpus FILE] [--hook FILE | --rev REV] [-j N]
 #        dev/lane-safety-corpus.sh --harvest LOG --private NAMES
@@ -138,8 +138,8 @@ awk -F'\t' -v OFS='\037' -v bad="$work/malformed" '
   /^#/ || /^$/ || $5 ~ /^spec:[0-9]+$/ { next }
   NF != 5 { no("not 5 tab-separated columns"); next }
   $1 == "" || $4 == "" || $5 == "" { no("an empty column"); next }
-  $2 !~ /^(lane|main|outside)$/ { no("unknown cwd class \047" $2 "\047 (lane, main or outside)"); next }
-  $3 !~ /^(allow|ask|deny)$/ { no("unknown decision \047" $3 "\047 (allow, ask or deny)"); next }
+  $2 !~ /^(lane|main|outside)$/ { no("unknown cwd class (lane, main or outside)"); next }
+  $3 !~ /^(allow|ask|deny)$/ { no("unknown decision (allow, ask or deny)"); next }
   ($1, $2) in at { no("the same command and cwd class as line " at[$1, $2]); next }
   { at[$1, $2] = NR; print NR, $1, $2, $3, $4, $5 }' "$corpus" >"$work/rows"
 while IFS= read -r f; do finding "$f"; done <"$work/malformed"
@@ -149,9 +149,14 @@ n=$(wc -l <"$work/rows" | tr -d ' ')
 
 awk -F'\037' -v OFS='\t' '{ print $2, $1 }' "$work/rows" >"$work/cmds"
 SCRUB_HOME="" SCRUB_PRIVATE="" scrub <"$work/cmds" >"$work/scrubbed"
+paste "$work/cmds" "$work/scrubbed" | awk -F'\t' '$1 != $3 { print $2 }' >"$work/unscrubbed"
 while IFS= read -r l; do
   finding "corpus.tsv:$l: not scrubbed (a home path, a token, an email address, or a session or scratchpad id)"
-done < <(paste "$work/cmds" "$work/scrubbed" | awk -F'\t' '$1 != $3 { print $2 }')
+done <"$work/unscrubbed"
+# Such a row is not replayed: the diff report would print its command, and CI's log is public.
+awk -F'\037' 'FILENAME == ARGV[1] { drop[$1]; next } !($1 in drop)' "$work/unscrubbed" "$work/rows" >"$work/clean"
+mv "$work/clean" "$work/rows"
+n=$(wc -l <"$work/rows" | tr -d ' ')
 
 # shellcheck source=dev/lane-safety-sandbox.bash
 . "$root/dev/lane-safety-sandbox.bash"

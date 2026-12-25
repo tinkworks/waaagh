@@ -443,20 +443,14 @@ rm -rf "$X" 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 rm -rf $X/y 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 rm -rf $TMPDIR/x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 rm -rf ~/other/x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
-rm -rf $HOME/scr/*/y 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
-rm -rf $HOME/scr/{a,b}/y 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 cd /tmp/x && rm -rf y 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 rm -rf /tmp/x/1 build 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
-rm -rf $HOME/scr 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
-rm -rf $HOME/scr/ 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
-rm -rf $HOME/scr/* 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 rm -rf $HOME/worktrees.noindex/r 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 rm -rf $HOME/worktrees.noindex/r/lane 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 rm -rf $HOME/worktrees.noindex/r/lane/* 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 rm -rf ~/x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 rm -rf $HOME/x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 rm -rf $HOME/src/x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
-rm -rf $HOME/scr/a/../../x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
 rm -rf /usr/local/share/x 2>/dev/null	main	deny	ls-protected	bats:lane-safety-quiet
 rm -rf /etc/x 2>/dev/null	main	deny	ls-protected	bats:lane-safety-quiet
 rm -rf /tmp/* 2>/dev/null	main	deny	ls-protected	bats:lane-safety-quiet

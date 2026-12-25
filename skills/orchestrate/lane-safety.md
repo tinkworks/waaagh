@@ -209,7 +209,15 @@ a function) holds only for the commands chained after it with `&&`: after a `||`
 pipeline (zsh runs the last part in the current shell, bash none), in a backgrounded list or in an
 `eval`, after zsh's two-operand `cd OLD NEW`, and after a relative `cd` while `CDPATH` is set (in
 the hook's environment or anywhere in the command; bash searches it before the current directory;
-`./DIR` is not searched). Chain with `&&`, or use absolute paths. A `CDPATH` or `cdpath` set only
+`./DIR` is not searched). Chain with `&&`, or use absolute paths. One case is
+not given up as unknown (#699): after a top-level `cd` to an absolute path (written out, `~`,
+`$HOME`, or a `$NAME` holding a literal absolute path set earlier in the command) that may have
+failed, the shell is in that directory or still where it was, so each later command is judged in
+both, and refused when either refuses it. That holds until a relative `cd`, `pushd` or `popd`, and
+not inside a compound command nor once the command has a parenthesis, a brace group, a function or
+anything that runs code in this shell (`eval`, `source`, `trap`, `alias`); there the directory is
+unknown as before. `cd DIR || exit` leaves only `DIR`. The errexit option does not: the Bash
+tool runs a command as an eval in an `&&` list, where bash ignores it. A `CDPATH` or `cdpath` set only
 in the user's shell startup files is not visible to the hook.
 A resolved `cd` into another linked worktree of the same repository makes that worktree writable
 for the rest of the command: a lane subagent starts in the orchestrator's working directory (a

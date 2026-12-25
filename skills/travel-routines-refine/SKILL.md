@@ -25,9 +25,9 @@ The full reference is `../orchestrate/routines.md` (the "Refine" section). Read 
    - Run `"$SCRIPTS/routines.sh" list --repo R` for the recorded IDs.
    - Run `RemoteTrigger list` to cross-check by name: `travel: <role> (R)`.
    - If a routine exists but is not recorded, record it.
-2. Find the environment ID (`job_config.ccr.environment_id`) and, for the orchestrator, the minute
-   (`cron_expression`), with `RemoteTrigger get <id>`. Keep both unless the user asked to change
-   them.
+2. Find the environment ID (`job_config.ccr.environment_id`) and, for the orchestrator and refill, the
+   minute (`cron_expression`), with `RemoteTrigger get <id>`. Keep both unless the user asked to change
+   them: without `--minute`, `render` sends the default (7, refill 37) over the routine's own.
 3. Render the update body with `"$SCRIPTS/routines.sh" render --role ROLE --repo R --env ENV
    [--minute M] [--model M] --update`. It leaves the name and `enabled` alone.
 4. Send it with `RemoteTrigger update <id>`.

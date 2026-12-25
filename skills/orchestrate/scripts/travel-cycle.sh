@@ -34,7 +34,8 @@
 #   and 9 below and no other, so it merges, reviews and repairs nothing. What differs:
 #   - First it compares the open issues and PRs (numbers, labels, drafts) and its limits with what its last pass
 #     saw. The same: that pass is repeated 1 hour after it, then 2, then every 4, and a start in between ends
-#     "skipped=unchanged" with no lease and no write. Anything changed: it runs at once.
+#     "skipped=unchanged" with no lease and no write. Anything changed: it runs at once. So does a worker slot
+#     that has freed since with time alone (a dispatch now --stale-hours old, its PR open): no label shows that.
 #   - Step 7 also stops at --target, except for a main-red issue; step 7b asks for routing when the dispatchable issues were fewer than
 #     twice the slots that were empty (--route-low sets a fixed number).
 #   - It journals "refill". While the last such row is under 6 hours old, run leaves steps 7 and 7b to it;
@@ -260,7 +261,10 @@ if [[ "$op" == refill ]]; then
     jq -c 'map([.number, .isDraft, ([.labels[]?.name | select(. != "cloud-tick")] | sort)]) | sort' | git hash-object --stdin) ||
     { echo "travel-cycle.sh: open issues or PRs unreadable" >&2; exit 3; }
   seen=${seen:0:12}
-  if [[ " $last_refill " == *" seen=$seen "* && "$last_refill" =~ \ idle=([0-9]+)$ ]]; then
+  # frees=: when the next slot was to free with time alone. Once that has come, there is a change `seen` can't show.
+  freed=no
+  [[ ! "$last_refill" =~ \ frees=([^ ]+)\  || "${BASH_REMATCH[1]}" > "$(orch_iso "$now")" ]] || freed=yes
+  if [[ "$freed" == no && " $last_refill " == *" seen=$seen "* && "$last_refill" =~ \ idle=([0-9]+)$ ]]; then
     idle=$((BASH_REMATCH[1] + 1))
     # 1, 2, then 4 hours, less 10 minutes: an hourly schedule does not start on the second.
     wait_h=$((idle < 3 ? 1 << (idle - 1) : 4))
@@ -695,6 +699,7 @@ fi
 # long after its worker ended, so an issue with an open PR stops counting --stale-hours after its
 # dispatch: PRs that wait for the owner must not use up the limit for good.
 inflight=0
+frees=""   # when the first of them that has an open PR stops counting, with no label changed
 # What refill fills up to --target: open non-draft PRs that count, and dispatched issues with no PR yet.
 pipeline=$(jq '[.[] | select(.isDraft != true)] | length' <<<"$pr_ours")
 while IFS=$'\t' read -r n unclaimed; do
@@ -703,6 +708,8 @@ while IFS=$'\t' read -r n unclaimed; do
   if [[ "$unclaimed" == false ]] && has_open_pr "$n"; then
     at=$(dispatched_at "$n")
     [[ -z "$at" ]] || (($(hours_since "$at") < stale_h)) || continue
+    until=$(jq -rn --arg t "$at" --argjson h "$stale_h" '$t | fromdateiso8601 + $h * 3600 | todateiso8601' 2>/dev/null || true)
+    [[ -z "$until" || ( -n "$frees" && ! "$until" < "$frees" ) ]] || frees=$until
   fi
   inflight=$((inflight + 1))
 done < <(jq -r '.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name == "cloud-dispatched"))
@@ -862,5 +869,5 @@ done < <(jq -r '.[] | select((.headRefName // "") | test("^work/[0-9]+-auto")) |
 
 # --- 9 release -------------------------------------------------------------------------------------
 if [[ "$op" == run ]]; then journal pass "merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main"
-else journal refill "dispatched=$dispatched supply=$supply pipeline=$pipeline target=$target seen=$seen idle=$idle"; fi
+else journal refill "dispatched=$dispatched supply=$supply pipeline=$pipeline target=$target${frees:+ frees=$frees} seen=$seen idle=$idle"; fi
 finish

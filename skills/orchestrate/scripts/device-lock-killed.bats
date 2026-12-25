@@ -108,11 +108,14 @@ set_aside_by() {
   for who in a b; do
     for at in "--path $L" "--path $L --host-path $BATS_TEST_TMPDIR/locks/host.lock"; do
       set_aside_by $$   # the pid was reused: the sweep leaves the file
+      cp "$f.old.$$" "$BATS_TEST_TMPDIR/aside"
       # shellcheck disable=SC2086 # $at is a list of flags
       dl claim --name "$who" --no-pid --host $at
       [ "$status" -eq 0 ]
-      [ -e "$f.old.$$" ]
-      mv "$f.old.$$" "$f.old.2147483646"   # that process is gone
+      # a's own host claim supersedes it; put it back, as an older copy of this script would leave it.
+      if [ "$who" = a ]; then [ ! -e "$f.old.$$" ]; else [ -e "$f.old.$$" ]; fi
+      rm -f "$f.old.$$"
+      mv "$BATS_TEST_TMPDIR/aside" "$f.old.2147483646"   # that process is gone
       # shellcheck disable=SC2086
       dl release --name nobody $at
       [ -z "$(ls "$L.d")" ]
@@ -134,6 +137,43 @@ set_aside_by() {
     dl release --token "$t" --path "$L"
     [ "$output" = released ]
   done
+}
+
+@test "a released claim never comes back from its set-aside lock" {
+  for by in name token; do
+    set_aside_by $$   # the pid was reused: the sweep leaves the file
+    who=a
+    if [ "$by" = token ]; then who=$(sed -n 's/^token //p' <<<"$output"); fi
+    dl release --name nobody --path "$L"
+    [ "$output" = "not held by nobody" ]
+    [ -e "$f.old.$$" ]
+    dl release "--$by" "$who" --path "$L"
+    [ "$output" = released ]
+    if [ -e "$f.old.$$" ]; then mv "$f.old.$$" "$f.old.2147483646"; fi   # that process is gone
+    dl release --name nobody --path "$L"
+    [ -z "$(ls "$L.d")" ]
+  done
+}
+
+@test "a release by the earlier token also frees the lock a killed re-claim left, its token never printed" {
+  set_aside_by $$
+  t=$(sed -n 's/^token //p' <<<"$output")
+  sed 's/token=[0-9a-f]*/token=feed/' "$f.old.$$" >"$f"
+  dl release --token "$t" --path "$L"
+  [ "$output" = released ]
+  [ -z "$(ls "$L.d")" ]
+}
+
+@test "a record supersedes a set-aside lock whose pid was reused" {
+  set_aside_by $$
+  dl claim --name a --no-pid --device sim-1 --path "$L"
+  t=$(sed -n 's/^token //p' <<<"$output")
+  dl record --token "$t" --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
+  if [ -e "$f.old.$$" ]; then mv "$f.old.$$" "$f.old.2147483646"; fi   # that process is gone
+  dl release --name nobody --path "$L"
+  dl check --token "$t" --device emulator-5554 --path "$L"
+  [ "$status" -eq 0 ]
 }
 
 @test "a host re-claim never leaves the caller's host claim without a lock (DeviceClaims_hostrm)" {

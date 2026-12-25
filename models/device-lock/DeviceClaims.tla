@@ -54,7 +54,8 @@
 (* is gone, so it can only narrow what is shown here; a set-aside file     *)
 (* whose dead run's PID was reused: it is left while that process lives,   *)
 (* the device reading as free; later it is put back only where no other    *)
-(* name's lock and no host claim is live (device-lock-killed.bats).        *)
+(* name's lock and no host claim is live, and never once its holder        *)
+(* released it or took the host (device-lock-killed.bats).                 *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 

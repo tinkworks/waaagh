@@ -104,12 +104,15 @@
 # Every guarded run first ends what a killed claim left: a <path>.d/<ID>.lock.old.<pid> file whose
 # pid is dead is the earlier lock that claim set aside, put back while its holder is live (never over
 # another name's live lock, nor beside a live host claim), else removed. While that pid is reused by
-# another process the file waits, and the device reads as free. A live host claim its own name claims
+# another process the file waits, and the device reads as free; its holder's release or host claim, or
+# anyone's claim or record of that device, removes it. A live host claim its own name claims
 # again, and an out-of-date marker or copy in <path>, are replaced by a rename. So, that PID reuse
 # aside, a run killed at any step never leaves a held device or host with no lock (DeviceClaims.tla, #616).
 # Residual: a re-claim of several devices killed while it removes its set-aside locks leaves two tokens
 # under WHO's name: the devices it had passed keep the new one, never printed; the rest get the
 # earlier one back. Other names stay out of all of them; release by --name, not --token, frees all.
+# Residual: only a run in the same repo puts a set-aside lock back or counts it, so until one does, a
+# host claim from another repo passes; the device's holder then fails its next check.
 # Residuals with an older copy (models/device-lock, DeviceLock_flock_mixed.cfg); between older
 # copies the same races were there before. Update every copy together.
 # - An older copy breaks a guard on a kill -0 verdict that may be out of date: one that judged a
@@ -442,6 +445,22 @@ sweep_old() {
     t=${f%.old.*}
     if old_restorable "$f" "$t"; then mv -f "$f" "$t" 9>&- 2>/dev/null || true; fi
     rm -f "$f" 9>&-   # also when both names were one file: rename(2) then leaves both
+  done
+}
+# drop_aside (holding the guard): remove each set-aside lock that is the caller's (holder_match), adding
+# to removed: what WHO gave up, no later sweep may put back. WHO's lock still in its place goes too: a
+# claim killed before it printed that token left it (one that succeeds removes the set-aside files).
+drop_aside() {
+  local f n
+  for f in "$ddir"/*.lock.old.*; do
+    [[ -e "$f" ]] || continue
+    lk=$f
+    read_lock && holder_match || continue
+    n=$h_name
+    rm -f "$f" 9>&-
+    removed=$((removed + 1))
+    lk=${f%.old.*}
+    if read_lock && [[ "$h_name" == "$n" ]] && lock_unchanged; then rm -f "$lk" 9>&-; fi
   done
 }
 # drop_guard (the EXIT trap): remove the guard directory while it is still this run's; the
@@ -779,6 +798,9 @@ case "$cmd" in
     if read_lock && ! is_stand_in && [[ "$live" == yes && "$h_name" == "$name" ]]; then over=over
     else clear_judged "$hpath" || { echo "lost the race for $hpath"; exit 3; }; fi
     if put_lock "$hpath" "$devs" "$over"; then
+      # No device lock of WHO's was live, so one still set aside (a reused pid) is superseded.
+      token="" removed=0
+      drop_aside
       echo "claimed"
       echo "token $new_token"
     else
@@ -795,6 +817,7 @@ case "$cmd" in
       lk=$f
       if read_lock && holder_match && lock_unchanged; then rm -f "$f" 9>&-; removed=$((removed + 1)); fi
     done
+    drop_aside
     lk=$path
     if read_lock && ! is_stand_in; then
       if holder_match; then
@@ -866,6 +889,8 @@ case "$cmd" in
       for f in ${made[@]+"${made[@]}"}; do lk=$f; if read_lock && [[ "$h_token" == "$token" ]] && lock_unchanged; then rm -f "$f" 9>&-; fi; done
       echo "lost the race for $d"; exit 3
     done
+    # As a claim does: an older set-aside lock on a new device must not replace this one later.
+    for f in ${made[@]+"${made[@]}"}; do rm -f "$f".old.* 9>&-; done
     token_devices_into all
     echo "recorded $all"
     ;;

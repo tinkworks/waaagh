@@ -161,3 +161,11 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   has "$ORCHESTRATE_STATE_DIR/o__r/tick.md" "roles/pr-shepherd.md"
   ! grep -q "READY rows go to the merge bot" "$ORCHESTRATE_STATE_DIR/o__r/tick.md"
 }
+
+@test "lane-safety.md and the implementation lane's brief allow the same path restore (#669)" {
+  local f text
+  for f in "$ROOT/skills/orchestrate/lane-safety.md" "$ROLES/implementation-lane.md"; do
+    text=$(tr -s ' \n' ' ' <"$f")
+    [[ "$text" == *"\`git checkout -- <path>\` is allowed inside the lane's own worktree, to undo your own uncommitted change"* ]] || { echo "not said in $f"; return 1; }
+  done
+}

@@ -1,0 +1,172 @@
+#!/usr/bin/env bats
+# lane-safety-gaps.bats, part 10 (#112): the forms of #902. Helpers: lane-safety-gaps-common.bash.
+# Every command here is JSON text on the hook's stdin; none is ever run.
+
+load lane-safety-gaps-common
+
+# ways_out: links from the lane to a home and to the checkout.
+ways_out() {
+  mkdir -p "$LANE/sub" "$LANE/build"
+  echo b >"$LANE/sub/b.txt"; echo x >"$LANE/x1"; echo f >"$HOME/f"
+  ln -s "$HOME" "$LANE/hm"; ln -s ../main "$LANE/up"
+}
+
+@test "find -fprint, -fprint0, -fprintf and -fls: the file is judged as a write (#902)" {
+  ways_out
+  local c
+  for c in 'find sub -fprint ../main/zz' 'find sub -fprint hm/zz' 'find sub -name x -fprint0 ~/zz' 'find sub -fprintf ../main/zz %p' \
+    'find sub -fls $HOME/zz' 'bfs sub -fprint up/zz' 'find sub -exec find sub -fprint ../main/zz \;' 'find sub -name x -o -fprint ../main/zz' \
+    'echo ../main/zz | xargs find sub -fprint' 'echo ../main/zz | xargs -I{} find sub -fprint {}'; do
+    expect deny "$c" "$LANE"
+  done
+  expect deny 'find sub -fprint ../main/zz' "$LANE" "[ls-write-outside]"
+  for c in 'find sub -fprint build/list' 'find sub -fprint /dev/null' 'find sub -fprintf build/list "%p\n"' 'find sub -name -fprint' \
+    'find sub -exec grep -e -fprint ../main/a {} +'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "find -fprint0 PATH before any start: macOS's find reads -f print0, and PATH as a start (#902)" {
+  mkdir -p "$HOME/.ssh"
+  expect ask 'find -fprint0 ~/x -exec touch {} +' "$MAIN"
+  expect deny 'find -fprint0 ~ -delete' "$MAIN" "[ls-protected]"
+  expect deny 'find -fstype ../main -delete' "$LANE"
+  expect allow 'find -fstype nfs -print' "$LANE"
+  expect allow 'find . -name x -fstype nfs' "$LANE"
+  done_
+}
+
+@test "rm of a name a loop reads from its input is refused, as xargs rm is (#902)" {
+  local c
+  for c in 'find ../main | while read -r f; do rm "$f"; done' "find ../main -print0 | while IFS= read -r -d '' f; do rm -f -- \"\$f\"; done" \
+    'while read -r f; do rm "$f"; done < <(find ../main)' 'cat list | while read -r a f; do unlink "$f"; done' \
+    'ls ../main | while read -r f; do rm "../main/$f"; done' 'find ../main | while read; do rm "$REPLY"; done' \
+    'for f in $(find ../main -type f); do rm "$f"; done' 'mapfile -t fs < <(find ../main); rm "${fs[@]}"' \
+    'mapfile -t fs < <(find ../main); for f in "${fs[@]}"; do rm "$f"; done' "bash -c 'find ../main | while read -r f; do rm \"\$f\"; done'"; do
+    expect deny "$c" "$LANE" "[ls-read-delete]"
+  done
+  expect ask 'find . | while read -r f; do rm "$f"; done' "$MAIN" "[ls-read-delete]"
+  expect deny 'for i in $(seq 1 3); do echo; done; for i in $(find ../main); do rm "$i"; done' "$LANE" "[ls-read-delete]"
+  expect deny 'for i in $(seq 1 3) $(find ../main); do rm "$i"; done' "$LANE" "[ls-read-delete]"
+  for c in 'find sub | while read -r f; do echo "$f"; done' 'read -r n <x; rm "$file"' 'while read -r f; do grep x "$f"; done <list; rm a.txt' \
+    'rm "$f"' 'find sub | while read -r f; do rm build/x; done' 'for i in $(seq 1 3); do rm -f "out.$i"; done'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "find under xargs: the input is a start the hook cannot see (#902)" {
+  local c
+  for c in 'echo ../main | xargs find sub -delete' 'echo ../main | xargs -I{} find {} -delete' 'echo ../main | xargs -I{} find {} -exec rm {} \;' \
+    'echo ../main | xargs -I% find % -type f -delete' 'echo ../main | xargs find sub -exec rm {} +' 'echo .. | xargs -I{} find sub/{} -delete'; do
+    expect deny "$c" "$LANE" "[ls-xargs-delete]"
+  done
+  expect deny 'echo ../main | xargs find sub -exec touch {} +' "$LANE" "[ls-xargs-write]"
+  expect deny 'echo ../main/f | xargs fd . sub -x rm' "$LANE" "[ls-xargs-delete]"
+  expect ask 'echo ../main | xargs find sub -delete' "$MAIN" "[ls-xargs-delete]"
+  for c in 'echo sub | xargs find -type f' 'cat dirs | xargs -I{} find {} -name x' 'cat dirs | xargs -I{} find {} -type f -exec grep -l x {} +' \
+    'cat names | xargs -I% find sub -name % -print' 'cat l | xargs fd . sub -x grep x'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "find: a variable set to an action where its value is not known is refused (#902)" {
+  ways_out
+  local c
+  for c in "true && X='../main -delete'; find \$X" "bash -c 'X=\"../main -delete\"; find \$X'" "declare X='../main -delete'; find \$X" \
+    "true && X=-delete; find \"\$X\"" "true && N='9 -delete'; find hm/ -limit \$N" "true && N='x -delete'; find ../main -name \$N" \
+    "true && N='x -exec rm {} +'; find ../main -name \${N}" "for X in 'hm/ -delete'; do find \$X; done"; do
+    expect deny "$c" "$LANE" "[ls-cmd-expansion]"
+  done
+  for c in 'find $X' 'find "$D" -name x' 'find ../main -name $N' 'D=$(git rev-parse --show-toplevel); find $D -name x' 'for d in a b; do find $d -type f; done' \
+    "true && N='x -delete'; find ../main -name \"\$N\"" 'D=$(pwd); find $D -name x; find build -delete' 'true && D=sub; find $D -type f'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "ln run again to one name follows the link it made before (#902)" {
+  ways_out
+  local c
+  for c in 'ls -d ../main | xargs -I{} ln -sf {} new' 'ls -d ../main | xargs -I % ln -s % new' 'for f in ../main "$D"; do ln -sf $f new; done' \
+    'find ../main | while read -r f; do ln -s "$f" new; done' 'for f in a "$D"; do if [ -e x ]; then ln -sf "$f" new; fi; done'; do
+    expect deny "$c" "$LANE" "[ls-ln-again]"
+  done
+  for c in 'ls sub | xargs -I{} ln -s ../sub/{} build/{}' 'ls sub | xargs -I{} ln -s ../sub/{} build' 'for f in a b; do ln -sf "$PWD/$f" "build/$f"; done' \
+    'for f in $X; do ln -sfn "$f" new; done' 'ln -sf "$X" new' 'if true; then ln -sf "$X" new; fi' 'for f in a b; do echo "$f"; done; ln -sf "$X" new' \
+    'for f in $X; do ln -sf "$f" build; done'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "find -exec mv or cp -a of links to one name: the next run writes where a link leads (#902)" {
+  ways_out
+  local c
+  for c in 'find . -type l -exec mv {} new \;' 'find . -type l -exec cp -a {} x1 \;' 'find . -type l -exec cp -P {} x1 \;' \
+    'find . -exec cp -R {} new \;' 'find . -maxdepth 1 -type l -exec mv -f {} new \;'; do
+    expect deny "$c" "$LANE" "[ls-write-outside]"
+  done
+  for c in 'find . -type l -exec cp -a {} build/ \;' 'find . -type l -exec mv {} build \;' 'find . -type f -exec mv {} new \;' \
+    'find sub -type l -exec mv {} new \;' 'find . -name x -exec mv {} new/ \;'; do
+    expect allow "$c" "$LANE"
+  done
+  done_
+}
+
+@test "fd -x: a variable that may end it leaves paths and commands behind (#902)" {
+  ways_out
+  local c
+  for c in "P=';'; fd . sub -x true \$P hm/ -x rm" "X=sub; P=';'; fd . \"\$X\" -x true \$P ../main -x touch" "P=';'; fd . sub -x rm {} \$P ../main"; do
+    expect deny "$c" "$LANE"
+  done
+  for c in 'fd . sub -x grep "$P" {}' 'fd . sub -x cp {} "$D"' 'fd . sub -x grep "$P" {} ../main/a'; do expect allow "$c" "$LANE"; done
+  done_
+}
+
+@test "nocaseglob: a glob is judged as what it matches in either case (#902)" {
+  ways_out
+  local c
+  for c in 'shopt -s nocaseglob; rm H?/f' 'shopt -s nocaseglob; rm -rf H?/f' 'setopt NO_CASE_GLOB; rm H?/f' 'unsetopt caseglob; rm H?/f' \
+    "bash -O nocaseglob -c 'rm H?/f'" 'shopt -s nocaseglob; echo x >H?/f' 'shopt -s nocaseglob; find H?/f -exec rm {} \;' 'shopt -s nocaseglob; rm h?/f'; do
+    expect deny "$c" "$LANE"
+  done
+  for c in 'rm H?/f' 'shopt -s nocaseglob; rm S?B/b.txt' 'shopt -s nocaseglob; ls H?'; do expect allow "$c" "$LANE"; done
+  done_
+}
+
+@test "a value set after && or by a for loop's words is judged where a write or rm names it (#902, #708)" {
+  local c
+  for c in 'true && F=../main/x; echo y > $F' 'cd sub && F=../../main/x && echo y > "$F"' 'true && F=../main/x; cp a.txt ${F}' 'export F=../main/x; echo y > $F' \
+    'true && F=../main; echo y > $F/x' 'for f in ../main/a b; do echo y > "$f"; done' "bash -c 'F=../main/x; echo y > \$F'"; do
+    mkdir -p "$LANE/sub"
+    expect deny "$c" "$LANE" "[ls-write-outside]"
+  done
+  expect deny 'for f in ../main/*; do rm "$f"; done' "$LANE" "[ls-delete-outside]"
+  expect deny 'true && F=../main/x; rm $F' "$LANE" "[ls-delete-outside]"
+  for c in 'true && F=out; echo y > $F' 'true && F=/dev/null; echo y > $F' 'for f in a b; do echo y > "$f.txt"; rm "$f"; done' 'echo y > $F' \
+    'true && F=$(mktemp); echo y > $F'; do
+    expect allow "$c" "$LANE"
+  done
+  # A refusal for a rewrite gets no second finding, which would ask the owner (#704).
+  expect deny 'true && F=../main; rm -rf $F' "$LANE" "[ls-rm-var]"
+  done_
+}
+
+@test "a glob met when the hook's time is up is refused unexpanded (mutant glob_expand.2:drop, #902)" {
+  mkdir -p "$LANE/sub"
+  expect allow 'echo x > s*/y' "$LANE"
+  export SECONDS=100000
+  expect deny 'echo x > s*/y' "$LANE" "glob left unexpanded: the hook ran out of time"
+  done_
+}
+
+@test "zsh glob syntax in a word with braces is refused (mutant pre_words.5:drop, #902)" {
+  expect deny 'rm -f {a,b}^c' "$LANE" "[ls-zsh-glob]"
+  expect deny 'rm -f {a}(N)' "$LANE" "[ls-zsh-glob]"
+  expect deny 'rm -f $X/{a}/*~keep' "$LANE" "[ls-zsh-glob]"
+  expect allow 'rm -f $X/{a}/keep' "$LANE"
+  done_
+}

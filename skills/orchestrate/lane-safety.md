@@ -126,7 +126,7 @@ owner is asked only when the same command comes back in the same session and dir
 `ls-cmd-expansion`, `ls-rm-var`, `ls-vars-blind`, `ls-vars-moved`, `ls-unspelled`,
 `ls-unseen-setup`, `ls-stdin-expansion`, `ls-xargs-sh-inword`,
 `ls-xargs-sh-pass`, `ls-xargs-repl`, `ls-heredoc`, `ls-subst`, `ls-ansi-c`, `ls-dollar-quote`,
-`ls-brace-var`, `ls-brace-quoted`, `ls-zsh-glob`. Everything else still asks at once: a write or
+`ls-brace-var`, `ls-brace-quoted`, `ls-zsh-glob`, `ls-read-delete`, `ls-ln-again`. Everything else still asks at once: a write or
 deletion outside the worktree, a silenced or backgrounded destructive command, and code from a
 program's output or on a line that names curl or wget, are the owner's to approve (saved to a file,
 that code would run with nobody asked). `WAAAGH_LANE_SAFETY_REWRITE=ask` asks at once for all of them, as does a payload with no
@@ -335,6 +335,8 @@ or rename an id.
 | `ls-backgrounded` | ask | a destructive command backgrounded with & |
 | `ls-xargs-rm-r` | deny | xargs rm -r |
 | `ls-xargs-delete` | refuse | xargs rm, unlink, rmdir, shred, rsync --delete, or an xargs/find script deleting its input |
+| `ls-read-delete` | refuse | rm, unlink or rmdir of a name that read, mapfile or a for loop over `$(...)` fills |
+| `ls-ln-again` | refuse | ln in a loop or under xargs -I, with a changing target and one link name, which the next run follows |
 | `ls-xargs-write` | lane | xargs tee, truncate, dd, or another write of its input's paths |
 | `ls-xargs-move` | refuse | xargs mv |
 | `ls-xargs-recursive` | lane | xargs chmod/chown/chgrp/chflags -R |

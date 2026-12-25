@@ -326,7 +326,7 @@ rule_ids() {
 # nobody asked, so a refusal must not steer there. Those are the owner's to approve.
 rewrite_ids=" ls-cmd-expansion ls-rm-var ls-vars-blind ls-vars-moved ls-unspelled ls-unseen-setup "
 rewrite_ids+=" ls-stdin-expansion ls-xargs-sh-inword ls-xargs-sh-pass ls-xargs-repl "
-rewrite_ids+=" ls-heredoc ls-subst ls-ansi-c ls-dollar-quote ls-brace-var ls-brace-quoted ls-zsh-glob "
+rewrite_ids+=" ls-read-delete ls-ln-again ls-heredoc ls-subst ls-ansi-c ls-dollar-quote ls-brace-var ls-brace-quoted ls-zsh-glob "
 rewritable() {
   local i list
   [[ "$cmd" != *[Cc][Uu][Rr][Ll]* && "$cmd" != *[Ww][Gg][Ee][Tt]* ]] || return 1
@@ -802,10 +802,19 @@ glob_list() {
     # bash 3.2 (macOS /bin/sh, which find -exec sh runs) globs `.?` and `.[.]` to `..`; bash 5.2
     # skips . and .. unless told not to (#515 review).
     shopt -u globskipdots 2>/dev/null || :
-    IFS="" n=0
-    # shellcheck disable=SC2086
-    for m in $1; do
-      printf '%s\0' "$m"; n=$((n + 1)); ((n <= glob_max)) || break
+    local o seen=/ m n=0 opts=(-u)
+    # The command names nocaseglob, or zsh's NO_CASE_GLOB or caseglob: matched both ways (#902).
+    o=$(tr -d '_\\"'"'" <<<"${vars_text:-}" | tr '[:upper:]' '[:lower:]')
+    [[ "$o" != *caseglob* ]] || opts=(-u -s)
+    IFS=""
+    for o in "${opts[@]}"; do
+      shopt "$o" nocaseglob
+      # shellcheck disable=SC2086
+      for m in $1; do
+        [[ "$seen" != *"//$m//"* ]] || continue
+        [[ ${#opts[@]} == 1 ]] || seen+="/$m//"
+        printf '%s\0' "$m"; n=$((n + 1)); ((n <= glob_max)) || break 2
+      done
     done
   )
 }
@@ -1368,6 +1377,75 @@ tied_moved() {
 }
 var_why="path built from a variable; expand and echo the literal path first"
 blind_why="a setter in the command names a variable the hook cannot read (declare \"\$n=...\", read \"\$n\", printf -v \"\$n\", arithmetic on an expansion), so no variable's value is known"
+# note_loop WORD...: a command's words (analyze). read_vars: the names read, mapfile or a for loop fills
+# from what the hook cannot see (a pipe, a file, $(...)), as xargs reads its input. may_n, may_v: the
+# values a name may hold where subst_var does not know it for certain: a for loop's literal words, and
+# (may_set) an assignment after && or in a compound command, or one of export, declare and the like.
+read_vars=" " may_n=() may_v=()
+note_loop() {
+  local w nm
+  while (($#)); do
+    case "$1" in
+      if | then | elif | else | while | until | do | '!' | '{' | command | builtin) shift ;;
+      *) [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*\+?= ]] || break; shift ;;
+    esac
+  done
+  case "${1:-}" in
+    read | mapfile | readarray)
+      shift; nm=0
+      for w in "$@"; do
+        [[ "$w" != "$OP"* ]] || break
+        w=${w%%'?'*}
+        [[ ! "$w" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { read_vars+="$w "; nm=1; }
+      done
+      ((nm)) || read_vars+="REPLY MAPFILE reply " ;;
+    for | select)
+      nm=${2:-}
+      [[ "${3:-}" == in && "$nm" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 0
+      shift 3
+      # `for i in $(seq 1 9)` makes numbers only, when every loop over the name does.
+      w=$vars_text
+      while [[ "$w" =~ (^|[^A-Za-z0-9_])for[[:space:]]+${nm}[[:space:]]+in[[:space:]]+[\$]\(seq[[:space:]][0-9[:space:]]*\)[[:space:]]*[\;$'\n'] ]]; do w=${w/"${BASH_REMATCH[0]}"/ }; done
+      [[ "$w" =~ (^|[^A-Za-z0-9_])for[[:space:]]+${nm}[[:space:]] ]] || return 0
+      for w in "$@"; do
+        if [[ "$w" == *'$('* || "$w" == *'`'* ]] || from_read "$w"; then read_vars+="$nm "; else may_set "$nm=$w"; fi
+      done ;;
+    export | declare | typeset | local | readonly) shift; may_set "$@" ;;
+  esac
+}
+# may_set WORD...: each NAME=VALUE among WORDs whose value the hook can spell out goes to may_n, may_v.
+may_set() {
+  local w
+  for w in "$@"; do
+    # HOME, PWD and TMPDIR: vars_moved.
+    [[ "$w" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.+)$ && ! "${BASH_REMATCH[1]}" =~ ^(HOME|PWD|TMPDIR)$ ]] || continue
+    [[ "$w" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.+)$ ]]
+    may_n+=("${BASH_REMATCH[1]}") may_v+=("${BASH_REMATCH[2]}")
+    ! subst_word "${BASH_REMATCH[2]}" "$cur" || may_v[${#may_v[@]}-1]=$sw
+    [[ "${may_v[${#may_v[@]}-1]}" != *['$`']* ]] || { unset "may_n[${#may_n[@]}-1]" "may_v[${#may_v[@]}-1]"; }
+  done
+}
+# from_read WORD: WORD holds a name of read_vars.
+from_read() {
+  local v
+  [[ "$read_vars" != " " && "$1" == *'$'* ]] || return 1
+  unmark "$1"
+  for v in $read_vars; do [[ ! "$um" =~ \$\{?[#!]?$v([^A-Za-z0-9_]|$) ]] || return 0; done
+  return 1
+}
+# may_words WORD: sets maw to WORD ($NAME or ${NAME}, then a path) with each value NAME may hold (may_n).
+maw=()
+may_words() {
+  local k nm rest
+  maw=()
+  ((${#may_n[@]})) || return 0
+  unmark "$1"
+  [[ "$um" =~ ^\$(\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))([/.-].*)?$ ]] || return 0
+  nm=${BASH_REMATCH[2]}${BASH_REMATCH[3]} rest=${BASH_REMATCH[4]}
+  for ((k = 0; k < ${#may_n[@]}; k++)); do
+    [[ "${may_n[k]}" != "$nm" ]] || lost_rel "${may_v[k]}" || maw+=("${may_v[k]}$rest")
+  done
+}
 # check_delete WORD BASE WHAT [REC]: a deletion target; REC (default yes) is recursive (rm -r, find
 # -delete), no a single entry (rm without -r, unlink, #384). A brace expansion is judged word by
 # word, a zsh glob refused (pre_words). The literal word is judged first; when it passes, a glob
@@ -1410,7 +1488,13 @@ check_delete() {
     # A single entry built from a variable is judged like a write (check_write), which cannot see it.
     local why=$var_why
     [[ $vars_blind == no ]] || why="$var_why ($blind_why)"
-    [[ $rec == no || -z "$lane" || $tied == yes ]] || lane_deny ls-rm-var "$what $w: $why"
+    # Refused already: no second finding, which could turn a refusal for a rewrite into a question (#704).
+    if [[ $rec == yes && -n "$lane" ]]; then [[ $tied == yes ]] || lane_deny ls-rm-var "$what $w: $why"; return 0; fi
+    if from_read "$w"; then
+      glob_refuse ls-read-delete "$what $w" "it deletes the paths a loop reads from its input, which the hook cannot see; list them and delete literal paths"; return 0
+    fi
+    may_words "$w"
+    for m in ${maw[@]+"${maw[@]}"}; do check_delete "$m" "$base" "$what $w, which may be" "$rec"; done
     return 0
   fi
   mk="${#denies}.${#asks}"
@@ -1608,6 +1692,9 @@ check_write() {
   if subst_word "$w" "$base"; then ww=$sw
   elif s=$(subst_var "$w"); then ww=$s
   else
+    # A value it may hold (may_words): judged by each.
+    may_words "$w"
+    for m in ${maw[@]+"${maw[@]}"}; do check_write "$m" "$base" "$what $w, which may be"; done
     # Given more than one literal value: judged by each.
     [[ "${depth:-0}" == 0 && "$w" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?([/.-].*)?$ ]] || return 0
     local name=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]} k
@@ -1775,6 +1862,27 @@ check_ln() {
     judge_write "$tw" "$ld" "ln $s (target of the link ${links[k]})" \
       "links outside the lane worktree $lane and temp dirs; a link created and used in one command is not checked when used"
   done
+}
+# ln_again WORD...: this ln runs once per word of a loop or per line of xargs -I, to one link name, with
+# a target that changes and that the hook cannot read: from the second run on, ln follows the link the
+# run before made when that leads to a directory, and writes there. Not with -n, -h or -T, which do not
+# follow it, nor with a name that is a directory now.
+ln_again() {
+  local t ops=() ends=no d
+  [[ $via_xargs == yes && -n "$xrepl" ]] || { [[ $via_xargs == no ]] && ((${loops:-0} > 0)); } || return 1
+  for t; do
+    if [[ $ends == no && "$t" == -- ]]; then ends=yes
+    elif [[ $ends == no && "$t" == -?* ]]; then
+      case "$t" in --no-d* | --no-t* | --t*) return 1 ;; --*) ;; *[nhTt]*) return 1 ;; esac
+    else ops+=("$t"); fi
+  done
+  ((${#ops[@]} == 2)) || return 1
+  ln_varies "${ops[0]}" && ! ln_varies "${ops[1]}" || return 1
+  ! d=$(expand "${ops[1]}" "$base") || [[ -L "$d" || ! -d "$d" ]]
+}
+ln_varies() {
+  if [[ $via_xargs == yes ]]; then [[ "${1//$'\021\022'/'{}'}" == *"${xrepl//$'\021\022'/'{}'}"* ]]; return; fi
+  [[ "$1" == *['$`']* ]] && ! subst_word "$1" "$base" && ! subst_var "$1" >/dev/null
 }
 # xargs_refuse TOOL: `xargs rm` (without -r) or `xargs unlink` deletes the paths it reads from its
 # input, which the hook cannot see (#389): denied in a lane, asked elsewhere.
@@ -2851,6 +2959,8 @@ analyze() {
   # per command. ch_*: the current list's state (ch_cd, an unsure cd it assumed; ch_any, any cd in
   # it; ch_or, a `||` followed one; ch_exit, the `|| exit` that makes it sure; ch_pipe, the last
   # command was piped). sv_*: the state saved at each `(`.
+  # loops: the for, while and until loops open here, those of the text that runs this one included.
+  local loops=${loops:-0}
   local dstack=() cdepth=0 cd_ctx=0 func_seen=no fs_calm=yes calm=no cd_moved="" cd_unsure="" prev_paren=""
   local ch_cd="" ch_any="" ch_or=no ch_exit=no ch_pipe=no
   local sv_cur=() sv_lost=() sv_ch=() sv_n=() sv_stk=() id made=()
@@ -2965,17 +3075,18 @@ analyze() {
       if [[ "${toks[0]}" == exit || "${toks[0]}" == return ]] && ((${#toks[@]} <= 2)); then ch_exit=yes
       else lose "$ch_cd" "it may not have run: chain it with && or use an absolute path"; ch_cd=""; fi
     fi
+    note_loop "${toks[@]}"
     # Compound commands: a cd in a body (after then, do, else, a case pattern) may not run.
     cd_ctx=$cdepth
     for t in "${toks[@]}"; do
       case "$t" in
-        if | while | until) cdepth=$((cdepth + 1)) ;;
+        if | while | until) cdepth=$((cdepth + 1)); [[ $t == if ]] || loops=$((loops + 1)) ;;
         then | do | else | elif | '!') ;;
         '{' | '}') ((cursub > 0)) || loose=no ;;
         # zsh's repeat N do ... done may run its body no times: nothing after it is straight.
         repeat | foreach | coproc | always) ((cursub > 0)) || loose=no straight=no; break ;;
-        fi | done | 'esac') ((cdepth == 0)) || cdepth=$((cdepth - 1)) ;;
-        for | select | case) cdepth=$((cdepth + 1)); break ;;
+        fi | done | 'esac') ((cdepth == 0)) || cdepth=$((cdepth - 1)); [[ "$t" != "done" || $loops == 0 ]] || loops=$((loops - 1)) ;;
+        for | select | case) cdepth=$((cdepth + 1)); [[ $t == case ]] || loops=$((loops + 1)); break ;;
         *) break ;;
       esac
     done
@@ -3930,7 +4041,7 @@ find_plain() {
   case "$xc" in
     truncate | tee | dd | shred | rsync | touch) pw=yes ;;
     sed | perl) [[ ! " ${xa[*]:1} " =~ [[:space:]](-[A-Za-z]*i|--in-place) ]] || pw=yes ;;
-    find) [[ ! " ${xa[*]:1} " =~ [[:space:]]-(delete|rm|exec|execdir|ok|okdir)[[:space:]] ]] || pw=yes ;;
+    find) [[ ! " ${xa[*]:1} " =~ [[:space:]]-(delete|rm|exec|execdir|ok|okdir|fprint0?|fprintf|fls)[[:space:]] ]] || pw=yes ;;
     git)
       if [[ " ${xa[*]:1} " == *" clean "* ]]; then
         pw=yes
@@ -4043,7 +4154,9 @@ find_words() {
           splice "$k" ${lw[@]+"${lw[@]}"}; k=$((k - 1)); continue
         fi
         fvals+=("$t" "$lsv")
-      elif [[ "$prev" =~ ^$re_findval$ ]] || { [[ $expr == no ]] && ((nop == 0)); }; then :
+      elif [[ "$prev" =~ ^$re_findval$ ]] || { [[ $expr == no ]] && ((nop == 0)); }; then
+        # Unless the command sets it to one, where lit_sure does not read it (`true && X='hm -delete'`).
+        ! holds_action "$t" || glob_refuse ls-cmd-expansion "find $um" "$act_why"
       else
         unmark "$t"
         [[ "$um" =~ ^\$(\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*|\(\.\.\.\))/ ]] || quoted_abs "$um" || glob_refuse ls-cmd-expansion "find $um" "$act_why"
@@ -4066,6 +4179,19 @@ find_words() {
   done
   [[ $inx == no || $xun == no ]] || glob_refuse ls-cmd-expansion "find -exec" "$act_why"
   [[ $fpr == no ]] || fvals=()
+}
+# holds_action WORD: WORD names a variable that the command's text sets, or loops over, with an action
+# of find's in the value. "$NAME" as the value of a test is one word, and no action.
+holds_action() {
+  local r nm act='-(delete|rm|exec|execdir|ok|okdir|fprint0?|fprintf|fls)'
+  unmark "$1"; r=$um
+  [[ ! "$prev" =~ ^$re_findval$ ]] || ! quoted_one "$r" || return 1
+  while [[ "$r" =~ \$\{?([A-Za-z_][A-Za-z0-9_]*) ]]; do
+    nm=${BASH_REMATCH[1]} r=${r#*"${BASH_REMATCH[0]}"}
+    [[ ! "$vars_text" =~ (^|[^A-Za-z0-9_])$nm\+?=\(?\\?(\"[^\"]*|\'[^\']*|[^[:space:]\;\&\|\"\']*)$act ]] || return 0
+    [[ ! "$vars_text" =~ (^|[^A-Za-z0-9_])for[[:space:]]+${nm}[[:space:]]+in[[:space:]][^\;]*$act ]] || return 0
+  done
+  return 1
 }
 # quoted_abs WORD: WORD starts with / and is quoted_one: a path, whatever its variables hold.
 quoted_abs() { [[ "$1" == /* ]] && quoted_one "$1"; }
@@ -4091,7 +4217,7 @@ quoted_one() {
 # A variable may hold an option (`OPTS=-L; find $OPTS ~`), so what follows one is no option's value.
 # After the first start or a variable, options only add: -P no longer undoes -L.
 find_starts() {
-  local w t take="" top=yes got=no var=no inx=no prev="" unsure=no dot=no
+  local w t take="" top=yes got=no var=no inx=no prev="" unsure=no dot=no bsdf=no
   fl=no fh=no gargs=()
   for w; do
     if [[ $inx == yes ]]; then
@@ -4104,6 +4230,8 @@ find_starts() {
       [[ ! "$w" =~ ^[-+]?[0-9]+$ ]] || continue
     fi
     if [[ -n "$take" ]]; then
+      [[ $bsdf == no ]] || starts+=("$w")
+      [[ $take == val2 ]] || bsdf=no
       case $take in
         path) starts+=("$w") got=yes take="" ;;
         # The starts a file lists: the hook cannot read them.
@@ -4131,6 +4259,8 @@ find_starts() {
       case "$t" in f) take="path" ;; D | S) [[ $var == yes ]] || take="val" ;; esac
       continue
     fi
+    # Before any start, macOS's find reads -fprint0 as -f print0, and what follows as a start.
+    [[ $top == no || ( $got == yes && $var == no ) || "$w" != -f* ]] || bsdf=yes
     case "$w" in
       --) continue ;;
       -exec | -execdir | -ok | -okdir) inx=yes ;;
@@ -4232,10 +4362,18 @@ fd_exec() {
       continue
     fi
     # The command: up to a `;`, else to the end. Without a placeholder fd adds {}.
-    cws=() ch=no
+    cws=() ch=no lw=()
     while ((++k < n)); do
       t=${a[k]}
       [[ "$t" != ';' ]] || break
+      # After a word that may be the end (`P=';'`), the rest may be paths, and a -x another command.
+      if ((${#lw[@]})) && [[ "${lw[0]}" == end ]]; then
+        case "$t" in
+          --exec* | -x* | -X*) glob_refuse ls-cmd-expansion "fd $t" "$act_why" ;;
+          -* | *['{}']* | *$'\021'*) ;;
+          *) ps+=("$t") ;;
+        esac
+      elif ((${#cws[@]})) && unread "$k" && ! lit_sure "$t"; then lw=(end); fi
       if ((${#cws[@]} == 0)) && unread "$k" && lit_sure "$t"; then
         read -r -a lw <<<"$lsv"; lit_used=yes
         cws+=(${lw[@]+"${lw[@]}"}); continue
@@ -4248,6 +4386,8 @@ fd_exec() {
       cws+=("$t")
     done
     ((${#cws[@]})) || continue
+    # xargs adds its input here, or in the place of its replace string: read as a path below.
+    [[ $via_xargs == no || -n "$xrepl" ]] || cws+=("$xin")
     [[ $ch == yes ]] || cws+=('{}')
     # Later words can name more paths: they are read before this is judged.
     fd_cmds+=("${#cws[@]}" "${cws[@]}")
@@ -4640,7 +4780,9 @@ analyze_simple() {
     # Assignments only: record the literal ones (subst_var). They change no file (#385).
     [[ $filered == yes ]] || calm=yes
     git_env_note "" "${args[@]}"
-    [[ $plain == yes ]] && record_vars "$term" "$depth" $nredir "${args[@]}"
+    t=${#var_names[@]}
+    [[ $plain != yes ]] || record_vars "$term" "$depth" $nredir "${args[@]}"
+    ((${#var_names[@]} > t)) || may_set "${args[@]}"
     return 0
   fi
   local c=${args[i]##*/}
@@ -4928,15 +5070,17 @@ analyze_simple() {
         check_write "$t" "$base" "shred"
         [[ $su == no ]] || check_delete "$t" "$base" "shred -u" no
       done ;;
-    ln) check_ln "$base" "${a[@]:-}" ;;
+    ln)
+      ! ln_again ${a[@]+"${a[@]}"} || glob_refuse ls-ln-again "ln ${a[*]}" "run again, it follows the link it made before and writes where that leads; use ln -sfn, or name the links"
+      check_ln "$base" "${a[@]:-}" ;;
     find)
       # Start paths (find_starts), wherever they stand: of the words as typed, and of those with a variable's value split.
       local fg_done=no fw_wide=no fvals=() gargs=() typed=("${a[@]}")
       find_words
-      local starts=() del=no xdel=no fl=no fh=no maxd=-1 fl_done=no fl_why="" fls=() fla=() flx=()
+      local u k starts=() del=no xdel=no fl=no fh=no maxd=-1 fl_done=no fl_why="" fls=() fla=() flx=()
       find_starts ${typed[@]+"${typed[@]}"}
       if [[ "${typed[*]:-}" != "${a[*]:-}" ]]; then
-        local ty=("${starts[@]}") tfl=$fl tfh=$fh u
+        local ty=("${starts[@]}") tfl=$fl tfh=$fh
         starts=()
         find_starts ${a[@]+"${a[@]}"}
         for t in "${ty[@]}"; do
@@ -4945,6 +5089,13 @@ analyze_simple() {
         done
         [[ $tfl == no ]] || fl=yes
         [[ $tfh == no ]] || fh=yes
+      fi
+      # Under xargs its input is a start the hook cannot see, as it is in `xargs sh -c` (xin).
+      if [[ $via_xargs == yes ]]; then
+        u=no t=${xrepl//$'\021\022'/'{}'}
+        [[ -n "$t" ]] || u=yes
+        [[ -z "$t" ]] || for ((k = 0; k < n; k++)); do [[ "${a[k]//$'\021\022'/'{}'}" != *"$t"* ]] || u=yes; done
+        [[ $u == no ]] || starts+=("$xin")
       fi
       # Commands judged from here on run inside this find (#566): no link_maker of theirs counts.
       local find_lvl=$((${find_lvl:-0} + 1))
@@ -4990,6 +5141,12 @@ analyze_simple() {
         fi
         [[ $inx == yes || ! "${a[k]}" =~ ^($re_findval|$re_findarg)$ ]] || av=1
         [[ "${a[k]}" != -fprintf ]] || av=2
+        # The file -fprint and the like write (#902).
+        case "${a[k]}" in -fprint | -fprint0 | -fprintf | -fls)
+          t=${a[k+1]:-}
+          [[ $via_xargs == no ]] || { [[ -n "$xrepl" && "${t//$'\021\022'/'{}'}" != *"${xrepl//$'\021\022'/'{}'}"* ]] || [[ -z "$xrepl" && -n "$t" ]]; } || t=$xin
+          check_write "$t" "$base" "find ${a[k]}" ;;
+        esac
         case "${a[k]}" in -exclude | -o | -or | '!' | -not | , | '(' | ')' | $'\024'* | $'\025'*) fcx=yes ;; esac
         if [[ $fact == no ]]; then
           case "${a[k]}" in
@@ -5289,6 +5446,17 @@ analyze_simple() {
         # destination, a link's target (xsl), mv's last operand, or any {} word under -L, is judged once more per symlink
         # find can yield (find_links), {} read as that link's path, and under -L as a match below it.
         [[ $xc != mv || "${xa[${#xa[@]}-1]}" != *'{}'* ]] || xsf=yes
+        # mv, and cp when it keeps links, of a link to one name that is no directory: the next run
+        # follows it there (#902), so where each link leads is judged as written.
+        t=${xa[${#xa[@]}-1]}
+        if [[ "$t" != *'{}'* && "$t" != */ && ( -z "$ftp" || "$ftp" == *l* || $fcx == yes ) ]] &&
+          { [[ $xc == mv ]] || [[ $xc == cp && " ${xa[*]:1} " =~ [[:space:]](-[A-Za-z]*[aPdRr]|--archive|--no-d|--recursive|--preserve) ]]; } &&
+          { ! xs=$(expand "$t" "$base") || [[ -L "$xs" || ! -d "$xs" ]]; }; then
+          find_links || ask ls-find-links "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"
+          for ((xf = 0; xf < ${#fls[@]}; xf++)); do
+            [[ ${flx[xf]} == no ]] || check_write "${fla[xf]}" "$base" "find ${a[j]} $xw (a link the next run follows)"
+          done
+        fi
         if [[ $fl == yes || $xsf == yes || $xdir == yes || $xsl == yes ]] || ((xdi >= 0)); then
           find_links || ask ls-find-links "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"
           for ((xf = 0; xf < ${#fls[@]}; xf++)); do

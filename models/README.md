@@ -10,7 +10,7 @@ language (#485); the Quint twin of the lock model is kept for the #479 compariso
 | `expected.tsv` | one row per `.cfg` under `models/`: path from the repo root, `pass` or `violation`, tier `ci` or `slow`, the invariant or property a `violation` row must violate (`-` for `pass`), the seconds one check took when measured (a whole number), a note. `pass` is a design that must hold; `violation` is an old design (or a documented residual) whose counterexample is the evidence |
 | `check-all.sh` | `check-all.sh [--tier ci\|all] [--timeout SECONDS] [--dir D] [--max-seconds N]`: `--dir` keeps one model directory, `--max-seconds` skips the rows measured over N seconds (a `skip` line each; `dev/pre-push.sh` uses `--max-seconds 30` and leaves the rest to CI, #642); runs `mkdir-lock/check.sh` on each row of the tier, compares its exit code (0 for `pass`, 1 for `violation`; 2, a timeout or any other mismatch fails) and, for `violation`, the `Invariant X is violated` line against the row's invariant (a different one, TypeOK included, fails), prints one line per configuration and a summary. A `.cfg` with no row or a row with no `.cfg` fails before anything runs. `MODELS_CHECK_CMD` replaces the checker (the bats suite stubs it); the default timeout is 600 s a configuration |
 | `coverage.tsv` | model directory to the scripts it models |
-| `stale-guard.sh` | `stale-guard.sh --base REF --head REF [--body-file FILE]`: fails (exit 1) when a script in `coverage.tsv` changed in `base...head` while nothing under its model directory did |
+| `stale-guard.sh` | `stale-guard.sh --base REF --head REF [--body-file FILE]`: fails (exit 1) when a script in `coverage.tsv` changed in `base...head` while nothing under its model directory did, or when the body says `invariant-changed: yes` and a model file it lists did not change (#496) |
 
 Tiers: `ci` is every configuration that finishes in under about 3 minutes with 4 workers; `slow`
 is the rest, today only `MkdirLock_round2.cfg` (about 200 s; `_mutexage`, about 140 s, and `_fix`,
@@ -24,7 +24,9 @@ The escape for the stale-model guard: a line in the PR body, `model-unaffected: 
 reason that says why the change cannot affect what the model models. The line may be indented or
 start with a `- ` or `* ` bullet; the key is case-sensitive. An empty reason, or the literal
 `<reason>`, fails. The workflow reads the body from the event, not from the shell text. See
-`skills/orchestrate/regression-gates.md`, section 5.
+`skills/orchestrate/regression-gates.md`, section 5. It does not excuse a body that says
+`invariant-changed: yes` (#496): that one lists each changed invariant under `## Changed invariants`
+as ``- `models/<dir>/<file>` `<Invariant>`: <what it says>``, and each listed file must have changed.
 
 ## Lock-taking scripts and their models (#507)
 

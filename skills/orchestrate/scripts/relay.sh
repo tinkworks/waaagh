@@ -229,7 +229,12 @@ compose() {
     fi
     message+="$text"
   fi
-  outgoing_gate "$state" "$what" "$message"
+  if [[ "$intent" == decision && -z "$released" ]]; then
+    # A question goes out with its line in decisions.md, which --released would not write.
+    outgoing_refuse "$what" "$message" "ask again without the secret (decision.sh send)"
+  else
+    outgoing_gate "$state" "$what" "$message"
+  fi
 }
 
 send() {

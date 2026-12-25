@@ -68,3 +68,12 @@ dr() { run "$SCRIPTS/device-recheck.sh" "$1" --repo o/r --pr 5 "${@:2}"; }
   [ "$(jq -r '.state // "none"' "$REC")" != passed ]
   [ ! -e "$STATE/device-recheck.log" ]
 }
+
+@test "pass: a key in the evidence is not posted, and the record stays as it was (#759)" {
+  local key; key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+  dr pass --head "$HEAD" --device "Pixel 8" --evidence "logged in with $key"
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"recheck result for PR #5"* && "$output" != *"$key"* ]]
+  [ "$(grep -c 'comments' "$FX/calls" || true)" -eq 0 ]
+  [ ! -e "$REC" ]
+}

@@ -25,12 +25,15 @@
 # failed write posts only what is missing. Actions append to <state dir>/device-recheck.log.
 # Exit: 0 clear (check, scan) or done | 2 usage | 3 held (check, scan) or refused (pass, fail: the
 #       head moved, or the PR is not open) | 4 a read failed: treat as held | 5 a write failed
-#       (rerun finishes it)
+#       (rerun finishes it) | pass, fail: 11 erk found a secret in the device or evidence text (give it
+#       again without the secret), 12 not scanned (no erk): nothing was posted
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 if declare -F orch_gh_priority >/dev/null; then orch_gh_priority normal; fi
 
 usage() { orch_usage >&2; exit 2; }
@@ -164,6 +167,7 @@ if [[ "$cmd" == pass ]]; then word="passed"; else word="FAILED"; fi
 body="**Device recheck $word** on \`${cur:0:12}\` (PR #$pr, $device): $evidence
 
 <!-- waaagh:device-recheck verdict=$cmd head=$cur -->"
+[[ "$dry" == yes ]] || outgoing_refuse "recheck result for PR #$pr" "$body" "give --device and --evidence again without the secret" || exit $?
 for t in $targets; do
   key="$cmd:$cur:$t"
   if record | jq -e --arg k "$key" '(.posted // []) | index($k) != null' >/dev/null; then continue; fi

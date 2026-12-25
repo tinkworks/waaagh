@@ -175,8 +175,9 @@ engine's claims before dispatching, so that two engines never take the same issu
   (`repair-writer.sh mark`), and the implement brief stops before any push once one is there. The
   tick's `repair-writer.sh check` flags a second writer the commit metadata shows
   (`repair-writers=<n>`); re-read the head SHA right before recording a review verdict.
-- Implementation lanes leave changes uncommitted and run no mutating VCS commands but a path restore
-  in their own worktree (`lane-safety.md` rule 8); you commit and push. (The PR doctor and supersede-evidence roles commit on their own branches, per their briefs.)
+- Implementation lanes leave changes uncommitted and run no mutating VCS commands; you commit and
+  push. The one exception is a path restore in the lane's own worktree (`lane-safety.md` rule 8).
+  (The PR doctor and supersede-evidence roles commit on their own branches, per their briefs.)
 - **A device belongs to one agent at a time.** Anything that drives an emulator, simulator or
   attached hardware first claims `"$SCRIPTS/device-lock.sh"` (memory may name a lock path shared
   with scheduled routines). Locks are per device (#563): claim the devices you create with

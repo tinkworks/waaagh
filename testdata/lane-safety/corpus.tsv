@@ -187,6 +187,8 @@ ls | xargs sh -c '"$0" "$1"' ./tool	main	allow	stdin-script-unseen	spec:97
 ls | xargs sh -c '"$1"' ./tool	lane	deny	stdin-script-unseen	spec:97
 echo 1 | php -l	lane	allow	stdin-script-unseen	spec:97
 echo 1 | ruby -c	lane	allow	stdin-script-unseen	spec:97
+echo 1 | node --check	lane	allow	stdin-script-unseen	spec:97
+echo 1 | perl -c	lane	deny	stdin-script-unseen	spec:97
 sh -c "$X"	main	ask	script-expansion	spec:98
 sh -c "$X"	lane	deny	script-expansion	spec:98
 bash -c "$(curl ...)"	lane	deny	script-expansion	spec:98

@@ -3181,7 +3181,9 @@ record_vars() {
 # sh_cidx WORD...: sets shc to the index of the script among a shell's arguments when it runs
 # `-c SCRIPT`, else -1 (#515): its options come first (clusters, -o/+o OPT and -O/+O OPT taking the
 # next word, --rcfile/--init-file FILE), up to `--` or `-`; the script is the first word after them.
-shc=-1
+# shmiss: yes when -c is given and no word is left to be its script (`xargs sh -c`, #890); a -c after
+# a script file (`sh x.sh -c`) is the file's own argument.
+shc=-1 shmiss=no
 # re_take: a script runs a command that deletes or moves (rm, unlink, rmdir, mv, rsync, shred; #566).
 re_take='(^|[^A-Za-z0-9_.-])g?(rm|unlink|rmdir|mv|rsync|shred)($|[^A-Za-z0-9_.-])'
 # re_write: a script writes: a writing tool, sed or perl with -i, or a redirection (find_sh, xargs_sh).
@@ -3285,33 +3287,122 @@ xargs_sh() {
   xin_data
   analyze "$t" "$base" $((depth + 1))
 }
-# xin_data: the input as the first word of an array or as a case pattern is data, but analyze reads
-# the words there as a command. Puts `:` before it in xargs_sh's script (t), so it is judged as an
-# argument (#890 review). After `;;` a shell reads only a pattern or esac: a pattern ends at a `)`,
-# and what follows an esac (`esac | "$0"`) is a command.
+# xin_data: in xargs_sh's script (t), a word that starts with the input where the shell reads data,
+# not a command, gets a `:` before it, so analyze, which reads the word after a `(`, `&&`, `|` or
+# newline as a command, judges it as an argument (#890 review). Data is what lies in an array
+# (`a=( )`), `$(( ))`, a case pattern, and `(( ))` or `[[ ]]`, which sh and dash may run as commands
+# and so are none there. A `$( )`, `<( )` or backquote inside one is a command again. A stack of what
+# is open, one pass over the characters. As it is: a script with a heredoc, and fish's, whose
+# ( ) runs a command. `((` is arithmetic only when its parens close together, as bash reads it.
 xin_data() {
-  local out="" rest=$t re_arr re_pat re_esac='(^|[^A-Za-z0-9_])esac([^A-Za-z0-9_]|$)'
-  re_arr="[A-Za-z0-9_]\\+?=\\([[:space:]]*[\"']?$xin"
-  re_pat="(;;&?|;&)[[:space:]]*\\(?([^;()\"']*\\|)?[[:space:]]*[\"']?${xin}[^;()]*\\)"
-  while [[ "$rest" =~ $re_arr || "$rest" =~ $re_pat ]]; do
-    local m=${BASH_REMATCH[0]} q=""
-    q=${rest%%"$m"*}
-    out+=$q rest=${rest:${#q}} q="" m=${m%%"$xin"*}
-    rest=${rest#"$m$xin"}
-    if [[ "$m" =~ $re_esac ]]; then out+=$m$xin; continue; fi
-    case "$m" in *[\"\']) q=${m: -1} m=${m%?} ;; esac
-    out+="$m: $q$xin"
-  done
-  t=$out$rest
+  local d ext=1
+  case "${c:-}" in fish) return 0 ;; sh | dash) ext=0 ;; esac
+  [[ "$t" == *"$xin"* && "$t" != *$'\001'* ]] || return 0
+  [[ "$t" == *'('* || "$t" == *'[['* || "$t" == *case* ]] || return 0
+  d=$(LC_ALL=C awk -v X="$xin" -v EXT="$ext" 'BEGIN { RS = "\001"; Q = sprintf("%c", 39); L = length(X) }
+    # Frames: C commands, K case (st: w its word, p a pattern, b a body), A array, M arithmetic,
+    # T [[ ]], G parens in data, P ${ }, D double quotes. cp: a command may start here.
+    function push(t, closer) { sp++; ty[sp] = t; cl[sp] = closer; st[sp] = ""; inw[sp] = 0; wd[sp] = ""; cp[sp] = 1; last[sp] = ""; cnt[sp] = 0; ps[sp] = 0; op[sp] = 0 }
+    function put(x) { o[++no] = x }
+    function cmds() { return ty[sp] == "C" || (ty[sp] == "K" && st[sp] == "b") }
+    function data() { return ty[sp] ~ /[AMTG]/ || (ty[sp] == "K" && st[sp] == "p") }
+    function startw(x) {
+      if (inw[sp]) return
+      inw[sp] = 1; wd[sp] = ""
+      if (data() && (substr(s, i, L) == X || ((c[i] == Q || c[i] == "\"") && substr(s, i + 1, L) == X))) put(": ")
+    }
+    function endw(   w) {
+      if (!inw[sp]) return
+      inw[sp] = 0; w = wd[sp]
+      if (cmds()) {
+        last[sp] = w
+        if (!cp[sp] || w ~ /^(then|do|else|elif|if|while|until|!|[{]|time)$/) return
+        cp[sp] = 0
+        if (w == "case") { push("K", ""); st[sp] = "w" }
+        else if (w == "esac" && ty[sp] == "K") sp--
+        else if (w == "[[" && EXT) push("T", "")
+      } else if (ty[sp] == "K" && st[sp] == "w") { if (++cnt[sp] > 1 && w == "in") { st[sp] = "p"; ps[sp] = 1 } }
+      else if (ty[sp] == "K") { if (ps[sp] && !op[sp] && w == "esac") sp--; else ps[sp] = 0 }
+      else if (ty[sp] == "T" && w == "]]") sp--
+    }
+    # The parens opened by (( close together: arithmetic, not a subshell in a subshell.
+    function arith(k,   d, q) {
+      for (; k <= n; k++) {
+        if (c[k] == "\\" && q != Q) { k++; continue }
+        if (q != "") { if (c[k] == q) q = ""; continue }
+        if (c[k] == Q || c[k] == "\"") q = c[k]
+        else if (c[k] == "(") d++
+        else if (c[k] == ")" && d-- == 0) return c[k + 1] == ")"
+      }
+      return 0
+    }
+    { s = $0; n = split(s, c, ""); sp = 0; push("C", "")
+      for (i = 1; i <= n; i++) {
+        ch = c[i]; nx = c[i + 1]
+        if (ch == "\\") { if (nx !~ /[\n\035]/) { startw(); wd[sp] = wd[sp] ch } put(ch nx); i++; continue }
+        if (ch == "$" && nx == "(") {
+          startw(); wd[sp] = wd[sp] ch
+          if (c[i + 2] == "(" && arith(i + 3)) { push("M", ""); put("$(("); i += 2 } else { push("C", ")"); put("$("); i++ }
+          continue }
+        if (ch == "$" && nx == "{") { startw(); wd[sp] = wd[sp] ch; k = (ty[sp] == "D" || (ty[sp] == "P" && cl[sp] == "D")) ? "D" : ""; push("P", k); put("${"); i++; continue }
+        if (ch == "`") { if (ty[sp] == "C" && cl[sp] == "`") sp--; else { startw(); wd[sp] = wd[sp] ch; push("C", "`") } put(ch); continue }
+        if (ty[sp] == "D") { if (ch == "\"") sp--; put(ch); continue }
+        if (ch == "\"") { startw(); wd[sp] = wd[sp] ch; push("D", ""); put(ch); continue }
+        if (ch == Q && !(ty[sp] == "P" && cl[sp] == "D")) {
+          startw(); k = (i > 1 && c[i - 1] == "$"); wd[sp] = wd[sp] ch; put(ch)
+          for (i++; i <= n && c[i] != Q; i++) { put(c[i]); if (k && c[i] == "\\") put(c[++i]) }
+          put(Q); continue }
+        if (ty[sp] == "P") { if (ch == "}") sp--; put(ch); continue }
+        if (ch == "#" && !inw[sp] && ty[sp] ~ /[CKA]/) { while (i < n && c[i + 1] !~ /[\n\035]/) put(c[i++]); put(c[i]); continue }
+        if (ch == " " || ch == "\t") { endw(); put(ch); continue }
+        if (ch ~ /[\n\035;&|]/) {
+          endw(); put(ch)
+          if (ch == ";" && ty[sp] == "K" && (nx == ";" || nx == "&")) {
+            put(nx); i++
+            if (nx == ";" && c[i + 1] == "&") { put("&"); i++ }
+            st[sp] = "p"; ps[sp] = 1; op[sp] = 0
+          } else if (cmds()) cp[sp] = 1
+          continue }
+        if (ch == "<" || ch == ">") {
+          if (nx == "(" && ty[sp] !~ /[MG]/) { startw(); wd[sp] = wd[sp] ch; push("C", ")"); put(ch nx); i++; continue }
+          if (ch == "<" && nx == "<" && ty[sp] !~ /[MG]/) { if (c[i + 2] != "<") { abort = 1; break } endw(); put("<<<"); i += 2; continue }
+          endw(); put(ch); continue }
+        if (ch == "(") {
+          if (cmds()) {
+            if (inw[sp] && wd[sp] ~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=$/) { push("A", ""); put(ch); continue }
+            if (nx == ")") { inw[sp] = 0; cp[sp] = 1; put("()"); i++; continue }
+            if (EXT && nx == "(" && !inw[sp] && (cp[sp] || last[sp] == "for") && arith(i + 2)) { cp[sp] = 0; push("M", ""); put("(("); i++; continue }
+            cp[sp] = 0; push("C", ")"); put(ch); continue }
+          if (ty[sp] == "K" && st[sp] == "p" && ps[sp] && !inw[sp] && !op[sp]) op[sp] = 1
+          else push("G", "")
+          put(ch); continue }
+        if (ch == ")") {
+          endw(); put(ch)
+          if (ty[sp] == "K" && st[sp] == "p") { st[sp] = "b"; cp[sp] = 1 }
+          else if (ty[sp] == "M") { sp--; if (nx == ")") { put(nx); i++ } }
+          else if (ty[sp] ~ /[AG]/ || (ty[sp] == "C" && cl[sp] == ")")) sp--
+          continue }
+        startw(); wd[sp] = wd[sp] ch; put(ch)
+      }
+      if (abort) { printf "%s", s; exit }
+      for (k = 1; k <= no; k++) printf "%s", o[k] }' <<<"$t") || return 0
+  [[ -z "$d" ]] || t=$d
+}
+# xin_refuse LABEL WHY: the input itself is run as code (#890). Where the input is on the line
+# (xin_lit, parallel_seen) only noted in xin_code: the words that are there are judged instead.
+xin_lit=no xin_code=no
+xin_refuse() {
+  if [[ $xin_lit == yes ]]; then xin_code=yes; return 0; fi
+  glob_refuse ls-xargs-code "$1" "$2, which the hook cannot see; write it to a file and read it first"
 }
 sh_cidx() {
   local k=0 w o ch c=no skip=0
-  shc=-1
+  shc=-1 shmiss=no
   while (($#)); do
     w=$1; shift
     if ((skip > 0)); then skip=$((skip - 1)) k=$((k + 1)); continue; fi
     case "$w" in
-      -- | -) k=$((k + 1)); [[ $c == no ]] || shc=$k; return 0 ;;
+      -- | -) k=$((k + 1)); [[ $c == no ]] || { shc=$k; (($#)) || shmiss=yes; }; return 0 ;;
       --rcfile | --init-file) skip=1 ;;
       --*) : ;;
       [-+]?*)
@@ -3327,6 +3418,7 @@ sh_cidx() {
     esac
     k=$((k + 1))
   done
+  shmiss=$c
 }
 # sh_stdin SHELL WORD...: the shell reads its script from stdin (#594): no -c, and no script file
 # (none after its options, `-s` among them, or /dev/stdin, /dev/fd/0). Options taking a value
@@ -3483,7 +3575,7 @@ watch_opts() {
 # are refused. Options it does not list, a perl replacement string ({= =}), another directory
 # (--wd) are refused; --joblog and --results are writes.
 parallel_cmd() {
-  local k=0 w v s ci=0 cn=0 lits=() litx=() src=no xrepl='{}' irep="" m nlit=0
+  local k=0 w v s ci=0 cn=0 lits=() litx=() src=no xrepl='{}' irep="" m litg=() nlit=0 pt
   while ((k < n)); do
     w=${a[k]}
     case "$w" in
@@ -3517,7 +3609,7 @@ parallel_cmd() {
     case "${a[k]}" in
       ::: | :::+) m=lit nlit=$((nlit + 1)) ;;
       :::: | ::::+) m=file src=yes ;;
-      *) [[ $m != lit ]] || { lits+=("${a[k]}") litx+=("${ax[k]:-0}"); } ;;
+      *) [[ $m != lit ]] || { lits+=("${a[k]}") litx+=("${ax[k]:-0}") litg+=("$nlit"); } ;;
     esac
   done
   if ((cn == 0)); then
@@ -3530,21 +3622,63 @@ parallel_cmd() {
   fi
   if [[ " ${ax[*]:ci:cn} " == *" 1 "* ]]; then glob_refuse ls-unspelled "parallel" "its command holds an expansion the hook cannot spell out, which the shell runs as code; put the commands in the script itself"; return 0; fi
   unmark "${a[*]:ci:cn}"; s=$um
-  # `parallel {} ::: CMD...`: the commands are on the line, judged as they are with no {} (#890 review).
-  v=${s//'{}'/}
-  if [[ $src == no && -z "$irep" && $nlit == 1 && "$s" == '{}'* && "$v" != *'{'* ]]; then
-    for ((k = 0; k < ${#lits[@]}; k++)); do
-      if [[ ${litx[k]} == 1 ]]; then glob_refuse ls-unspelled "parallel" "a command holds an expansion the hook cannot spell out, which the shell runs as code; run the commands directly"
-      else unmark "${lits[k]}"; analyze "${s//'{}'/$um}" "$base" $((depth + 1)); fi
-    done
-    return 0
-  fi
   if [[ "$s" == *'{='* ]]; then glob_refuse ls-parallel-perl "parallel" "a perl replacement string ({= ... =}) makes paths the hook cannot spell out; name them"; return 0; fi
   [[ -z "$irep" ]] || s=${s//"$irep"/'{}'}
   for v in . / // /. '#' %; do s=${s//"{$v}"/'{}'}; done
-  while [[ "$s" =~ \{[0-9]+(\.|/|//|/\.)?\} ]]; do s=${s//"${BASH_REMATCH[0]}"/'{}'}; done
-  [[ "$s" == *'{}'* ]] || s="$s {}"
-  xargs_script "parallel" "$s"
+  while [[ "$s" =~ \{([0-9]+)(\.|/|//|/\.)\} ]]; do v="{${BASH_REMATCH[1]}}" s=${s//"${BASH_REMATCH[0]}"/$v}; done
+  [[ "$s" =~ \{[0-9]*\} ]] || s="$s {}"
+  pt=$s
+  while [[ "$s" =~ \{[0-9]+\} ]]; do s=${s//"${BASH_REMATCH[0]}"/'{}'}; done
+  if [[ $src == yes ]]; then xargs_script "parallel" "$s"; else parallel_seen "$s" || parallel_codes; fi
+}
+# parallel_seen SCRIPT: parallel's script, whose inputs are all on the line, judged as xargs_script
+# does, but one that runs an input as code is no refusal: it returns 1 (#890 review).
+parallel_seen() {
+  local xin_lit=yes xin_code=no
+  xargs_script "parallel" "$1"
+  [[ $xin_code == no ]]
+}
+# parallel_codes: judges what parallel runs when an input is the command or a -c script
+# (`parallel {1} {2} ::: ./a.sh ::: x y`, `parallel bash -c ::: 'echo 1'`), from parallel_cmd
+# (dynamic scope: pt its command with {} and {N}, lits litx litg nlit). Each `:::` word takes its
+# place in turn, with all the words of the other lists in theirs: every command word is judged, with
+# every argument it may get, without a run per combination. A command word is code as it stands,
+# elsewhere a word is quoted, as parallel quotes it; one the hook cannot spell out stays xin.
+parallel_codes() {
+  local k j g from=1 to=$nlit lead=no quoted=() union=() all="" v w rest cmd m
+  for ((k = 0; k < ${#lits[@]}; k++)); do
+    w=$xin
+    if [[ ${litx[k]} != 1 ]]; then
+      unmark "${lits[k]}"; v=$um w=""
+      # The line's shell has expanded ~ and $HOME by now: they stay bare, so the path is judged.
+      if [[ "$v" =~ ^(~|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})(/|$) ]]; then w=${BASH_REMATCH[1]} v=${v#"$w"}; fi
+      if [[ -z "$w$v" || ! "$v" =~ ^[A-Za-z0-9_./*?@%+:,=-]*$ ]]; then
+        w+="'"
+        while [[ "$v" == *"'"* ]]; do w+=${v%%"'"*}"'\\''" v=${v#*"'"}; done
+        w+="$v'"
+      else w+=$v; fi
+    fi
+    quoted+=("$w") g=${litg[k]} all+="$w "
+    union[g]="${union[g]:-}$w "
+  done
+  if [[ "$pt" =~ ^\{([0-9]*)\} ]]; then lead=yes from=${BASH_REMATCH[1]:-1}; to=$from; fi
+  for ((k = 0; k < ${#lits[@]}; k++)); do
+    g=${litg[k]}
+    # {N} past the lists (parallel -N2 {1} {2}): any word may stand there.
+    ((10#$from > nlit || (g >= 10#$from && g <= 10#$to))) || continue
+    if [[ $lead == yes && ${litx[k]} == 1 ]]; then glob_refuse ls-unspelled "parallel" "a command holds an expansion the hook cannot spell out, which the shell runs as code; run the commands directly"; continue; fi
+    rest=$pt cmd=""
+    while [[ "$rest" =~ \{([0-9]*)\} ]]; do
+      m=${BASH_REMATCH[0]} j=${BASH_REMATCH[1]}
+      cmd+=${rest%%"$m"*} rest=${rest#*"$m"} w=${quoted[k]}
+      if [[ $lead == yes && -z "$cmd" ]]; then unmark "${lits[k]}"; w=$um; [[ -n "$j" ]] || { v=1; while ((v < nlit)); do v=$((v + 1)) w+=" ${union[v]:-}"; done; }
+      elif [[ -z "$j" ]]; then w=""; for ((v = 1; v <= nlit; v++)); do if ((v == g)); then w+="${quoted[k]} "; else w+=${union[v]:-}; fi; done
+      elif ((10#$j > nlit)); then w=$all
+      elif ((10#$j != g)); then w=${union[10#$j]:-}; fi
+      cmd+=${w% }
+    done
+    analyze "$cmd$rest" "$base" $((depth + 1))
+  done
 }
 # git_alias: an alias git runs (#594), from analyze_simple (dynamic scope: a ax n base depth gpre):
 # `git -c alias.NAME=VALUE ... NAME ARG...` runs VALUE: `!SCRIPT` through sh -c in the directory
@@ -4570,7 +4704,7 @@ interp_stdin() {
     if [[ "$icodew" == "$xin"* ]]; then icode=missing; fi
   fi
   if [[ $via_xargs == yes || $icode == missing && -n "$icodew" ]]; then
-    [[ $icode != missing ]] || glob_refuse ls-xargs-code "xargs $1" "it runs the code read from its input, which the hook cannot see; write it to a file and read it first"
+    [[ $icode != missing ]] || xin_refuse "xargs $1" "it runs the code read from its input"
     return 0
   fi
   if [[ $icode == stdin && ( -z "$sin" || $sin == psub ) ]]; then stdin_script "$1" no; fi
@@ -4731,7 +4865,7 @@ analyze_simple() {
     return 0
   fi
   # An xargs sh -c script whose command word is the input (`{}`, "$0", "$@") runs that input (#890).
-  if [[ "${args[i]}" == "$xin"* ]]; then glob_refuse ls-xargs-code "xargs sh -c" "it runs commands read from xargs's input, which the hook cannot see; write them to a file and read it first"; return 0; fi
+  if [[ "${args[i]}" == "$xin"* ]]; then xin_refuse "xargs sh -c" "it runs a command read from xargs's input"; return 0; fi
   local c=${args[i]##*/}
   # The GNU tools by their g-prefixed names (Homebrew coreutils and findutils on macOS, #389).
   case "$c" in grm | gunlink | gln | gcp | gmv | ginstall | gtee | gtouch | gtruncate | gdd | gfind | grmdir | gshred) c=${c#g} ;; bfs) c="find" ;; esac
@@ -5554,14 +5688,15 @@ analyze_simple() {
     bash | sh | zsh | dash | ksh | fish)
       # The scripts after the shell's options, `--` included (sh_cidx, #515; fish_cidx, #594).
       local scs=() scx=() k
+      shmiss=no
       if [[ $c == fish ]]; then fish_cidx ${a[@]+"${a[@]}"}; scs=(${fsc[@]+"${fsc[@]}"}) scx=(${fsx[@]+"${fsx[@]}"})
       else sh_cidx ${a[@]+"${a[@]}"}; ((shc < 0 || shc >= n)) || { scs=("${a[shc]}") scx=("${ax[shc]:-0}"); }; fi
       # No script word: the shell reads its script from stdin (sh_stdin, #594).
       if ((${#scs[@]} == 0)) && [[ $via_xargs == no ]] && sh_stdin "$c" ${a[@]+"${a[@]}"}; then stdin_script "$c" no; fi
-      # `xargs sh -c` with nothing after it: each input is the script (#890).
-      if ((${#scs[@]} == 0 && n > 0)) && [[ $via_xargs == yes && "${a[n-1]}" =~ ^(-[A-Za-z]*c|--command)$ ]]; then
-        glob_refuse ls-xargs-code "xargs $c -c" "it runs the script read from its input, which the hook cannot see; write it to a file and read it first"
-      fi
+      # `xargs sh -c` with nothing after it: each input is the script (#890). fish_cidx gives such a
+      # -c an empty script.
+      if [[ $c == fish && ${#scs[@]} != 0 && -z "${scs[*]}" ]]; then shmiss=yes; fi
+      if [[ $via_xargs == yes && $shmiss == yes ]]; then xin_refuse "xargs $c -c" "it runs the script read from its input"; fi
       for ((k = 0; k < ${#scs[@]}; k++)); do
         # A script holding an expansion the hook cannot see runs code it cannot judge (#594).
         if [[ ${scx[k]} == 1 ]]; then

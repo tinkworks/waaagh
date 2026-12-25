@@ -84,6 +84,43 @@ load lane-safety-gaps-common
   done_
 }
 
+@test "xargs input that is data and parallel's commands on the line are allowed; the same input run is not (#890)" {
+  local c
+  mkdir -p "$HOME/.ssh"
+  # Arithmetic, arrays, case patterns and [[ ]], on one line or several.
+  for c in "ls | xargs -n1 bash -c 'echo \$(( \$0 + 1 ))'" "ls | xargs -n1 sh -c 'echo \"\$(( (\$0 + 1) * 2 ))\"'" \
+    "ls | xargs -n1 bash -c '(( \$0 % 2 )) && echo odd'" "ls | xargs -n1 bash -c 'for ((i=0;\$0-i;i++)); do echo; done'" \
+    $'ls | xargs bash -c \'a=(\n"$@"\n); echo "${#a[@]}"\' _' $'ls | xargs bash -c \'a=(x # c)\n  "$1"\n); echo\' _' \
+    $'ls | xargs sh -c \'case x in\na) echo a ;;\n"$1") echo b ;;\nesac\' _' $'ls | xargs sh -c \'case x in ("$0" | "$1") echo ;; esac\'' \
+    "ls | xargs sh -c 'case x in a) ;; \"a\"|\"\$1\") echo ;; esac' _" "ls | xargs -n1 bash -c '[[ -f x && \"\$0\" != y ]] && echo'" \
+    'ls | xargs -n1 bash run.sh -c' 'ls | xargs -n1 fish run.fish -c' 'ls | xargs -n1 bash -- run.sh -c' \
+    'parallel {1} {2} ::: ./a.sh ./b.sh ::: x y' 'parallel {} ::: ./a.sh ::: x y' 'parallel -I% % ::: ./a.sh' 'parallel {.} ::: ./a.sh' \
+    "parallel bash -c ::: 'echo 1'" "parallel bash -c {1} _ {2} ::: \"echo 'a b'\" ::: x" "parallel python3 -c ::: 'print(1)'" \
+    'parallel {2} {1.} ::: x ::: ./a.sh' 'parallel -N2 {1} {2} ::: ./a.sh x ./b.sh y'; do
+    expect allow "$c"
+    expect allow "$c" "$MAIN"
+  done
+  # The same input as a command, beside or inside such a place; sh may read (( )) as subshells.
+  for c in "ls | xargs bash -c '(( 1 )) && \"\$0\"'" "ls | xargs bash -c '((\"\$0\") )'" "ls | xargs bash -c '((\"\$0\"); echo)'" \
+    "ls | xargs bash -c 'echo \$((\"\$0\") )'" "ls | xargs dash -c '((\"\$0\"))'" "ls | xargs bash -c '[[ a ]] && \"\$0\"'" \
+    $'ls | xargs bash -c \'case x in\na) "$0" ;;\nesac\'' $'ls | xargs bash -c \'case x in\na) ;;\nesac\n"$0"\'' \
+    "ls | xargs bash -c 'case x in a) (echo; \"\$0\") ;; esac'" "ls | xargs bash -c 'echo \"\$(\"\$0\")\"'" \
+    $'ls | xargs bash -c \'# a=(\n"$0"\'' "ls | xargs bash -c 'echo \"a=(\"; \"\$0\"'" $'ls | xargs bash -c \'a=(x)\n"$@"\' _' \
+    "ls | xargs bash -c 'run() { \"\$@\"; }; run echo \"\$0\"'" "ls | xargs -I{} fish -c 'echo a=({})'" \
+    'ls | xargs fish -c' 'ls | xargs bash -c --' 'ls | xargs bash -ec -o pipefail' 'ls | parallel bash -c' 'ls | parallel {1} x'; do
+    expect ask "$c" "$MAIN" "read from"
+    expect deny "$c" "$LANE" "read from"
+  done
+  # parallel's own words are judged, whatever place they take.
+  for c in "parallel {1} {2} ::: 'rm -rf' ::: ~/.ssh" "parallel {2} {1} ::: ~/.ssh ::: 'rm -rf'" "parallel {} ::: 'rm -rf' ::: \$HOME/.ssh" \
+    "parallel -I% % ::: 'rm -rf ~/.ssh'" "parallel {.} ::: 'rm -rf ~/.ssh'" "parallel bash -c ::: 'rm -rf ~/.ssh'"; do
+    expect deny "$c" "$MAIN" "protected path $HOME/.ssh"
+  done
+  expect ask 'parallel {} ::: "$X"' "$MAIN" "cannot spell out"
+  expect ask 'parallel bash -c {} ::: "$X"' "$MAIN" "read from"
+  done_
+}
+
 @test "a script holding an expansion the hook cannot see is refused; eval of a known setup is not (#594)" {
   mkdir -p "$HOME/.ssh"
   local c

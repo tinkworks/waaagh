@@ -138,7 +138,7 @@ ENV=env_0123abc
 #!/usr/bin/env bash
 case "$*" in
   "api repos/o/r/actions/runs?head_sha=abc&event=pull_request&per_page=100 --jq "*) [ ! -f "$FX/runs-fail" ] || exit 1; jq -r "$4" "$FX/runs" ;;
-  "api repos/o/r/commits/abc/pulls --jq "*) jq -r "$4" <<<'[{"number":1,"state":"open","head":{"repo":{"full_name":"o/r"}}}]' ;;
+  "api repos/o/r/commits/abc/pulls --jq "*) jq -r "$4" <<<'[{"number":1,"state":"open","head":{"sha":"abc","repo":{"full_name":"o/r"}}}]' ;;
   "api -X POST "*) echo tick >>"$FX/ticks" ;;
   "api -X DELETE "*) ;;
   *) exit 9 ;;
@@ -162,6 +162,19 @@ STUB
   grep -qx '      actions: read .*' "$f"
 }
 
+@test "ci-tick: a run that timed out (cancelled) or was skipped still ticks: it can be the head's last" {
+  for w in "$SCRIPTS/../templates/ci-tick.yml" "$SCRIPTS/../../../.github/workflows/ci-tick.yml"; do
+    # The job's condition, evaluated for each conclusion of a run of our own pull request.
+    cond=$(sed -n 's/^    if: //p' "$w" | sed 's/github\.event\.workflow_run\./$run./g; s/github\.repository/"o\/r"/g; s/&&/and/g')
+    cond=${cond//\'/\"}
+    for c in success failure timed_out cancelled skipped action_required; do
+      want=true; [ "$c" != action_required ] || want=false
+      got=$(jq -n --arg c "$c" '{event: "pull_request", conclusion: $c, head_repository: {full_name: "o/r"}} as $run | '"$cond")
+      [ "$got" = "$want" ] || { echo "$w: $c: $got"; false; }
+    done
+  done
+}
+
 @test "ci-tick: a fork's pull request and a run that waits for approval get no label" {
   f="$SCRIPTS/../templates/ci-tick.yml"
   cond=$(grep '^    if: ' "$f")
@@ -171,14 +184,16 @@ STUB
   for w in "$f" "$SCRIPTS/../../../.github/workflows/ci-tick.yml"; do
     [[ "$(grep '^  group: ' "$w")" == *'${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_sha }}' ]]
   done
-  # The step itself, on a commit that is the head of our own PR 1, a fork's PR 2, a deleted fork's PR 3 and a closed PR 4.
+  # The step itself, on a commit that is the head of our own PR 1, a fork's PR 2, a deleted fork's PR 3 and a closed PR 4,
+  # and that our PR 5 has moved on from: the newer push cancelled this head's runs.
   cat >"$T/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 echo "gh $*" >>"$FX/calls"
 case "$*" in
   "api repos/o/r/commits/abc/pulls --jq "*)
-    jq -r "$4" <<<'[{"number":1,"state":"open","head":{"repo":{"full_name":"o/r"}}},{"number":2,"state":"open","head":{"repo":{"full_name":"x/r"}}},
-      {"number":3,"state":"open","head":{"repo":null}},{"number":4,"state":"closed","head":{"repo":{"full_name":"o/r"}}}]' ;;
+    jq -r "$4" <<<'[{"number":1,"state":"open","head":{"sha":"abc","repo":{"full_name":"o/r"}}},{"number":2,"state":"open","head":{"sha":"abc","repo":{"full_name":"x/r"}}},
+      {"number":3,"state":"open","head":{"sha":"abc","repo":null}},{"number":4,"state":"closed","head":{"sha":"abc","repo":{"full_name":"o/r"}}},
+      {"number":5,"state":"open","head":{"sha":"def","repo":{"full_name":"o/r"}}}]' ;;
   "api -X "*) ;;
   *) exit 9 ;;
 esac
@@ -187,7 +202,7 @@ STUB
   REPO=o/r HEAD_SHA=abc run bash "$T/step.sh"
   [ "$status" -eq 0 ]
   [ "$output" = "cloud-tick on #1" ]
-  run ! grep -qE 'issues/[234]/' "$FX/calls"
+  run ! grep -qE 'issues/[2345]/' "$FX/calls"
 }
 
 @test "hook #599: no bare owner/repo scope, no bare event name, no old labels filter, no draft event on repair" {

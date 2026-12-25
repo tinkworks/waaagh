@@ -256,6 +256,7 @@ dev/coverage.sh             # line coverage per script (needs: gem install bashc
 dev/lane-safety-oracle.sh --cases 2000 --seed 7   # generated commands vs lane-safety.sh, allowed ones run in a sandbox (#490)
 dev/lane-safety-looser.sh --cases 2000   # generated commands: what this lane-safety.sh judges looser than main's is made of the plain forms in lane-safety.md (#780)
 dev/lane-safety-spec.sh     # lane-safety.md's example commands are corpus rows (testdata/lane-safety/) the hook agrees with (#640); --fix-lines after a doc edit
+dev/lane-safety-corpus.sh   # the other corpus rows (the bats cases, harvested commands) replayed on lane-safety.sh: a diff report (#639); --harvest scrubs a decision log into candidate rows
 dev/lane-safety-ast-diff.sh  # lane-safety.sh's tokenizer vs shfmt's AST over testdata/lane-safety (#641; needs shfmt, else skipped)
 dev/lane-safety-mutants.sh --max 10   # weakened copies of lane-safety.sh's refusals vs its suites; survivors are untested sites (#643; all of them nightly, nightly-verify.yml)
 dev/coverage.sh skills/orchestrate/scripts/job-log.bats   # only these suites: partial numbers, said so
@@ -277,7 +278,7 @@ them, judges just those scripts, and runs every suite when one is below its floo
 `dev/pre-push.sh` on the pushed range: shellcheck on the changed scripts, the stale-model guard (a
 `model-unaffected: <reason>` line in a commit message counts), the configurations of the affected
 models measured at 30 s or less, the changed scripts' own suites (`X.sh` to `X*.bats`) and, when
-lane-safety changed, the corpus gate (the spec lint now, the replay once it exists). A tree that passed, or one with a `validate.sh` PASS, is
+lane-safety changed, the corpus gate (the spec lint, the replay, the AST cross-check). A tree that passed, or one with a `validate.sh` PASS, is
 skipped; past 120 s the push goes through and names what it left to CI. `WAAAGH_PREPUSH=skip` skips it. `cli-contract.bats` holds every script to the same command line: `-h`
 prints exactly its header comment, and an unknown flag exits 2 before any GitHub call.
 

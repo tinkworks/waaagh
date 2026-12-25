@@ -1503,6 +1503,7 @@ from_read() {
 # or a nested script), but nothing for one set in another place too, filled by read or $(...), or
 # with a value of other than plain characters. A value that is no absolute path is named only where
 # NAME is the whole of TEXT (a program's name, a script): elsewhere it may be any text, a token too.
+# Never for a path to delete (unread_path, dynamic scope): unquoted, `my dir` would be two.
 value_hint=""
 known_value() {
   local text k n v vals count re seen=" "
@@ -1517,9 +1518,12 @@ known_value() {
     vals="" count=0
     for ((k = 0; k < ${#names[@]}; k++)); do
       [[ "${names[k]}" == "$n" ]] || continue
-      v=${values[k]} count=$((count + 1))
+      v=${values[k]}
+      # Once each: a command judged in two directories (#699) sets it twice.
+      [[ " or $vals or " != *" or \`$v\` or "* ]] || continue
+      count=$((count + 1))
       if [[ "$v" == /* ]]; then [[ "$v" =~ ^[A-Za-z0-9_./@%+=:,-]+$ ]] || count=99
-      else [[ "$v" =~ ^[A-Za-z0-9_./@%+=:,\ -]+$ && ( "$text" == "\$$n" || "$text" == "\${$n}" ) ]] || count=99; fi
+      else [[ "${unread_path:-no}" == no && "$v" =~ ^[A-Za-z0-9_./@%+=:,\ -]+$ && ( "$text" == "\$$n" || "$text" == "\${$n}" ) ]] || count=99; fi
       ((count <= 4)) || break
       vals+="${vals:+ or }\`$v\`"
     done
@@ -1590,7 +1594,7 @@ check_delete() {
     local why=$var_why
     [[ $vars_blind == no ]] || why="$var_why ($blind_why)"
     # Refused already: no second finding, which could turn a refusal for a rewrite into a question (#704).
-    if [[ $rec == yes && -n "$lane" ]]; then [[ $tied == yes ]] || unread=$w lane_deny ls-rm-var "$what $w: $why"; return 0; fi
+    if [[ $rec == yes && -n "$lane" ]]; then [[ $tied == yes ]] || unread=$w unread_path=yes lane_deny ls-rm-var "$what $w: $why"; return 0; fi
     if from_read "$w"; then
       glob_refuse ls-read-delete "$what $w" "it deletes the paths a loop reads from its input, which the hook cannot see; list them and delete literal paths"; return 0
     fi

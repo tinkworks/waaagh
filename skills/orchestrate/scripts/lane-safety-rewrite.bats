@@ -68,6 +68,7 @@ hints() {
   {
     hints 'true && G=/abs/gh; $G --version' '`/abs/gh` instead of `$G`'
     hints 'cd /abs/dir && G=/abs/gh && ${G} --version' '`/abs/gh` instead of `$G`'
+    hints 'cd /abs/dir; true && G=/abs/gh; $G --version' '`/abs/gh` instead of `$G`'
     hints 'G=/abs/gh; $G api "$W"' '`/abs/gh` instead of `$G`'
     hints "bash -c 'G=/abs/gh; \$G --version'" '`/abs/gh` instead of `$G`'
     hints 'for b in /bin/ls /bin/date; do $b; done' '`/bin/ls` or `/bin/date` instead of `$b`'
@@ -88,6 +89,7 @@ hints() {
   # shellcheck disable=SC2016 # the commands hold their own expansions
   for c in '$G x' 'G=$(cat f); $G x' 'read G <f; $G x' 'true && G=/a; G=/b; $G x' '$G x; G=/a' 'true && GH=/a; $G x' \
     'for b in /bin/ls /a/*; do $b; done' 'for b in /1 /2 /3 /4 /5; do $b; done' 'true && F="/a b"; rm -rf "$F"' \
+    'true && F="my dir"; rm -rf "$F"' 'true && F=sub; rm -rf "$F"' \
     'true && T=s3cret; bash -c "/abs/tool --token $T"'; do
     in_session s1 "$c" "$OWN"; denied "$again"
     [[ "$(reason)" != *'; write `'* ]] || { echo "$c: named a value: $(reason)"; return 1; }

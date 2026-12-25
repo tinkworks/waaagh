@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Traveling-mode routines (../routines.md): render the RemoteTrigger bodies that create, refine and
-# wire the five cloud routines of one repository, and keep the record of the routines created, so
+# wire the six cloud routines of one repository, and keep the record of the routines created, so
 # that a teardown knows what to delete. This script never calls RemoteTrigger: the session sends
 # what it prints (RemoteTrigger create / update / create_webhook_trigger) and records the answer.
 #
@@ -14,12 +14,13 @@
 #        routines.sh list --repo OWNER/REPO
 #        routines.sh labels --repo OWNER/REPO [--apply]
 #        routines.sh ci-tick [--dir CHECKOUT]
-#   roles    the five roles, one per line: orchestrator implement repair review triage
+#   roles    the six roles, one per line: orchestrator implement repair review triage refill
 #   render   the body for RemoteTrigger create: the prompt from templates/routines/ROLE.txt with
 #            {{REPO}}, {{STORE}} and {{WAAAGH}} filled in, the sources the role needs (each once, so
 #            waaagh's own routines do not list it twice), its model, and
 #            enabled=false. The orchestrator runs hourly at minute M (default 7), the shortest
-#            schedule a routine may have, and on GitHub events (hook); a worker has no schedule. --update prints the body for RemoteTrigger
+#            schedule a routine may have, and on GitHub events (hook); so does refill (default minute 37); a worker
+#            has no schedule. --update prints the body for RemoteTrigger
 #            update instead (prompt, sources, model, schedule; never the name or enabled), which is
 #            how a template change reaches a routine that exists.
 #   hook     the body for RemoteTrigger create_webhook_trigger: implement fires on
@@ -27,7 +28,7 @@
 #            `pull_request.labeled` for their label (filter clauses, scope_id github.com/OWNER/REPO,
 #            #599). The orchestrator gets three bodies, one per line: pull_request.labeled cloud-tick
 #            (ci-tick.yml re-adds it when a PR's CI run finishes), pull_request.closed merged, and
-#            pull_request_review.submitted.
+#            pull_request_review.submitted. refill fires on every pull_request.closed: a slot is free.
 #   triggers for routines that exist (all recorded ones, or --repo's): what must change so that they
 #            have the triggers hook prints now. A trigger can't be edited, only removed on the
 #            routine's page and made again. Tab-separated: remove|make|keep, repository, role,
@@ -43,7 +44,7 @@
 #   --store   the private state store (default: <owner>/orchestrate-state)
 #   --waaagh  the repository whose main every routine runs its scripts from (default
 #             tinkworks/waaagh)
-#   --model   default: claude-haiku-5-5 for the orchestrator (it only runs travel-cycle.sh; anything
+#   --model   default: claude-haiku-5-5 for the orchestrator and refill (they only run travel-cycle.sh; anything
 #             that needs judgment goes to a worker by label), claude-sonnet-5-5 for review and
 #             triage, claude-opus-5-5 for implement and repair
 # Exit: 0 done | 3 a GitHub call failed | 2 usage
@@ -56,7 +57,7 @@ orch_gh_priority normal
 
 op=${1:-}
 case "$op" in roles | render | hook | triggers | record | forget | list | labels | ci-tick) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
-role="" repo="" env_id="" store="" waaagh=tinkworks/waaagh model="" minute=7 update=no trigger="" apply=no dir=.
+role="" repo="" env_id="" store="" waaagh=tinkworks/waaagh model="" minute="" update=no trigger="" apply=no dir=.
 while (($#)); do
   case "$1" in
     --role) role=${2:-}; shift 2 ;;
@@ -76,7 +77,7 @@ while (($#)); do
 done
 bad() { echo "routines.sh: $1" >&2; exit 2; }
 slug='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
-roles="orchestrator implement repair review triage"
+roles="orchestrator implement repair review triage refill"
 labels="cloud-ready cloud-dispatch cloud-dispatched cloud-repair cloud-repairing cloud-review cloud-reviewing cloud-tick cloud-triage cloud-triaging main-red route-request route:parked"
 
 if [[ "$op" == roles ]]; then tr ' ' '\n' <<<"$roles"; exit 0; fi
@@ -128,9 +129,11 @@ case "$op" in
     [[ "$env_id" =~ ^env_[A-Za-z0-9]+$ ]] || bad "--env env_... (the cloud environment the routines run in)"
     store=${store:-${repo%%/*}/orchestrate-state}
     [[ "$store" =~ $slug && "$waaagh" =~ $slug ]] || bad "--store and --waaagh are OWNER/NAME"
+    if [[ -z "$minute" ]]; then minute=7; [[ "$role" != refill ]] || minute=37; fi
     [[ "$minute" =~ ^([0-9]|[1-5][0-9])$ ]] || bad "--minute 0-59"
     case "$role" in
       orchestrator) names="travel: orchestrator" sources="$repo $store $waaagh" def=claude-haiku-5-5 cron="$minute * * * *" ;;
+      refill) names="travel: refill" sources="$repo $store $waaagh" def=claude-haiku-5-5 cron="$minute * * * *" ;;
       implement) names="travel: worker-implement" sources="$repo $waaagh" def=claude-opus-5-5 cron="" ;;
       repair) names="travel: worker-repair" sources="$repo $waaagh" def=claude-opus-5-5 cron="" ;;
       review) names="travel: worker-review" sources="$repo $waaagh" def=claude-sonnet-5-5 cron="" ;;
@@ -168,6 +171,9 @@ case "$op" in
           | ($b + {events: ["pull_request.labeled"], filter: {clauses: [{field: "pr.labels", op: "FILTER_OP_IN", values: ["cloud-tick"]}]}}),
             ($b + {events: ["pull_request.closed"], filter: {clauses: [{field: "pr.merged", op: "FILTER_OP_EQ", values: ["true"]}]}}),
             ($b + {events: ["pull_request_review.submitted"]})' ;;
+      # No filter: a pull request closed without a merge frees its slot too. A run on a merge meets the
+      # orchestrator's, and each waits for the other's lease (travel-cycle.sh).
+      refill) jq -n --arg t "$trigger" --arg r "github.com/$repo" '{routine_trigger_id: $t, hook_type: "app", source: "github", scope_id: $r, events: ["pull_request.closed"]}' ;;
       triage) jq -n --arg t "$trigger" --arg r "github.com/$repo" '{routine_trigger_id: $t, hook_type: "app", source: "github", scope_id: $r, events: ["issues.labeled"], filter: {clauses: [{field: "issue.labels", op: "FILTER_OP_IN", values: ["cloud-triage"]}]}}' ;;
       implement) jq -n --arg t "$trigger" --arg r "github.com/$repo" --arg l cloud-dispatch '{routine_trigger_id: $t, hook_type: "app", source: "github", scope_id: $r, events: ["issues.labeled"], filter: {clauses: [{field: "issue.labels", op: "FILTER_OP_IN", values: [$l]}]}}' ;;
       *) jq -n --arg t "$trigger" --arg r "github.com/$repo" --arg l "cloud-$role" '{routine_trigger_id: $t, hook_type: "app", source: "github", scope_id: $r, events: ["pull_request.labeled"], filter: {clauses: [{field: "pr.labels", op: "FILTER_OP_IN", values: [$l]}]}}' ;;

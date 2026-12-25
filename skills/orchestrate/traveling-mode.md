@@ -36,6 +36,7 @@ Caps to plan around:
 | worker-implement | issue labelled `cloud-dispatch` | Opus | claims the issue (`travel-claim.sh`, "One start per label"), then follows the repository's `.claude/briefs/implement.md`; has the App broker run a post-merge workflow it touches on its branch (`app-broker.sh dispatch`, #659) |
 | worker-repair | PR labelled `cloud-repair` | Opus | claims the PR, then `.claude/briefs/repair.md`; takes its mark off when it ends |
 | worker-review | PR labelled `cloud-review` | Sonnet, and never the model that wrote the PR | claims the PR; reviews its head; records the verdict (below); takes its mark off |
+| refill | a closed PR, and an hourly schedule that backs off | Haiku | keeps enough PRs in the works ([Refill](#refill)): one `travel-cycle.sh refill` and stops |
 | worker-triage | issue labelled `cloud-triage` | Sonnet | on the `main-red` issue: reads the red default-branch runs it names; has the App broker re-run a flake once (`app-broker.sh rerun`), marks a clear small fix `cloud-ready`, or leaves it for the owner; comments the diagnosis. On the `route-request` issue: routes the listed batch (below, "Routing while traveling"). Claims the issue first and takes its mark off last |
 
 ### Events, not a short schedule
@@ -102,6 +103,27 @@ What starts no run any more, and how long the work waits:
 | New red runs on main while triage works on the `main-red` issue | a second triage run beside the first | the first pass after it ends, at most an hour later |
 | A ready issue beyond the workers in flight | dispatched at once, up to 10 | when a PR merges (that starts a pass), or 3 hours after a dispatch whose PR is still open |
 | A routing run that dies | 6 hours | 6 hours; its issues 72 hours if it died between the two steps of its claim |
+
+### Refill
+
+Merges stop when no new PRs come, however fast CI is (#666). Owner decision, 2026-12-14: the refill is a
+cloud task of its own, not on the laptop and not in the orchestrator, woken by events, with a schedule
+that backs off as the fallback. It is the routine `travel: refill`, which runs `travel-cycle.sh refill`:
+
+- **How much.** It dispatches ready issues until open non-draft PRs, plus workers with no PR yet, reach
+  **6**: a number in the store's `<owner>__<repo>/refill-target` file changes that. The limits below hold too.
+- **More issues.** When the dispatchable ones are fewer than twice the empty slots, it asks for routing
+  ("Routing while traveling"). It plans no new issues.
+- **When.** At once when a PR closes, merged or not. Otherwise the hourly schedule compares the open issues,
+  PRs, labels and limits with the last pass. Changed: it runs. The same: it runs 1 hour after that pass, then
+  2, then every 4, and a start in between ends with no lease and no write. That start is still a short Haiku
+  session: a routine can't change its own schedule.
+- **With the orchestrator.** While refill's last pass is under 6 hours old, the orchestrator leaves dispatch and
+  routing to it. Without a refill routine, or 6 hours after it dies, the orchestrator does both. They share
+  the lease, and as one merge starts both, each waits up to 5 minutes for the other.
+- **Ship verdicts.** Merging what a review ships stays with the orchestrator (step 4).
+- **Not yet.** It works only while `MODE=traveling`, like every routine here. mek's events don't start it: a
+  routine's triggers are GitHub's, and calling one from mek needs a token stored there.
 
 ### Workers in flight
 
@@ -452,7 +474,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    A PR with a repair in flight (`review-ledger.sh inflight`) gets no second one. A Dependabot
    PR is never pushed to: on a conflict the pass comments `@dependabot rebase`, once per head; a
    failing check waits for the host.
-7. **Dispatch.** Add `cloud-dispatched`, then `cloud-dispatch`, to `cloud-ready` issues that have no `hold` label,
+7. **Dispatch.** (Steps 7 and its Route are refill's while that routine is alive.) Add `cloud-dispatched`, then `cloud-dispatch`, to `cloud-ready` issues that have no `hold` label,
    no other engine on them (`hive: in progress`, `hive-ready`, an active `lanes.tsv` row, a dispatch of the
    last day in `cloud-sessions.tsv`), no PR that counts and no open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
    by an owner, a member or the App), up to the

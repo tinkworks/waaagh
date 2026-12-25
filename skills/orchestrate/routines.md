@@ -1,7 +1,7 @@
 # Traveling-mode routines: create, refine, tear down
 
 Traveling mode (`traveling-mode.md`) runs a repository's delivery loop from Claude Code cloud
-routines while the owner's host is off. Each repository has five routines (and an optional sixth, the issue-triage routine below), and a `ci-tick.yml` workflow that starts the orchestrator when CI finishes:
+routines while the owner's host is off. Each repository has six routines (and an optional seventh, the issue-triage routine below), and a `ci-tick.yml` workflow that starts the orchestrator when CI finishes:
 
 | Role | Trigger | Model | Sources | What it does |
 |---|---|---|---|---|
@@ -10,6 +10,7 @@ routines while the owner's host is off. Each repository has five routines (and a
 | worker-repair | `pull_request` events, label `cloud-repair` | Opus | the repo, waaagh | repair the PR per `.claude/briefs/repair.md`; same post-merge workflow run through the broker |
 | worker-review | `pull_request` events, label `cloud-review` | Sonnet | the repo, waaagh | review the head SHA, then have the App broker post `orchestrate/review` |
 | worker-triage | `issues` events, label `cloud-triage` | Sonnet | the repo, waaagh | diagnose the red runs the `main-red` issue names: have the App broker re-run a flake once (`app-broker.sh rerun`, #648), mark a clear fix `cloud-ready`, or leave it for the owner |
+| refill | hourly, `M * * * *` (default minute 37), and every closed PR | Haiku | the repo, the state store, waaagh | one `travel-cycle.sh refill` pass: dispatch ready issues up to the target, ask for routing when they run short (`traveling-mode.md`, "Refill") |
 
 The orchestrator's event triggers come from `routines.sh hook --role orchestrator`, which prints
 three bodies, one per line: send each with `RemoteTrigger create_webhook_trigger`. The ci-tick
@@ -30,7 +31,7 @@ Three skills in this plugin run the procedures below:
 
 A routine named `travel: issue-triage (owner/repo)` runs one read-only issue-triage pass
 (`briefs/triage.md`). It is not worker-triage, which diagnoses a red main, and it is not one of the
-five roles: `routines.sh` does not render it, and it has no label trigger. Create it with
+six roles: `routines.sh` does not render it, and it has no label trigger. Create it with
 `RemoteTrigger create`, disabled, on a schedule or to fire by hand; sources the repository, the state
 store and waaagh; model Sonnet. Its prompt:
 
@@ -134,7 +135,7 @@ Then, for each repository:
 ```
 routines.sh render --role orchestrator --repo R --env ENV --minute M   # pick a minute per repo, e.g. 7 and 37
   → RemoteTrigger create (body) → id → routines.sh record --role orchestrator --repo R --trigger-id ID
-for role in implement repair review:
+for role in implement repair review triage refill:
   routines.sh render --role $role --repo R --env ENV
     → RemoteTrigger create → id → routines.sh record --role $role --repo R --trigger-id ID
   routines.sh hook --role $role --repo R --trigger-id ID → RemoteTrigger create_webhook_trigger
@@ -190,7 +191,7 @@ passes are safe: they find the lease held or nothing to do.
    GitHub event for an issue that is labeled, filter `cloud-ready`; its trash icon; **Save changes**.
    Leave the schedule and the three pull request triggers.
 3. **Create the three new labels**: `routines.sh labels --repo R --apply` in each repository.
-4. **Push the prompts** (a session does it; `travel-routines-refine`, all five roles): `routines.sh render
+4. **Push the prompts** (a session does it; `travel-routines-refine`, every recorded role): `routines.sh render
    --role ROLE --repo R --env ENV --update`, sent with `RemoteTrigger update`. It leaves `enabled` alone.
    An old prompt keeps its label on a PR while it works, so a CI tick can still start a second worker
    there, which exits. So do this before enabling a repository.
@@ -199,6 +200,13 @@ passes are safe: they find the lease held or nothing to do.
 
 A later change that does need a new trigger: remove the old one the same way, then send `routines.sh
 hook`'s body with `RemoteTrigger create_webhook_trigger`.
+
+## Add the refill routine (#666)
+
+A repository whose routines were made before #666 has no `travel: refill`, and its orchestrator goes on
+dispatching. To add it, run the lines of [Create](#create) with `role=refill`: render, create, record, hook, webhook
+trigger. It is made disabled; enable it with the others. From its first pass on, the orchestrator leaves dispatch to
+it. Pick a minute away from the orchestrator's.
 
 ## Tear down
 

@@ -23,7 +23,8 @@
 #   --files  space-separated names in the state dir that travel (default: the ledgers waaagh's
 #            scripts read: reviews.tsv holds holds.log decisions.md campaign.json
 #            cloud-sessions.tsv check-domains failure-signatures.tsv learnings workers
-#            refill-target)
+#            refill-target ci-judge). ci-judge is a setting (mek-check.sh), and no file means "not
+#            judged": when the host has none, enter removes the store's old copy.
 # The host's state dir is <ORCHESTRATE_STATE_DIR or ~/.claude/orchestrate>/<owner>__<repo>.
 # Repository variables and rulesets need admin, so gh runs as the owner (WAAAGH_GH_SHIM=off).
 # Exit: 0 done (or the dry run printed) | 3 refused (a loop, a device, a cloud lease, a secret) or
@@ -39,7 +40,7 @@ export WAAAGH_GH_SHIM=off
 op=${1:-}
 case "$op" in enter | exit | status) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
 repos=() store="" app=${WAAAGH_APP_ID:-} runner_var="" apply=no
-files="reviews.tsv holds holds.log decisions.md campaign.json cloud-sessions.tsv check-domains failure-signatures.tsv learnings workers refill-target"
+files="reviews.tsv holds holds.log decisions.md campaign.json cloud-sessions.tsv check-domains failure-signatures.tsv learnings workers refill-target ci-judge"
 while (($#)); do
   case "$1" in
     --repo) repos+=("${2:-}"); shift 2 ;;
@@ -102,6 +103,11 @@ for r in "${repos[@]}"; do
         [[ "$apply" == no ]] || cp -R "$sd/$f" "$sto/"
       done
       step "copy${copied:- nothing} into the store"
+      # The last trip's copy would otherwise put mek's gate back after the owner took it off (#755).
+      if [[ " $files " == *" ci-judge "* && ! -e "$sd/ci-judge" && -e "$sto/ci-judge" ]]; then
+        [[ "$apply" == no ]] || rm -f "$sto/ci-judge"
+        step "remove the store's old ci-judge (the host has none)"
+      fi
       if [[ "$apply" == yes ]]; then
         ts scan >/dev/null || { ts scan || true; git -C "$store" checkout -q -- "$ns" 2>/dev/null || true; git -C "$store" clean -fdq -- "$ns" 2>/dev/null || true; refuse "something in the state resembles a credential; nothing was pushed"; }
         ts lease take --holder host --ttl 600 >/dev/null || refuse "the store's lease is held"

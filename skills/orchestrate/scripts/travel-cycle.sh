@@ -82,7 +82,8 @@
 #               failed run: the label is taken off and added again with the next batch (#672)
 #   Steps 5 to 7 give up after 3 automatic starts: a review with no App status since, a repair of a failing
 #               check at one head (the other repairs: 1), a dispatch with no merged PR since. A "gave
-#               up" line for the owner says so; the worker's label added by hand starts one more
+#               up" line for the owner says so; the worker's label added by hand starts one more. A label
+#               nobody took counts for none of these; from the third in a row an "untaken" line says so
 #   8 hygiene   strip Co-Authored-By and "Generated with" lines from bodies of PRs on work/*-auto
 #   9 release   journal the pass and release the lease
 # Output: progress lines; then, when there is anything only the owner can look at (review threads and
@@ -205,6 +206,15 @@ starts() {
     $3 == "label" { last = ((h == "" || index($4 " ", " head=" h " ")) && $1 >= since && (t != "" || $4 !~ / kind=threads$/)) ? 1 : 0; c += last }
     $3 == "label-stale" { c -= last; last = 0 }
     END { print c + 0 }' "$sdir/journal.tsv"
+}
+# untaken ITEM LABEL: how many LABELs in a row nobody took off ITEM before they went stale. A label row that
+# no label-stale row follows was taken, and starts the count again.
+untaken() {
+  [[ -f "$sdir/journal.tsv" ]] || { echo 0; return; }
+  awk -F'\t' -v d="item=$1 label=$2 " 'index($4 " ", d) != 1 { next }
+    $3 == "label" { if (on) c = 0; on = 1 }
+    $3 == "label-stale" { c++; on = 0 }
+    END { print (on ? 0 : c) + 0 }' "$sdir/journal.tsv"
 }
 hours_since() { echo $(( (now - $(jq -rn --arg t "$1" '$t | fromdateiso8601' 2>/dev/null || echo "$now")) / 3600 )); }
 
@@ -391,6 +401,14 @@ for label in cloud-dispatch cloud-repair cloud-repairing cloud-review cloud-revi
     say "stale $label on #$n (${age}h idle): removed"
     if [[ "$label" == cloud-dispatch && "$prs_all" == yes ]] && ! has_open_pr "$n"; then drop_label "$n" cloud-dispatched; cleared+="$n "; fi
     journal label-stale "item=$n label=$label idle_h=$age"
+    # A run that starts and ends before its claim is paid for and leaves no trace but this: a label nobody
+    # took. Spent usage looks the same, so nothing is given up; the owner is told to look.
+    case "$label" in
+      cloud-dispatch | cloud-repair | cloud-review)
+        u=$(untaken "$n" "$label")
+        ((u < max_starts)) ||
+          for_owner <<<"untaken $label #$n https://github.com/$repo/issues/$n: $u in a row that no worker claimed; look at the routine's last runs (usage, environment, a failed script fetch): each may have been paid for" ;;
+    esac
   done < <(jq -r '.[] | "\(.number)\t\(.updatedAt)"' <<<"$items" 2>/dev/null)
 done
 # cloud-dispatched: on the issue from just before its dispatch, and a "Part of #N" PR leaves the

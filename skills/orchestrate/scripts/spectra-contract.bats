@@ -149,18 +149,6 @@ check() { "$CHECK" --spectra "$B/spectra" --root "$W" --contract "$C" "$@"; }
 
 # --- bash 3.2 (macOS /bin/bash) ----------------------------------------------------------------------
 
-# A bash before 4.4, where "${a[@]}" of an empty array is unbound under set -u: $BASH32 (CI builds
-# bash 3.2.57 and sets it), else /bin/bash when it is one (macOS). BASH32_REQUIRED=1 (CI) makes a
-# missing one a failure, so the case cannot pass there by skipping.
-old_bash() {
-  local b
-  for b in "${BASH32:-}" /bin/bash; do
-    [[ -n "$b" && -x "$b" ]] || continue
-    "$b" -c '((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4)))' && { echo "$b"; return 0; }
-  done
-  return 1
-}
-
 @test "the checker runs clean under bash 3.2: no unbound variable on the first row (#397)" {
   if ! OLD=$(old_bash); then
     [ "${BASH32_REQUIRED:-}" != 1 ] || { echo "BASH32_REQUIRED=1 but BASH32=${BASH32:-} is not a bash before 4.4"; false; }

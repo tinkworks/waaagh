@@ -69,9 +69,11 @@ verdict (`review-ledger.sh record`) before marking a PR ready or handing it to a
 after (simee #3511 was marked ready and looping before `record` refused it).
 
 A brief written outside `roles/review.md` (a tick template, a hand-written prompt) must copy its
-required header lines, or the reviewer will leave them out. There are three: `verdict:`,
-`input-meaning: changed|unchanged`, and, when the meaning is `changed`, a
-`## Callers of changed functions` section with at least one caller.
+required header lines, or the reviewer will leave them out. They are `verdict:`;
+`input-meaning: changed|unchanged` and, when the meaning is `changed`, a
+`## Callers of changed functions` section with at least one caller; and
+`invariant-changed: yes|no` and, for `yes`, a `## Changed invariants` section with at least one
+``- `<model file>` `<Invariant>`: <what it says>`` entry (#496).
 
 ## 6. A Hive worker may push new heads while its PR is held fix-first
 

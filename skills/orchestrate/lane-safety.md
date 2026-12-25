@@ -264,7 +264,10 @@ top of the shell that runs it.
 
 Limits: the hook cannot see writes made by an interpreter's own file API (`python -c "open(…)"`),
 paths read from files or stdin other than through `xargs rm`, or deletions inside a script file
-the command runs (`sh x.sh`, `sh < x.sh`, `source x.sh`, `make clean`). A script it cannot see
+the command runs (`sh x.sh`, `sh < x.sh`, `source x.sh`, `make clean`). A write to a name that a
+loop reads is allowed on purpose, though the hook cannot see where it goes: `while read -r f; do echo x > "$f"; done`.
+Such loops are common (one output file per name), so refusing them would stop ordinary work (#902, the owner's
+decision of 2026-12-25); deleting such a name is refused (`ls-read-delete`). A script it cannot see
 in the command itself (from a pipe, a process substitution, an expansion; #594) is refused
 instead. A command named by a literal variable (`X="rm -rf ~"; $X`) is judged as its value
 (#609; above), any other expansion naming a command is refused, and an alias written to a config
@@ -298,7 +301,7 @@ the hook, and one that became looser and is not made of these forms is a finding
 
 Oracle test (#490): `dev/lane-safety-oracle.sh` generates commands from the families above (rm,
 mv, cp, ln, install, rsync, `find -exec`/`-delete`, xargs, redirections, literal variables, `cd`,
-`sh -c`) with globs, symlinks, `..`, case-folded names and quoting, judges each in a lane, and
+`sh -c`, the forms of #902) with globs, symlinks, `..`, case-folded names and quoting, judges each in a lane, and
 runs every allowed one in a throwaway sandbox: any change outside the lane is a finding (P1),
 shrunk to a minimal command. It also checks that requoting a path never turns an ask or deny into
 an allow (P2), that `X=lit; CMD "$X"` is judged as `CMD lit` (P3), and that a harmless `true;`

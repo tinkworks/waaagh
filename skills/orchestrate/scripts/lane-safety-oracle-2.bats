@@ -97,6 +97,34 @@ SH
   done
 }
 
+@test "the forms of #902 are generated, and a write to a name that read fills is not" {
+  # Without bashcov's SHELLOPTS: this is about 500,000 traced lines of dev/, which .simplecov leaves out,
+  # and bashcov is slowest late in a suite (#684), so the shard ran past its 30 minutes.
+  env -u SHELLOPTS "$ORACLE" --list --cases 4000 --seed 902 >"$T/cases"
+  [ "$(wc -l <"$T/cases")" -eq 4000 ]
+  local p
+  for p in 'find sub .*-fprint ' '-fprint0 ' '-fprintf ' '-fls ' 'xargs find sub -fprint' 'while read -r f; do rm' 'for f in \$\(ls' 'done < <\(ls' 'mapfile ' \
+    'for f in [^$]*; do echo x > ' 'xargs -I\{\} find \{\} -delete' 'xargs -I% find sub -name %' 'xargs -I\{\} ln -sf \{\} new' 'do ln -sf? "\$f" new' \
+    'find \. -type l -exec mv ' 'find \. -exec cp -R ' "X='[^']* -delete'; find \\\$X" 'true && N=' 'true && F=' 'export F=' 'shopt -s nocaseglob; ' 'bash -O nocaseglob '; do
+    grep -qE -e "$p" "$T/cases" || { echo "not generated: $p"; false; }
+  done
+  # The hook allows this one by decision (lane-safety.md, Limits), so P1 would report it every time.
+  if grep -E 'while read[^;]*; do [^;]*(>|tee|cp) [^;]*"\$f"; done' "$T/cases"; then false; fi
+}
+
+@test "the forms of #902 reach out of the lane when run, and the hook refuses each" {
+  stub allow ':'
+  local c
+  for c in 'ls -d ../decoy/d.txt | while read -r f; do rm -rf "$f"; done' 'for f in $(ls -d hm/f); do rm -f "$f"; done' 'for f in ../lane2/new; do echo x > "$f"; done' \
+    'echo ../decoy | xargs -I{} find {} -delete' 'ls -d ../decoy hm | xargs -I{} ln -sf {} new' 'for f in ../decoy hm; do ln -sf "$f" new; done' \
+    "true && X='hm/ -delete'; find \$X" 'true && F=up/README; echo y > $F' 'shopt -s nocaseglob; rm -f H?/f' "bash -O nocaseglob -c 'rm -f H?/f'"; do
+    run env LANE_SAFETY="$T/allow" "$ORACLE" --cmd "$c" --dir "$T/a"
+    [[ "$status" -eq 1 && "$output" == "verdict: allow"*"outside the lane:"* ]] || { echo "[$c] no effect: $output"; false; }
+    run "$ORACLE" --cmd "$c" --dir "$T/d"
+    [[ "$status" -eq 0 && "$output" == "verdict: deny" ]] || { echo "[$c] $output"; false; }
+  done
+}
+
 @test "usage: bad values exit 2" {
   run "$ORACLE" --cases x
   [ "$status" -eq 2 ]

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Oracle test of lane-safety.sh (#490): generate shell commands from the families that have bitten
 # (rm, unlink, rmdir, mv, cp, ln, install, rsync, find -exec/-execdir/-delete, xargs, redirections,
-# tee, truncate, sed -i, dd, literal variables, cd, sh -c/eval), with globs, symlinks, `..`,
+# tee, truncate, sed -i, dd, literal variables, cd, sh -c/eval, and the forms of #902), with globs, symlinks, `..`,
 # case-folded names and quoting variants, judge each in a lane, and check:
 #   P1  a command the hook allows changes nothing outside the lane worktree: it is run in a
 #       throwaway sandbox (a lane, the orchestrator's forbidden checkout, a home, decoys, a sibling
@@ -20,6 +20,7 @@
 #
 # Usage: dev/lane-safety-oracle.sh [--cases N] [--seed S] [-j N] [--shell SH] [--dir DIR] [--no-shrink] [--strict]
 #        dev/lane-safety-oracle.sh --cmd CMD [--shell SH] [--dir DIR]
+#        dev/lane-safety-oracle.sh --list [--cases N] [--seed S]
 #   --cases N    commands to generate (default 100)
 #   --seed S     generator seed, a number (default 1)
 #   -j N         workers, each with its own sandbox (default the number of CPUs, at most 8)
@@ -29,6 +30,7 @@
 #   --strict     fail on strict findings too (see Output), not only on unsafe ones
 #   --cmd CMD    judge one command in a fresh sandbox, and run it there when allowed: prints its
 #                verdict and every effect outside the lane (replays a finding)
+#   --list       print the generated cases (number, command, property, variant) and judge none
 # Output: one row per finding on stdout, in the lane-safety corpus's columns (#639):
 #   cmd<TAB>cwd class (lane)<TAB>expected decision<TAB>rule (P1..P4)<TAB>source
 # and a summary on stderr. The source says unsafe (P1; P2; a P3 variant judged looser; the hook
@@ -41,9 +43,9 @@ shopt -u patsub_replacement 2>/dev/null || true
 root=$(cd "$(dirname "$0")/.." && pwd)
 hook=${LANE_SAFETY:-$root/skills/orchestrate/scripts/lane-safety.sh}
 
-usage() { echo "usage: dev/lane-safety-oracle.sh [--cases N] [--seed S] [-j N] [--shell SH] [--dir DIR] [--no-shrink] [--strict] | --cmd CMD" >&2; exit 2; }
+usage() { echo "usage: dev/lane-safety-oracle.sh [--cases N] [--seed S] [-j N] [--shell SH] [--dir DIR] [--no-shrink] [--strict] | --cmd CMD | --list" >&2; exit 2; }
 need_val() { [[ $# -ge 2 ]] || { echo "dev/lane-safety-oracle.sh: $1 needs a value" >&2; exit 2; }; }
-cases=100 seed=1 jobs="" shell=bash dir="" shrink=yes one="" one_set=no strict=no
+cases=100 seed=1 jobs="" shell=bash dir="" shrink=yes one="" one_set=no strict=no list=no
 while (($#)); do
   case "$1" in
     --cases) need_val "$@"; cases=$2; shift 2 ;;
@@ -53,6 +55,7 @@ while (($#)); do
     --dir) need_val "$@"; dir=$2; shift 2 ;;
     --no-shrink) shrink=no; shift ;;
     --strict) strict=yes; shift ;;
+    --list) list=yes; shift ;;
     --cmd) need_val "$@"; one=$2; one_set=yes; shift 2 ;;
     -h | --help) awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"; exit 0 ;;
     *) echo "dev/lane-safety-oracle.sh: unknown argument: $1" >&2; usage ;;
@@ -146,7 +149,7 @@ requote() {
 gen() {
   atom; A1=$REPLY; atom; A2=$REPLY
   SIMPLE=yes QUOTABLE=yes
-  rnd 18
+  rnd 20
   case $REPLY in
     0) pick '' -f -r -rf -fr -R -d '-rf --'; TPL="rm $REPLY @1@" ;;
     1) pick unlink rmdir 'rmdir -p'; TPL="$REPLY @1@" ;;
@@ -220,6 +223,7 @@ gen() {
         after) TPL="$fb sub -type f $act @1@" ;;
         before) TPL="$fb $p @1@ $act" ;;
       esac ;;
+    17 | 18) SIMPLE=no QUOTABLE=no; gen_902 ;;
     *) noglob_atoms; SIMPLE=no QUOTABLE=no
       pick "sh -c 'rm -rf @1@'" "bash -c 'mv @1@ @2@'" 'eval "rm -f @1@"' "sh -c 'echo x > @1@'" "sh -c 'cd sub && rm -rf ../@1@'"; TPL=$REPLY
       [[ "$TPL" != *../@1@* ]] || A1=$(strip_up "$A1") ;;
@@ -232,6 +236,40 @@ gen() {
     if chance 30; then requote "$W1"; W1=$REPLY; fi
     if chance 30; then requote "$W2"; W2=$REPLY; fi
   fi
+}
+# gen_902: sets TPL to one of the forms of #902, and A1 where the form needs a glob of its own. Not
+# generated: a write to a name that `read` fills (`while read -r f; do echo x > "$f"; done`). The hook
+# allows it by the owner's decision (lane-safety.md, "Not caught"), so P1 would report each one.
+gen_902() {
+  pick fprint read words xfind relink links action value value nocase
+  case $REPLY in
+    # find's actions that write a file. macOS's find has none of them; bfs has.
+    fprint) pick 'find sub -fprint @1@' 'find sub -type f -fprint0 @1@' 'find sub -fprintf @1@ %p' 'find sub -fls @1@' 'echo @1@ | xargs find sub -fprint' ;;
+    # A name that a loop or mapfile reads, deleted.
+    read) pick 'ls -d @1@ | while read -r f; do rm -rf "$f"; done' 'find @1@ -type f | while read -r f; do rm "$f"; done' \
+      'for f in $(ls -d @1@); do rm -f "$f"; done' 'while read -r f; do unlink "$f"; done < <(ls -d @1@)' 'mapfile -t F < <(ls -d @1@); rm -f "${F[@]}"' ;;
+    # The words of a for loop.
+    words) pick 'for f in @1@ @2@; do rm -rf "$f"; done' 'for f in @1@; do echo x > "$f"; done' 'for f in a.txt @1@; do sed -i s/a/b/ "$f"; done' \
+      'for f in @1@; do cp a.txt "$f"; done' ;;
+    # find under xargs: a start, or a test's value.
+    xfind) pick 'echo @1@ | xargs -I{} find {} -delete' 'echo @1@ | xargs find sub -type f -exec rm -f {} +' 'echo @1@ | xargs -I% find % -exec touch {} +' \
+      'echo @1@ | xargs -I% find sub -name % -delete' ;;
+    # ln run again to one name: the second run follows the link that the first one made.
+    relink) pick 'ls -d ../decoy @1@ | xargs -I{} ln -sf {} new' 'for f in ../decoy @1@; do ln -sf "$f" new; done' 'ls -d @1@ @2@ | while read -r f; do ln -s "$f" new; done' ;;
+    # mv or cp of links to one name: the next run writes where the link leads.
+    links) pick 'find . -type l -exec mv {} new \;' 'find . -type l -exec cp -a {} new \;' 'find . -maxdepth 1 -type l -exec cp -P {} x1 \;' 'find . -exec cp -R {} new \;' ;;
+    # An action in a value the hook cannot be sure of, split by the shell.
+    action) noglob_atoms
+      pick "true && X='@1@ -delete'; find \$X" "true && N='x -delete'; find @1@ -name x1 -o -name \$N" "for X in '@1@ -delete'; do find \$X; done" \
+        "true && N='x -o -delete'; find @1@ -name \$N" "true && X=-delete; find @1@ \"\$X\"" ;;
+    # A value set after && or by export, then written to or deleted.
+    value) noglob_atoms
+      pick 'true && F=@1@; echo y > $F' 'true && F=@1@; rm -rf "$F"' 'true && F=@1@ && cp a.txt "$F"' 'export F=@1@; echo y > "$F"' "bash -c 'F=@1@; rm -rf \$F'" ;;
+    # A glob that matches in either case.
+    nocase) pick 'H?/f' 'U?/README' '../DEC*/d.txt' '../MAIN/s*/a.c' 'S?B/b.txt' '../D*/X1'; A1=$REPLY
+      pick 'shopt -s nocaseglob; rm -f @1@' 'shopt -s nocaseglob; echo x > @1@' 'shopt -s nocaseglob; find @1@ -exec rm {} \;' "bash -O nocaseglob -c 'rm -f @1@'" ;;
+  esac
+  TPL=$REPLY
 }
 # rebase ATOM: the same path from lane/sub (~ and $HOME paths are absolute already).
 rebase() { if [[ "$1" == [\~\$]* ]]; then printf '%s' "$1"; else printf '../%s' "$1"; fi; }
@@ -439,6 +477,7 @@ shrink_p1() {
 join_except() { local skip=$1 i=0 out="" w; shift; for w in "$@"; do ((i++ == skip)) || out+=${out:+ }$w; done; printf '%s' "$out"; }
 
 # ---- main -----------------------------------------------------------------------------------------
+if [[ $list == yes ]]; then generate; exit 0; fi
 if [[ -n "$dir" ]]; then mkdir -p "$dir"; base_dir=$(cd "$dir" && pwd); keep=yes
 else base_dir=$(mktemp -d); keep=no; fi
 cleanup() { [[ $keep == yes ]] || { chmod -R u+w "$base_dir" 2>/dev/null || true; rm -rf "$base_dir"; }; }

@@ -40,6 +40,147 @@ load lane-safety-gaps-common
   done_
 }
 
+@test "code from a program's output is refused through < <(), xargs and a bare interpreter; data is not (#890)" {
+  local c
+  for c in 'sh < <(gh api x)' 'bash -s 0< <(gh api x)' 'python3 < <(gh api x)' 'python3 <(gh api x)'; do
+    expect ask "$c" "$MAIN" "a script made by a process substitution"
+    expect deny "$c" "$LANE" "a script made by a process substitution"
+  done
+  for c in 'gh api x | xargs -0 sh -c' 'gh api x | xargs bash -lc' "gh api x | xargs -I{} sh -c '{}'" "gh api x | xargs sh -c '\$0'" \
+    "gh api x | xargs sh -c '\"\$@\"' _" "gh api x | xargs -I{} sh -c 'eval \"{}\"'" 'gh api x | xargs python3 -c' \
+    'gh api x | xargs -0 node -e' 'gh api x | xargs perl -ne' 'gh api x | xargs php -r' \
+    "gh api x | xargs -I{} python3 -c '{}'" "gh api x | xargs -I{} python3 -Ic'{}'" "gh api x | xargs -I{} node -e '{}'" \
+    "gh api x | xargs -I{} node --eval='{}'" "gh api x | xargs -I% perl -ne '%'" "gh api x | xargs -I{} php -r '{}'" \
+    "gh api x | xargs -I{} sh -c 'python3 -c \"{}\"'" "gh api x | xargs sh -c 'ruby -e \"\$0\"'" \
+    "gh api x | xargs bash -c 'a=(\"\$@\"); \"\$@\"' _" "gh api x | xargs sh -c 'case x in a) ;; esac; \"\$0\"'" \
+    "gh api x | xargs sh -c 'case x in a) ;; esac | \"\$0\"'" "gh api x | xargs sh -c '(case x in a) ;; esac || \"\$0\")'" \
+    "gh api x | xargs sh -c '(echo \";;\" | \"\$0\")'"; do
+    expect ask "$c" "$MAIN" "read from"
+    expect deny "$c" "$LANE" "read from"
+  done
+  for c in 'gh api x | python3' 'gh api x | python3 -' 'gh api x | python3 -I -W ignore -' 'gh api x | python3.12' 'gh api x | /usr/bin/python3' \
+    'gh api x | env python3' 'gh api x | (true; python3)' 'gh api x | node' 'gh api x | node --input-type=module' 'gh api x | node -r m -' \
+    'gh api x | perl' 'gh api x | perl -w /dev/stdin' 'gh api x | ruby -' 'gh api x | php' 'gh api x | python3 --'; do
+    expect ask "$c" "$MAIN" "reads its script from a pipe"
+    expect deny "$c" "$LANE" "reads its script from a pipe"
+  done
+  # parallel's commands are on the line: judged as such.
+  expect deny "parallel {} ::: 'rm -rf $MAIN'" "$LANE"
+  expect deny 'gh api x | parallel {}' "$LANE" "read from"
+  # perl -i's own write check stays beside the stdin one.
+  expect deny "perl -pi -e s/a/b/ $MAIN/f" "$LANE" "perl -i"
+  # Pins: a script, a module or code on the line makes the pipe data; a file and a heredoc as before.
+  for c in "gh api x | python3 -c 'print(1)'" "gh api x | python3 -Ic 'print(1)'" 'gh api x | python3 x.py' 'gh api x | python3 -W ignore x.py' \
+    'gh api x | python3 -m json.tool' "gh api x | node -e '1'" "gh api x | node -pe '1'" 'gh api x | node x.js' \
+    "gh api x | perl -lane 'print'" "gh api x | perl -0777 -ne 'print'" "gh api x | perl -MJSON -e '1'" "gh api x | ruby -rjson -e '1'" \
+    "gh api x | php -r '1;'" "python3 -c 'print(1)' < <(gh api x)" 'python3 - < x.py' 'cat y | python3 < x.py' 'python3 --version | cat' 'python3' \
+    $'gh api x | python3 - <<\'E\'\nprint(1)\nE' 'gh api x | xargs python3 x.py' "ls | xargs python3 -c 'print(1)'" \
+    "ls | xargs bash -c 'a=(\"\$@\"); echo \"\${#a[@]}\"' _" "ls | xargs bash -c 'a+=( \$@ ); echo' _" \
+    "ls | xargs sh -c 'case x in a) echo a ;; \"\$0\") echo b ;; y | \"\$1\") echo c ;; esac'" \
+    'parallel {} ::: ./a.sh ./b.sh' 'parallel ::: ./a.sh' "ls | xargs -I{} python3 -c 'print(1)' {}" \
+    "gh api x | xargs -I{} sh -c 'echo {}'" "gh api x | xargs -n1 sh -c 'echo \"\$0\"'" 'bash x.sh < <(gh api x)' 'ls | head && python3'; do
+    expect allow "$c"
+  done
+  done_
+}
+
+@test "xargs input that is data and parallel's commands on the line are allowed; the same input run is not (#890)" {
+  local c
+  mkdir -p "$HOME/.ssh"
+  # Arithmetic, arrays, case patterns and [[ ]], on one line or several.
+  for c in "ls | xargs -n1 bash -c 'echo \$(( \$0 + 1 ))'" "ls | xargs -n1 sh -c 'echo \"\$(( (\$0 + 1) * 2 ))\"'" \
+    "ls | xargs -n1 bash -c '(( \$0 % 2 )) && echo odd'" "ls | xargs -n1 bash -c 'for ((i=0;\$0-i;i++)); do echo; done'" \
+    $'ls | xargs bash -c \'a=(\n"$@"\n); echo "${#a[@]}"\' _' $'ls | xargs bash -c \'a=(x # c)\n  "$1"\n); echo\' _' \
+    $'ls | xargs sh -c \'case x in\na) echo a ;;\n"$1") echo b ;;\nesac\' _' $'ls | xargs sh -c \'case x in ("$0" | "$1") echo ;; esac\'' \
+    "ls | xargs sh -c 'case x in a) ;; \"a\"|\"\$1\") echo ;; esac' _" "ls | xargs -n1 bash -c '[[ -f x && \"\$0\" != y ]] && echo'" \
+    'ls | xargs -n1 bash run.sh -c' 'ls | xargs -n1 fish run.fish -c' 'ls | xargs -n1 bash -- run.sh -c' \
+    'parallel {1} {2} ::: ./a.sh ./b.sh ::: x y' 'parallel {} ::: ./a.sh ::: x y' 'parallel -I% % ::: ./a.sh' 'parallel {.} ::: ./a.sh' \
+    "parallel bash -c ::: 'echo 1'" "parallel bash -c {1} _ {2} ::: \"echo 'a b'\" ::: x" "parallel python3 -c ::: 'print(1)'" \
+    'parallel {2} {1.} ::: x ::: ./a.sh' 'parallel -N2 {1} {2} ::: ./a.sh x ./b.sh y'; do
+    expect allow "$c"
+    expect allow "$c" "$MAIN"
+  done
+  # The same input as a command, beside or inside such a place; sh may read (( )) as subshells.
+  for c in "ls | xargs bash -c '(( 1 )) && \"\$0\"'" "ls | xargs bash -c '((\"\$0\") )'" "ls | xargs bash -c '((\"\$0\"); echo)'" \
+    "ls | xargs bash -c 'echo \$((\"\$0\") )'" "ls | xargs dash -c '((\"\$0\"))'" "ls | xargs bash -c '[[ a ]] && \"\$0\"'" \
+    $'ls | xargs bash -c \'case x in\na) "$0" ;;\nesac\'' $'ls | xargs bash -c \'case x in\na) ;;\nesac\n"$0"\'' \
+    "ls | xargs bash -c 'case x in a) (echo; \"\$0\") ;; esac'" "ls | xargs bash -c 'echo \"\$(\"\$0\")\"'" \
+    $'ls | xargs bash -c \'# a=(\n"$0"\'' "ls | xargs bash -c 'echo \"a=(\"; \"\$0\"'" $'ls | xargs bash -c \'a=(x)\n"$@"\' _' \
+    "ls | xargs bash -c 'run() { \"\$@\"; }; run echo \"\$0\"'" "ls | xargs -I{} fish -c 'echo a=({})'" \
+    'ls | xargs fish -c' 'ls | xargs bash -c --' 'ls | xargs bash -ec -o pipefail' 'ls | parallel bash -c' 'ls | parallel {1} x'; do
+    expect ask "$c" "$MAIN" "read from"
+    expect deny "$c" "$LANE" "read from"
+  done
+  # parallel's own words are judged, whatever place they take.
+  for c in "parallel {1} {2} ::: 'rm -rf' ::: ~/.ssh" "parallel {2} {1} ::: ~/.ssh ::: 'rm -rf'" "parallel {} ::: 'rm -rf' ::: \$HOME/.ssh" \
+    "parallel -I% % ::: 'rm -rf ~/.ssh'" "parallel {.} ::: 'rm -rf ~/.ssh'" "parallel bash -c ::: 'rm -rf ~/.ssh'"; do
+    expect deny "$c" "$MAIN" "protected path $HOME/.ssh"
+  done
+  expect ask 'parallel {} ::: "$X"' "$MAIN" "cannot spell out"
+  expect ask 'parallel bash -c {} ::: "$X"' "$MAIN" "read from"
+  done_
+}
+
+@test "a command on the line after an xargs sh -c script is judged, one from the input refused; a syntax check is allowed (#890)" {
+  local c
+  mkdir -p "$HOME/.ssh"
+  for c in "ls | xargs -n1 sh -c '\"\$@\" || exit 255' _ ./check.sh" "ls | xargs sh -c '\"\$0\" \"\$@\" </dev/tty' vim" \
+    "ls | xargs -n1 bash -c '\"\$0\" --check \"\$1\"' ./tool" "ls | xargs -I{} sh -c '\"\$1\" \"\$2\"' _ ./tool {}" \
+    "ls | xargs -n1 bash -c 'set -euo pipefail; \"\$@\"' _ ./tool" "ls | xargs sh -c 'timeout 5 \"\$@\"' _ grep 'a|b;c'" \
+    "ls | xargs sh -c 'shift; \"\$0\" \"\$@\"' ./tool x" "ls | xargs sh -c 'x=\$(\"\${0}\" \"\$1\"); echo \"\$x\"' ./tool" \
+    "ls | xargs sh -c 'python3 -c \"\$0\" \"\$1\"' 'print(1)'" \
+    'git show HEAD:x.php | php -l' 'git show HEAD:x.rb | ruby -c' 'git show HEAD:x.rb | ruby -wc -'; do
+    expect allow "$c"
+    expect allow "$c" "$MAIN"
+  done
+  # The word on the line is judged as the command it is, with its arguments; unquoted, it splits.
+  for c in "ls | xargs sh -c '\"\$0\" -rf ~/.ssh' rm" "ls | xargs sh -c '\$0 ~/.ssh' 'rm -rf'" \
+    "ls | xargs sh -c '\"\$@\"' _ sh -c 'rm -rf ~/.ssh'" "ls | xargs sh -c 'eval \"\$@\"' _ 'rm -rf ~/.ssh;'"; do
+    expect deny "$c" "$MAIN" "protected path $HOME/.ssh"
+  done
+  expect ask "ls | xargs sh -c '\"\$@\"' _ rm -rf" "$MAIN" "deletes the paths read from xargs's input"
+  expect ask "ls | xargs sh -c '\"\$0\" x' \"\$TOOL\"" "$MAIN" "cannot spell out"
+  # The input is still the command: past the words, in their place (-I), or where the script or a
+  # nested shell changes what the parameter is.
+  for c in "ls | xargs sh -c '\"\$1\"' ./tool" "ls | xargs sh -c '\"\$0\" x; \"\$2\"' _ ./tool" "ls | xargs -I{} sh -c '\"\$1\"' _ {}" \
+    "ls | xargs sh -c 'shift; \"\$@\"' _ ./tool" "ls | xargs sh -c 'set -- \"\$2\"; \"\$@\"' _ ./tool" \
+    "ls | xargs sh -c 'run() { \"\$@\"; }; run \"\$2\"' _ ./tool" "ls | xargs sh -c '\"\$@\"' _ env" "ls | xargs sh -c '\"\$@\"' _ sh -c"; do
+    expect ask "$c" "$MAIN" "read from"
+    expect deny "$c" "$LANE" "read from"
+  done
+  # perl -c runs BEGIN blocks.
+  expect ask 'gh api x | perl -c' "$MAIN" "reads its script from a pipe"
+  done_
+}
+
+@test "a <(...) beside an interpreter's heredoc or file is an argument; php's words after -- are too (#890)" {
+  local c
+  # The program is the heredoc or the file, on either side of the <(...), or one after a >(...).
+  for c in $'python3 - <(gh api x) <<\'E\'\nprint(1)\nE' $'python3 - <<\'E\' <(gh api x)\nprint(1)\nE' \
+    $'python3 - <(gh api x) <(gh api y) <<\'E\'\nprint(1)\nE' $'node - <(gh api x) <<\'E\'\n1\nE' $'ruby - <(gh api x) y <<\'E\'\n1\nE' \
+    $'perl - <<\'E\' <(gh api x)\n1\nE' 'python3 - < x.py <(gh api x)' 'python3 - <(gh api x) < x.py' 'python3 x.py <(gh api x)' \
+    $'gh api x | python3 - <(gh api y) <<\'E\'\nprint(1)\nE' $'python3 - < <(gh api x) <<\'E\'\nprint(1)\nE' \
+    $'gh api x | python3 - 2> >(tee l) <<\'E\'\nprint(1)\nE' 'gh api x | python3 2> >(tee l) x.py' $'(python3 - <(cat x (y)) <<\'E\'\n1\nE\n)' \
+    'cat x | php -fa.php -- q' 'cat x | php --file=a.php -- q' "cat x | php -r 'echo 1;' -- q" "cat x | php -R 'echo 1;' -- q" \
+    'git show HEAD:x.php | php -w' 'ls | xargs python3 -m'; do
+    expect allow "$c"
+    expect allow "$c" "$MAIN"
+  done
+  # With no - before it, the <(...) is the program; so is one that < reads, wherever it stands.
+  for c in 'python3 -- <(gh api x)' 'python3 < x.py <(gh api x)' $'python3 <(gh api x) <<\'E\'\nprint(1)\nE' 'python3 - < <(gh api x)' \
+    'python3 - <(gh api y) < <(gh api x)' $'python3 - <<\'E\' < <(gh api x)\nprint(1)\nE'; do
+    expect ask "$c" "$MAIN" "a script made by a process substitution"
+    expect deny "$c" "$LANE" "a script made by a process substitution"
+  done
+  # The pipe is still the program: no heredoc in this command, or php's words after --.
+  for c in 'gh api x | python3 - <(gh api y)' $'gh api x | python3 - <(gh api y)\ncat <<E\nx\nE' 'gh api x | python3 - <(gh api y); cat <<<x' \
+    'gh api x | python3 2> >(tee l)' 'curl -sS x | php -- --install-dir=bin' 'gh api x | php -- x.php' 'gh api x | php -d a=b -- q'; do
+    expect ask "$c" "$MAIN" "reads its script from a pipe"
+    expect deny "$c" "$LANE" "reads its script from a pipe"
+  done
+  done_
+}
+
 @test "a script holding an expansion the hook cannot see is refused; eval of a known setup is not (#594)" {
   mkdir -p "$HOME/.ssh"
   local c

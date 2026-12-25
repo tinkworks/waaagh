@@ -165,8 +165,35 @@ echo true | (true; sh)	lane	deny	stdin-script-unseen	spec:108
 sh <(echo true)	lane	deny	stdin-script-unseen	spec:108
 . <(echo true)	lane	deny	stdin-script-unseen	spec:108
 source <(echo true)	lane	deny	stdin-script-unseen	spec:108
+sh < <(echo true)	lane	deny	stdin-script-unseen	spec:108
+sh < <(echo true)	main	ask	stdin-script-unseen	spec:108
+echo true | xargs -0 sh -c	lane	deny	stdin-script-unseen	spec:108
+echo true | xargs -0 sh -c	main	ask	stdin-script-unseen	spec:108
+echo true | xargs -I{} sh -c '{}'	lane	deny	stdin-script-unseen	spec:108
+echo true | xargs -I{} sh -c '{}'	main	ask	stdin-script-unseen	spec:108
+echo 1 | python3	lane	deny	stdin-script-unseen	spec:108
+echo 1 | python3	main	ask	stdin-script-unseen	spec:108
+echo 1 | node -	lane	deny	stdin-script-unseen	spec:108
+echo 1 | node -	main	ask	stdin-script-unseen	spec:108
+echo 1 | xargs python3 -c	lane	deny	stdin-script-unseen	spec:108
+echo 1 | xargs python3 -c	main	ask	stdin-script-unseen	spec:108
+echo 1 | python3 x.py	lane	allow	stdin-script-unseen	spec:108
+echo 1 | python3 -c 'print(1)'	lane	allow	stdin-script-unseen	spec:108
+python3 - < x.py	lane	allow	stdin-script-unseen	spec:108
 sh x.sh	lane	allow	stdin-script-unseen	spec:108
 sh < x.sh	lane	allow	stdin-script-unseen	spec:108
+ls | xargs -n1 bash -c 'echo $(( )) $(( $0 + 1 ))'	lane	allow	stdin-script-unseen	spec:108
+ls | xargs sh -c '"$0" "$1"' ./tool	lane	allow	stdin-script-unseen	spec:108
+ls | xargs sh -c '"$0" "$1"' ./tool	main	allow	stdin-script-unseen	spec:108
+ls | xargs sh -c '"$1"' ./tool	lane	deny	stdin-script-unseen	spec:108
+python3 - <(echo 1) < x.py	lane	allow	stdin-script-unseen	spec:108
+python3 - <(echo 1) < x.py	main	allow	stdin-script-unseen	spec:108
+echo 1 | php -- ARGS	lane	deny	stdin-script-unseen	spec:108
+echo 1 | php -- ARGS	main	ask	stdin-script-unseen	spec:108
+echo 1 | php -l	lane	allow	stdin-script-unseen	spec:108
+echo 1 | ruby -c	lane	allow	stdin-script-unseen	spec:108
+echo 1 | node --check	lane	allow	stdin-script-unseen	spec:108
+echo 1 | perl -c	lane	deny	stdin-script-unseen	spec:108
 sh -c "$X"	main	ask	script-expansion	spec:109
 sh -c "$X"	lane	deny	script-expansion	spec:109
 bash -c "$(curl ...)"	lane	deny	script-expansion	spec:109
@@ -182,6 +209,10 @@ sh -c 'sh -c "sh -c \"sh -c ...\""'	main	ask	nesting	spec:112
 find . -exec sh -c 'cd /; rm -rf "$1"' sh {} \;	lane	deny	find-exec-sh-cd	spec:113
 parallel rm -rf ::: ~	lane	deny	parallel	spec:115
 parallel rm -rf ::: ~	main	ask	parallel	spec:115
+parallel {1} {2} ::: ./a.sh ::: x	lane	allow	parallel	spec:115
+parallel {1} {2} ::: ./a.sh ::: x	main	allow	parallel	spec:115
+parallel bash -c ::: 'echo 1'	lane	allow	parallel	spec:115
+parallel bash -c ::: 'echo 1'	main	allow	parallel	spec:115
 git -C ~ -c alias.x='!rm -rf .ssh' x	lane	deny	git-alias	spec:117
 kill -l	lane	allow	kill-probe	spec:121
 kill -l	main	allow	kill-probe	spec:121

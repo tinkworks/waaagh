@@ -2,7 +2,9 @@
 # (skills/orchestrate/templates/app-broker.yml, rendered by `app-broker.sh workflow`) runs it on a
 # `repository_dispatch` event of type app-broker, or on a manual workflow_dispatch. It acts as the
 # repository's GitHub App for a cloud session that must never see the App's key:
-#   op=status  post the `orchestrate/review` commit status on a PR's head
+#   op=status  post the `orchestrate/review` commit status on a PR's head, only when a review of that
+#              commit with the same verdict is on the PR: a comment by an allowed caller with the line
+#              `<!-- waaagh:review SHA VERDICT -->` (#675). review-check.sh has the rules
 #   op=merge   merge that PR at that head once the App's own `orchestrate/review` there is success.
 #              A PR that changes a file in .github/workflows also needs the App's Workflows write
 #              (GitHub answers 403 without it); only such a merge asks for it, so a repository whose
@@ -129,6 +131,8 @@ runs:
         head=$(jq -r .head.sha <<<"$pr")
         [[ "$head" == "$SHA" ]] || { echo "::error::PR $PR head is $head, not $SHA: nothing done"; exit 1; }
         [[ "$(jq -r .head.repo.full_name <<<"$pr")" == "$GH_REPO" ]] || { echo "::error::PR $PR comes from a fork: nothing done"; exit 1; }
+        # Being allowed to call is no proof that anyone reviewed (#675): the check is in review-check.sh.
+        [[ "$OP" != status ]] || ALLOWED=$allowed bash "$ACTION_PATH/review-check.sh"
         workflows=false
         if [[ "$OP" == merge ]]; then
           # Both names of a rename. GitHub lists at most 3000 files: past that, assume it has one.

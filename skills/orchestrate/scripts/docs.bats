@@ -124,6 +124,7 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   has "$RT/repair.txt" "Exit at once, with no changes, unless it added the label cloud-repair"
   has "$RT/review.txt" "Exit at once unless it added the label cloud-review"
   has "$RT/review.txt" "--sha <that SHA>"
+  has "$RT/review.txt" "<!-- waaagh:review <that SHA, all 40 characters> <verdict> -->"
   has "$RT/review.txt" "Never post that status with your own identity."
   has "$RT/orchestrator.txt" "merges only through the App broker"
   has "$RT/orchestrator.txt" "Never merge or post orchestrate/review with your own identity"

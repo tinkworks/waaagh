@@ -43,6 +43,11 @@ STUB
 }
 ab() { "$SCRIPTS/app-broker.sh" "$@" --repo o/r; }
 tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
+# review_by LOGIN: a ship review of SHA by LOGIN on the PR, the proof op=status needs (#675).
+review_by() {
+  jq -cn --arg l "$1" --arg b "<!-- waaagh:review $SHA ship -->" \
+    '[{id: 1, user: {login: $l}, created_at: "2026-12-01T00:00:00Z", body: $b}]' >>"$FX/comments.json"
+}
 
 @test "status and merge send a repository_dispatch with the request as its payload" {
   run ab status --pr 5 --sha "$SHA" --description "ship at head"
@@ -270,16 +275,18 @@ tg() { "$SCRIPTS/travel-guard.sh" "$@" --repo o/r; }
 #!/usr/bin/env bash
 case "$*" in
   *"/files?"*) [[ ! -e "$FX/files-fail" ]] || exit 1; jq -r "${@: -1}" "$FX/files.json" ;;
+  *"/issues/5/comments?"*) cat "$FX/comments.json" ;;
   *) cat "$FX/pr.json" ;;
 esac
 EOF
   chmod +x "$FX/rbin/gh"
   export FX
+  review_by o
   request() { # op changed_files files-json
     jq -n --arg s "$SHA" --argjson n "$2" '{state: "open", changed_files: $n, head: {sha: $s, repo: {full_name: "o/r"}}}' >"$FX/pr.json"
     echo "$3" >"$FX/files.json"; : >"$FX/out"
     run env PATH="$FX/rbin:$PATH" GH_REPO=o/r ACTOR=o OWNER=o OWNER_TYPE=User ALLOWED="" OP="$1" PR=5 SHA="$SHA" STATE=success \
-      DESCRIPTION="" METHOD="" RUN="" FULL="" WORKFLOW="" REF="" GITHUB_OUTPUT="$FX/out" RUNNER_TEMP="$FX" bash "$FX/request.sh"
+      DESCRIPTION="" METHOD="" RUN="" FULL="" WORKFLOW="" REF="" GITHUB_OUTPUT="$FX/out" ACTION_PATH="${a%/*}" RUNNER_TEMP="$FX" bash "$FX/request.sh"
   }
   request merge 1 '[{"filename": "src/a.sh"}, {"filename": "docs/.github/workflows/x.yml"}, {"filename": ".github/dependabot.yml"}]'
   [ "$status" -eq 0 ]; grep -qx workflows=false "$FX/out"
@@ -310,17 +317,19 @@ EOF
 printf '%s\n' "$*" >>"$FX/rcalls"
 case "$*" in
   "api repos/tinkworks/r --jq .owner.type") [[ ! -e "$FX/owner-fail" ]] || exit 1; echo "${API_OWNER_TYPE:?}" ;;
+  *"/issues/5/comments?"*) cat "$FX/comments.json" ;;
   *) cat "$FX/pr.json" ;;
 esac
 EOF
   chmod +x "$FX/rbin/gh"
   export FX
+  review_by kaeawc; review_by tinkworks
   jq -n --arg s "$SHA" '{state: "open", changed_files: 1, head: {sha: $s, repo: {full_name: "tinkworks/r"}}}' >"$FX/pr.json"
   request() { # actor allowed owner-type
     : >"$FX/out"
     run env PATH="$FX/rbin:$PATH" GH_REPO=tinkworks/r ACTOR="$1" OWNER=tinkworks OWNER_TYPE="$3" ALLOWED="$2" OP=status PR=5 \
       SHA="$SHA" STATE=success DESCRIPTION="" METHOD="" RUN="" FULL="" WORKFLOW="" REF="" GITHUB_OUTPUT="$FX/out" \
-      RUNNER_TEMP="$FX" bash "$FX/request.sh"
+      ACTION_PATH="${a%/*}" RUNNER_TEMP="$FX" bash "$FX/request.sh"
   }
   for allowed in "" " " " , "; do
     request kaeawc "$allowed" Organization

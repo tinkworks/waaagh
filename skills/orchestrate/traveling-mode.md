@@ -226,7 +226,15 @@ The rule from `roles/review.md` and `review-ledger.sh` still applies: the latest
   - `success` means ship;
   - `failure` means fix-first or rethink;
   - the description is `<verdict> <head9>: <one line>`;
-  - the findings go in one PR comment.
+  - the findings go in one PR comment, whose last line is
+    `<!-- waaagh:review <head SHA> <ship|fix-first|rethink> -->`.
+- **The proof (#675).** Every cloud routine calls the broker with the same login, so being an allowed
+  caller does not show that anyone reviewed. The broker posts the status only when that line is
+  on the PR, in a comment by an allowed caller, with the whole SHA it is asked to post on; the
+  newest such line decides, and its verdict must match the state. It refuses when the comments
+  cannot be read. The limit: worker-implement has the same login, so it could still write a false
+  line. The check stops a status without a review, or for another commit or verdict, not a session
+  that forges a review; a separate reviewer account would.
 - **Who posts it.** The status is posted as the dedicated GitHub App (#265), through the App
   broker. worker-review never posts it with its own identity. A status on the head whose creator
   is not the App counts as no verdict.
@@ -236,9 +244,9 @@ The rule from `roles/review.md` and `review-ledger.sh` still applies: the latest
   The App is a distinct identity, so its status can satisfy branch protection.
 - **The ledger.** The orchestrator mirrors each status into `reviews.tsv`
   (`review-ledger.sh record --head`), so the other merge paths see the same verdict.
-- **Update-branch merges.** The orchestrator may carry a status forward from a reviewed SHA to a
-  head whose only later commits are GitHub update-branch merges (`orch_review_covers`). It posts
-  the same status on the new head, through the broker, with `carried from <sha9>`.
+- **Update-branch merges.** A status is never carried forward to a new head, not even one whose only
+  later commits are GitHub update-branch merges: no review names that SHA, so the broker refuses
+  (#675). The new head has no verdict, and step 5 asks for its review.
 - **Required status, while traveling.** The "waaagh travel guard" ruleset makes `orchestrate/review`
   a required status on the default branch, with the App (by App ID) as its only accepted source, so
   GitHub enforces the rule even against a bug in the orchestrator (#268). It is on only for a trip
@@ -250,7 +258,7 @@ A PR merges only when all of these hold:
 - `pr-ready.sh` says READY, with the campaign's advisory-check list; the pass judges the owner's
   PRs and Dependabot's (`--author <owner> --author app/dependabot`), by the same rule, with no
   shortcut for either;
-- `orchestrate/review` is `success` at the head, or carried as above, and newer than any thread
+- `orchestrate/review` is `success` at the head, and newer than any thread
   answer the PR's readiness counts (step 6);
 - the latest ledger verdict is `ship`, and no repair is in flight;
 - the PR is not held;
@@ -336,6 +344,7 @@ App) on any other target repository; the store does not need it. The scripts kno
   - the caller is in the repository variable `APP_BROKER_ACTORS` (unset: the owner of a personal
     repository; on an organization's repository, nobody, since an organization is never the actor, #810);
   - the PR is open, not from a fork, and its head is still `sha`;
+  - for `status`, a review of `sha` with the same verdict is on the PR ("The proof" above, #675);
   - for `merge`, the newest `orchestrate/review` at `sha` is `success` and was posted by the App;
   - for `rerun` (#648), the run is completed, concluded `failure`, `cancelled` or `timed_out`, is
     on its first attempt (a run is re-run once: a second failure is a real red), and is not from a
@@ -584,7 +593,7 @@ force-pushes.
 | A worker hangs and still shows as running | The label-age sweep in step 3; route again once |
 | Duplicate dispatch | The orchestrator checks the label, ledger, PR and branch; the worker checks the PR and branch again |
 | A stale verdict | The status is bound to its SHA, and merging reads the status at the head |
-| A forged verdict | Only a status posted by the App counts. The broker checks the head and the App's status again before it merges |
+| A forged verdict | Only a status posted by the App counts. The broker posts one only with a review comment for that head and verdict (#675), and checks the head and the App's status again before it merges |
 | The App key leaks | The key stays in each repository's Actions secret. No session, prompt or store file ever holds the key or a token |
 | Main red | One `main-red` issue, one fix lane (worker-triage, then a `cloud-ready` fix); merges go on (`forward-fix.md`) |
 | The `cloud-ready` queue drains | The route step: one `route-request` issue, a capped batch for worker-triage, the owner's exclusion honoured |

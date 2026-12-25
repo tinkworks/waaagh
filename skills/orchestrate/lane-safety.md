@@ -335,9 +335,9 @@ or rename an id.
 | `ls-backgrounded` | ask | a destructive command backgrounded with & |
 | `ls-xargs-code` | refuse | xargs running its input as code: sh -c or python3 -c with no script, or a script whose command word is the input |
 | `ls-xargs-rm-r` | deny | xargs rm -r |
-| `ls-xargs-delete` | refuse | xargs rm, unlink, rmdir, shred, rsync --delete, or an xargs/find script deleting its input |
+| `ls-xargs-delete` | refuse | xargs rm, unlink, rmdir, shred, rsync --delete, or an xargs/find script deleting its input; `xargs -I% find . -name % -delete` is `ls-rm-lane-root`, as a `*` in the input empties the lane |
 | `ls-read-delete` | refuse | rm, unlink or rmdir of a name that read, mapfile or a for loop over `$(...)` fills |
-| `ls-ln-again` | refuse | ln in a loop or under xargs -I, with a changing target and one link name, which the next run follows |
+| `ls-ln-again` | refuse | ln in a loop or under xargs -I, with a changing target and one link name, which the next run follows; an earlier `mkdir` of that name in the same `( )` is not read, so write `NAME/` |
 | `ls-xargs-write` | lane | xargs tee, truncate, dd, or another write of its input's paths |
 | `ls-xargs-move` | refuse | xargs mv |
 | `ls-xargs-recursive` | lane | xargs chmod/chown/chgrp/chflags -R |

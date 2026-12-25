@@ -1900,7 +1900,9 @@ check_ln() {
 # ln_again WORD...: this ln runs once per word of a loop or per line of xargs -I, to one link name, with
 # a target that changes and that the hook cannot read: from the second run on, ln follows the link the
 # run before made when that leads to a directory, and writes there. Not with -n, -h or -T, which do not
-# follow it, nor with a name that is a directory now, or that an earlier mkdir makes one (mk_dir).
+# follow it, nor with a name that is a directory now, or that an earlier mkdir makes one (mk_dir), nor
+# with one that ends in / and is no link now, nor may be one by an earlier command (link_maker):
+# `ln -s x new/` fails, so it makes no link to follow.
 ln_again() {
   local t ops=() ends=no
   [[ $via_xargs == yes && -n "$xrepl" ]] || { [[ $via_xargs == no ]] && ((${loops:-0} > 0)); } || return 1
@@ -1912,6 +1914,7 @@ ln_again() {
   done
   ((${#ops[@]} == 2)) || return 1
   ln_varies "${ops[0]}" && ! ln_varies "${ops[1]}" || return 1
+  if [[ "${ops[1]}" == */ ]] && [[ -z "$link_maker" ]] && t=$(expand "${ops[1]%/}" "$base") && [[ ! -L "$t" ]]; then return 1; fi
   ! dir_then "${ops[1]}"
 }
 # dir_then WORD: WORD, a destination, is a directory and no link when its command runs: it is one now,
@@ -3245,6 +3248,11 @@ mk_step() {
     # `[ -d DIR ] || mkdir DIR`: with no DIR now, the mkdir runs.
     '[' | '[[' | test) [[ "$t" != '||' || "${1:-}" != -d ]] || ! d=$(expand "${2:-}" "$cur") || [[ -d "$d" ]] || p=or ;;
     rm | rmdir | unlink | mv)
+      # `rm -rf DIR && mkdir DIR`: with -f, rm fails on no DIR that is missing. It refuses `.` and `..`.
+      if [[ $c == rm && "${1:-}" =~ ^-(rf|fr|f)$ ]]; then
+        p=p
+        for w; do [[ "$w" != *. && "$w" != */ ]] || p=no; done
+      fi
       while (($#)); do
         w=$1; shift
         # mv's last word is where it moves to.
@@ -4626,9 +4634,11 @@ find_words() {
   [[ $fpr == no ]] || fvals=()
 }
 # holds_action WORD: WORD names a variable that the command's text sets, or loops over, with an action
-# of find's in the value. "$NAME" as the value of a test is one word, and no action.
+# of find's in the value. "$NAME" as the value of a test is one word, and no action; elsewhere it is
+# one only when the value begins with it (`x="run with -delete"; find "$x"` names a path).
 holds_action() {
-  local r nm act='-(delete|rm|exec|execdir|ok|okdir|fprint0?|fprintf|fls)'
+  local r nm one=no txt act='(delete|rm|exec|execdir|ok|okdir|fprint0?|fprintf|fls)' at=$'\003'
+  [[ "$vars_text" =~ -$act ]] || return 1
   # A for loop's words up to $act, which may stand inside quotes: a `;` or a newline ends them, but
   # not one that is quoted or after a backslash.
   # The text of a `$(...)` (nested up to three deep) or of backticks is no value: a command runs there.
@@ -4637,11 +4647,22 @@ holds_action() {
   dq="\"([^\"\\\$\`]|\\\\.|$bt|\\\$+([^\"\\\$\`(]|\\\\.|$bt|$sub))*\\\$*"
   list="([^;\"'\\\$\`"$'\n'"]|\\\\.|$bt|$dq\"|$sq'|\\\$+([^;\"'\\\$\`("$'\n'"]|\\\\.|$bt|$dq\"|$sq'|$sub))*\\\$*($dq|$sq)?"
   unmark "$1"; r=$um
-  [[ ! "$prev" =~ ^$re_findval$ ]] || ! quoted_one "$r" || return 1
+  if quoted_one "$r"; then
+    [[ ! "$prev" =~ ^$re_findval$ ]] || return 1
+    one=yes
+  fi
+  # The - of each action becomes $at. `lane-delete` and `-executable` hold none; `$E-delete` does, as
+  # $E may be empty, and so does what follows an escape (`$'a\n-delete'`).
+  txt=$(LC_ALL=C sed -E -e 's/(\$\{?[A-Za-z0-9_]+|\\[A-Za-z0-9]+)-/\1'$'\001''/g' -e 's/([A-Za-z0-9_.\/-])-/\1'$'\002''/g' \
+    -e "s/[-"$'\001'"]$act([^A-Za-z0-9_"$'\002'"]|\$)/$at\1\2/g" <<<"$vars_text") || return 0
   while [[ "$r" =~ \$\{?([A-Za-z_][A-Za-z0-9_]*) ]]; do
     nm=${BASH_REMATCH[1]} r=${r#*"${BASH_REMATCH[0]}"}
-    [[ ! "$vars_text" =~ (^|[^A-Za-z0-9_])$nm\+?=\(?\\?(\"[^\"]*|\'[^\']*|[^[:space:]\;\&\|\"\']*)$act ]] || return 0
-    [[ ! "$vars_text" =~ (^|[^A-Za-z0-9_])for[[:space:]]+${nm}[[:space:]]+in[[:space:]]$list$act ]] || return 0
+    if [[ $one == yes ]]; then
+      [[ ! "$txt" =~ (^|[^A-Za-z0-9_])$nm\+?=\(?\\?\$?[\"\']?[^[:space:]\;\&\|\"\']*$at ]] || return 0
+    else
+      [[ ! "$txt" =~ (^|[^A-Za-z0-9_])$nm\+?=\(?\\?\$?($dq|\'[^\']*|[^[:space:]\;\&\|\"\']*)$at ]] || return 0
+    fi
+    [[ ! "$txt" =~ (^|[^A-Za-z0-9_])for[[:space:]]+${nm}[[:space:]]+in[[:space:]]$list$at ]] || return 0
   done
   return 1
 }
@@ -5105,8 +5126,8 @@ find_excl() {
   [[ "$b" == / ]] || b=${b##*/}
   for ((k = 1; k < ${#fnm[@]}; k += 2)); do
     w=${fnm[k]}
-    # Under xargs -I the replace string may be any text, so it is read as a `*` (#902). `find .` never
-    # takes `.` itself: -delete passes over it, and rm and mv refuse it.
+    # Under xargs -I the replace string may be any text, so it is read as a `*` (#902): with that input
+    # `find . -name % -delete` empties the start.
     rs=""
     [[ ${via_xargs:-no} != yes ]] || rs=${xrepl//$'\021\022'/'{}'}
     if [[ -n "$rs" && "${w//$'\021\022'/'{}'}" == *"$rs"* ]]; then
@@ -5117,7 +5138,6 @@ find_excl() {
     [[ "$w" != *[*?\{]* ]] || continue
     unmark "$w"; p=${um//$'\001'/'*'}
     [[ "$p" != *'['* && "$p" != *\\* && "$p" != *'$'* && "$p" != *'`'* ]] || continue
-    [[ -z "$rs" || "$b" != . ]] || return 0
     [[ "${fnm[k-1]}" != -iname ]] || shopt -s nocasematch
     # shellcheck disable=SC2053
     if [[ "$b" != $p && "$b/" != $p ]]; then shopt -u nocasematch; return 0; fi

@@ -276,7 +276,7 @@ ways_out() {
   mkdir -p "$LANE/sub"
   local c x='cat names | xargs -I% find'
   for c in "$x sub -name % -delete" "$x . -name '%.txt' -delete" "$x . -type f -name '%' -exec rm {} \\;" "$x sub -name '*.o' -newer % -delete" \
-    "$x \$PWD -name '%.txt' -delete" 'cat names | xargs -I{} find . -name {} -delete' "cat names | xargs -I{} find sub -name '{}.txt' -delete"; do
+    "$x \$PWD -name '%.txt' -delete" "$x . -name % -print" "$x . -mindepth 1 -name % -delete" "cat names | xargs -I{} find sub -name '{}.txt' -delete"; do
     expect allow "$c" "$LANE"
   done
   # A start after all: the value of nothing, of a primary that some find lacks, or after words that
@@ -287,8 +287,11 @@ ways_out() {
     "$x . -name \$X% -delete" 'cat names | xargs -I{} find sub -name {} -exec rm {} \;'; do
     expect deny "$c" "$LANE" "[ls-xargs-delete]"
   done
-  # The input may be the lane's own name.
-  expect deny "$x \$PWD -name % -exec rm -rf {} +" "$LANE" "[ls-rm-lane-root]"
+  # The input may be the lane's own name, or a `*`, which takes the whole lane.
+  for c in "$x \$PWD -name % -exec rm -rf {} +" "$x . -name % -delete" "$x \$PWD -name % -delete" "$x . -iname '%' -delete" "$x . -name '%*' -delete" \
+    'cat names | xargs -I{} find . -name {} -delete'; do
+    expect deny "$c" "$LANE" "[ls-rm-lane-root]"
+  done
   expect deny "$x ../main -name % -delete" "$LANE" "[ls-delete-outside]"
   done_
 }
@@ -311,4 +314,37 @@ owner() {
     [ "$(owner "$c")" = ask ] || { echo "[$c] again: not ask"; return 1; }
   done
   [ "$(owner 'find sub -fprint ../main/zz')" = ask ]
+}
+
+@test "an action in a variable's value counts only as a word of its own, and not inside \$(...) (#902)" {
+  mkdir -p "$LANE/sub"
+  local c d='D="$(find sub -name Cargo.toml -exec dirname {} + | head -1)"; find'
+  for c in "$d \"\$D\" -name '*.rs'" "$d \$D -name '*.rs'" 'for s in lane-delete lane-exec; do find sub/$s -name "*.md"; done' \
+    'for s in x-rm-y -executable; do find sub/$s -name "*.md"; done' 'x="run with -delete"; find sub -name x; find "$x"' \
+    'true && X=--delete-me; find sub/$X -name y' 'true && X=-delete-me; find sub/$X -name y'; do
+    expect allow "$c" "$LANE"
+  done
+  for c in 'true && x="-delete"; find "$x"' 'true && x="hm -delete"; find $x' 'true && X="$(ls sub) -delete"; find $X' 'true && X="$E-delete"; find $X' \
+    'true && X="$E-delete"; find "$X"' "true && X=\$'hm\\n-delete'; find \$X" "true && X=\$'hm\\x20-delete'; find \$X" 'true && X="a$IFS-delete"; find $X' \
+    'true && X="`ls`-delete"; find $X' "for X in 'hm/ -delete'; do find \$X; done" 'for X in sub -delete; do find $X; done' \
+    'for X in a -exec; do find sub $X rm {} +; done' 'X="$(ls "a b" $(ls c)) -exec"; find sub $X rm {} +'; do
+    expect deny "$c" "$LANE" "[ls-cmd-expansion]"
+  done
+  done_
+}
+
+@test "ln in a loop to a directory made after rm -rf, or to NAME/ (#902)" {
+  mkdir -p "$LANE/sub"
+  local c l='for f in $(ls sub); do ln -s "$PWD/sub/$f"'
+  for c in "rm -rf links && mkdir links; $l links/; done" "rm -rf links && mkdir links; $l links; done" "$l links/; done" "(mkdir -p links; $l links/; done)"; do
+    expect allow "$c" "$LANE"
+  done
+  # rm may fail, an earlier command may have made the link, and in a subshell the mkdir is not read.
+  for c in "rm links && mkdir links; $l links; done" "rm -rf links/. && mkdir links; $l links; done" "ln -s sub links; $l links/; done" "$l links; done" \
+    "(mkdir -p links; $l links; done)"; do
+    expect deny "$c" "$LANE" "[ls-ln-again]"
+  done
+  ln -s ../main "$LANE/out"
+  expect deny "$l out/; done" "$LANE"
+  done_
 }

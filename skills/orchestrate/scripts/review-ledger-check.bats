@@ -16,23 +16,23 @@ rl() { "$SCRIPTS/review-ledger.sh" "$1" --repo o/r "${@:2}"; }
 state_snapshot() { (cd "$ORCHESTRATE_STATE_DIR" && find . -type f -exec cksum {} + | sort; find . | sort); }
 
 @test "check passes unchanged headers, and changed headers with a caller" {
-  printf 'input-meaning: unchanged\n\nNo findings.\n' >"$F"
+  printf 'input-meaning: unchanged\ninvariant-changed: no\n\nNo findings.\n' >"$F"
   run rl check --findings "$F"
   [ "$status" -eq 0 ]
-  printf 'input-meaning: changed\n\n## Callers of changed functions\n- `a.sh:3` -> `f`: ok\n' >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n\n## Callers of changed functions\n- `a.sh:3` -> `f`: ok\n' >"$F"
   run rl check --findings "$F" --verdict ship
   [ "$status" -eq 0 ]
 }
 
 @test "check with input-meaning changed and no callers section exits 6 with record's message" {
-  printf 'input-meaning: changed\n\n## Findings\nNo findings.\n' >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n\n## Findings\nNo findings.\n' >"$F"
   run rl check --findings "$F"
   [ "$status" -eq 6 ]
   [[ "$output" == *"incomplete ship: input meaning changed but no Callers of changed functions section"* ]]
 }
 
 @test "check with an empty callers section exits 6" {
-  printf 'input-meaning: changed\n\n## Callers of changed functions\n\n## Findings\nNone.\n' >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n\n## Callers of changed functions\n\n## Findings\nNone.\n' >"$F"
   run rl check --findings "$F"
   [ "$status" -eq 6 ]
   [[ "$output" == *"the Callers of changed functions section lists no caller"* ]]
@@ -48,7 +48,7 @@ state_snapshot() { (cd "$ORCHESTRATE_STATE_DIR" && find . -type f -exec cksum {}
 @test "check usage: --findings is required, a bad verdict is refused, an unreadable file exits 4" {
   run rl check
   [ "$status" -eq 2 ]
-  printf 'input-meaning: unchanged\n' >"$F"
+  printf 'input-meaning: unchanged\ninvariant-changed: no\n' >"$F"
   run rl check --findings "$F" --verdict maybe
   [ "$status" -eq 2 ]
   run rl check --findings "$BATS_TEST_TMPDIR/missing.md"
@@ -62,12 +62,12 @@ state_snapshot() { (cd "$ORCHESTRATE_STATE_DIR" && find . -type f -exec cksum {}
 }
 
 @test "check leaves the state dir untouched, passing or failing" {
-  printf 'input-meaning: changed\n' >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n' >"$F"
   rl record --pr 4 --verdict fix-first --head abc >/dev/null
   before=$(state_snapshot)
   run rl check --findings "$F"
   [ "$status" -eq 6 ]
-  printf 'input-meaning: unchanged\n' >"$F"
+  printf 'input-meaning: unchanged\ninvariant-changed: no\n' >"$F"
   run rl check --findings "$F"
   [ "$status" -eq 0 ]
   [ "$(state_snapshot)" = "$before" ]
@@ -78,12 +78,12 @@ state_snapshot() { (cd "$ORCHESTRATE_STATE_DIR" && find . -type f -exec cksum {}
 }
 
 @test "record still records the same inputs as before: complete ship, incomplete ship" {
-  printf 'input-meaning: changed\n' >"$F"
+  printf 'input-meaning: changed\ninvariant-changed: no\n' >"$F"
   run rl record --pr 5 --verdict ship --head abc --findings "$F"
   [ "$status" -eq 6 ]
   [[ "$output" == *"error: incomplete ship: input meaning changed but no Callers of changed functions section"*"(roles/review.md); PR 5 stays held"* ]]
   [ "$(rl latest --pr 5 | cut -f3)" = incomplete ]
-  printf 'input-meaning: unchanged\n' >"$F"
+  printf 'input-meaning: unchanged\ninvariant-changed: no\n' >"$F"
   run rl record --pr 5 --verdict ship --head abc --findings "$F"
   [ "$status" -eq 0 ]
   [ "$(rl latest --pr 5 | cut -f3)" = ship ]

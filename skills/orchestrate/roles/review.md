@@ -86,6 +86,30 @@ is a blocker finding with `regression: yes`. A focused brief ("check X, Y, Z") d
 section to the changed lines. A `ship` verdict without the section, when the meaning changed, is
 incomplete: the ledger records it as `incomplete` and the PR stays held.
 
+## Changed invariants (required when a modelled guarantee changes)
+
+Decide whether the change alters what a protocol guarantees or assumes, where a model covers it
+(`models/coverage.tsv` maps each model to its scripts): an invariant added, dropped, weakened or
+strengthened, or a fault or interleaving newly allowed or excluded. Write the answer as the second
+line of the findings file: `invariant-changed: yes` or `invariant-changed: no`. A repository with no
+models answers `no`. When a covered script changed and the answer is `no`, check that the PR's
+`model-unaffected:` reason is true.
+
+A `yes` needs all of these; each one missing is a blocker:
+1. The covering model is updated in this PR to say the new invariant.
+2. The updated model was checked: its configurations have rows in `models/expected.tsv`, and the
+   repository's model check passed at this head.
+3. The findings file lists each new or changed invariant, in plain words, for owner sign-off:
+
+       ## Changed invariants
+       - `models/<dir>/<file>` `<Invariant>`: <what it now guarantees, in one sentence>
+
+Whether it is the right invariant is the owner's call, not yours: put a doubt as a question to the
+owner. Where the repository has `models/stale-guard.sh`, run it with your findings as the body:
+`<worktree>/models/stale-guard.sh --base <base> --head <head> --body-file <findings>`. It fails when
+a listed model file did not change, and `model-unaffected:` does not excuse that. A `ship` verdict
+without the line, or a `yes` without the section, is recorded as `incomplete`.
+
 ## Delta review (after a hand-resolved merge)
 
 When the coordinator sends a delta review (`review-ledger.sh delta` printed `small <n>` for a PR
@@ -116,7 +140,8 @@ bound or the budget.
 ## Verdict
 
 Write the findings to the findings path in your prompt, then reply in under 250 words with a
-verdict (ship / fix-first), the `input-meaning:` line, and the blocker and should-fix findings, one
-line each. The orchestrator records it (`{{SCRIPTS}}/review-ledger.sh record --findings <path>`): a
+verdict (ship / fix-first), the `input-meaning:` and `invariant-changed:` lines, each changed
+invariant, and the blocker and should-fix findings, one line each. The orchestrator records it
+(`{{SCRIPTS}}/review-ledger.sh record --findings <path>`): a
 `fix-first` verdict holds the PR from merging until a later review says `ship`. If the PR merged
 before you finished (its author merges on green), say so: your findings become follow-up issues.

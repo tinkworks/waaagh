@@ -1,6 +1,9 @@
 # The lane-safety corpus (#639): cmd<TAB>cwd class (lane, main, outside)<TAB>expected decision<TAB>rule id<TAB>source.
 # Rows with source spec:<line> are the examples of skills/orchestrate/lane-safety.md at that line (#640),
 # checked by dev/lane-safety-spec.sh; <lane> and <checkout> stand for the fixture's paths.
+# Every other row is replayed by dev/lane-safety-corpus.sh, which also checks that it is scrubbed; <nl>
+# stands for a newline. bats:<suite>: a case of that suite. The litvar suite runs in a linked worktree
+# that is no known lane, so what it asks is a deny here, from the lane.
 rm -rf $HOME/Library/Android/sdk >/dev/null 2>&1 & true	lane	deny	rm-protected	spec:5
 rm -rf $HOME/Library/Android/sdk >/dev/null 2>&1 & true	main	deny	rm-protected	spec:5
 xargs kill	lane	deny	kill-search	spec:18
@@ -233,3 +236,363 @@ set -e	lane	allow	plain	spec:273
 set -e	main	allow	plain	spec:273
 set -euo pipefail	lane	allow	plain	spec:273
 set -euo pipefail	main	allow	plain	spec:273
+L=<lane>/l.sh; printf 'a (docs) b'; $L record	lane	allow	-	bats:lane-safety-litvar
+F=<lane>/f; python3 - <<'PY'<nl>print(open('a'))<nl>PY<nl>mv $F.new $F	lane	allow	-	bats:lane-safety-litvar
+L=$HOME; printf 'a (docs) b'; rm -rf $L	lane	deny	ls-protected	bats:lane-safety-litvar
+SP=<lane>/sp; rm -rf $SP/trace; ( true )	lane	allow	-	bats:lane-safety-litvar
+LS=<lane>/ls.sh; j() { $LS x; }; j	lane	allow	-	bats:lane-safety-litvar
+L=<lane>/l.sh; printf 'not in METHODS L'; $L record	lane	allow	-	bats:lane-safety-litvar
+F=<lane>/f; python3 - <<'PY'<nl>print(F, open(p).read())<nl>PY<nl>mv $F.new $F	lane	allow	-	bats:lane-safety-litvar
+D=<lane>/cov; rm -rf $D; gh run download 1 -D $D	lane	allow	-	bats:lane-safety-litvar
+C=<lane>/chk; rm -rf $C; git -C <lane> status	lane	allow	-	bats:lane-safety-litvar
+F=<lane>/f.tsv; sort $F >$F.new && mv $F.new $F	lane	allow	-	bats:lane-safety-litvar
+F=$HOME/Library; mv x $F.new; rm -rf $F	lane	deny	ls-protected	bats:lane-safety-litvar
+cd <lane> && ls; D=<lane>/d; rm -rf $D	lane	allow	-	bats:lane-safety-litvar
+echo x | cat; L=<lane>/l.sh; $L record	lane	allow	-	bats:lane-safety-litvar
+for n in 1 2; do echo $n; done; D=<lane>/d; rm -rf $D	lane	allow	-	bats:lane-safety-litvar
+cd <lane> && ls; D=$HOME; rm -rf $D	lane	deny	ls-protected	bats:lane-safety-litvar
+L=$(echo <lane>/x); rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+for d in <lane>/a <lane>/b; do rm -rf $d; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; rm -rf $L; L=/tmp/y	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; read L; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+true && L=<lane>/x; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+true |<nl>L=<lane>/x; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+for i in a; do L=<lane>/x; done; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+cd /nonexistent && ls; L=x; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+repeat 0 do<nl>L=<lane>/x<nl>done; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; eval 'L=/'; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; trap 'L=/' EXIT; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; declare 'L=/'; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; printf -v L /; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; n='L'; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; f() { :; }; f 'L'; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; printf '%d' 'L=5'; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; printf '%d' 'L'; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; . /dev/stdin <<'EOF'<nl>L=/<nl>EOF<nl>rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo 'L'; x=$_; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; bash -c 'L=/; rm -rf $L'	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; bash <<'EOF'<nl>L=/<nl>rm -rf $L<nl>EOF	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; sh <<'EOF'<nl>L=/<nl>EOF<nl>rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; env sh -c 'L=/'; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo 'L' ><lane>/n; export "$(<<lane>/n)=/"; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo 'L' ><lane>/n; typeset $(cat <lane>/n)=/; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo 'L' ><lane>/n; declare $(cat <lane>/n)=/; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo 'L' ><lane>/n; readonly $(cat <lane>/n)=/; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo 'L' ><lane>/n; unset $(cat <lane>/n); rm -rf $L/y	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; printf '%s=/' 'L' ><lane>/n; export $(cat <lane>/n); rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo 'L' ><lane>/n; N=$(cat <lane>/n); export $N=/; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo 'L' ><lane>/n; N=$(cat <lane>/n); : $(($N = 5)); rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; cat <<E\ F<nl>E F<nl>read L <<< /<nl>E<nl>rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo $(cat <<'EOF'<nl>) '<nl>EOF<nl>); read L <<< /; echo \'; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo 'L' ><lane>/n; set -A $(<<lane>/n) /; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo 'L' ><lane>/n; zstyle :x y /; zstyle -s :x y $(<<lane>/n); rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo 'L' ><lane>/n; zformat -f $(<<lane>/n) /; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; printf '%s' 'L' ><lane>/n; printf '%s' '=0' >><lane>/n; N=$(<<lane>/n); [[ 1 -eq $N ]]; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; printf '%s' 'L' ><lane>/n; printf '%s' '=0' >><lane>/n; N=$(<<lane>/n); echo ${X[$N]}; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; printf '%s' 'L' ><lane>/n; printf '%s' '=0' >><lane>/n; N=$(<<lane>/n); echo ${X:$N}; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; printf '%s' 'L' ><lane>/n; printf '%s' '=0' >><lane>/n; N=$(<<lane>/n); echo $[$N]; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; nice echo 'L'; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; e''cho 'L'; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+n=$(printf '\x4c'); declare "$n=/"; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; declare "$n=/"; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; declare "$n=/"; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; typeset "$n=/"; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; typeset "$n=/"; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; export "$n=/"; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; export "$n=/"; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; local "$n=/"; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; local "$n=/"; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; readonly "$n=/"; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; readonly "$n=/"; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; declare -- "$n"=/; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; declare -- "$n"=/; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; declare ${n}=/; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; declare ${n}=/; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; printf -v "$n" /; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; printf -v "$n" /; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; print -v "$n" /; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; print -v "$n" /; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; read "$n" <<</; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; read "$n" <<</; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; mapfile "$n" <<</; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; mapfile "$n" <<</; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; readarray -t "$n" <<</; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; readarray -t "$n" <<</; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; getopts a "$n"; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; getopts a "$n"; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; unset "$n"; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; unset "$n"; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; let "$n=0"; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; let "$n=0"; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; declare -n r="$n"; r=/; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; declare -n r="$n"; r=/; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; : ${!n:=/}; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; for i in 1 2; do rm -rf $L; : ${!n:=/}; done	lane	deny	ls-rm-var	bats:lane-safety-litvar
+n=$(printf '\x48OME'); declare "$n=/"; rm -rf ~/x	lane	deny	ls-vars-blind	bats:lane-safety-litvar
+declare "$n=/"; rm -rf $PWD/x	lane	deny	ls-vars-blind	bats:lane-safety-litvar
+L=<lane>/x; declare "$n=/"; rm -rf <lane>/y	lane	allow	-	bats:lane-safety-litvar
+L=<lane>/x; printf '%d' $N; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; print -f '%d' $N; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; printf "$f" $N; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; [[ -v X[$N] ]]; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; [[ $N -eq 1 ]]; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo $((N)); rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; echo $[N]; rm -rf $L	lane	deny	ls-rm-var	bats:lane-safety-litvar
+R=<lane>/x; RANDOM=<lane>/x; rm -rf $RANDOM	lane	deny	ls-rm-var	bats:lane-safety-litvar
+SECONDS=<lane>/x; rm -rf $SECONDS	lane	deny	ls-rm-var	bats:lane-safety-litvar
+_=<lane>/x; rm -rf $_	lane	deny	ls-rm-var	bats:lane-safety-litvar
+L=<lane>/x; printf '%s\n' "$x"; rm -rf $L	lane	allow	-	bats:lane-safety-litvar
+L=<lane>/x; read -r line <<<"$x"; rm -rf $L	lane	allow	-	bats:lane-safety-litvar
+L=<lane>/x; export PATH="$PATH:/y"; rm -rf $L	lane	allow	-	bats:lane-safety-litvar
+L=<lane>/x; printf -v y '%s' "$x"; rm -rf $L	lane	allow	-	bats:lane-safety-litvar
+while kill -0 79080 2>/dev/null; do sleep 30; done	lane	allow	-	bats:lane-safety-quiet
+until ! kill -0 30077 2>/dev/null; do sleep 10; done; echo done	lane	allow	-	bats:lane-safety-quiet
+kill -0 $(cat scratch/pid) 2>/dev/null && echo alive	lane	allow	-	bats:lane-safety-quiet
+kill -s 0 4242 >/dev/null 2>&1; kill -n 0 4242 2>/dev/null	lane	allow	-	bats:lane-safety-quiet
+kill -l >/dev/null	lane	allow	-	bats:lane-safety-quiet
+timeout 500 bash -c 'while kill -0 8867 2>/dev/null; do sleep 10; done'; ps -axo pid,command | grep -c codex	lane	allow	-	bats:lane-safety-quiet
+kill -0 $(pgrep -f gradle) 2>/dev/null	lane	allow	-	bats:lane-safety-quiet
+kill -s TERM $(pgrep -f gradle)	lane	deny	ls-kill-search	bats:lane-safety-quiet
+pgrep x | xargs kill -0	lane	deny	ls-xargs-kill	bats:lane-safety-quiet
+kill -s 9 $P 2>/dev/null	lane	ask	ls-silenced	bats:lane-safety-quiet
+kill 4242 2>/dev/null	lane	allow	-	bats:lane-safety-quiet
+kill -9 4242 4243 >/dev/null 2>&1	lane	allow	-	bats:lane-safety-quiet
+kill -s TERM 4242 &>/dev/null || true	lane	allow	-	bats:lane-safety-quiet
+kill 94276 94275; sleep 1; ps -p 94276 | tail -1	lane	allow	-	bats:lane-safety-quiet
+kill 28847; sleep 3; ps -axo pid,ppid,command | grep -F sleeper	lane	allow	-	bats:lane-safety-quiet
+P=$(cat scratch/pid); ps -p $P -o command= | grep caffeinate >/dev/null && kill $P	lane	allow	-	bats:lane-safety-quiet
+kill 1 2>/dev/null	lane	ask	ls-silenced	bats:lane-safety-quiet
+kill 0 2>/dev/null	lane	ask	ls-silenced	bats:lane-safety-quiet
+kill -- -4242 2>/dev/null	lane	ask	ls-silenced	bats:lane-safety-quiet
+kill %1 2>/dev/null	lane	ask	ls-silenced	bats:lane-safety-quiet
+kill $P 2>/dev/null	lane	ask	ls-silenced	bats:lane-safety-quiet
+kill 4242 &	lane	ask	ls-backgrounded	bats:lane-safety-quiet
+kill -1 4242	lane	deny	ls-kill-all	bats:lane-safety-quiet
+kill $P; ps aux | grep emu	lane	deny	ls-kill-search	bats:lane-safety-quiet
+ps -ef | grep emu; kill $P	lane	deny	ls-kill-search	bats:lane-safety-quiet
+ps -p 1 -A; kill $P	lane	deny	ls-kill-search	bats:lane-safety-quiet
+ps -p1 -o pid=; kill $P	lane	allow	-	bats:lane-safety-quiet
+ps --pid 1 -ww; kill $P	lane	allow	-	bats:lane-safety-quiet
+sed -i '' '/18582/d' scratch/hold.txt	lane	allow	-	bats:lane-safety-quiet
+sed -i '' 's/a/b/' <checkout>/f.sh	lane	deny	ls-forbidden	bats:lane-safety-quiet
+echo x > ~/.claude/projects/-p/memory/MEMORY.md	outside	allow	-	bats:lane-safety-quiet
+echo x > $HOME/.claude/projects/-p/notes.md	lane	deny	ls-write-outside	bats:lane-safety-quiet
+echo x > $HOME/.claude/projects/memory/x.md	lane	deny	ls-write-outside	bats:lane-safety-quiet
+echo x > $HOME/.claude/projects/-p/sub/memory/x.md	lane	deny	ls-write-outside	bats:lane-safety-quiet
+echo x > $HOME/.claude/projects/-p/memoryx	lane	deny	ls-write-outside	bats:lane-safety-quiet
+B=$PWD/scratch/pd; rm -rf "$B"	lane	allow	-	bats:lane-safety-quiet
+W=$PWD<nl>rm -rf $W/scratch/batch	lane	allow	-	bats:lane-safety-quiet
+B=$PWD/scratch; rm -rf ${B}/x	lane	allow	-	bats:lane-safety-quiet
+export B=$PWD/scratch/x; rm -rf $B	lane	allow	-	bats:lane-safety-quiet
+W=$PWD; S=$W/scratch; rm -rf $S/out	lane	allow	-	bats:lane-safety-quiet
+B=$PWD/scratch/pd; rm -rf "$B"	outside	allow	-	bats:lane-safety-quiet
+X=/etc/a Y=$PWD/scratch; rm -rf $X $Y	lane	deny	ls-protected	bats:lane-safety-quiet
+B=$HOME/Library; rm -rf $B	lane	deny	ls-protected	bats:lane-safety-quiet
+B=<checkout>/src; rm -rf $B	lane	deny	ls-forbidden	bats:lane-safety-quiet
+cd scratch && B=$PWD/x; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+[ -d x ] && B=$PWD/x; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+true | true; B=$PWD/x; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=$PWD/x | true; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=$PWD/x; read B; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=$PWD/x; B=$PWD/y; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=$PWD/x; for B in /etc; do rm -rf $B; done	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=$PWD/x; : ${B:=/etc}; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=$(mktemp -d); rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=$PWD/x; bash -c 'rm -rf $B'	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=$PWD/x; source env.sh; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=$PWD/x; . ./env.sh; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+(B=$PWD/x); rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=$PWD/x rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=$PWD/x >log; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+if true; then B=$PWD/x; fi; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+cd "$D"; B=$PWD/x; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+cd nowhere; B=$PWD/x; rm -rf $B	lane	deny	ls-rm-var	bats:lane-safety-quiet
+B=; rm -rf $B/x	lane	deny	ls-rm-var	bats:lane-safety-quiet
+rm -rf $B; B=$PWD/x	lane	deny	ls-rm-var	bats:lane-safety-quiet
+cp <checkout>/android/local.properties <lane>/android/	outside	allow	-	bats:lane-safety-quiet
+cd <lane> && cp ~/src/app/android/local.properties android/local.properties	outside	allow	-	bats:lane-safety-quiet
+cp -p android/local.properties -t <lane>/android	outside	allow	-	bats:lane-safety-quiet
+cd <lane>; echo x > scratch/build.log	outside	allow	-	bats:lane-safety-quiet
+rm -rf <lane>/scratch/x >/dev/null 2>&1	lane	ask	ls-silenced	bats:lane-safety-quiet
+kill $P 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf <checkout>/x; rm -rf <lane>/scratch/x >/dev/null	lane	deny	ls-forbidden	bats:lane-safety-quiet
+rm -rf /tmp/x/1 /tmp/x/2 2>/dev/null	main	allow	-	bats:lane-safety-quiet
+rm -f /private/tmp/x/1 2>/dev/null	main	allow	-	bats:lane-safety-quiet
+rm -rf /var/folders/zz/x/build-* 2>/dev/null	main	allow	-	bats:lane-safety-quiet
+rm -rf /tmp/x/1 2>/dev/null && echo ok	main	allow	-	bats:lane-safety-quiet
+rm -rf ~/worktrees.noindex/r/lane/target/debug/build/foo-* 2>/dev/null	main	allow	-	bats:lane-safety-quiet
+rm -rf ~/worktrees.noindex/r/lane 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf ~user/worktrees.noindex/r/lane/target/x 2>/dev/null	main	ask	ls-zsh-glob	bats:lane-safety-quiet
+rm -rf <lane>/scratch/x 2>/dev/null	lane	allow	-	bats:lane-safety-quiet
+rm -rf $HOME/scr/x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf /tmp/x/1 >/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf /tmp/x/1 >/dev/null 2>&1	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf /tmp/x/1 &>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf /tmp/x/1 2>&1 >/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf /tmp/x/1 2>/dev/null 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf /tmp/x/1 2>/dev/null &	main	ask	ls-backgrounded	bats:lane-safety-quiet
+(rm -rf /tmp/x/1 2>/dev/null) &	main	ask	ls-silenced	bats:lane-safety-quiet
+{ rm -rf /tmp/x/1 2>/dev/null; } & wait	main	ask	ls-silenced	bats:lane-safety-quiet
+echo /tmp/x | xargs rm -f 2>/dev/null	main	ask	ls-xargs-delete	bats:lane-safety-quiet
+echo /tmp/x | xargs rm -rf 2>/dev/null	main	deny	ls-xargs-rm-r	bats:lane-safety-quiet
+sudo rm -rf /tmp/x/1 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+bash -c 'rm -rf /tmp/x/1 2>/dev/null'	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf /tmp/x/1 2>/dev/null | cat	main	ask	ls-silenced	bats:lane-safety-quiet
+unlink /tmp/x/1 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf "$X" 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf $X/y 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf $TMPDIR/x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf ~/other/x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+cd /tmp/x && rm -rf y 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf /tmp/x/1 build 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf $HOME/worktrees.noindex/r 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf $HOME/worktrees.noindex/r/lane 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf $HOME/worktrees.noindex/r/lane/* 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf ~/x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf $HOME/x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf $HOME/src/x 2>/dev/null	main	ask	ls-silenced	bats:lane-safety-quiet
+rm -rf /usr/local/share/x 2>/dev/null	main	deny	ls-protected	bats:lane-safety-quiet
+rm -rf /etc/x 2>/dev/null	main	deny	ls-protected	bats:lane-safety-quiet
+rm -rf /tmp/* 2>/dev/null	main	deny	ls-protected	bats:lane-safety-quiet
+rm -rf /tmp 2>/dev/null	main	deny	ls-protected	bats:lane-safety-quiet
+rm -rf /tmp/../etc 2>/dev/null	main	deny	ls-protected	bats:lane-safety-quiet
+rm -rf <checkout>/x 2>/dev/null	lane	deny	ls-forbidden	bats:lane-safety-quiet
+rm -rf /tmp/x/1 2>/dev/null	lane	deny	ls-delete-outside	bats:lane-safety-quiet
+rm -rf $HOME/Library/Android/sdk >/dev/null 2>&1 & true	lane	deny	ls-protected	bats:lane-safety
+rm -rf ~/Library/Android/sdk	main	deny	ls-protected	bats:lane-safety
+rm -rf ~	main	deny	ls-protected	bats:lane-safety
+rm -rf /	main	deny	ls-protected	bats:lane-safety
+rm -rf ~/.gradle/caches	main	deny	ls-protected	bats:lane-safety
+rm -fr ~/*	main	deny	ls-protected	bats:lane-safety
+cd ~ && rm -rf Library	main	deny	ls-protected	bats:lane-safety
+find ~/Library -name '*.lock' -delete	main	deny	ls-protected	bats:lane-safety
+rm -rf <lane>/hm/.ssh	lane	deny	ls-protected	bats:lane-safety
+rm -rf hm/.ssh	lane	deny	ls-protected	bats:lane-safety
+rm -rf <lane>/hm/Library	lane	deny	ls-protected	bats:lane-safety
+rm -rf <lane>/hm/*	lane	deny	ls-protected	bats:lane-safety
+rm -rf <lane>/root	lane	allow	-	bats:lane-safety
+rm -rf <lane>/hm	lane	allow	-	bats:lane-safety
+rm -rf <lane>/s2/x	lane	allow	-	bats:lane-safety
+popd && rm -rf ../../x	lane	deny	ls-cwd-lost	bats:lane-safety
+pushd d1/d2 && popd && rm -rf ../../x	lane	deny	ls-delete-outside	bats:lane-safety
+pushd d1/d2 && pushd && echo x > ../../f	lane	deny	ls-cwd-lost	bats:lane-safety
+cd -P -L d1 && rm -rf x	lane	deny	ls-cwd-lost	bats:lane-safety
+pushd src && rm -rf build && popd	lane	allow	-	bats:lane-safety
+pushd d1 && popd && rm -rf <lane>/src/build	lane	allow	-	bats:lane-safety
+popd && cd <lane> && rm -rf src/build && echo x > f	lane	allow	-	bats:lane-safety
+rm -rf build	main	allow	-	bats:lane-safety
+rm -rf "$X"	main	allow	-	bats:lane-safety
+rm -f ~/notes.txt	main	allow	-	bats:lane-safety
+rm -rf /tmp/build-*	main	allow	-	bats:lane-safety
+rm -rf ~/src-*	main	allow	-	bats:lane-safety
+rm -rf ~/L*	main	deny	ls-protected	bats:lane-safety
+rm -rf /tmp/*	main	deny	ls-protected	bats:lane-safety
+rm -rf build out/*	lane	allow	-	bats:lane-safety
+rm -rf <checkout>/src	lane	deny	ls-forbidden	bats:lane-safety
+cd .. && rm -rf main	lane	deny	ls-forbidden	bats:lane-safety
+rm -rf .	lane	deny	ls-rm-lane-root	bats:lane-safety
+find <checkout> -name x -delete	lane	deny	ls-forbidden	bats:lane-safety
+rm -rf "$BUILD_DIR"/	lane	deny	ls-rm-var	bats:lane-safety
+rm -rf $(cat dirs.txt)	lane	deny	ls-rm-var	bats:lane-safety
+cat dirs.txt | xargs rm -rf	lane	deny	ls-xargs-rm-r	bats:lane-safety
+pkill -f xcodebuild	lane	deny	ls-kill-name	bats:lane-safety
+killall node	main	deny	ls-kill-name	bats:lane-safety
+pgrep xcodebuild | xargs kill	lane	deny	ls-xargs-kill	bats:lane-safety
+kill $(pgrep -f gradle)	lane	deny	ls-kill-search	bats:lane-safety
+ps aux | grep emu | awk "{print \$2}" | xargs kill -9	lane	deny	ls-xargs-kill	bats:lane-safety
+kill $(lsof -t -i :8080)	lane	deny	ls-kill-search	bats:lane-safety
+sudo pkill java	lane	deny	ls-kill-name	bats:lane-safety
+bash -c "killall Simulator"	lane	deny	ls-kill-name	bats:lane-safety
+kill -1	lane	deny	ls-kill-all	bats:lane-safety
+kill "$(cat "$T/scratch/emu.pid")"	lane	allow	-	bats:lane-safety
+kill 12345 && wait 12345	lane	allow	-	bats:lane-safety
+osascript -e 'quit app "Simulator"'	lane	deny	ls-sim-quit	bats:lane-safety
+osascript -e 'tell application "Simulator" to quit'	lane	deny	ls-sim-quit	bats:lane-safety
+open -a Simulator	lane	deny	ls-sim-open	bats:lane-safety
+xcrun simctl shutdown all	lane	deny	ls-simctl-all	bats:lane-safety
+xcrun simctl erase all	lane	deny	ls-simctl-all	bats:lane-safety
+open /x/auto-mobile-simulator/build/simee.app	lane	allow	-	bats:lane-safety
+open -a Safari /x/simulator/index.html	lane	allow	-	bats:lane-safety
+open -b com.apple.Safari	lane	allow	-	bats:lane-safety
+open /Applications/Xcode.app/Contents/Developer/Applications/Simulator.app	lane	deny	ls-sim-open	bats:lane-safety
+open /x/Simulator.app/	lane	deny	ls-sim-open	bats:lane-safety
+open -a Simulator.app	lane	deny	ls-sim-open	bats:lane-safety
+open -a /Applications/Xcode.app/Contents/Developer/Applications/simulator.app	lane	deny	ls-sim-open	bats:lane-safety
+open -b com.apple.iphonesimulator	lane	deny	ls-sim-open	bats:lane-safety
+open /x/Simulator.app/.	lane	deny	ls-sim-open	bats:lane-safety
+open /x/Simulator.app/Contents/..	lane	deny	ls-sim-open	bats:lane-safety
+open /x/Simulator.app/Contents/MacOS/Simulator	lane	deny	ls-sim-open	bats:lane-safety
+open /x/(S|s)imulator.app	lane	deny	ls-zsh-glob	bats:lane-safety
+open -a /x/Simulator.app/.	lane	deny	ls-sim-open	bats:lane-safety
+osascript -e 'tell application id "com.apple.iphonesimulator" to quit'	lane	deny	ls-sim-quit	bats:lane-safety
+osascript -e 'tell application "Finder" to close window of folder "/x/simulator"'	lane	allow	-	bats:lane-safety
+osascript -e 'tell application "Simulator" to activate'	lane	allow	-	bats:lane-safety
+osascript -e 'do shell script "killall Simulator"'	lane	deny	ls-sim-quit	bats:lane-safety
+osascript -e 'tell application "System Events" to tell process "Simulator" to quit'	lane	deny	ls-sim-quit	bats:lane-safety
+osascript -e 'tell application "Finder" to close window "my-simulator-notes"'	lane	allow	-	bats:lane-safety
+killall simulator	lane	deny	ls-kill-name	bats:lane-safety
+killall my-simulator-helper	lane	deny	ls-kill-name	bats:lane-safety
+adb kill-server	lane	deny	ls-adb-kill-server	bats:lane-safety
+adb emu kill	lane	deny	ls-adb-emu-kill	bats:lane-safety
+adb -s emulator-5556 emu kill	lane	allow	-	bats:lane-safety
+./gradlew --stop	lane	deny	ls-gradle-stop	bats:lane-safety
+cd android && gradle --stop	lane	deny	ls-gradle-stop	bats:lane-safety
+./gradlew assembleDebug --no-daemon	lane	allow	-	bats:lane-safety
+./gradlew --status	lane	allow	-	bats:lane-safety
+echo ./gradlew --stop	lane	allow	-	bats:lane-safety
+./gradlew --stop	main	allow	-	bats:lane-safety
+echo x > <checkout>/README.md	lane	deny	ls-forbidden	bats:lane-safety
+printf x >> ../main/f	lane	deny	ls-forbidden	bats:lane-safety
+echo x | tee -a <checkout>/f	lane	deny	ls-forbidden	bats:lane-safety
+sed -i 's/a/b/' <checkout>/f.sh	lane	deny	ls-forbidden	bats:lane-safety
+sed -i '' -e 's/a/b/' <checkout>/f.sh	lane	deny	ls-forbidden	bats:lane-safety
+perl -pi -e 's/a/b/' <checkout>/f	lane	deny	ls-forbidden	bats:lane-safety
+cp notes.md <checkout>/notes.md	lane	deny	ls-forbidden	bats:lane-safety
+dd if=/dev/zero of=<checkout>/blob bs=1 count=1	lane	deny	ls-forbidden	bats:lane-safety
+cd <checkout> && cat > f.txt <<'EOF'<nl>body<nl>EOF	lane	deny	ls-forbidden	bats:lane-safety
+echo x > f.txt; sed -i 's/a/b/' f.txt; cp a b	lane	allow	-	bats:lane-safety
+make 2>&1 | tee build.log	lane	allow	-	bats:lane-safety
+echo x > <checkout>/f	main	allow	-	bats:lane-safety
+echo x > <checkout>/f	lane	deny	ls-forbidden	bats:lane-safety
+rm $HOME/.gradle/gradle.properties.new	main	allow	-	bats:lane-safety
+rm $HOME/.ssh/known_hosts.new	main	allow	-	bats:lane-safety
+rm -r $HOME/.ssh	main	deny	ls-protected	bats:lane-safety
+rm -r $HOME/.gradle	main	deny	ls-protected	bats:lane-safety
+rm $HOME/.gradle/gradle.properties.new	lane	deny	ls-delete-outside	bats:lane-safety
+rm $HOME/.ssh/known_hosts.new	lane	deny	ls-delete-outside	bats:lane-safety
+rm -r $HOME/.ssh	lane	deny	ls-protected	bats:lane-safety
+rm -r $HOME/.gradle	lane	deny	ls-protected	bats:lane-safety
+mv $HOME/.gradle/gradle.properties.new $HOME/.gradle/gradle.properties	main	allow	-	bats:lane-safety
+mv $HOME/.ssh/known_hosts.new $HOME/.ssh/known_hosts	main	allow	-	bats:lane-safety
+echo x > $HOME/.gradle/new.tmp && mv $HOME/.gradle/new.tmp $HOME/.gradle/new	main	allow	-	bats:lane-safety
+mv a b	lane	allow	-	bats:lane-safety
+mv <lane>/a <lane>/b	lane	allow	-	bats:lane-safety
+mv <lane>/link <lane>/x	lane	allow	-	bats:lane-safety
+mv $HOME/.claude/projects/p/memory/x.tmp $HOME/.claude/projects/p/memory/x	lane	allow	-	bats:lane-safety
+find <lane> -name x -exec mv {} $HOME/.ssh/ \;	lane	deny	ls-write-outside	bats:lane-safety
+find ~ -name x -exec rm {} \;	main	deny	ls-protected	bats:lane-safety
+find <lane> -name x -exec rm {} \;	lane	allow	-	bats:lane-safety
+find . -name '*.o' -exec rm -f {} +	lane	allow	-	bats:lane-safety
+find build -name x -exec mv {} {}.bak \;	lane	allow	-	bats:lane-safety
+find <lane> -type f -exec grep x {} +	lane	allow	-	bats:lane-safety
+find $HOME/.gradle -name '*.lock' -print	main	allow	-	bats:lane-safety
+find <lane> -exec rm -rf {} +	lane	deny	ls-rm-lane-root	bats:lane-safety
+find <lane> -maxdepth 0 -exec rm -rf {} +	lane	deny	ls-rm-lane-root	bats:lane-safety
+find <lane> -type d -empty -exec rmdir {} \;	lane	deny	ls-rm-lane-root	bats:lane-safety
+find <lane> -mindepth 1 -exec rm -rf {} +	lane	allow	-	bats:lane-safety
+find <lane>/build -execdir rm -rf ../.ssh \;	lane	deny	ls-find-execdir-rel	bats:lane-safety
+find <lane>/build -execdir rm -f {} +	lane	allow	-	bats:lane-safety
+find <lane> -exec echo -mindepth 1 \; -exec rm -rf {} +	lane	deny	ls-rm-lane-root	bats:lane-safety
+find <lane>/build -maxdepth 0 -exec rm -rf {}/../../main \;	lane	deny	ls-find-dotdot	bats:lane-safety
+find <lane>/build -name x -execdir mv {} {}.bak \;	lane	allow	-	bats:lane-safety
+find . -type d -name __pycache__ -exec rm -rf {} +	lane	allow	-	bats:lane-safety
+find ./ -exec rm -rf {} +	lane	allow	-	bats:lane-safety
+find build/.. -name x -exec rm -rf {} +	lane	allow	-	bats:lane-safety
+find . -exec rm -rf {} +	lane	allow	-	bats:lane-safety
+find <lane>/.. -name x -exec rm -rf {} +	lane	deny	ls-protected	bats:lane-safety
+find <lane>/build -execdir mv -f --suffix=.bak {} {}.old \;	lane	allow	-	bats:lane-safety
+find <lane> -mindepth 1 -maxdepth 1 -name main -execdir rm -rf .{} \;	lane	deny	ls-find-brace-pos	bats:lane-safety
+find <lane>/build -execdir mv ./{}.tmp ./{} \;	lane	allow	-	bats:lane-safety
+find <lane> -mindepth 1 -maxdepth 1 -name main -execdir rm -rf -- --a/../../../main \;	lane	deny	ls-find-execdir-rel	bats:lane-safety
+find <lane>/build -exec rm -rf -- --x/../../out {} +	lane	deny	ls-delete-outside	bats:lane-safety
+find <lane>/build -execdir rm -rf -- {} +	lane	allow	-	bats:lane-safety

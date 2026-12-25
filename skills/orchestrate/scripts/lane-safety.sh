@@ -3389,11 +3389,118 @@ xin_data() {
   [[ -z "$d" ]] || t=$d
 }
 # xin_refuse LABEL WHY: the input itself is run as code (#890). Where the input is on the line
-# (xin_lit, parallel_seen) only noted in xin_code: the words that are there are judged instead.
+# (xin_lit; parallel_seen, xargs_seen) only noted in xin_code: the words that are there are judged instead.
 xin_lit=no xin_code=no
 xin_refuse() {
   if [[ $xin_lit == yes ]]; then xin_code=yes; return 0; fi
   glob_refuse ls-xargs-code "$1" "$2, which the hook cannot see; write it to a file and read it first"
+}
+# xargs_words LABEL SCRIPT: `xargs sh -c SCRIPT WORD...` (#890 review), from analyze_simple (dynamic
+# scope: a ax shc n xrepl c base depth). The WORDs are $0, $1, ... and xargs's input comes after
+# them. SCRIPT is judged with every parameter read as input (xargs_script); where that runs one as
+# code, it is judged again with the WORDs in their places (xin_params, xin_splice), so only a
+# command xargs itself supplies is refused as unseen.
+xpw=() xpx=() xpend=no
+xargs_words() {
+  local xpw=() xpx=() xpend=no k w t
+  if xargs_seen "$1" "$2"; then return 0; fi
+  for ((k = shc + 1; k < n; k++)); do
+    w=${a[k]}
+    if [[ -n "$xrepl" ]]; then unmark "$w"; [[ "$um" != *"$xrepl"* ]] || w=${um//"$xrepl"/$xin}; fi
+    xpw+=("$w") xpx+=("${ax[k]:-0}")
+  done
+  [[ -n "$xrepl" ]] || xpend=yes
+  unmark "$2"; t=$um
+  [[ -z "$xrepl" ]] || t=${t//"$xrepl"/$xin}
+  xin_params
+  xin_data
+  analyze "$t" "$base" $((depth + 1))
+}
+# xargs_seen LABEL SCRIPT: xargs_script, but a script that runs an input as code is no refusal: it
+# returns 1.
+xargs_seen() {
+  local xin_lit=yes xin_code=no
+  xargs_script "$1" "$2"
+  [[ $xin_code == no ]]
+}
+# xin_params: in xargs_words's script (t), each parameter with a WORD on the line (xpw) becomes a
+# mark xin_splice reads: xin, `.`, its digit (`a` for $@ and $*), q in double quotes or s outside
+# them (where it splits), `.`. The rest become xin: one past the WORDs, "$*", and one in single
+# quotes or escaped, which a nested shell reads as its own. So do $1 and up where the script may
+# change them (shift, set with operands, a function's arguments), and all with a heredoc.
+xin_params() {
+  local d pos=1 cnt=${#xpw[@]} v b=$'[ \t\n\035]' e=$'[;&|)}\n\035]' re_set re_pos
+  re_set="(^|[^A-Za-z0-9_-])set(${b}+[-+][A-Za-z]+(${b}+(pipefail|errexit|nounset|xtrace))?)+[ ]*(${e}|\$)"
+  re_pos="(^|[^A-Za-z0-9_-])(shift|set|function|argv)([^A-Za-z0-9_-]|\$)|\\(${b}*\\)"
+  v=$t
+  while [[ "$v" =~ $re_set ]]; do v=${v/"${BASH_REMATCH[0]}"/;}; done
+  [[ ! "$v" =~ $re_pos ]] || pos=0
+  if [[ "${t//<<</}" == *'<<'* || "$t" == *$'\001'* ]]; then cnt=0; fi
+  d=$(LC_ALL=C awk -v X="$xin" -v N="$cnt" -v POS="$pos" 'BEGIN { RS = "\001"; Q = sprintf("%c", 39) }
+    # par(k): the length of the parameter at k (its name in p), 0 for none.
+    function par(k) {
+      if (c[k] != "$") return 0
+      if (c[k + 1] ~ /^[0-9@*]$/) { p = c[k + 1]; return 2 }
+      if (c[k + 1] == "{" && c[k + 2] ~ /^[0-9@*]$/ && c[k + 3] == "}") { p = c[k + 2]; return 4 }
+      return 0
+    }
+    function mark(q) {
+      if (p == "*" && q) return X
+      if (p ~ /[@*]/) return (POS && N > 1) ? X ".a" (q ? "q" : "s") "." : X
+      return (p + 0 < N && (p + 0 == 0 || POS)) ? X "." p (q ? "q" : "s") "." : X
+    }
+    # Frames: D double quotes, else what closes the commands in it (")" or a backquote).
+    { n = split($0, c, ""); sp = 1; ty[1] = ""; o = ""
+      for (i = 1; i <= n; i++) {
+        ch = c[i]; ind = (ty[sp] == "D")
+        if (ch == "\\") { if ((l = par(i + 1))) { o = o X; i += l } else { o = o ch c[i + 1]; i++ } continue }
+        if (ch == Q && !ind) {
+          o = o ch
+          for (i++; i <= n && c[i] != Q; i++) { if ((l = par(i))) { o = o X; i += l - 1 } else o = o c[i] }
+          o = o Q; continue }
+        if (ch == "#" && !ind && (i == 1 || c[i - 1] ~ /[ \t\n\035;&|(]/)) { while (i <= n && c[i] !~ /[\n\035]/) o = o c[i++]; o = o c[i]; continue }
+        if ((l = par(i))) { o = o mark(ind); i += l - 1; continue }
+        if (ch == "\"") { if (ind) sp--; else ty[++sp] = "D" }
+        else if (ch == "`") { if (ty[sp] == "`") sp--; else ty[++sp] = "`" }
+        else if (ch == "(" && (!ind || c[i - 1] == "$")) ty[++sp] = ")"
+        else if (ch == ")" && ty[sp] == ")") sp--
+        o = o ch
+      }
+      printf "%s", o }' <<<"$t") || d=""
+  if [[ -n "$d" ]]; then t=$d; return 0; fi
+  for v in '@' '*' 0 1 2 3 4 5 6 7 8 9; do t=${t//"\${$v}"/$xin} t=${t//"\$$v"/$xin}; done
+}
+# xin_splice WORD...: a command's words (analyze_simple's, flags in tok_x) with xin_params's marks
+# replaced by the line's words, in xsw, their flags in xsx. $@ is every WORD from $1 on, then the
+# input when xargs appends it. An unquoted parameter splits at blanks.
+xsw=() xsx=""
+xin_splice() {
+  local w f k=0 j m v p to x sp re_m="${xin}\\.([0-9a])([qs])\\."
+  xsw=() xsx=""
+  for w; do
+    f=${tok_x:k:1} f=${f:-0} k=$((k + 1))
+    if [[ "$w" =~ ^${re_m}$ ]]; then
+      p=${BASH_REMATCH[1]} m=${BASH_REMATCH[2]} j=$p to=$p
+      [[ $p != a ]] || j=1 to=$((${#xpw[@]} - 1))
+      for ((; j <= to; j++)); do
+        v=${xpw[j]}
+        if [[ $m == s && ${xpx[j]} != 1 && "$v" == *[$' \t\n\035']* ]]; then
+          v=${v//[$'\n\035']/ } sp=()
+          read -r -a sp <<<"$v" || true
+          for x in ${sp[@]+"${sp[@]}"}; do xsw+=("$x") xsx+=0; done
+        else xsw+=("$v") xsx+=${xpx[j]}; fi
+      done
+      if [[ $p == a && $xpend == yes ]]; then xsw+=("$xin") xsx+=0; fi
+      continue
+    fi
+    # Inside a longer word: $@ there stays input.
+    while [[ "$w" =~ $re_m ]]; do
+      p=${BASH_REMATCH[1]} m=${BASH_REMATCH[0]} v=$xin
+      if [[ $p != a ]]; then v=${xpw[p]}; [[ ${xpx[p]} != 1 ]] || f=1; fi
+      w=${w//"$m"/"$v"}
+    done
+    xsw+=("$w") xsx+=$f
+  done
 }
 sh_cidx() {
   local k=0 w o ch c=no skip=0
@@ -4669,6 +4776,8 @@ interp_code() {
       node*:--test | node*:--run | node*:--run=* | node*:-c | node*:--check) return 0 ;;
       *:--version | *:--help | *:--help-* | *:-h | node*:-v | php:-v | php:-i | php:-m | python*:-V | ruby:--copyright) return 0 ;;
       php:-f | php:-S) return 0 ;;
+      # A syntax check runs nothing (ruby -c: below). Not perl -c, which runs BEGIN blocks.
+      php:-l | php:-nl | php:--syntax-check) return 0 ;;
       # Options whose value is the next word.
       python*:-W | python*:-X | python*:--check-hash-based-pycs | node*:-r | node*:--require | node*:--import | node*:--loader | \
         node*:--experimental-loader | node*:-C | node*:--conditions | node*:--env-file | perl:-I | ruby:-I | ruby:-r | ruby:-C | ruby:-E | php:-d | php:-c)
@@ -4683,6 +4792,7 @@ interp_code() {
           case "$c$ch" in
             python*m) [[ -n "$o" ]] || (($#)) || icode=missing; return 0 ;;
             python*c | perl[eE] | rubye) if [[ -n "$o" ]]; then icodew=$o; elif (($#)); then icodew=$1; else icode=missing; fi; return 0 ;;
+            rubyc) return 0 ;;
             python*[WX] | perl[MmIFixD] | ruby[IrFixKWTCE]) break ;;
           esac
         done ;;
@@ -4716,6 +4826,12 @@ analyze_simple() {
   # comes from, for a shell that reads its script there (#594): "\001H" L|X TEXT for a heredoc
   # or here-string (L: literal), psub for a process substitution (`<(...)`), file for `< FILE`.
   local argx=() ti=0 sin=""
+  # The words an xargs sh -c script takes from the line (xargs_words, #890).
+  if ((${#xpw[@]})) && [[ "$*" == *"$xin."* ]]; then
+    xin_splice "$@"
+    local tok_x=$xsx
+    set -- ${xsw[@]+"${xsw[@]}"}
+  fi
   # split redirections from words
   while (($#)); do
     t=$1; shift
@@ -5703,8 +5819,9 @@ analyze_simple() {
           glob_refuse ls-unspelled "$c -c" "its script holds an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which the shell runs as code; put the commands in the script itself"
           continue
         fi
-        # Under xargs: xargs_script (#566, #580).
-        if [[ $via_xargs == yes ]]; then xargs_script "xargs $c -c" "${scs[k]}"; else analyze "${scs[k]}" "$base" $((depth + 1)); fi
+        # Under xargs: xargs_script (#566, #580), or with words after the script xargs_words (#890).
+        if [[ $via_xargs == yes && $c != fish ]] && ((shc + 1 < n)); then xargs_words "xargs $c -c" "${scs[k]}"
+        elif [[ $via_xargs == yes ]]; then xargs_script "xargs $c -c" "${scs[k]}"; else analyze "${scs[k]}" "$base" $((depth + 1)); fi
       done ;;
     python | python[0-9]* | node | nodejs | ruby | php) interp_stdin "$c" ${a[@]+"${a[@]}"} ;;
     eval)

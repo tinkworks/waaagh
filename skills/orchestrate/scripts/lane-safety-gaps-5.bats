@@ -121,6 +121,38 @@ load lane-safety-gaps-common
   done_
 }
 
+@test "a command on the line after an xargs sh -c script is judged, one from the input refused; a syntax check is allowed (#890)" {
+  local c
+  mkdir -p "$HOME/.ssh"
+  for c in "ls | xargs -n1 sh -c '\"\$@\" || exit 255' _ ./check.sh" "ls | xargs sh -c '\"\$0\" \"\$@\" </dev/tty' vim" \
+    "ls | xargs -n1 bash -c '\"\$0\" --check \"\$1\"' ./tool" "ls | xargs -I{} sh -c '\"\$1\" \"\$2\"' _ ./tool {}" \
+    "ls | xargs -n1 bash -c 'set -euo pipefail; \"\$@\"' _ ./tool" "ls | xargs sh -c 'timeout 5 \"\$@\"' _ grep 'a|b;c'" \
+    "ls | xargs sh -c 'shift; \"\$0\" \"\$@\"' ./tool x" "ls | xargs sh -c 'x=\$(\"\${0}\" \"\$1\"); echo \"\$x\"' ./tool" \
+    "ls | xargs sh -c 'python3 -c \"\$0\" \"\$1\"' 'print(1)'" \
+    'git show HEAD:x.php | php -l' 'git show HEAD:x.rb | ruby -c' 'git show HEAD:x.rb | ruby -wc -'; do
+    expect allow "$c"
+    expect allow "$c" "$MAIN"
+  done
+  # The word on the line is judged as the command it is, with its arguments; unquoted, it splits.
+  for c in "ls | xargs sh -c '\"\$0\" -rf ~/.ssh' rm" "ls | xargs sh -c '\$0 ~/.ssh' 'rm -rf'" \
+    "ls | xargs sh -c '\"\$@\"' _ sh -c 'rm -rf ~/.ssh'" "ls | xargs sh -c 'eval \"\$@\"' _ 'rm -rf ~/.ssh;'"; do
+    expect deny "$c" "$MAIN" "protected path $HOME/.ssh"
+  done
+  expect ask "ls | xargs sh -c '\"\$@\"' _ rm -rf" "$MAIN" "deletes the paths read from xargs's input"
+  expect ask "ls | xargs sh -c '\"\$0\" x' \"\$TOOL\"" "$MAIN" "cannot spell out"
+  # The input is still the command: past the words, in their place (-I), or where the script or a
+  # nested shell changes what the parameter is.
+  for c in "ls | xargs sh -c '\"\$1\"' ./tool" "ls | xargs sh -c '\"\$0\" x; \"\$2\"' _ ./tool" "ls | xargs -I{} sh -c '\"\$1\"' _ {}" \
+    "ls | xargs sh -c 'shift; \"\$@\"' _ ./tool" "ls | xargs sh -c 'set -- \"\$2\"; \"\$@\"' _ ./tool" \
+    "ls | xargs sh -c 'run() { \"\$@\"; }; run \"\$2\"' _ ./tool" "ls | xargs sh -c '\"\$@\"' _ env" "ls | xargs sh -c '\"\$@\"' _ sh -c"; do
+    expect ask "$c" "$MAIN" "read from"
+    expect deny "$c" "$LANE" "read from"
+  done
+  # perl -c runs BEGIN blocks.
+  expect ask 'gh api x | perl -c' "$MAIN" "reads its script from a pipe"
+  done_
+}
+
 @test "a script holding an expansion the hook cannot see is refused; eval of a known setup is not (#594)" {
   mkdir -p "$HOME/.ssh"
   local c

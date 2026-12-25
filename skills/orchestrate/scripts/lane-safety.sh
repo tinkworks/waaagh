@@ -243,12 +243,19 @@ esac
 command -v jq >/dev/null 2>&1 || { echo "lane-safety.sh: jq not found; lane safety not enforced" >&2; exit 1; }
 
 payload=$(cat)
-tool=$(jq -r '.tool_name // empty' <<<"$payload" 2>/dev/null) || { echo "lane-safety.sh: unreadable payload" >&2; exit 1; }
+[[ "$payload" == *[![:space:]]* ]] || exit 0
+fields=() x=""
+# One jq for the four fields, each ended by a NUL, and a fifth only when jq read all of the payload;
+# $(...) takes the trailing newlines off: ${x%...} in a loop is slow over a long command.
+while IFS= read -r -d '' x; do
+  [[ "$x" != *$'\n' ]] || x=$(printf '%s' "$x")
+  fields+=("$x")
+done < <(jq -j 'def f: (. // "") | tostring | gsub("\u0000"; "");
+  [.tool_name, (if .tool_name == "Bash" then .tool_input.command else .tool_input.file_path // .tool_input.notebook_path end), .cwd, .agent_id]
+  | map(f + "\u0000") | add' <<<"$payload" 2>/dev/null && printf 'end\0')
+((${#fields[@]} == 5)) || { echo "lane-safety.sh: unreadable payload" >&2; exit 1; }
+tool=${fields[0]} cmd=${fields[1]} cwd=${fields[2]} agent=${fields[3]}
 case "$tool" in Bash | Edit | Write | MultiEdit | NotebookEdit) ;; *) exit 0 ;; esac
-cmd=$(jq -r 'if .tool_name == "Bash" then .tool_input.command // empty
-  else .tool_input.file_path // .tool_input.notebook_path // empty end' <<<"$payload")
-cwd=$(jq -r '.cwd // empty' <<<"$payload")
-agent=$(jq -r '.agent_id // empty' <<<"$payload")
 [[ -n "$cwd" ]] || cwd=$PWD
 [[ -n "$cmd" ]] || exit 0
 
@@ -289,8 +296,7 @@ scrub_cmd() {
     -e 's/([Bb]earer|[Bb]asic) +[A-Za-z0-9._~+\/=-]+/\1 [REDACTED]/g' \
     -e 's#(://[^/:@ ]+:)[^@ ]+@#\1[REDACTED]@#g' \
     -e 's/((^|[ ;&|(])-?-?[A-Za-z0-9_]*'"$secret_re"'[-A-Za-z0-9_]*=)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g' \
-    -e 's/((^|[ ;&|(])--?[-A-Za-z0-9_]*'"$secret_re"'[-A-Za-z0-9_]* +)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g' |
-    cut -c1-500
+    -e 's/((^|[ ;&|(])--?[-A-Za-z0-9_]*'"$secret_re"'[-A-Za-z0-9_]* +)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g'
 }
 log_decision() {
   [[ -n "$log_file" ]] || return 0
@@ -298,7 +304,7 @@ log_decision() {
     umask 077
     local dir=${log_file%/*} sz sha line
     [[ -n "$dir" ]] || dir=/
-    mkdir -p "$dir"
+    [[ -d "$dir" ]] || mkdir -p "$dir"
     if [[ -f "$log_file" ]]; then
       sz=$(wc -c <"$log_file")
       if ((sz >= log_max)); then mv -f "$log_file" "$log_file.1"; fi
@@ -307,7 +313,8 @@ log_decision() {
     else sha=$(printf '%s' "$cmd" | shasum -a 256); fi
     sha=${sha%% *}
     line=$(printf '%s' "$cmd" | scrub_cmd)
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "${2:--}" "${3:-outside}" "$sha" "$line" >>"$log_file"
+    line=${line:0:500}
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T' -1)" "$1" "${2:--}" "${3:-outside}" "$sha" "$line" >>"$log_file"
   ) 2>/dev/null || true
 }
 # rule_ids ID...: the distinct ids, comma-separated, in first-seen order.
@@ -915,7 +922,7 @@ lane=${WAAAGH_LANE_ROOT:-} lane_phys=""
 if [[ -z "$lane" ]] && command -v git >/dev/null 2>&1; then
   gd=$(git -C "$cwd" rev-parse --path-format=absolute --git-dir --git-common-dir --show-toplevel 2>/dev/null || true)
   if [[ -n "$gd" ]]; then
-    g1=$(sed -n 1p <<<"$gd") g2=$(sed -n 2p <<<"$gd") top=$(sed -n 3p <<<"$gd")
+    { IFS= read -r g1; IFS= read -r g2; IFS= read -r top; } <<<"$gd" || true
     if [[ "$g1" != "$g2" && -n "$top" ]]; then
       lane_phys=$(norm "$top")
       lane=$(logical_top "$top" "$(norm "$cwd")")
@@ -1363,7 +1370,7 @@ tied_moved() {
   unmark "$1"
   [[ "$um" =~ ^\$\{?(CDPATH|FIGNORE|FPATH|MAILPATH|MANPATH|MODULE_PATH|PATH|PSVAR|cdpath|fignore|fpath|mailpath|manpath|module_path|path|psvar)([^A-Za-z0-9_]|$) ]] || return 1
   tdn=${BASH_REMATCH[1]}
-  t=$(tr '[:upper:][:lower:]' '[:lower:][:upper:]' <<<"$tdn")
+  t=${tdn~~}
   [[ "$vars_text" == *"$t"* ]] || split_name "$vars_text" "$t" || split_name "$vars_text" "$tdn" || (($(bare_count "$tdn") > 1))
 }
 var_why="path built from a variable; expand and echo the literal path first"

@@ -241,6 +241,14 @@ load lane-safety-gaps-common
   [ "$status" -eq 0 ]; [ -z "$output" ]
   run "$SCRIPTS/lane-safety.sh" <<<'not json {'
   [ "$status" -eq 1 ]; [[ "$output" == *"unreadable payload"* ]]
+  # A payload followed by anything else, or with a tool_input that is no object, is unreadable too.
+  for p in '{"tool_name":"Bash","tool_input":{"command":"ls"}} x{' '{"tool_name":"Bash","tool_input":{"command":"ls"}}{"tool_name":"Bash"}' '{"tool_name":"Bash","tool_input":"ls"}'; do
+    run "$SCRIPTS/lane-safety.sh" <<<"$p"
+    [ "$status" -eq 1 ]; [[ "$output" == *"unreadable payload"* ]]
+  done
+  # A NUL in the command is dropped, and what follows it is still judged.
+  run "$SCRIPTS/lane-safety.sh" <<<'{"tool_name":"Bash","tool_input":{"command":"ls\u0000; rm -rf ~\n"}}'
+  [ "$status" -eq 0 ]; [[ "$output" == *'"deny"'* ]]
   run "$SCRIPTS/lane-safety.sh" </dev/null
   [ "$status" -eq 0 ]; [ -z "$output" ]
   # No cwd in the payload: the hook's own working directory is the base.

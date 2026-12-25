@@ -302,7 +302,7 @@ log_decision() {
   [[ -n "$log_file" ]] || return 0
   (
     umask 077
-    local dir=${log_file%/*} sz sha line
+    local dir=${log_file%/*} sz sha line now
     [[ -n "$dir" ]] || dir=/
     [[ -d "$dir" ]] || mkdir -p "$dir"
     if [[ -f "$log_file" ]]; then
@@ -314,7 +314,11 @@ log_decision() {
     sha=${sha%% *}
     line=$(printf '%s' "$cmd" | scrub_cmd)
     line=${line:0:500}
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T' -1)" "$1" "${2:--}" "${3:-outside}" "$sha" "$line" >>"$log_file"
+    # printf's %(...)T needs bash 4.2; macOS /bin/bash is 3.2.
+    if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2))); then
+      TZ=UTC0 printf -v now '%(%Y-%m-%dT%H:%M:%SZ)T' -1
+    else now=$(date -u +%Y-%m-%dT%H:%M:%SZ); fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$1" "${2:--}" "${3:-outside}" "$sha" "$line" >>"$log_file"
   ) 2>/dev/null || true
 }
 # rule_ids ID...: the distinct ids, comma-separated, in first-seen order.
@@ -1370,7 +1374,8 @@ tied_moved() {
   unmark "$1"
   [[ "$um" =~ ^\$\{?(CDPATH|FIGNORE|FPATH|MAILPATH|MANPATH|MODULE_PATH|PATH|PSVAR|cdpath|fignore|fpath|mailpath|manpath|module_path|path|psvar)([^A-Za-z0-9_]|$) ]] || return 1
   tdn=${BASH_REMATCH[1]}
-  t=${tdn~~}
+  # Not ${tdn~~}: bash 3.2 (macOS /bin/bash) stops on it, and the command goes unjudged.
+  t=$(tr '[:upper:][:lower:]' '[:lower:][:upper:]' <<<"$tdn")
   [[ "$vars_text" == *"$t"* ]] || split_name "$vars_text" "$t" || split_name "$vars_text" "$tdn" || (($(bare_count "$tdn") > 1))
 }
 var_why="path built from a variable; expand and echo the literal path first"

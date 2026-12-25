@@ -14,6 +14,18 @@ setup() {
   LOG=$ORCHESTRATE_STATE_DIR/permission-log/requests.tsv
 }
 
+# The background process a rotation test left behind when an assertion failed.
+teardown() { [ -z "${bg:-}" ] || pkill -9 -P "$bg" || true; [ -z "${bg:-}" ] || kill -9 "$bg" 2>/dev/null || true; }
+
+# await FIFO: wait for a line from FIFO, 30 s at most (opened both ways, so the open never blocks).
+await() {
+  local fd_line
+  exec 9<>"$1"
+  read -t 30 -r fd_line <&9
+  exec 9>&-
+  [ -n "$fd_line" ]
+}
+
 # bash_req CMD: a PermissionRequest payload for a Bash call running CMD.
 bash_req() { jq -cn --arg c "$1" '{hook_event_name:"PermissionRequest",session_id:"s",cwd:"/w",tool_name:"Bash",tool_input:{command:$c,description:"d"}}'; }
 
@@ -259,15 +271,16 @@ big_log() {
   mkfifo "$BATS_TEST_TMPDIR/held"
   perl -e 'use Fcntl ":flock"; open(my $h, ">>", $ARGV[0]); flock($h, LOCK_EX); open(my $f, ">", $ARGV[1]); print $f "held\n"; close $f; sleep 60' \
     "${LOG%/*}/rotate.flock" "$BATS_TEST_TMPDIR/held" 3>&- &
-  holder=$!
-  read -r _ <"$BATS_TEST_TMPDIR/held"
+  bg=$!
+  await "$BATS_TEST_TMPDIR/held"
   # An old lock file is not a stale one.
   touch -t 202001010000 "${LOG%/*}/rotate.flock"
   hook "git status"
   [ ! -e "$LOG.1" ]
   [ "$(wc -l <"$LOG")" -eq 40001 ]
-  kill -9 "$holder"
-  wait "$holder" || true
+  kill -9 "$bg"
+  wait "$bg" || true
+  bg=""
   hook "git status"
   [ "$(wc -l <"$LOG.1")" -eq 40001 ]
   [ "$(wc -l <"$LOG")" -eq 1 ]
@@ -318,15 +331,16 @@ EOF
   bash_req "git status" >"$BATS_TEST_TMPDIR/req.json"
   env PERL5OPT="-I$BATS_TEST_TMPDIR/bin -MPause" PAUSED="$BATS_TEST_TMPDIR/paused" GO="$BATS_TEST_TMPDIR/go" \
     WAAAGH_PERMISSION_LOG=on "$S" hook <"$BATS_TEST_TMPDIR/req.json" 3>&- &
-  paused=$!
-  read -r _ <"$BATS_TEST_TMPDIR/paused"
+  bg=$!
+  await "$BATS_TEST_TMPDIR/paused"
   touch -t 202001010000 "${LOG%/*}/rotate.flock"
   # Two more hooks: neither rotates, so the paused one still moves the only full log there is.
   hook "git status"
   hook "git status"
   [ ! -e "$LOG.1" ]
   echo go >"$BATS_TEST_TMPDIR/go"
-  wait "$paused"
+  wait "$bg"
+  bg=""
   [ "$(wc -l <"$LOG.1")" -eq 40002 ]
   [ "$(wc -l <"$LOG")" -eq 1 ]
 }

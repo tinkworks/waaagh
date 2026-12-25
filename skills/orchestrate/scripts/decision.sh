@@ -93,7 +93,8 @@
 #       | 3 refused (the decision session's commands; record: which question?)
 #       | 7 another run holds the lock of decisions.md and relay.tsv (nothing written; try again)
 #       | 5 a write failed (rerun finishes it) | 9 outcome unknown (record: no readback; rerun)
-#       | send: 11 held, erk found a secret in the question (ask again without it), 12 not scanned (no erk): nothing was sent or written
+#       | record, answer, send: 11 erk found a secret in the text (give it again without the secret),
+#         12 not scanned (no erk): nothing was sent or written
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -101,6 +102,8 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 # shellcheck source=_ledger_lock.sh
 source "$here/_ledger_lock.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority normal
 
 usage() { orch_usage >&2; exit 2; }
@@ -192,6 +195,7 @@ post_comment() {
     body+=$'\n\nOwner steps:'
     for s in "${steps[@]}"; do body+=$'\n'"- [ ] $s"; done
   fi
+  outgoing_refuse "decision for #$issue" "$body" "give the decision again without the secret" || exit $?
   key=$(printf '%s' "$body" | cksum | cut -d' ' -f1)
   marker="<!-- waaagh:decision issue=$issue key=$key -->"
   if [[ "$dry" == yes ]]; then

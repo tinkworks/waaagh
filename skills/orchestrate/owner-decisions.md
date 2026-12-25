@@ -59,6 +59,9 @@ Owner steps:
 
 `record` posts that comment (date defaults to today, UTC), removes `needs-decision`, ticks the
 issue's line in `decisions.md` and logs it in `decisions.log`. A rerun never posts a second copy.
+erk scans the text of `record`, `answer` and `send` first (#759). Exit 11 means it found what looks like
+a secret: nothing was posted, sent or written, and stderr says where it is. Tell the owner and give the
+text again without it. Exit 12 means it was not scanned (no erk, or it failed), so nothing went out.
 When the issue has more than one open line, say which one the owner decided: `--id rN`, `--question`
 for a line without an id, or `--all` when the decision settles every one. Without that `record`
 refuses and lists them. It ticks only that line, and `needs-decision` stays while another is open.

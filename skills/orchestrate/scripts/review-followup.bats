@@ -224,6 +224,39 @@ JSON
   [ "$(grep -c comment "$FX/writes")" -eq 1 ]
 }
 
+@test "file: a finding or note with a key is held; the released text is what is posted (#759)" {
+  local key; key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+  run rf file --pr 7 --thread PRRT_later --title "Leaks $key" --note "seen: $key"
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"held h1"*"follow-up issue for thread PRRT_later"* && "$output" != *"$key"* ]]
+  [ ! -s "$FX/writes" ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/o__r/ops/followup-PRRT_later.json" ]
+  run rf file --pr 7 --thread PRRT_later --title t --released h1
+  [ "$status" -eq 3 ]
+  "$SCRIPTS/outgoing.sh" release --repo o/r --id h1 >/dev/null
+  run rf file --pr 7 --thread PRRT_later --append 40 --released h1
+  [ "$status" -eq 3 ]
+  [ ! -s "$FX/writes" ]
+  run rf file --pr 7 --thread PRRT_later --title t --released h1
+  [ "$status" -eq 0 ]
+  grep -q -- '--title Leaks \[ERK:github-pat:' "$FX/calls"
+  grep -q '^seen: \[ERK:' "$FX/created-body"
+  grep -q '^Follow-up from a later-round' "$FX/created-body"
+  grep -q 'waaagh:followup pr=7 thread=PRRT_later' "$FX/created-body"
+  [ "$(grep -cF -- "$key" "$FX/calls" || true)" -eq 0 ]
+}
+
+@test "file --append: a note with a key is held, then the released comment is posted (#759)" {
+  local key; key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+  run rf file --pr 7 --thread PRRT_later --append 40 --note "seen: $key"
+  [ "$status" -eq 11 ]
+  [ ! -s "$FX/writes" ]
+  "$SCRIPTS/outgoing.sh" release --repo o/r --id h1 >/dev/null
+  run rf file --pr 7 --thread PRRT_later --append 40 --released h1
+  [ "$status" -eq 0 ]
+  jq -e '.[0] | contains("seen: [ERK:") and contains("waaagh:followup pr=7 thread=PRRT_later")' "$FX/icomments.json"
+}
+
 @test "file --append: an unrouted issue is routed cloud-ready" {
   run rf file --pr 7 --thread PRRT_later --append 40
   [ "$status" -eq 0 ]

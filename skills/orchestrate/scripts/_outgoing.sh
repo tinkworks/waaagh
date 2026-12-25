@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # What waaagh sends goes through erk (github.com/tinkworks/erk) first (#759): briefs, relayed messages,
-# the Hive Brain. Source, do not execute (after _lib.sh, with the state directory made).
+# the Hive Brain, and the issues and comments that scripts on the host write. Source, do not execute (after _lib.sh, with the state directory made).
 # A text with a finding is held: only its redacted form is kept, in <state dir>/held, and the caller
 # stops with exit 11. A text that could not be scanned (no erk, or erk failed) is not sent either:
 # exit 12. There is no way past the gate with the original text. outgoing.sh lists and releases.
@@ -52,7 +52,22 @@ outgoing_gate() {
     echo "${0##*/}: held h$n: erk found what looks like a secret in the $what:"
     sed 's/^/  /' <<<"$report"
     echo "Nothing was sent. Show the owner this report; the redacted text is $dir/h$n.txt."
-    echo "Once they agree: outgoing.sh release --id h$n, then send that text instead (relay.sh and cloud-dispatch.sh: --released h$n)."
+    echo "Once they agree: outgoing.sh release --id h$n, then send that text instead (relay.sh, cloud-dispatch.sh and review-followup.sh: --released h$n)."
+  } >&2
+  return "$OUTGOING_HELD"
+}
+
+# outgoing_refuse WHAT TEXT ADVICE: the gate for a text its caller can write again: returns 0 when TEXT
+# may go out. On a finding it keeps nothing, says where it is and ADVICE on stderr, and returns 11.
+# 12: not scanned.
+outgoing_refuse() {
+  local rc=0
+  outgoing_scan "$2" || rc=$?
+  if ((rc != 1)); then return "$rc"; fi
+  {
+    echo "${0##*/}: not sent: erk found what looks like a secret in the $1:"
+    sed 's/^/  /' <<<"$outgoing_report"
+    echo "Nothing was sent. Tell the owner, then $3."
   } >&2
   return "$OUTGOING_HELD"
 }

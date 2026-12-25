@@ -5,7 +5,7 @@
 #
 # Usage: review-followup.sh list --pr N [--round-end ISO] [--after-fix] [--repo OWNER/REPO]
 #        review-followup.sh file --pr N --thread ID (--title TEXT | --append M) [--note TEXT]
-#                                [--route cloud-ready|none] [--repo OWNER/REPO] [--dry-run]
+#                                [--route cloud-ready|none] [--released hN] [--repo OWNER/REPO] [--dry-run]
 #        review-followup.sh decline --pr N --thread ID --reason TEXT [--repo OWNER/REPO] [--dry-run]
 #   list  read-only. One TSV row per unresolved, current (not outdated) review thread:
 #           class  thread-id  path:line  reviewer  url  summary
@@ -30,6 +30,8 @@
 #         keeps it; --route none skips routing. The issue text quotes the finding and links the
 #         thread; --note adds the filer's own line (e.g. the shared root cause). Refused, like decline,
 #         for a thread that `list` calls ignored: a stranger's text must not become a queued issue.
+#         erk scans the title and text first (#759). A finding holds them (exit 11): once the owner
+#         released them (outgoing.sh), the same command with --released hN posts the redacted text.
 #   decline  answer ONE optional finding without fixing it (#257): reply "Optional, not fixed:
 #         <reason>" on the thread and resolve it (thread-resolve.sh), no issue. Refused when the
 #         thread's first comment carries no optional marker. thread-sweep.sh counts such a reply
@@ -39,7 +41,8 @@
 # is skipped when the issue already has that thread's marker.
 # Exit: 0 ok (or would) | 2 usage | 3 refused (thread not on the PR or ignored, --append issue not open, or
 #       decline of a thread with no optional marker) |
-#       4 a read failed | 5 a write failed (rerun finishes it) | 9 outcome unknown (rerun reconciles).
+#       4 a read failed | 5 a write failed (rerun finishes it) | 9 outcome unknown (rerun reconciles) |
+#       file: 11 held, 12 not scanned (no erk): nothing was posted
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -47,12 +50,14 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 # shellcheck source=_threads.sh
 source "$here/_threads.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority low
 
 usage() { orch_usage >&2; exit 2; }
 cmd=${1:-}
 if [[ -n "$cmd" ]]; then shift; fi
-repo="" pr="" round_end="" thread="" title="" append="" note="" route=cloud-ready dry=no after_fix=no reason=""
+repo="" pr="" round_end="" thread="" title="" append="" note="" route=cloud-ready dry=no after_fix=no reason="" released=""
 while (($#)); do
   case "$1" in
     --repo) repo=$2; shift 2 ;;
@@ -64,6 +69,7 @@ while (($#)); do
     --title) title=$2; shift 2 ;;
     --append) append=$2; shift 2 ;;
     --note) note=$2; shift 2 ;;
+    --released) released=$2; shift 2 ;;
     --route) route=$2; shift 2 ;;
     --dry-run) dry=yes; shift ;;
     -h | --help) orch_usage; exit 0 ;;
@@ -183,6 +189,12 @@ case "$cmd" in
         + ($c.body // "" | split("\n") | map("> " + .) | join("\n"))' <<<"$t")
     pr_title=$(jq -r '.[0].title' <<<"$t")
     issue="" verb=""
+    # outgoing_text WHAT TEXT: sets post to TEXT once erk finds nothing in it, or to the released one.
+    outgoing_text() {
+      post=$2
+      if [[ -n "$released" ]]; then post=$(outgoing_released "$state" "$released" "$1") || exit $?; fi
+      outgoing_gate "$state" "$1" "$post" || exit $?
+    }
 
     if [[ -n "$append" ]]; then
       info=$(ghr issue view "$append" --repo "$repo" --json state,labels,comments) ||
@@ -194,12 +206,13 @@ case "$cmd" in
       elif [[ "$dry" == yes ]]; then
         echo "would append thread $thread to #$append"
       else
-        gh issue comment "$append" --repo "$repo" --body "Same root cause, from a later-round review thread on #$pr ($pr_title).
+        outgoing_text "comment on #$append about thread $thread" "Same root cause, from a later-round review thread on #$pr ($pr_title).
 
-$finding
-${note:+
-$note
-}
+$finding${note:+
+
+$note}"
+        gh issue comment "$append" --repo "$repo" --body "$post
+
 $marker" >/dev/null 2>&1 || { echo "review-followup: comment on issue $append failed; rerun to finish" >&2; exit 5; }
       fi
     else
@@ -215,13 +228,17 @@ $marker" >/dev/null 2>&1 || { echo "review-followup: comment on issue $append fa
         if [[ "$dry" == yes ]]; then
           echo "would file \"$title\" for thread $thread"
         else
-          orch_journal "$journal" "$(jq -cn --arg p "$pr" --arg t "$thread" '{pr: $p, thread: $t, state: "intent"}')"
-          out=$(gh issue create --repo "$repo" --title "$title" --body "Follow-up from a later-round review thread on #$pr ($pr_title). The PR keeps its one review round; this finding is tracked here instead of blocking the merge.
+          # The title is the first line of what is scanned, held and released.
+          outgoing_text "follow-up issue for thread $thread" "${title//$'\n'/ }
 
-$finding
-${note:+
-$note
-}
+Follow-up from a later-round review thread on #$pr ($pr_title). The PR keeps its one review round; this finding is tracked here instead of blocking the merge.
+
+$finding${note:+
+
+$note}"
+          orch_journal "$journal" "$(jq -cn --arg p "$pr" --arg t "$thread" '{pr: $p, thread: $t, state: "intent"}')"
+          out=$(gh issue create --repo "$repo" --title "${post%%$'\n'*}" --body "${post#*$'\n\n'}
+
 $marker" 2>/dev/null) || { echo "unverified: issue create for thread $thread failed or was lost; rerun to reconcile"; exit 9; }
           issue=$(sed -nE 's#.*/issues/([0-9]+).*#\1#p' <<<"$out" | awk 'NR == 1')
           [[ -n "$issue" ]] || { echo "unverified: issue create for thread $thread printed no issue; rerun to reconcile"; exit 9; }

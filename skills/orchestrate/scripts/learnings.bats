@@ -165,7 +165,7 @@ FREEZE=2026-11-08-merge-freeze-messages-can-expire-undelivered
   run "$SCRIPTS/learning.sh" -h
   [ "$status" -eq 0 ]
   [[ "${lines[0]}" == "# Campaign learnings:"* ]]
-  [[ "${lines[${#lines[@]} - 1]}" == "#       issue was sent but its URL is unknown"* ]]
+  [[ "${lines[${#lines[@]} - 1]}" == "#       --create: 11 erk found a secret in the learning"* ]]
 }
 
 @test "doctrine: learnings.md covers the triggers and is wired into SKILL.md, the roles and README" {

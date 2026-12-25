@@ -132,6 +132,36 @@ ENV=env_0123abc
   [ "$status" -eq 2 ]
 }
 
+@test "ci-tick: five workflows on one head are one tick, by the last to finish; runs that don't count hold nothing back" {
+  f="$SCRIPTS/../templates/ci-tick.yml"
+  cat >"$T/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  "api repos/o/r/actions/runs?head_sha=abc&event=pull_request&per_page=100 --jq "*) [ ! -f "$FX/runs-fail" ] || exit 1; jq -r "$4" "$FX/runs" ;;
+  "api repos/o/r/commits/abc/pulls --jq "*) jq -r "$4" <<<'[{"number":1,"state":"open","head":{"repo":{"full_name":"o/r"}}}]' ;;
+  "api -X POST "*) echo tick >>"$FX/ticks" ;;
+  "api -X DELETE "*) ;;
+  *) exit 9 ;;
+esac
+STUB
+  chmod +x "$T/bin/gh"; : >"$FX/ticks"
+  sed -n '/^        run: |$/,$p' "$f" | sed '1d; s/^          //' >"$T/step.sh"
+  names='["CI","Coverage","Lint","Test","bazel"]'
+  step() { REPO=o/r HEAD_SHA=abc WORKFLOWS=$names run bash "$T/step.sh"; [ "$status" -eq 0 ] || { echo "$output"; false; }; }
+  runs() { jq -n --argjson w "$names" --argjson done "$1" '{workflow_runs: [$w | to_entries[] | {name: .value, status: (if .key < $done then "completed" else "in_progress" end), head_repository: {full_name: "o/r"}}]}' >"$FX/runs"; }
+  for i in 1 2 3 4 5; do runs "$i"; step; done   # they finish one after another
+  [ "$(grep -c tick "$FX/ticks")" -eq 1 ] || { echo "$(grep -c tick "$FX/ticks") ticks"; false; }
+  # A fork's run at the same commit, a workflow that ci-tick isn't told about and one that waits for an approval.
+  jq '.workflow_runs += [{name: "CI", status: "in_progress", head_repository: {full_name: "x/r"}}, {name: "Other", status: "queued", head_repository: {full_name: "o/r"}},
+    {name: "Lint", status: "waiting", head_repository: {full_name: "o/r"}}]' "$FX/runs" >"$FX/r" && mv "$FX/r" "$FX/runs"
+  step
+  [ "$(grep -c tick "$FX/ticks")" -eq 2 ]
+  runs 2; touch "$FX/runs-fail"
+  step
+  [ "$(grep -c tick "$FX/ticks")" -eq 3 ]
+  grep -qx '      actions: read .*' "$f"
+}
+
 @test "ci-tick: a fork's pull request and a run that waits for approval get no label" {
   f="$SCRIPTS/../templates/ci-tick.yml"
   cond=$(grep '^    if: ' "$f")

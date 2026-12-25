@@ -36,7 +36,7 @@
 #   list     the recorded routines: role, trigger id, recorded at
 #   labels   the labels the routines use; --apply creates the missing ones
 #   ci-tick  the .github/workflows/ci-tick.yml for the checkout at --dir (default .): when a run of
-#            one of its pull_request workflows completes, it re-adds cloud-tick to the run's open PRs,
+#            one of its pull_request workflows completes, the last one still running on that head, it re-adds cloud-tick to the run's open PRs,
 #            which fires the orchestrator (a routine has no CI-finished trigger of its own). Fork PRs and
 #            runs concluded action_required are skipped: each label is a paid run. Exit 2
 #            when the checkout has no pull_request workflow.

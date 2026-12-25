@@ -45,7 +45,7 @@ so the orchestrator also has three GitHub event triggers (`routines.sh hook --ro
 
 - `pull_request.labeled` with `cloud-tick`. A routine has no trigger for CI finishing, so each
   repository carries `.github/workflows/ci-tick.yml` (`routines.sh ci-tick`): when a run of one of
-  its pull-request workflows completes, it removes and re-adds `cloud-tick` on that PR (never on a fork's, nor for a run that waits for
+  its pull-request workflows completes and none of the others is still running on that head, it removes and re-adds `cloud-tick` on that PR (never on a fork's, nor for a run that waits for
   approval: anyone can open one, and each label starts a paid run). A pass
   starts minutes after CI turns a PR READY or red.
 - `pull_request.closed` when merged: main moved.

@@ -39,6 +39,7 @@ allowed() { [ "$status" -eq 0 ] && [ -z "$output" ]; }
   run guard 'git worktree add "$TMPDIR/scratch" HEAD'; allowed
   run guard 'git worktree add "$("$SCRIPTS/wt-root.sh" path e)" -b e'; allowed
   run guard 'jj workspace add "$(wt-root.sh path f)"'; allowed
+  run guard '"$SCRIPTS/wt-root.sh" add f2 -b f2 origin/main'; allowed   # SKILL.md's recipe (#670)
   ORCHESTRATE_WORKTREE_ROOT="$T/lanes" run guard "git worktree add $T/lanes/g"; allowed   # an override root, .noindex or not
 }
 

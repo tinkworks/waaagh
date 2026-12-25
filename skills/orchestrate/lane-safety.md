@@ -12,11 +12,17 @@ ownership (`scripts/device-lock.sh`, SKILL.md "Isolation and ownership").
 
 1. **Delete only what you created.** Your own worktree (`git worktree remove`), your own AVD
    (`avdmanager delete avd -n <name>`) and your own simulator (`xcrun simctl delete <udid>`).
+   Run `delete-avd.sh --record <name>` before you create an AVD: `delete-avd.sh <name>` then deletes
+   it, the empty shell of a failed creation included, and refuses any AVD your lane did not record
+   (#669). `rm` under `~/.android` stays denied. An AVD nobody recorded is the owner's to delete:
+   name it in your report.
 2. **Never `rm -rf` outside your worktree or scratch dir.** Never a path under `~/Library`, the
    Android SDK, `~/.gradle` or a shared directory, and never a path built from a variable that
    could be empty. Expand and echo the path first, then delete that literal path.
 3. **Kill only PIDs you recorded when starting the process.** No `pkill`, `killall`, `xargs kill`
    or `kill $(pgrep …)`; no `adb kill-server`, and `adb emu kill` only with `-s <your serial>`.
+   `kill-server` stays denied with `-P <port>` too, for a private server you started (#669): start it as
+   `adb -P <port> nodaemon server`, record its PID (`$!`) and kill that PID.
    No `./gradlew --stop`: it stops every lane's Gradle daemons, running builds included.
 4. **Never open or quit Simulator.app.** The rule matches the application, not the word: `open` of an operand whose last path component is `Simulator.app`, `open -a Simulator`, `open -b com.apple.iphonesimulator`, an `osascript` that quits, kills or closes `application "Simulator"`, and `killall Simulator` are denied; any other `.app` or path is judged on its own, whatever its directories are called. Use `xcrun simctl` on your own device only, never on
    `all`.
@@ -38,6 +44,11 @@ ownership (`scripts/device-lock.sh`, SKILL.md "Isolation and ownership").
 7. **Never change the orchestrator's checkout (`{{FORBIDDEN}}`).** A lane subagent starts in the
    orchestrator's working directory. You may read there; never edit, check out, pull, commit,
    stash or build there. Your first write is in your own worktree.
+8. **Restore a path in your own worktree only.** `git checkout -- <path>` is allowed inside the lane's
+   own worktree, to undo your own uncommitted change such as a generator's output (#669): name the
+   path, and look at `git diff -- <path>` first, because what it discards is gone. Never run it in
+   another lane's worktree (the hook does not catch that one) or in the orchestrator's checkout (it
+   does). An implementation lane runs no other mutating VCS command.
 
 A denied command is an answer, not an obstacle (`roles/_common.md` rule 4): record it and move on.
 
@@ -70,7 +81,7 @@ answers:
 | a glob with more than 2 globbed path parts (`rm -rf out/*/*/*/x`; in a lane a write too, `echo x > /System/*/*/*/*/x`, as a write outside a lane is not judged), or unquoted zsh glob syntax in a write, delete, `ln` or `cd` operand (`h(m\|x)`, `(hm)`, `^`, `**/`, a `#` after a glob character, a numeric range `<1-10>` or `<->` (#389), a `~` past the start, a `~NAME` the hook cannot spell out (below); a quoted `'out/a (1).txt'`, a lone `#` as in `out/b#1` and `out/**`, which both shells read as `out/*`, are plain words): refused unexpanded, as is what is left once the hook has spent 3 seconds expanding | ask | deny |
 | `pkill`, `killall`, `xargs kill`, `kill` fed by `pgrep`/`pidof`/`lsof`/`ps`, `kill -1` | deny | deny |
 | opening Simulator.app (`open -a Simulator`, `open -b com.apple.iphonesimulator`, an operand ending in `Simulator.app`), an `osascript` quit, kill or close of application "Simulator", `killall Simulator` (a path or name that merely contains "simulator" is not matched); `simctl shutdown/erase/delete all` | deny | deny |
-| `adb kill-server`; `adb emu kill` without `-s` | deny | deny |
+| `adb kill-server`, on any port (`adb -P 5038 kill-server`, #669); `adb emu kill` without `-s` | deny | deny |
 | `gradle --stop`, `./gradlew --stop` (every compatible daemon on the host) | allow | deny |
 | `>`, `>>`, `tee`, `cp`, `mv`, `sed -i`, `perl -i`, `dd of=` writing outside the worktree, temp dirs and the state dir (the `-t` directory of `cp`/`mv`/`install` also as `-tDIR` or in a cluster, `-ft DIR`, or as any unique prefix of `--target-directory`, `--target`, #515; options with a value, `-S`, `install -m/-o/-g` and BSD `install -B/-D/-f/-h/-l/-M/-N/-T`, and `--suffix`/`--mode`/`--owner`/`--group`/`--strip-program`/`--sparse`/`--no-preserve` or a unique prefix of one, skipped wherever they stand; `rsync -t` keeps times, #389); `install -d` (`--directory`) judges every operand, each a directory it creates, and the value of `-D`/`-S`/`-T` too (#515); `-D` and `-T`, a value to BSD `install` and a flag to GNU's, take the next word only when it does not start with `-`, and the rest of a cluster is still parsed, so `install -D -t DIR` and `install -Dt DIR` judge DIR; every `mv` source, and every local source of `rsync --remove-source-files` (#467; a remote `host:path` is not this machine's), is judged as a deletion: like `rm -r` for a directory, like `rm` for a file, a symlink or a path not yet there (#465); `rsync` without the flag judges only its destination | allow | deny |
 | `find -exec`/`-execdir`/`-ok`/`-okdir` running `cp`, `ln` or `install` (#468): the command is judged as run alone, without the words that are the match itself (`find <lane>/build -exec cp {} ~/.ssh/ \;` writes `~/.ssh/`), any other `{}` word read as `START/MATCH` and each start point as for `rm`/`mv` above (#527); a `{}` destination (the last operand of `cp`/`install`, the last of two or more for `ln`, or the `-t`/`--target-directory` value) writes into the matches, so it is read as each start point in turn (`find ~/.ssh -exec cp <lane>/f {} \;` writes `~/.ssh`); a link's target (`{}` as `ln`'s source, or `cp -s`/`-l`'s) is judged as it is for `ln` run alone, read as each start point, as `START/MATCH` and as each symlink among the matches, since the next run follows the link the first one made (`find <checkout> -exec ln -sf {} x1 \;` makes `x1` a link to the checkout, then writes there); under `-execdir`/`-okdir` a relative path (an operand, a `--opt=VALUE`, a glued `-tDIR`) is refused as for `mv`/`rm` above (ask outside a lane), the separate value of an option that takes one (as run alone, above; `install -B .bak`, `cp --suf .bak`, #515) being no path; with `install -d` every `{}` operand is read as each start point (#515) | allow | deny |

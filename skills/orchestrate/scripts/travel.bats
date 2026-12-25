@@ -104,6 +104,12 @@ store_file() { git -C "$T/store" show "origin/main:o__r/$1" 2>/dev/null; }
 @test "exit refuses a cloud run's live lease, then takes the campaign back and restores the host" {
   echo true >"$FX/var-POOLS"
   tr_ enter --app-id 1 --runner-var POOLS --apply >/dev/null
+  # The refill routine's lease counts too, in a dry run as well.
+  "$SCRIPTS/travel-store.sh" lease take --holder cloud-refill:9 --store "$T/store" --repo o/r >/dev/null
+  run tr_ exit --runner-var POOLS
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"a cloud run holds the lease"* ]]
+  "$SCRIPTS/travel-store.sh" lease release --holder cloud-refill:9 --store "$T/store" --repo o/r >/dev/null
   "$SCRIPTS/travel-store.sh" lease take --holder cloud-run:9 --store "$T/store" --repo o/r >/dev/null
   run tr_ exit --runner-var POOLS --apply
   [ "$status" -eq 3 ]

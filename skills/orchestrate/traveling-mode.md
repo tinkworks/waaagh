@@ -36,6 +36,7 @@ Caps to plan around:
 | worker-implement | issue labelled `cloud-dispatch` | Opus | claims the issue (`travel-claim.sh`, "One start per label"), then follows the repository's `.claude/briefs/implement.md`; has the App broker run a post-merge workflow it touches on its branch (`app-broker.sh dispatch`, #659) |
 | worker-repair | PR labelled `cloud-repair` | Opus | claims the PR, then `.claude/briefs/repair.md`; takes its mark off when it ends |
 | worker-review | PR labelled `cloud-review` | Sonnet, and never the model that wrote the PR | claims the PR; reviews its head; records the verdict (below); takes its mark off |
+| refill | a closed PR, and an hourly schedule that backs off | Haiku | keeps enough PRs in the works ([Refill](#refill)): one `travel-cycle.sh refill` and stops |
 | worker-triage | issue labelled `cloud-triage` | Sonnet | on the `main-red` issue: reads the red default-branch runs it names; has the App broker re-run a flake once (`app-broker.sh rerun`), marks a clear small fix `cloud-ready`, or leaves it for the owner; comments the diagnosis. On the `route-request` issue: routes the listed batch (below, "Routing while traveling"). Claims the issue first and takes its mark off last |
 
 ### Events, not a short schedule
@@ -99,13 +100,36 @@ What starts no run any more, and how long the work waits:
 
 | Event | Before | Now |
 |---|---|---|
-| An issue gets `cloud-ready`: routed by triage, by hand, or the fix of a red main | a pass at once | the next pass: a merge, a finished CI run or a review anywhere in the repository, at most an hour |
+| An issue gets `cloud-ready`: routed by triage, by hand, or the fix of a red main | a pass at once | the next pass: a merge, a finished CI run or a review anywhere in the repository, at most an hour. With a [refill](#refill) routine: a closed PR or its hourly start, also at most an hour |
 | Any label on a PR that still had `cloud-tick` | a pass, by accident | the next pass, at most an hour |
 | A PR that becomes ready while its repair's mark is on | a review at once | the first pass after the repair ends, at most an hour later |
 | A PR that turns red or gets threads while its review runs | a repair at once | the first pass after the review ends, at most an hour later |
 | New red runs on main while triage works on the `main-red` issue | a second triage run beside the first | the first pass after it ends, at most an hour later |
-| A ready issue beyond the workers in flight | dispatched at once, up to 10 | when a PR merges (that starts a pass), or 3 hours after a dispatch whose PR is still open |
+| A ready issue beyond the workers in flight | dispatched at once, up to 10 | when a PR merges (that starts a pass), or 3 hours after a dispatch whose PR is still open. With a refill routine: when a PR closes, or at its first hourly start after those 3 hours |
 | A routing run that dies | 6 hours | 6 hours; its issues 72 hours if it died between the two steps of its claim |
+
+### Refill
+
+Merges stop when no new PRs come, however fast CI is (#666). Owner decision, 2026-12-14: the refill is a
+cloud task of its own, not on the laptop and not in the orchestrator, woken by events, with a schedule
+that backs off as the fallback. It is the routine `travel: refill`, which runs `travel-cycle.sh refill`:
+
+- **How much.** It dispatches ready issues until open non-draft PRs, plus workers with no PR yet, reach
+  **6**: a number in the store's `<owner>__<repo>/refill-target` file changes that. The limits below hold too.
+  The `main-red` issue doesn't wait for the target: the PRs that fill it may fail until main is fixed.
+- **More issues.** When the dispatchable ones are fewer than twice the empty slots, it asks for routing
+  ("Routing while traveling"). It plans no new issues.
+- **When.** At once when a PR closes, merged or not. Otherwise the hourly schedule compares the open issues,
+  PRs, labels and limits with the last pass. Changed, or a worker slot has freed since because its dispatch is
+  now 3 hours old ("Workers in flight"): it runs. The same: it runs 1 hour after that pass, then
+  2, then every 4, and a start in between ends with no lease and no write. That start is still a short Haiku
+  session: a routine can't change its own schedule.
+- **With the orchestrator.** While refill's last pass is under 6 hours old, the orchestrator leaves dispatch and
+  routing to it. Without a refill routine, or 6 hours after it dies, the orchestrator does both. They share
+  the lease, and as one merge starts both, each waits up to 5 minutes for the other.
+- **Ship verdicts.** Merging what a review ships stays with the orchestrator (step 4).
+- **Not yet.** It works only while `MODE=traveling`, like every routine here. mek's events don't start it: a
+  routine's triggers are GitHub's, and calling one from mek needs a token stored there.
 
 ### Workers in flight
 
@@ -156,7 +180,7 @@ Each repository's folder adds three files, so each target repository has its own
 | File | Format | Rule |
 |---|---|---|
 | `MODE` | `local` or `traveling` | The orchestrator acts only on `traveling`. Only the host's toggle writes it. |
-| `LEASE` | `holder=<host\|none\|cloud-run:<id>> expires=<epoch> since=<iso>` | One writer. Details below. |
+| `LEASE` | `holder=<host\|none\|cloud-run:<id>\|cloud-refill:<id>> expires=<epoch> since=<iso>` | One writer. Details below. |
 | `journal.tsv` | `iso<TAB>actor<TAB>action<TAB>detail` | Append-only. Every merge, label, verdict and lease change gets a row. |
 
 How the lease works:
@@ -202,7 +226,15 @@ The rule from `roles/review.md` and `review-ledger.sh` still applies: the latest
   - `success` means ship;
   - `failure` means fix-first or rethink;
   - the description is `<verdict> <head9>: <one line>`;
-  - the findings go in one PR comment.
+  - the findings go in one PR comment, whose last line is
+    `<!-- waaagh:review <head SHA> <ship|fix-first|rethink> -->`.
+- **The proof (#675).** Every cloud routine calls the broker with the same login, so being an allowed
+  caller does not show that anyone reviewed. The broker posts the status only when that line is
+  on the PR, in a comment by an allowed caller, with the whole SHA it is asked to post on; the
+  newest such line decides, and its verdict must match the state. It refuses when the comments
+  cannot be read. The limit: worker-implement has the same login, so it could still write a false
+  line. The check stops a status without a review, or for another commit or verdict, not a session
+  that forges a review; a separate reviewer account would.
 - **Who posts it.** The status is posted as the dedicated GitHub App (#265), through the App
   broker. worker-review never posts it with its own identity. A status on the head whose creator
   is not the App counts as no verdict.
@@ -212,9 +244,9 @@ The rule from `roles/review.md` and `review-ledger.sh` still applies: the latest
   The App is a distinct identity, so its status can satisfy branch protection.
 - **The ledger.** The orchestrator mirrors each status into `reviews.tsv`
   (`review-ledger.sh record --head`), so the other merge paths see the same verdict.
-- **Update-branch merges.** The orchestrator may carry a status forward from a reviewed SHA to a
-  head whose only later commits are GitHub update-branch merges (`orch_review_covers`). It posts
-  the same status on the new head, through the broker, with `carried from <sha9>`.
+- **Update-branch merges.** A status is never carried forward to a new head, not even one whose only
+  later commits are GitHub update-branch merges: no review names that SHA, so the broker refuses
+  (#675). The new head has no verdict, and step 5 asks for its review.
 - **Required status, while traveling.** The "waaagh travel guard" ruleset makes `orchestrate/review`
   a required status on the default branch, with the App (by App ID) as its only accepted source, so
   GitHub enforces the rule even against a bug in the orchestrator (#268). It is on only for a trip
@@ -226,7 +258,7 @@ A PR merges only when all of these hold:
 - `pr-ready.sh` says READY, with the campaign's advisory-check list; the pass judges the owner's
   PRs and Dependabot's (`--author <owner> --author app/dependabot`), by the same rule, with no
   shortcut for either;
-- `orchestrate/review` is `success` at the head, or carried as above, and newer than any thread
+- `orchestrate/review` is `success` at the head, and newer than any thread
   answer the PR's readiness counts (step 6);
 - the latest ledger verdict is `ship`, and no repair is in flight;
 - the PR is not held;
@@ -312,6 +344,7 @@ App) on any other target repository; the store does not need it. The scripts kno
   - the caller is in the repository variable `APP_BROKER_ACTORS` (unset: the owner of a personal
     repository; on an organization's repository, nobody, since an organization is never the actor, #810);
   - the PR is open, not from a fork, and its head is still `sha`;
+  - for `status`, a review of `sha` with the same verdict is on the PR ("The proof" above, #675);
   - for `merge`, the newest `orchestrate/review` at `sha` is `success` and was posted by the App;
   - for `rerun` (#648), the run is completed, concluded `failure`, `cancelled` or `timed_out`, is
     on its first attempt (a run is re-run once: a second failure is a real red), and is not from a
@@ -456,7 +489,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    A PR with a repair in flight (`review-ledger.sh inflight`) gets no second one. A Dependabot
    PR is never pushed to: on a conflict the pass comments `@dependabot rebase`, once per head; a
    failing check waits for the host.
-7. **Dispatch.** Add `cloud-dispatched`, then `cloud-dispatch`, to `cloud-ready` issues that have no `hold` label,
+7. **Dispatch.** (Steps 7 and its Route are refill's while that routine is alive.) Add `cloud-dispatched`, then `cloud-dispatch`, to `cloud-ready` issues that have no `hold` label,
    no other engine on them (`hive: in progress`, `hive-ready`, an active `lanes.tsv` row, a dispatch of the
    last day in `cloud-sessions.tsv`), no PR that counts and no open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
    by an owner, a member or the App), up to the
@@ -560,7 +593,7 @@ force-pushes.
 | A worker hangs and still shows as running | The label-age sweep in step 3; route again once |
 | Duplicate dispatch | The orchestrator checks the label, ledger, PR and branch; the worker checks the PR and branch again |
 | A stale verdict | The status is bound to its SHA, and merging reads the status at the head |
-| A forged verdict | Only a status posted by the App counts. The broker checks the head and the App's status again before it merges |
+| A forged verdict | Only a status posted by the App counts. The broker posts one only with a review comment for that head and verdict (#675), and checks the head and the App's status again before it merges |
 | The App key leaks | The key stays in each repository's Actions secret. No session, prompt or store file ever holds the key or a token |
 | Main red | One `main-red` issue, one fix lane (worker-triage, then a `cloud-ready` fix); merges go on (`forward-fix.md`) |
 | The `cloud-ready` queue drains | The route step: one `route-request` issue, a capped batch for worker-triage, the owner's exclusion honoured |

@@ -1,6 +1,6 @@
 ---
 name: travel-routines-create
-description: "Create the five waaagh traveling-mode cloud routines (orchestrator, worker-implement, worker-repair, worker-review, worker-triage) for one or more GitHub repositories, disabled, with their GitHub webhook triggers, after checking or installing what they need: the GitHub App and its secrets, the App broker workflow (the tinkworks/waaagh actions/app-broker composite action), the ci-tick workflow, the briefs, the labels, the state store and a cloud environment. USE WHEN the user wants to set up traveling mode, cloud routines or the cloud orchestrator for a repository, or to recreate routines that were torn down."
+description: "Create the six waaagh traveling-mode cloud routines (orchestrator, worker-implement, worker-repair, worker-review, worker-triage, refill) for one or more GitHub repositories, disabled, with their GitHub webhook triggers, after checking or installing what they need: the GitHub App and its secrets, the App broker workflow (the tinkworks/waaagh actions/app-broker composite action), the ci-tick workflow, the briefs, the labels, the state store and a cloud environment. USE WHEN the user wants to set up traveling mode, cloud routines or the cloud orchestrator for a repository, or to recreate routines that were torn down."
 ---
 
 # Create the traveling-mode routines
@@ -24,7 +24,8 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
 ## Steps
 
 1. **Repositories.** Confirm with the user which `owner/repo`s to set up, and which minute each
-   orchestrator runs at: different minutes, e.g. 7 and 37.
+   orchestrator and each refill runs at: all different, e.g. 7 and 22 for the orchestrators, 37 and 52 for
+   the refills.
 2. **Existing routines.** Run `RemoteTrigger list`. For each repository, look for routines named
    `travel: … (owner/repo)` and for rows in `"$SCRIPTS/routines.sh" list --repo R`. If some exist,
    stop and ask the user: refine them (`travel-routines-refine`), or tear them down first
@@ -70,8 +71,8 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
    - `"$SCRIPTS/routines.sh" record --role ROLE --repo R --trigger-id ID`.
    - Send each line `"$SCRIPTS/routines.sh" hook --role ROLE --repo R --trigger-id ID` prints with
      `RemoteTrigger create_webhook_trigger`: one for a worker, three for the orchestrator.
-   The issue-triage pass is not one of the five roles and `routines.sh` does not render it. If the
-   user wants one, it is a sixth routine, `travel: issue-triage (owner/repo)`, with the one-line
+   The issue-triage pass is not one of the six roles and `routines.sh` does not render it. If the
+   user wants one, it is a seventh routine, `travel: issue-triage (owner/repo)`, with the one-line
    prompt in `../orchestrate/routines.md` ("The issue-triage routine"). Create it disabled, like the rest.
 5. **Check.**
    - `RemoteTrigger get` each ID: `enabled` is false, and the prompt names the right repository.

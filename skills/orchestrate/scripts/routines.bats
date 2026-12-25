@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# routines.sh (../routines.md): the RemoteTrigger bodies for the four traveling-mode routines, the
+# routines.sh (../routines.md): the RemoteTrigger bodies for the six traveling-mode routines, the
 # record a teardown reads, and the labels. gh is stubbed. Run: bats routines.bats
 
 setup() {
@@ -37,7 +37,8 @@ ENV=env_0123abc
   [ "$(jq -r '[.job_config.ccr.session_context.sources[].git_repository.url] | join(" ")' <<<"$output")" = \
     "https://github.com/o/r https://github.com/o/orchestrate-state https://github.com/tinkworks/waaagh" ]
   p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
-  [[ "$p" == *'"$SCRIPTS/travel-cycle.sh" run --repo o/r --store "$STORE"'* ]]
+  # A pass can wait 5 minutes for refill's lease, longer than a command may run by default.
+  [[ "$p" == *'with a timeout of 10 minutes: "$SCRIPTS/travel-cycle.sh" run --repo o/r --store "$STORE"'* ]]
   [[ "$p" != *"{{"* ]]
   [[ "$(jq -r '.job_config.ccr.events[0].data.uuid' <<<"$output")" =~ ^[0-9a-f-]{36}$ ]]
   run rt render --role orchestrator --repo o/r --env "$ENV" --minute 37 --store o/s --waaagh me/w --model claude-opus-5-5
@@ -108,6 +109,24 @@ ENV=env_0123abc
   # waaagh's own triage routine lists it once.
   run rt render --role triage --repo tinkworks/waaagh --env "$ENV"
   [ "$(jq -c '[.job_config.ccr.session_context.sources[].git_repository.url]' <<<"$output")" = '["https://github.com/tinkworks/waaagh"]' ]
+}
+
+@test "refill: hourly on its own minute and on every closed PR, on Haiku, with the store and the refill command (#666)" {
+  run rt render --role refill --repo o/r --env "$ENV"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .name <<<"$output")" = "travel: refill (o/r)" ]
+  [ "$(jq -r .enabled <<<"$output")" = false ]
+  [ "$(jq -r .cron_expression <<<"$output")" = "37 * * * *" ]
+  [ "$(jq -r .job_config.ccr.session_context.model <<<"$output")" = claude-haiku-5-5 ]
+  [ "$(jq -r '[.job_config.ccr.session_context.sources[].git_repository.url] | join(" ")' <<<"$output")" = \
+    "https://github.com/o/r https://github.com/o/orchestrate-state https://github.com/tinkworks/waaagh" ]
+  p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
+  # The holder's prefix is what travel-cycle.sh tells the two routines apart by.
+  [[ "$p" == *'"$SCRIPTS/travel-cycle.sh" refill --repo o/r --store "$STORE" --holder "cloud-refill:'* && "$p" != *"{{"* ]]
+  run rt render --role refill --repo o/r --env "$ENV" --minute 5
+  [ "$(jq -r .cron_expression <<<"$output")" = "5 * * * *" ]
+  run rt hook --role refill --repo o/r --trigger-id trig_01G
+  [ "$(jq -c '[.scope_id, .events, .filter]' <<<"$output")" = '["github.com/o/r",["pull_request.closed"],null]' ]
 }
 
 @test "ci-tick: names every pull_request workflow, none twice, never itself or the broker; no PR code runs" {
@@ -235,12 +254,12 @@ STUB
   run rt triggers
   [ "$output" = "none recorded" ]
   for r in o/a__b o/r; do
-    for role in orchestrator implement repair review triage; do rt record --role "$role" --repo "$r" --trigger-id "trig_${role}1" >/dev/null; done
+    for role in orchestrator implement repair review triage refill; do rt record --role "$role" --repo "$r" --trigger-id "trig_${role}1" >/dev/null; done
   done
   run rt triggers
   [ "$status" -eq 0 ]
-  # One trigger per repository goes, seven stay, none is made.
-  [ "$(grep -c '^remove' <<<"$output") $(grep -c '^keep' <<<"$output") $(grep -c '^make' <<<"$output")" = "2 14 1" ]
+  # One trigger per repository goes, eight stay, none is made.
+  [ "$(grep -c '^remove' <<<"$output") $(grep -c '^keep' <<<"$output") $(grep -c '^make' <<<"$output")" = "2 16 1" ]
   [[ "$output" == *$'remove\to/a__b\torchestrator\ttrig_orchestrator1\tissues.labeled\tissue.labels IN cloud-ready\thttps://claude.ai/code/routines/trig_orchestrator1'* ]]
   [[ "$output" == *$'keep\to/r\timplement\ttrig_implement1\tissues.labeled\tissue.labels IN cloud-dispatch\t'* ]]
   [[ "$output" == *$'keep\to/r\torchestrator\ttrig_orchestrator1\tpull_request.closed\tpr.merged EQ true\t'* ]]
@@ -293,7 +312,7 @@ setup_line() {
 
 @test "render: every role sets SCRIPTS up the same way, once, before the first script runs" {
   want=$(setup_line orchestrator)
-  for r in orchestrator implement repair review triage; do
+  for r in orchestrator implement repair review triage refill; do
     [ "$(setup_line "$r")" = "$want" ]
     p=$(rt render --role "$r" --repo o/r --env "$ENV" | jq -r '.job_config.ccr.events[0].data.message.content')
     [[ "${p%%'D="$(mktemp -d)'*}" != *'"$SCRIPTS/'* ]]
@@ -333,7 +352,7 @@ setup_line() {
 
 @test "usage" {
   run rt roles
-  [ "$output" = $'orchestrator\nimplement\nrepair\nreview\ntriage' ]
+  [ "$output" = $'orchestrator\nimplement\nrepair\nreview\ntriage\nrefill' ]
   run rt render --role orchestrator --repo o/r
   [ "$status" -eq 2 ]
   run rt render --role nope --repo o/r --env "$ENV"

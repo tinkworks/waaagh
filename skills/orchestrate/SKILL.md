@@ -176,7 +176,8 @@ engine's claims before dispatching, so that two engines never take the same issu
   tick's `repair-writer.sh check` flags a second writer the commit metadata shows
   (`repair-writers=<n>`); re-read the head SHA right before recording a review verdict.
 - Implementation lanes leave changes uncommitted and run no mutating VCS commands; you commit and
-  push. (The PR doctor and supersede-evidence roles commit on their own branches, per their briefs.)
+  push. The one exception is a path restore in the lane's own worktree (`lane-safety.md` rule 8).
+  (The PR doctor and supersede-evidence roles commit on their own branches, per their briefs.)
 - **A device belongs to one agent at a time.** Anything that drives an emulator, simulator or
   attached hardware first claims `"$SCRIPTS/device-lock.sh"` (memory may name a lock path shared
   with scheduled routines). Locks are per device (#563): claim the devices you create with
@@ -209,10 +210,10 @@ engine's claims before dispatching, so that two engines never take the same issu
 - **Long lanes use named, persistent worktrees.** An isolated agent worktree may be removed
   automatically if the agent returns before editing anything; create the lane's worktree yourself,
   under the repository's `.noindex` root so Spotlight skips it:
-  `git worktree add "$("$SCRIPTS/wt-root.sh" path <lane>)" -b <branch> origin/<base>` (jj:
-  `jj workspace add "$("$SCRIPTS/wt-root.sh" path <lane>)"`). On macOS the plugin's
-  `worktree-guard.sh` hook refuses any other path and any path it cannot spell out: resolve
-  `wt-root.sh path` first, then pass the literal path to `git worktree add`; see `skills/orchestrate/host-load.md` → Worktrees out of Spotlight.
+  `"$SCRIPTS/wt-root.sh" add <lane> -b <branch> origin/<base>` creates it there and prints its path
+  (jj: `jj workspace add "$("$SCRIPTS/wt-root.sh" path <lane>)"`). On macOS the plugin's
+  `worktree-guard.sh` hook refuses a `git worktree add` to any other path, or to a path held in a
+  variable; see `skills/orchestrate/host-load.md` → Worktrees out of Spotlight.
   In a Rust repository with `ORCHESTRATE_CARGO_SEED=1`, run `"$SCRIPTS/cargo-seed.sh" seed --dir <path>`
   next, before any edit (host-load.md → Cargo targets seeded from a main-branch baseline).
 - **Never edit a running shell script in place.** Bash reads scripts incrementally, so an in-place
@@ -255,7 +256,8 @@ Agent call's `model` (Sonnet or Opus, per the routing table), not a line in the 
 2. **Files** — exact paths; everything else is out of scope. Include the shared registry files it
    will append to (see "Registry hotspots").
 3. **Interfaces** — signatures, types, shapes to match.
-4. **Constraints** — repo conventions, other lanes' files, no mutating VCS.
+4. **Constraints** — repo conventions, other lanes' files, no mutating VCS but a path restore in the lane's own
+   worktree (`lane-safety.md` rule 8).
 5. **Tests** — the cases that fail before the change and pass after, plus one pin for
    neighbouring behaviour that must not change.
 6. **Verification** — the suites for the touched area, inline and synchronous, by explicit file

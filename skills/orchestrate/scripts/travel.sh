@@ -125,7 +125,7 @@ for r in "${repos[@]}"; do
     exit)
       lease=$(ts lease show)
       holder=$(sed -nE 's/.*holder=([^ ]*).*/\1/p' <<<"$lease") expires=$(sed -nE 's/.*expires=([0-9]+).*/\1/p' <<<"$lease")
-      [[ "$holder" != cloud-run:* ]] || ((${expires:-0} <= now)) || refuse "a cloud run holds the lease until $(orch_iso "$expires"): disable the routines and wait"
+      [[ "$holder" != cloud-run:* && "$holder" != cloud-refill:* ]] || ((${expires:-0} <= now)) || refuse "a cloud run holds the lease until $(orch_iso "$expires"): disable the routines and wait"
       if [[ "$apply" == yes ]]; then
         ts lease take --holder host --ttl 3600 >/dev/null || refuse "could not take the store's lease"
         ts set-mode local >/dev/null

@@ -38,6 +38,20 @@ lease() { "$SCRIPTS/travel-store.sh" lease "$@" --store "$T/store" --repo o/r; }
   [ "$(started)" = 1,2 ]   # three workers in flight, 9 among them
 }
 
+@test "refill: a full target holds back every issue but main-red, whose fix the open PRs may be waiting for" {
+  for n in 50 51 52 53 54 55; do pr "$n"; done
+  ready_issues 1 9
+  run refill
+  [ -z "$(started)" ]
+  set_issue 9 '.labels += [{name: "main-red"}]'
+  run refill
+  [ "$(started)" = 9 ]
+  # The limit on workers holds for it too.
+  forget_starts; : >"$FX/calls"
+  run refill --workers 0
+  [ -z "$(started)" ]
+}
+
 @test "refill: the target is --target, else the store's refill-target file, else 6; run has none" {
   ready_issues 1 9
   mkdir -p "$T/store/o__r"
@@ -158,6 +172,19 @@ lease() { "$SCRIPTS/travel-store.sh" lease "$@" --store "$T/store" --repo o/r; }
   ORCHESTRATE_LEASE_WAIT=0 run cyc
   [[ "$output" == *"skipped=lease-held"* ]]
   [ "$(calls waited)" -eq 2 ]
+}
+
+@test "lease: a host that came back while the pass waited keeps the work" {
+  export ORCHESTRATE_LEASE_POLL=0 ORCHESTRATE_LEASE_WAIT=60
+  ready_issues 1 2
+  printf '#!/usr/bin/env bash\n[ "$1" = 0 ] || exec /bin/sleep "$@"\n"%s/travel-store.sh" lease release --holder cloud-run:9 --store "%s" --repo o/r >/dev/null\n"%s/travel-store.sh" set-mode local --store "%s" --repo o/r >/dev/null\n' "$SCRIPTS" "$T/store" "$SCRIPTS" "$T/store" >"$T/bin/sleep"
+  chmod +x "$T/bin/sleep"
+  lease take --holder cloud-run:9 >/dev/null
+  run refill
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"skipped=mode-local"* ]]
+  [ -z "$(started)" ]
+  grep -q '^holder=none ' "$T/store/o__r/LEASE"
 }
 
 @test "refill: a local mode skips it, and --dry-run writes nothing" {

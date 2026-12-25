@@ -37,7 +37,8 @@ ENV=env_0123abc
   [ "$(jq -r '[.job_config.ccr.session_context.sources[].git_repository.url] | join(" ")' <<<"$output")" = \
     "https://github.com/o/r https://github.com/o/orchestrate-state https://github.com/tinkworks/waaagh" ]
   p=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
-  [[ "$p" == *'"$SCRIPTS/travel-cycle.sh" run --repo o/r --store "$STORE"'* ]]
+  # A pass can wait 5 minutes for refill's lease, longer than a command may run by default.
+  [[ "$p" == *'with a timeout of 10 minutes: "$SCRIPTS/travel-cycle.sh" run --repo o/r --store "$STORE"'* ]]
   [[ "$p" != *"{{"* ]]
   [[ "$(jq -r '.job_config.ccr.events[0].data.uuid' <<<"$output")" =~ ^[0-9a-f-]{36}$ ]]
   run rt render --role orchestrator --repo o/r --env "$ENV" --minute 37 --store o/s --waaagh me/w --model claude-opus-5-5

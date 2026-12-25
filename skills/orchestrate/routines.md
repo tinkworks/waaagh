@@ -204,7 +204,8 @@ hook`'s body with `RemoteTrigger create_webhook_trigger`.
 ## Add the refill routine (#666)
 
 A repository whose routines were made before #666 has no `travel: refill`, and its orchestrator goes on
-dispatching. To add it, run the lines of [Create](#create) with `role=refill`: render, create, record, hook, webhook
+dispatching. First push the orchestrator's prompt (`render --role orchestrator --update`): an older one sets no
+timeout, and its pass can now wait 5 minutes for refill's lease. Then, to add refill, run the lines of [Create](#create) with `role=refill`: render, create, record, hook, webhook
 trigger. It is made disabled; enable it with the others. From its first pass on, the orchestrator leaves dispatch to
 it. Pick a minute away from the orchestrator's.
 

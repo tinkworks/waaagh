@@ -34,7 +34,7 @@
 #   - First it compares the open issues and PRs (numbers, labels, drafts) and its limits with what its last pass
 #     saw. The same: that pass is repeated 1 hour after it, then 2, then every 4, and a start in between ends
 #     "skipped=unchanged" with no lease and no write. Anything changed: it runs at once.
-#   - Step 7 also stops at --target; step 7b asks for routing when the dispatchable issues were fewer than
+#   - Step 7 also stops at --target, except for a main-red issue; step 7b asks for routing when the dispatchable issues were fewer than
 #     twice the slots that were empty (--route-low sets a fixed number).
 #   - It journals "refill". While the last such row is under 6 hours old, run leaves steps 7 and 7b to it;
 #     with no refill routine, or a dead one, run does them itself.
@@ -266,6 +266,9 @@ if [[ "$dry" == no ]]; then
   case "$rc" in 0) ;; 4) finish lease-held ;; *) printf '%s\n' "$err" >&2; finish store-unwritable ;; esac
   leased=yes
   trap release EXIT   # a pass that dies before finish
+  # The host may have come back while this pass waited.
+  mode=$(ts mode) || { echo "travel-cycle.sh: the store could not be read" >&2; exit 3; }
+  [[ "$mode" == traveling ]] || finish mode-local
 fi
 
 # --- 2 main health -------------------------------------------------------------------------------
@@ -674,12 +677,16 @@ while IFS=$'\t' read -r n unclaimed; do
 done < <(jq -r '.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name == "cloud-dispatched"))
   | "\(.number)\t\(any(.labels[]; .name == "cloud-dispatch"))"' <<<"$issues" 2>/dev/null)
 in_flight=$inflight
-# slots: how many more workers may start now.
+# slots: how many more workers may start now; room: how many of them --target leaves for issues other than main-red.
 slots=$((wlimit - inflight))
 ((slots <= busy - live)) || slots=$((busy - live))
-[[ "$op" == run ]] || ((slots <= target - pipeline)) || slots=$((target - pipeline))
 ((slots >= 0)) || slots=0
-empty=$slots
+room=$slots
+[[ "$op" == run ]] || ((room <= target - pipeline)) || room=$((target - pipeline))
+((room >= 0)) || room=0
+empty=$room
+# The PRs that fill the target may themselves fail until main is fixed, so that fix never waits for them.
+red_issues=$(jq -r '.[] | select(any(.labels[]?; .name == "main-red")) | .number' <<<"$issues")
 # Issues another engine holds, as "number<TAB>who": the claims engine-route.sh reads. A cloud dispatch
 # counts for a day: nothing marks its row as ended while the host is off.
 held_by=$({
@@ -710,6 +717,7 @@ while read -r n; do
     unavailable=$((unavailable + 1)); continue
   fi
   ((slots > 0)) || continue
+  ((room > 0)) || grep -qx "$n" <<<"$red_issues" || continue
   rc=0 ob=$(orch_run open-blockers.sh --repo "$repo" "$n" 2>&1) || rc=$?
   # A "Blocked by" comment that didn't count is passed on whatever the answer: nobody else reads this check.
   sed -n 's/^open-blockers\.sh: \(#[0-9]*\): ignored /blocker-ignored \1 /p' <<<"$ob"
@@ -730,7 +738,7 @@ while read -r n; do
   add_label "$n" cloud-dispatch || { drop_label "$n" cloud-dispatched; say "dispatch #$n: cloud-dispatch could not be added"; continue; }
   journal label "item=$n label=cloud-dispatch"
   say "dispatch #$n"
-  dispatched=$((dispatched + 1)) inflight=$((inflight + 1)) pipeline=$((pipeline + 1)) slots=$((slots - 1))
+  dispatched=$((dispatched + 1)) inflight=$((inflight + 1)) pipeline=$((pipeline + 1)) slots=$((slots - 1)) room=$((room - 1))
 done <<<"$candidates"
 
 # --- 7b route ---------------------------------------------------------------------------------------
@@ -807,7 +815,7 @@ fi
 
 if [[ "$dry" == yes && "$handed" == no ]]; then
   least() { local m=$1 v; for v in "$@"; do ((v >= m)) || m=$v; done; echo $((m < 0 ? 0 : m)); }
-  say "workers: limit $wlimit, $in_flight in flight; this pass could start $dispatched, the next $(least "$slots" $((supply + coming))), or up to $(least "$wlimit" $((supply + coming))) if running ones end first ($supply ready now, $coming more once routed)"
+  say "workers: limit $wlimit, $in_flight in flight; this pass could start $dispatched, the next $(least "$room" $((supply + coming))), or up to $(least "$wlimit" $((supply + coming))) if running ones end first ($supply ready now, $coming more once routed)"
 fi
 
 # --- 8 hygiene -------------------------------------------------------------------------------------

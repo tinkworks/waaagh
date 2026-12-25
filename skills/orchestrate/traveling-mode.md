@@ -112,6 +112,7 @@ that backs off as the fallback. It is the routine `travel: refill`, which runs `
 
 - **How much.** It dispatches ready issues until open non-draft PRs, plus workers with no PR yet, reach
   **6**: a number in the store's `<owner>__<repo>/refill-target` file changes that. The limits below hold too.
+  The `main-red` issue doesn't wait for the target: the PRs that fill it may fail until main is fixed.
 - **More issues.** When the dispatchable ones are fewer than twice the empty slots, it asks for routing
   ("Routing while traveling"). It plans no new issues.
 - **When.** At once when a PR closes, merged or not. Otherwise the hourly schedule compares the open issues,
@@ -174,7 +175,7 @@ Each repository's folder adds three files, so each target repository has its own
 | File | Format | Rule |
 |---|---|---|
 | `MODE` | `local` or `traveling` | The orchestrator acts only on `traveling`. Only the host's toggle writes it. |
-| `LEASE` | `holder=<host\|none\|cloud-run:<id>> expires=<epoch> since=<iso>` | One writer. Details below. |
+| `LEASE` | `holder=<host\|none\|cloud-run:<id>\|cloud-refill:<id>> expires=<epoch> since=<iso>` | One writer. Details below. |
 | `journal.tsv` | `iso<TAB>actor<TAB>action<TAB>detail` | Append-only. Every merge, label, verdict and lease change gets a row. |
 
 How the lease works:

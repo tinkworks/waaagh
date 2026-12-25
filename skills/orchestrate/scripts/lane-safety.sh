@@ -4761,8 +4761,9 @@ find_excl() {
 
 # interp_code INTERPRETER WORD...: where a script interpreter gets its program (#890), in icode:
 # stdin (no script file and no code option, or `-`, /dev/stdin, /dev/fd/0), missing (a code option
-# is its last word, so under xargs the input is the code), or none (a script, code given on the
-# line, a module, or an option that only prints).
+# is its last word, so under xargs the input is the code), psub (its script file is a `<(...)`,
+# interp_rest's word for one), or none (a script, code given on the line, a module, or an option
+# that only prints).
 interp_code() {
   local c=$1 w o ch; shift
   icode=none
@@ -4770,14 +4771,19 @@ interp_code() {
     w=$1; shift
     case "$c:$w" in
       *:- | *:/dev/stdin | *:/dev/fd/0) icode=stdin; return 0 ;;
+      *:"$OP<(") icode=psub; return 0 ;;
+      # php's words after -- are arguments, never a script file.
+      php:--) icode=stdin; return 0 ;;
       *:--) break ;;
       node*:-e | node*:-p | node*:-pe | node*:--eval | node*:--print | php:-r) if (($#)); then icodew=$1; else icode=missing; fi; return 0 ;;
       node*:--eval=* | node*:--print=*) icodew=${w#*=}; return 0 ;;
       node*:--test | node*:--run | node*:--run=* | node*:-c | node*:--check) return 0 ;;
       *:--version | *:--help | *:--help-* | *:-h | node*:-v | php:-v | php:-i | php:-m | python*:-V | ruby:--copyright) return 0 ;;
-      php:-f | php:-S) return 0 ;;
+      # A file, code or an address, glued or the next word.
+      php:-[fSRBEF]* | php:-r?* | php:--file=* | php:--run=* | php:--process-*=* | php:--server=*) return 0 ;;
       # A syntax check runs nothing (ruby -c: below). Not perl -c, which runs BEGIN blocks.
-      php:-l | php:-nl | php:--syntax-check) return 0 ;;
+      # php -w and -s print the source.
+      php:-l | php:-nl | php:--syntax-check | php:-w | php:--strip | php:-s | php:--syntax-highlight) return 0 ;;
       # Options whose value is the next word.
       python*:-W | python*:-X | python*:--check-hash-based-pycs | node*:-r | node*:--require | node*:--import | node*:--loader | \
         node*:--experimental-loader | node*:-C | node*:--conditions | node*:--env-file | perl:-I | ruby:-I | ruby:-r | ruby:-C | ruby:-E | php:-d | php:-c)
@@ -4790,7 +4796,8 @@ interp_code() {
         while [[ -n "$o" ]]; do
           ch=${o:0:1} o=${o:1}
           case "$c$ch" in
-            python*m) [[ -n "$o" ]] || (($#)) || icode=missing; return 0 ;;
+            # Under xargs the input then names the module, as it names the file of `xargs python3`.
+            python*m) return 0 ;;
             python*c | perl[eE] | rubye) if [[ -n "$o" ]]; then icodew=$o; elif (($#)); then icodew=$1; else icode=missing; fi; return 0 ;;
             rubyc) return 0 ;;
             python*[WX] | perl[MmIFixD] | ruby[IrFixKWTCE]) break ;;
@@ -4799,14 +4806,55 @@ interp_code() {
       *) return 0 ;;
     esac
   done
-  if (($# == 0)) || [[ "$1" == - || "$1" == /dev/stdin || "$1" == /dev/fd/0 ]]; then icode=stdin; fi
+  if (($# == 0)) || [[ "$1" == - || "$1" == /dev/stdin || "$1" == /dev/fd/0 ]]; then icode=stdin
+  elif [[ "$1" == "$OP<(" ]]; then icode=psub; fi
+}
+# interp_rest: the words (iw) and the stdin (sin, "" when nothing redirects it) of the command being
+# judged that stand after a `<(...)` or `>(...)` in it. The tokenizer ends the command at the
+# parenthesis, so they are in analyze's lines after the matching one (lines, pc: dynamic scope). A
+# `<(...)` that is a word, not the target of `<`, goes into iw as "$OP<(". It stops where it
+# cannot match the parentheses (a case inside).
+interp_rest() {
+  local k=$pc lv=0 l r j rt=() o g
+  [[ "$term" == sub && "${lines[k]:-}" == $'paren\036('* ]] || return 0
+  while ((k < end)); do
+    l=${lines[k]} k=$((k + 1))
+    case "$l" in
+      $'paren\036('*) lv=$((lv + 1)); continue ;;
+      $'paren\036)'*) lv=$((lv - 1)); ((lv >= 0)) || return 0; continue ;;
+      $'mark\036'* | $'bad'*) continue ;;
+      $'op\036'*) ((lv > 0)) || return 0; continue ;;
+      $'subid\036'* | $'cont\036'* | $'toolong\036'*) return 0 ;;
+    esac
+    r=${l#*$'\036'} r=${r%%$'\036'*}
+    if ((lv > 0)); then
+      [[ "$US$r$US" != *"${US}case$US"* ]] || return 0
+      continue
+    fi
+    IFS=$US read -r -a rt <<<"$r"
+    for ((j = 0; j < ${#rt[@]}; j++)); do
+      o=${rt[j]}
+      if [[ "$o" != "$OP"* ]]; then iw+=("$o"); continue; fi
+      j=$((j + 1)) g=${rt[j]:-}
+      case "${o#"$OP"}" in
+        '<<' | '0<<' | '<<-' | '0<<-' | '<<<' | '0<<<') sin='text' ;;
+        '<' | '0<')
+          if [[ "$g" == "$OP<" ]]; then sin=psub
+          elif [[ -z "$g" ]]; then iw+=("$OP<(")
+          else sin='file'; fi ;;
+      esac
+    done
+    [[ "${l%%$'\036'*}" == sub && "${lines[k]:-}" == $'paren\036('* ]] || return 0
+  done
 }
 # interp_stdin INTERPRETER WORD...: a program that comes from another's output (#890), refused as a
 # shell's script is (stdin_script). A heredoc, a here-string or a file is text on the line or a
 # script file, as for `python3 x.py`: not judged, as before.
 interp_stdin() {
-  local icode icodew=""
-  interp_code "$@"
+  local icode icodew="" iw=("$@") sin=$sin
+  if [[ -n "$psw" ]]; then sin=$psin iw+=("$OP<("); fi
+  interp_rest
+  interp_code "${iw[@]}"
   # Its code is the input itself: xargs's replace string, or what xargs_sh spelled as $xin.
   if [[ -n "$icodew" ]]; then
     unmark "$icodew"; icodew=$um
@@ -4817,7 +4865,8 @@ interp_stdin() {
     [[ $icode != missing ]] || xin_refuse "xargs $1" "it runs the code read from its input"
     return 0
   fi
-  if [[ $icode == stdin && ( -z "$sin" || $sin == psub ) ]]; then stdin_script "$1" no; fi
+  [[ $icode != psub ]] || sin=psub
+  if [[ $icode == psub || $icode == stdin && ( -z "$sin" || $sin == psub ) ]]; then stdin_script "$1" no; fi
 }
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
@@ -4825,7 +4874,8 @@ analyze_simple() {
   # argx: each word's flag (tokenize: 1, an expansion the hook cannot spell out); sin: where stdin
   # comes from, for a shell that reads its script there (#594): "\001H" L|X TEXT for a heredoc
   # or here-string (L: literal), psub for a process substitution (`<(...)`), file for `< FILE`.
-  local argx=() ti=0 sin=""
+  # psw: yes when that `<(...)` is a word (a file name), not the target of a `<`; psin: sin before it.
+  local argx=() ti=0 sin="" psw="" psin=""
   # The words an xargs sh -c script takes from the line (xargs_words, #890).
   if ((${#xpw[@]})) && [[ "$*" == *"$xin."* ]]; then
     xin_splice "$@"
@@ -4845,7 +4895,7 @@ analyze_simple() {
         '<<' | '0<<' | '<<-' | '0<<-') sin=$target ;;
         '<<<' | '0<<<') if [[ "${tok_x:ti-1:1}" == 1 ]]; then sin=$'\001'HX$target; else sin=$'\001'HL$target; fi ;;
         # `< <(CMD)` reads CMD's output: its target is the substitution's own `<` (#890).
-        '<' | '0<') if [[ -z "$target" || "$target" == "$OP<" ]]; then sin=psub; else sin='file'; fi ;;
+        '<' | '0<') if [[ -z "$target" ]]; then psw=yes psin=$sin sin=psub; elif [[ "$target" == "$OP<" ]]; then sin=psub; else sin='file'; fi ;;
       esac
       case "$t" in
         *'>&') [[ "$target" =~ ^[0-9-]+$ ]] || { filered=yes; check_write "$target" "$base" "redirect"; } ;;

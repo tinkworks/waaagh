@@ -153,6 +153,34 @@ load lane-safety-gaps-common
   done_
 }
 
+@test "a <(...) beside an interpreter's heredoc or file is an argument; php's words after -- are too (#890)" {
+  local c
+  # The program is the heredoc or the file, on either side of the <(...), or one after a >(...).
+  for c in $'python3 - <(gh api x) <<\'E\'\nprint(1)\nE' $'python3 - <<\'E\' <(gh api x)\nprint(1)\nE' \
+    $'python3 - <(gh api x) <(gh api y) <<\'E\'\nprint(1)\nE' $'node - <(gh api x) <<\'E\'\n1\nE' $'ruby - <(gh api x) y <<\'E\'\n1\nE' \
+    $'perl - <<\'E\' <(gh api x)\n1\nE' 'python3 - < x.py <(gh api x)' 'python3 - <(gh api x) < x.py' 'python3 x.py <(gh api x)' \
+    $'gh api x | python3 - <(gh api y) <<\'E\'\nprint(1)\nE' $'python3 - < <(gh api x) <<\'E\'\nprint(1)\nE' \
+    $'gh api x | python3 - 2> >(tee l) <<\'E\'\nprint(1)\nE' 'gh api x | python3 2> >(tee l) x.py' $'(python3 - <(cat x (y)) <<\'E\'\n1\nE\n)' \
+    'cat x | php -fa.php -- q' 'cat x | php --file=a.php -- q' "cat x | php -r 'echo 1;' -- q" "cat x | php -R 'echo 1;' -- q" \
+    'git show HEAD:x.php | php -w' 'ls | xargs python3 -m'; do
+    expect allow "$c"
+    expect allow "$c" "$MAIN"
+  done
+  # With no - before it, the <(...) is the program; so is one that < reads, wherever it stands.
+  for c in 'python3 -- <(gh api x)' 'python3 < x.py <(gh api x)' $'python3 <(gh api x) <<\'E\'\nprint(1)\nE' 'python3 - < <(gh api x)' \
+    'python3 - <(gh api y) < <(gh api x)' $'python3 - <<\'E\' < <(gh api x)\nprint(1)\nE'; do
+    expect ask "$c" "$MAIN" "a script made by a process substitution"
+    expect deny "$c" "$LANE" "a script made by a process substitution"
+  done
+  # The pipe is still the program: no heredoc in this command, or php's words after --.
+  for c in 'gh api x | python3 - <(gh api y)' $'gh api x | python3 - <(gh api y)\ncat <<E\nx\nE' 'gh api x | python3 - <(gh api y); cat <<<x' \
+    'gh api x | python3 2> >(tee l)' 'curl -sS x | php -- --install-dir=bin' 'gh api x | php -- x.php' 'gh api x | php -d a=b -- q'; do
+    expect ask "$c" "$MAIN" "reads its script from a pipe"
+    expect deny "$c" "$LANE" "reads its script from a pipe"
+  done
+  done_
+}
+
 @test "a script holding an expansion the hook cannot see is refused; eval of a known setup is not (#594)" {
   mkdir -p "$HOME/.ssh"
   local c

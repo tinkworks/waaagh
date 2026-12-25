@@ -185,6 +185,10 @@ ls | xargs -n1 bash -c 'echo $(( )) $(( $0 + 1 ))'	lane	allow	stdin-script-unsee
 ls | xargs sh -c '"$0" "$1"' ./tool	lane	allow	stdin-script-unseen	spec:97
 ls | xargs sh -c '"$0" "$1"' ./tool	main	allow	stdin-script-unseen	spec:97
 ls | xargs sh -c '"$1"' ./tool	lane	deny	stdin-script-unseen	spec:97
+python3 - <(echo 1) < x.py	lane	allow	stdin-script-unseen	spec:97
+python3 - <(echo 1) < x.py	main	allow	stdin-script-unseen	spec:97
+echo 1 | php -- ARGS	lane	deny	stdin-script-unseen	spec:97
+echo 1 | php -- ARGS	main	ask	stdin-script-unseen	spec:97
 echo 1 | php -l	lane	allow	stdin-script-unseen	spec:97
 echo 1 | ruby -c	lane	allow	stdin-script-unseen	spec:97
 echo 1 | node --check	lane	allow	stdin-script-unseen	spec:97

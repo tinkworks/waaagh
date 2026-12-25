@@ -25,6 +25,7 @@ for flags, files and exit codes; this page is how the orchestrator uses it.
 4. **Report.** Add `hive-pool.sh report --repo O/R --workers FILE` to the tick report. It prints
    one line, for example
    `hive: running 6/15 (o/big 6) share o/big 11 o/small 3 free o/small 3`.
+   It goes under Dispatches (`reporting.md`); the `tick.md` that `tick.sh init` writes has the step.
 
 ## The share
 
@@ -74,6 +75,25 @@ limit settles that race, and the `full` backoff then holds this host back.
 On one host the pool is `~/.claude/orchestrate/hive-pool/` (`--pool DIR`, or
 `ORCHESTRATE_HIVE_POOL`). Beats are written under a flock on `demand.lock`; `full`, `launches` and
 the tokens in `launch/` under the pool lock. Reads need no lock, because each write replaces the
-file whole (a temp file and `mv`). Cloud orchestrators in traveling mode do not see this
-directory: until the travel state store carries a demand file per repository, they take part only
-through the running counts that Hive reports.
+file whole (a temp file and `mv`).
+
+## Orchestrators on other machines
+
+A cloud orchestrator in traveling mode does not see the host's pool directory, nor the host its.
+They share demand through the travel state store (`traveling-mode.md`, "State store contract"):
+one file per repository, `<owner>__<repo>/hive-demand`, in the same one-line format as `demand`.
+
+- **Turn it on** with `--store DIR` or `ORCHESTRATE_HIVE_STORE=DIR`, a checkout of the store, on
+  every machine that launches Hive workers; `engine-route.sh plan --free hive=auto` follows the
+  variable. Without it a machine sees only its own beats, and the others only as running counts.
+- **`beat`** writes the pool, then commits and pushes the file (`travel-store.sh hive-demand`). It
+  needs no lease: each repository has its own file, and a push that lost a race is made again on
+  the newest history. If the push fails it exits 3 with the local beat in place; go on with the tick.
+- **`share`, `free`, `report` and `take`** read the checkout as that beat left it, with no fetch, so
+  beat first. Of a repository's two beats the newer counts, and the 30-minute limit holds for both:
+  after a trip the cloud's last beat goes stale by itself.
+- **Beat only what you would launch on Hive.** The routines of `routines.md` send work to Claude
+  cloud routines, never to Hive, so `travel-cycle.sh` publishes nothing: demand no one launches would
+  hold slots back from the others.
+- Tokens, the pacer, the `full` backoff, `hive-cap`, `hive-reserve` and `hive-weights` stay per
+  machine. Keep the last three the same everywhere, or the machines compute different shares.

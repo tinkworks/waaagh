@@ -425,3 +425,102 @@ beat() { ORCHESTRATE_NOW=$((ORCHESTRATE_NOW - ${3:-0})) "$HP" beat --repo "$1" -
   [ "$output" = "full until 2026-09-27T13:00:00Z" ]
   [ "$(cat "$POOL/full")" = "until=1790514000" ]
 }
+
+# two_stores: a bare state store with two checkouts, $T/host and $T/cloud: two machines.
+two_stores() {
+  T=$BATS_TEST_TMPDIR
+  git init -q --bare -b main "$T/store.git"
+  git clone -q "$T/store.git" "$T/host" 2>/dev/null
+  git -C "$T/host" commit -q --allow-empty -m init && git -C "$T/host" push -q origin HEAD:main
+  git clone -q "$T/store.git" "$T/cloud" 2>/dev/null
+}
+# on MACHINE CMD...: hive-pool.sh as that machine: its own pool directory, its own checkout.
+on() { local m=$1; shift; "$HP" "$@" --pool "$T/$m-pool" --store "$T/$m"; }
+
+@test "store: orchestrators on two machines split the slots by both demands (#725)" {
+  two_stores
+  run on cloud beat --repo O/Away --demand 20
+  [ "$status" -eq 0 ]
+  [ "$output" = "beat o/away demand=20 at 2026-09-27T12:00:00Z" ]
+  [ "$(git -C "$T/store.git" show main:O__Away/hive-demand)" = "$(printf 'o/away\tdemand=20\tbeat=2026-09-27T12:00:00Z')" ]
+  on host beat --repo o/home --demand 20
+  run on host share --running ""
+  [ "${lines[0]}" = "o/away share=7 demand=20 running=0" ]
+  [ "${lines[1]}" = "o/home share=7 demand=20 running=0" ]
+  # take reads it too: 7 is o/home's share, not 14.
+  run on host take --repo o/home --running o/home=7
+  [ "$status" -eq 4 ]
+  # The cloud sees the host's beat once its own next beat has brought its checkout up to date.
+  on cloud beat --repo O/Away --demand 20
+  run on cloud free --repo o/away --running ""
+  [ "$output" = 7 ]
+  # Without a store the host sees only itself.
+  run "$HP" free --repo o/home --running "" --pool "$T/host-pool"
+  [ "$output" = 14 ]
+  # The variable does what the flag does, also through engine-route.sh.
+  ORCHESTRATE_HIVE_STORE="$T/host" run "$HP" free --repo o/home --running "" --pool "$T/host-pool"
+  [ "$output" = 7 ]
+}
+
+@test "store: the newer beat of one repository counts, and a stale one gives its share back (#725)" {
+  two_stores
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW - 1801)) on cloud beat --repo o/r --demand 9
+  on host beat --repo o/b --demand 20
+  run on host share --running ""
+  [ "${lines[0]}" = "o/b share=14 demand=20 running=0" ]
+  [ "${lines[1]}" = "o/r share=0 demand=0 running=0" ]
+  # The pool's newer beat wins over the store's older one, and the other way round.
+  beat_line() { printf 'o/r\tdemand=%s\tbeat=%s\n' "$1" "$2"; }
+  beat_line 3 2026-09-27T11:59:00Z >"$T/host-pool/demand"
+  beat_line 5 2026-09-27T11:58:00Z >"$T/host/o__r/hive-demand"
+  run on host share --running ""
+  [[ "$output" == *"o/r share=3 demand=3 "* ]]
+  beat_line 5 2026-09-27T12:00:00Z >"$T/host/o__r/hive-demand"
+  run on host share --running ""
+  [[ "$output" == *"o/r share=5 demand=5 "* ]]
+}
+
+@test "store: a line that is malformed, too large, for another folder or from the future is skipped (#725)" {
+  two_stores
+  local at=beat=2026-09-27T12:00:00Z
+  mkdir -p "$T/host"/{o__fine,o__other,o__huge,o__junk,o__late,o__soon,o__link}
+  printf 'o/fine\tdemand=2\t%s\no/second\tdemand=9\t%s\n' "$at" "$at" >"$T/host/o__fine/hive-demand"
+  printf 'o/victim\tdemand=9\t%s\n' "$at" >"$T/host/o__other/hive-demand"
+  printf 'o/huge\tdemand=99999999999999999999\t%s\n' "$at" >"$T/host/o__huge/hive-demand"
+  printf 'demand is 4\n' >"$T/host/o__junk/hive-demand"
+  printf 'o/late\tdemand=9\tbeat=2026-09-27T12:05:01Z\n' >"$T/host/o__late/hive-demand"
+  printf 'o/soon\tdemand=1\tbeat=2026-09-27T12:05:00Z\n' >"$T/host/o__soon/hive-demand"
+  printf 'o/link\tdemand=1\t%s\n' "$at" >"$T/line"; ln -s "$T/line" "$T/host/o__link/hive-demand"
+  run on host share --running ""
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'o/fine share=2 demand=2 running=0\no/soon share=1 demand=1 running=0')" ]
+}
+
+@test "store: campaigns on one host that beat together through one checkout all land (#725)" {
+  two_stores
+  local n pids=()
+  for n in 1 2 3 4 5; do on host beat --repo "o/r$n" --demand "$n" >"$T/out.$n" 2>&1 & pids+=($!); done
+  for n in "${pids[@]}"; do wait "$n" || { cat "$T"/out.*; false; }; done
+  for n in 1 2 3 4 5; do
+    [[ "$(git -C "$T/store.git" show "main:o__r$n/hive-demand")" == "o/r$n"$'\t'"demand=$n"$'\t'* ]]
+  done
+  [ -z "$(git -C "$T/host" status --porcelain)" ]
+}
+
+@test "store: a push that fails is exit 3 and keeps the local beat; bad flags are exit 2 (#725)" {
+  two_stores
+  mv "$T/store.git" "$T/gone.git"
+  run on host beat --repo o/a --demand 4
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"not in the store"* ]]
+  grep -q $'^o/a\tdemand=4\t' "$T/host-pool/demand"
+  run hp share --running "" --store "$T/nowhere"
+  [ "$status" -eq 2 ]
+  run hp share --running "" --store ""
+  [ "$status" -eq 2 ]
+  run hp full --store "$T/host"
+  [ "$status" -eq 2 ]
+  # The variable alone does not get in the way of full.
+  ORCHESTRATE_HIVE_STORE="$T/host" run hp full
+  [ "$status" -eq 0 ]
+}

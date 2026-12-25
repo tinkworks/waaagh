@@ -16,7 +16,9 @@ one word ("none") or left out; the order never changes.
    merge instead. Name the newest verified-green SHA when a release is due.
 2. **Merges** — PRs merged since the last report (number and title), and any admin merge with its
    evidence.
-3. **Dispatches** — lanes started (issue, route, model) and lanes ended without a PR.
+3. **Dispatches** — lanes started (issue, route, model) and lanes ended without a PR. With Hive in
+   use, also the one `hive:` line `hive-pool.sh report --repo O/R --workers FILE` prints: slots
+   running, each repository's share, this one's free slots (`hive-pool.md`).
 4. **Closes** — issues closed, each with how (`fixed`, `duplicate`, `completed` with its owner
    decision or evidence).
 5. **Owner blockers** — every open owner-only step, in the format below, newest first; then every

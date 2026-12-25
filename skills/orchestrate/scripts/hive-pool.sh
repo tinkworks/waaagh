@@ -4,11 +4,13 @@
 # share is computed from those beats and the running count Hive reports, never from local launch
 # records. Doctrine: skills/orchestrate/hive-pool.md.
 #
-# Usage: hive-pool.sh <command> [--repo OWNER/REPO] [options] [--pool DIR]
+# Usage: hive-pool.sh <command> [--repo OWNER/REPO] [options] [--pool DIR] [--store DIR]
 #   beat --repo O/R --demand N
 #             write or replace this repository's line `<repo><TAB>demand=<n><TAB>beat=<iso>` in
 #             <pool>/demand, under a flock on <pool>/demand.lock (temp file + mv). N: the issues
 #             engine-route.sh would give Hive with unlimited slots, plus PRs waiting on a Hive repair.
+#             With --store, then also <store>/<owner>__<repo>/hive-demand, committed and pushed
+#             (travel-store.sh hive-demand); a failed push is exit 3, the pool's line stays written.
 #   share  (--workers FILE | --running SPEC)
 #             one line per repository with a beat or a running worker, highest share first:
 #             `<repo> share=<s> demand=<d> running=<r>` (demand 0 when its beat is stale)
@@ -42,6 +44,12 @@
 #              running` (N + M): a list cut by its limit still gives the right total.
 #   --running  owner/repo=N[,owner/repo=N...]: the running counts, instead of --workers
 #   --pool     the pool directory; default $ORCHESTRATE_HIVE_POOL, else <state root>/hive-pool
+#   --store    a checkout of the travel state store, for orchestrators on different machines (#725);
+#              default $ORCHESTRATE_HIVE_STORE, else none. beat pushes to it; share, free, report and
+#              take also count the hive-demand file of every repository in it, as the checkout is now (no
+#              fetch: the tick's beat brought it up to date). The newer of a repository's two beats
+#              counts. A store line is skipped when it is malformed, names another repository than its
+#              folder, asks for more than 1000 or is dated more than 300 s after now
 # Numbers: cap, reserve, demand and every running count are whole numbers up to 1000; a larger one
 #   exits 2.
 # Pool files (all optional): hive-cap (one number, default 15), hive-reserve (default 1, kept for
@@ -56,10 +64,10 @@
 #   then one slot at a time goes to the one with the lowest (share + 1) / weight (ties: higher
 #   weight, then name) that is still below its demand. No share exceeds its demand. Repository names
 #   are compared and printed in lower case.
-# Env: ORCHESTRATE_HIVE_POOL, ORCHESTRATE_HIVE_POOL_LOCK_WAIT (seconds, default 30),
+# Env: ORCHESTRATE_HIVE_POOL, ORCHESTRATE_HIVE_STORE, ORCHESTRATE_HIVE_POOL_LOCK_WAIT (seconds, default 30),
 #      ORCHESTRATE_STATE_DIR, ORCHESTRATE_NOW (tests only)
 # Exit: 0 ok | 2 usage, or a bad hive-cap, hive-reserve or hive-weights | 3 the lock could not be
-#       taken or the beat, full, launches or token could not be written | 4 take: no free slot
+#       taken or the beat (--store: its push), full, launches or token could not be written | 4 take: no free slot
 #       (the share is used, the account is full, or a `full` backoff is on) | 5 take: the pacer,
 #       20 launches in the last 60 s
 set -euo pipefail
@@ -76,7 +84,7 @@ case "${1:-}" in
   beat | share | free | report | full | take | release) cmd=$1; shift ;;
   *) echo "hive-pool.sh: unknown command: ${1:-<none>}" >&2; orch_usage >&2; exit 2 ;;
 esac
-repo="" demand="" workers="" running="" running_set=no pool="" for_s="" token=""
+repo="" demand="" workers="" running="" running_set=no pool="" store="" store_set=no for_s="" token=""
 while (($#)); do
   case "$1" in
     --repo) repo=${2:-}; shift 2 ;;
@@ -84,6 +92,7 @@ while (($#)); do
     --workers) workers=${2:-}; shift 2 ;;
     --running) running=${2:-}; running_set=yes; shift 2 ;;
     --pool) pool=${2:-}; shift 2 ;;
+    --store) store=${2:-}; store_set=yes; shift 2 ;;
     --for) for_s=${2:-}; shift 2 ;;
     --token) token=${2:-}; shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
@@ -122,6 +131,14 @@ else
     done
   fi
 fi
+if [[ "$cmd" == full || "$cmd" == release ]]; then
+  [[ "$store_set" == no ]] || usage_err "$cmd takes no --store: backoffs and tokens stay in the pool"
+else
+  [[ "$store_set" == yes ]] || store=${ORCHESTRATE_HIVE_STORE:-}
+  [[ "$store_set" == no && -z "$store" ]] || [[ -n "$store" && -d "$store/.git" ]] ||
+    usage_err "--store must be a git checkout of the travel state store, not: ${store:-<empty>}"
+fi
+repo_as_given=$repo   # the store's folder keeps the name's case
 repo=$(tr '[:upper:]' '[:lower:]' <<<"$repo")
 
 if [[ -z "$pool" ]]; then
@@ -141,6 +158,12 @@ if [[ "$cmd" == beat ]]; then
     printf '%s\tdemand=%d\tbeat=%s\n' "$repo" "$((10#$demand))" "$at"
   } >"$tmp" 2>/dev/null && mv "$tmp" "$pool/demand" ||
     { rm -f "$tmp"; echo "hive-pool.sh: cannot write $pool/demand" >&2; exit 3; }
+  if [[ -n "$store" ]]; then
+    # Still under the lock: two campaigns' beats on one host never run git in this checkout at once.
+    # Git does not get the lock's descriptor: a background gc would hold it after this script ends.
+    "$here/travel-store.sh" hive-demand "$demand" --store "$store" --repo "$repo_as_given" >/dev/null 9>&- ||
+      { echo "hive-pool.sh: the beat is in $pool/demand but not in the store $store" >&2; exit 3; }
+  fi
   echo "beat $repo demand=$((10#$demand)) at $at"
   exit 0
 fi
@@ -241,16 +264,33 @@ else
 fi
 demand_lines=""
 [[ ! -f "$pool/demand" ]] || demand_lines=$(cat "$pool/demand")
+# Other machines' beats: each folder of the store speaks only for its own repository.
+store_lines=""
+if [[ -n "$store" ]]; then
+  for f in "$store"/*__*/hive-demand; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    ns=${f%/hive-demand}
+    store_lines+=$(awk -F'\t' -v ns="${ns##*/}" -v max="$max_n" 'NR == 1 {
+      r = tolower($1); d = r; sub(/\//, "__", d); n = $2; sub(/^demand=/, "", n)
+      if (NF == 3 && r ~ /^[a-z0-9._-]+\/[a-z0-9._-]+$/ && d == tolower(ns) && $2 ~ /^demand=[0-9]+$/ && length(n) <= 4 && n + 0 <= max) print
+      exit
+    }' "$f")$'\n'
+  done
+fi
 
 # pool_jq CMD EXTRA: the share, free or report answer; EXTRA is one repository per line, each
 # counted as one more running worker of it (take's recent launches and held tokens).
 pool_jq() {
   jq -rn --arg cmd "$1" --arg repo "$repo" --argjson cap "$cap" --argjson reserve "$reserve" \
     --argjson now "$now" --argjson full "$full_until" --arg counts "$counts" --arg extra "$2" \
-    --arg demand "$demand_lines" --arg weights "$weights" "$pool_prog"
+    --arg demand "$demand_lines" --arg store "$store_lines" --arg weights "$weights" "$pool_prog"
 }
 pool_prog='
   def lines: split("\n") | map(sub("\r$"; "")) | map(select(length > 0));
+  def beats: lines[] | split("\t") | select(length == 3)
+    | select((.[1] | test("^demand=[0-9]+$")) and (.[2] | startswith("beat="))) | . as $l
+    | ($l[2] | ltrimstr("beat=") | try fromdateiso8601 catch null) as $t | select($t != null)
+    | {repo: ($l[0] | ascii_downcase), demand: ($l[1] | ltrimstr("demand=") | tonumber), at: $t};
   ([$cap - $reserve, 0] | max) as $P
   | (reduce ($weights | lines[] | split(" ") | map(select(length > 0))) as $w ({}; .[$w[0] | ascii_downcase] = ($w[1] | tonumber))) as $wt
   | (reduce ($counts | lines[] | split("\t")) as $c ({}; .[$c[0]] = ($c[1] | tonumber))) as $cnt0
@@ -258,12 +298,9 @@ pool_prog='
   | ($cnt["="] // 0) as $total
   | ($cnt | del(.["="])) as $run
   | ($now < $full) as $isfull
-  # The last beat of each repository; a line that does not parse is skipped.
-  | (reduce ($demand | lines[] | split("\t") | select(length == 3)
-        | select((.[1] | test("^demand=[0-9]+$")) and (.[2] | startswith("beat="))) | . as $l
-        | ($l[2] | ltrimstr("beat=") | try fromdateiso8601 catch null) as $t | select($t != null)
-        | {repo: ($l[0] | ascii_downcase), demand: ($l[1] | ltrimstr("demand=") | tonumber), at: $t})
-      as $b ({}; .[$b.repo] = $b)) as $beats
+  # The newest beat of each repository, from the pool or the store; a line that does not parse is skipped.
+  | (reduce (($demand | beats), ($store | beats | select(.at <= $now + 300))) as $b ({};
+      if (.[$b.repo].at // $b.at) <= $b.at then .[$b.repo] = $b else . end)) as $beats
   | [$beats[] | select(.demand >= 1 and ($now - .at) <= 1800) | . + {weight: ($wt[.repo] // 1)}] as $act
   | (reduce $act[] as $a ({}; .[$a.repo] = $a.demand)) as $dem
   | ($act | sort_by(-.weight, .repo)) as $ord

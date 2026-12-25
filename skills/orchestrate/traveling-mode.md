@@ -175,13 +175,14 @@ Its root is a state root:
 - files of a repository-specific loop that predates these scripts may sit in a subdirectory of
   that folder.
 
-Each repository's folder adds three files, so each target repository has its own lease:
+Each repository's folder adds these files, so each target repository has its own lease:
 
 | File | Format | Rule |
 |---|---|---|
 | `MODE` | `local` or `traveling` | The orchestrator acts only on `traveling`. Only the host's toggle writes it. |
 | `LEASE` | `holder=<host\|none\|cloud-run:<id>\|cloud-refill:<id>> expires=<epoch> since=<iso>` | One writer. Details below. |
 | `journal.tsv` | `iso<TAB>actor<TAB>action<TAB>detail` | Append-only. Every merge, label, verdict and lease change gets a row. |
+| `hive-demand` | `<owner>/<repo><TAB>demand=<n><TAB>beat=<iso>` | Only where an orchestrator launches Hive workers: its demand on the account's slots, replaced each tick by `hive-pool.sh beat --store` and needing no lease (`hive-pool.md`). |
 
 How the lease works:
 

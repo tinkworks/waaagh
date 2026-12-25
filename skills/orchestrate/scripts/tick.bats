@@ -237,6 +237,13 @@ tick() { "$SCRIPTS/tick.sh" "$@" --repo o/r; }
   [ -z "$output" ]
 }
 
+@test "the tick.md that init writes reports the hive: line (#725)" {
+  run tick init
+  [ "$status" -eq 0 ]
+  grep -qF 'hive-pool.sh" beat' "$ST/tick.md"
+  grep -qF '(hive: running ...) in the report' "$ST/tick.md"
+}
+
 @test "no GitHub call is made" {
   tick init
   tick set lanes 4 --quote q

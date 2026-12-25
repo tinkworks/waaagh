@@ -37,12 +37,15 @@
 #             `memories=<n> feedback=<n> new=<n> known=<n> superseded=<n> incomplete=<n> failed=<n>`
 # Env: ORCHESTRATE_LEARNINGS_CONSOLIDATE_EVERY (default 10) learnings added between passes.
 # Exit: 0 ok | 2 usage | 3 refused (id exists, unknown id, repo-scope upstream) | 9 the upstream
-#       issue was sent but its URL is unknown (see <state dir>/ops/upstream-<id>.json)
+#       issue was sent but its URL is unknown (see <state dir>/ops/upstream-<id>.json) | upstream
+#       --create: 11 erk found a secret in the learning, 12 not scanned (no erk): no issue was opened
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority low
 
 usage() { orch_usage >&2; exit 2; }
@@ -347,6 +350,7 @@ Trigger: $(fm "$f" trigger). Source event: $(fm "$f" source). Roles: $(fm "$f" r
       printf 'repo: %s\ntitle: %s\n\n%s\n' "$up" "$ititle" "$body"
       exit 0
     fi
+    outgoing_refuse "learning $id" "$ititle"$'\n\n'"$body" "take the secret out of $f" || exit $?
     journal="$state/ops/upstream-$id.json"
     orch_journal "$journal" "$(jq -cn --arg up "$up" --arg id "$id" --arg at "$(orch_iso "$(orch_now)")" \
       '{op: "upstream-learning", repo: $up, learning: $id, state: "intent", started_at: $at}')"

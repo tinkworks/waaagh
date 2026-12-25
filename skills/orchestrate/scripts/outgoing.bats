@@ -156,8 +156,51 @@ no_key() {
   [ "$status" -eq 11 ]
   [[ "$output" == *"message to decisions"* ]]
   no_key
+  # Held text could be sent without its line in decisions.md, so a question is not held.
+  [[ "$output" == *"ask again without the secret"* && "$output" != *"outgoing.sh release"* ]]
+  [ ! -e "$STATE/held" ]
   [ "$(cat "$STATE/decisions.md" 2>/dev/null | grep -c Rotate || true)" -eq 0 ]
   [ ! -s "$STATE/relay.tsv" ]
+}
+
+@test "a released repair brief goes out as that repair only, not as the lane of its issue" {
+  local args=(--fixtures none --env env_1 --source u)
+  run C payload "${args[@]}" --brief-ref repair --pr 9 --note "push with $KEY"
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"repair brief for o/r#7 PR #9"* ]]
+  O release --id h1 >/dev/null
+  run C payload "${args[@]}" --released h1
+  [ "$status" -eq 3 ]
+  run C payload "${args[@]}" --brief-ref repair --pr 8 --released h1
+  [ "$status" -eq 3 ]
+  run C payload "${args[@]}" --brief-ref repair --pr 9 --released h1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"cloud repair of PR #9"* && "$output" == *"$MARK"* ]]
+  no_key
+}
+
+@test "decision.sh record posts and writes nothing when the decision or a step has a key" {
+  # The stub gh fails every call: the scan comes before the first read.
+  run "$SCRIPTS/decision.sh" record --repo o/r --issue 7 --text "Rotate $KEY."
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"decision for #7"*"line 1 column"*"without the secret"* && "$output" != *"unexpected gh call"* ]]
+  no_key
+  run "$SCRIPTS/decision.sh" record --repo o/r --issue 7 --text "Rotate it." --step "revoke $KEY"
+  [ "$status" -eq 11 ]
+  no_key
+  [ ! -s "$STATE/decisions.log" ]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run "$SCRIPTS/decision.sh" record --repo o/r --issue 7 --text "Ship it."
+  [ "$status" -eq 12 ]
+  [[ "$output" != *"unexpected gh call"* ]]
+}
+
+@test "learning.sh upstream --create opens no issue for a learning with a key" {
+  mkdir -p "$STATE/learnings"
+  printf -- '---\nid: 2026-11-08-t\ntitle: T\nscope: global\n---\nUse %s.\n' "$KEY" >"$STATE/learnings/2026-11-08-t.md"
+  run "$SCRIPTS/learning.sh" upstream --repo o/r --id 2026-11-08-t --create
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"learning 2026-11-08-t"*"take the secret out of"* && "$output" != *"$KEY"* ]]
+  [ ! -e "$STATE/ops/upstream-2026-11-08-t.json" ]
 }
 
 @test "hive-brain.sh render refuses what erk finds, and renders nothing without erk" {

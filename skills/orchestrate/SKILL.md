@@ -392,7 +392,7 @@ Everything a campaign must remember lives in one directory per repository:
 | `briefs/`, `lane-rules.md` | you | filled role briefs; repository rules for every lane |
 | `learnings/` | `learning.sh` | one file per learning (rule, why, how to apply, date, source), `INDEX.md` (in `campaign.json` as `.learnings`), `history.log` of superseded rules (`learnings.md`) |
 | `lanes.tsv` | you | lanes: worktree, branch, issues, files, agent, status (last column; `done`, `merged`, `closed`, `abandoned` end a lane); an external agent lane is keyed `ext:<session ID>` (`external-agents.md`) |
-| `held/` | `outgoing.sh`, `relay.sh`, `cloud-dispatch.sh` | texts erk found a secret in (#759): the redacted form, the report and whether it was released, never the original |
+| `held/` | `outgoing.sh`, `relay.sh`, `cloud-dispatch.sh`, `review-followup.sh` | texts erk found a secret in (#759): the redacted form, the report and whether it was released, never the original |
 | `external-dispatch.log` | `external-lane.sh` | one `epoch agent issues` line per external agent dispatch, for its hourly cap |
 | `cloud-sessions.tsv`, `hive-watch.tsv` | `cloud-dispatch.sh`; you | cloud dispatches (one row shape, from the script only); Hive workers we own, with `hive_follow`'s `after` and last activity |
 | `decisions.md`, `decisions.log` | you; `decision.sh` | owner-decision queue, one `- [ ] #N question — options — recommend: X — what it blocks` line each, `- [x]` once recorded on the issue; every recorded decision |

@@ -498,7 +498,8 @@ render_brief() {
 # outgoing_brief: sets msg to the text a session of issue N gets, once erk finds nothing in it;
 # exits 11 when it is held, 12 when it could not be scanned.
 outgoing_brief() {
-  local what="brief for $repo#$issue"
+  # With its kind and PR: a released repair brief must not go out as the lane of its issue.
+  local what="${brief_ref:+$brief_ref }brief for $repo#$issue${pr:+ PR #$pr}"
   if [[ -n "$released" ]]; then msg=$(outgoing_released "$state" "$released" "$what") || exit $?
   elif [[ -n "$brief_ref" ]]; then msg=$(prompt_line) || exit $?
   else msg=$(render_brief) || exit $?; fi

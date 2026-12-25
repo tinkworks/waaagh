@@ -35,6 +35,7 @@ case "$1" in prs-open) ( source "$LIB"; orch_pr_counts o/r <"$FX/prs.json" ) ;; 
   stub gh-read.sh 'r=${@: -1}; case "$r" in *"/statuses"*) s=${r#*commits/}; s=${s%%/*}; cat "$FX/statuses-$s.json" 2>/dev/null || echo "[]" ;;
   *"/pulls/"*) cat "$FX/pull-${r##*/}.json" 2>/dev/null || echo "{}" ;;
   *"/pulls?state=closed&head=o:work/"*) h=${r#*head=o:work/}; cat "$FX/closed-${h%%-auto*}.json" 2>/dev/null || echo "[]" ;;
+  *"/issues/"*"/comments?"*) i=${r#*issues/}; i=${i%%/*}; [ ! -f "$FX/no-comments-$i" ] || exit 5; cat "$FX/comments-$i.json" 2>/dev/null || echo "[]" ;;
   *"/events"*) i=${r#*issues/}; cat "$FX/events-${i%%/*}.json" 2>/dev/null || echo "[]" ;; *) echo "[]" ;; esac'
   # gh: logs every call; creating an issue answers its number (--jq .number).
   printf '#!/usr/bin/env bash\necho "gh $*" >>"$FX/calls"\ncase "$*" in *"repos/o/r/issues -f title="*) echo 77 ;; esac\n' >"$T/bin/gh"; chmod +x "$T/bin/gh"

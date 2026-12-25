@@ -87,6 +87,7 @@
 #               dispatch of the last 24 hours): add cloud-dispatched, then cloud-dispatch, until
 #               --workers are in flight or --busy labels are live. In flight: every issue with either
 #               label, but not one whose open PR's dispatch is over --stale-hours old
+#               An issue whose last worker opened no PR and commented instead waits for a newer comment: see answer()
 #   7b route    fewer than --route-low dispatchable --ready-label issues left after step 7 (no worker
 #               label, no open PR closing them, not found blocked): ask worker-triage to route the
 #               oldest --route-cap unrouted open issues (no route label, no skip label, not
@@ -244,6 +245,40 @@ untaken() {
     $3 == "label" { if (on) c = 0; on = 1 }
     $3 == "label-stale" { c++; on = 0 }
     END { print (on ? 0 : c) + 0 }' "$sdir/journal.tsv"
+}
+# ended_empty ITEM: "FROM<tab>TO" of ITEM's latest dispatch, if a worker took it and it ended with no PR: from the
+# dispatch to the pass that found it ended (label-stale on cloud-dispatched, per the journal; under --dry-run
+# that may be this pass, unjournaled: $ended_now). A start by hand has no row of its own: it began after the last end.
+ended_now=" "
+ended_empty() {
+  local x=""
+  [[ -f "$sdir/journal.tsv" ]] || return 0
+  [[ "$dry" == no || "$ended_now" != *" $1 "* ]] || x=$(orch_iso "$now")
+  awk -F'\t' -v i="item=$1 " -v x="$x" 'function over(at) { if (e != "") t = e; e = at }
+    index($4 " ", i) != 1 { next }
+    $3 == "label-cleared" { t = e = ""; next }
+    ($4 " ") !~ / label=cloud-dispatch(ed)? / { next }
+    $3 == "label" { t = $1; e = "" }
+    $3 == "label-stale" { if (($4 " ") ~ / label=cloud-dispatch /) t = e = ""; else over($1) }
+    END { if (x != "") over(x); if (t != "" && e != "") print t "\t" e }' "$sdir/journal.tsv"
+}
+# answer ITEM: the link of the comment in which ITEM's last worker said why it opened no PR, or nothing. On
+# 2026-12-25 23 of 24 dispatches made after one ended with no merged PR again. It is the only comment by someone
+# who counts since that dispatch, and made before it ended: a later one is news, and the issue may go again. A
+# worker writes with the owner's login, so an owner's only comment during a run is taken for it. "Blocked by #N" is no
+# answer: open-blockers.sh reads it, and lets the issue go once #N is closed. Exit 1: unreadable.
+answer() {
+  local span c
+  span=$(ended_empty "$1")
+  [[ -n "$span" ]] || return 0
+  c=$(read_json "repos/$repo/issues/$1/comments?since=${span%%$'\t'*}&per_page=100") || return 1
+  jq -r --arg t "${span%%$'\t'*}" --arg e "${span#*$'\t'}" --arg n "$1" --arg app "$app" --arg me "$me" --arg repo "${repo//./\\.}" "$ORCH_BY_OWNER_JQ"'
+    [.[] | select(.created_at > $t and (trusted_author($app) or ($me != "" and .user.login == $me)))]
+    | select(length == 1 and .[0].created_at <= $e) | .[0]
+    | select([(.body // "") | gsub("\\b(no longer|not|isn.t)\\s+blocked\\s+by\\b"; ""; "i") | split("\n")[]
+        | select(test("\\bblocked\\s+by\\b"; "i")) | sub("^.*?\\bblocked\\s+by\\b"; ""; "i")
+        | (scan("(?:^|[^\\w/])#(\\d+)\\b"), scan("github\\.com/" + $repo + "/issues/(\\d+)"; "i")) | .[0] | select(. != $n)] == [])
+    | .html_url' <<<"$c" 2>/dev/null
 }
 hours_since() { echo $(( (now - $(jq -rn --arg t "$1" '$t | fromdateiso8601' 2>/dev/null || echo "$now")) / 3600 )); }
 
@@ -518,6 +553,7 @@ while IFS=$'\t' read -r n upd; do
     for_owner < <(orch_ignored_prs "$prs" "[$n]" | sed 's/^/pr-ignored /')
     drop_label "$n" cloud-dispatched
     journal label-stale "item=$n label=cloud-dispatched idle_h=$age"
+    ended_now+="$n "
   fi
   cleared+="$n "
 done < <(jq -r '.[] | select(any(.labels[]?; .name == "cloud-dispatched")) | "\(.number)\t\(.updatedAt)"' <<<"$items" 2>/dev/null)
@@ -746,13 +782,21 @@ done < <(jq -r --arg l "$ready_label" --argjson t "$triage_asked" '[.[] | select
   | sort_by([all(.labels[]; .name != "main-red"), .number]) | .[].number' <<<"$issues")
 candidates=${candidates%$'\n'}
 for_owner < <(orch_ignored_prs "$prs" "$(jq -Rsc 'split("\n") | map(select(. != "") | tonumber)' <<<"$candidates")" | sed 's/^/pr-ignored /')
-unavailable=0   # candidates with an open PR closing them, given up on, or found blocked
+unavailable=0   # candidates with an open PR closing them, given up on, answered, or found blocked
 while read -r n; do
   [[ "$n" =~ ^[0-9]+$ ]] || continue
   if grep -qx "$n" <<<"$closed_by"; then unavailable=$((unavailable + 1)); continue; fi
   if (($(starts "$n" cloud-dispatch) >= max_starts)); then
     for_owner <<<"gave up dispatch #$n https://github.com/$repo/issues/$n: $max_starts workers ended without a merged PR; cloud-dispatch by hand starts one more"
     unavailable=$((unavailable + 1)); continue
+  fi
+  # Main's fix is never held up by an answer.
+  if ! grep -qx "$n" <<<"$red_issues"; then
+    said=$(answer "$n") || { say "not dispatched #$n: the comments since its last dispatch are unreadable"; unavailable=$((unavailable + 1)); continue; }
+    if [[ -n "$said" ]]; then
+      for_owner <<<"answered dispatch #$n $said: its last worker opened no pull request, and that comment was made meanwhile; a newer one by you, a member or the App, or cloud-dispatch by hand, starts one more"
+      unavailable=$((unavailable + 1)); continue
+    fi
   fi
   ((slots > 0)) || continue
   ((room > 0)) || grep -qx "$n" <<<"$red_issues" || continue

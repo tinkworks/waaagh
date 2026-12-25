@@ -91,6 +91,14 @@ request and ten workers in three minutes (#904). The order of the labels now kee
   `work/<N>-auto` PR, a push or a posted status starts the count again. One count never restarts: a PR gets 6 automatic repairs in all
   (`--repair-total`), since a repair that pushes one failing head after another is always at a new head. A label nobody took, which the
   stale rule removes, is no start: spent usage or a dropped event gives nothing up. The worker's label, added by hand, starts one more at any time.
+- **A worker that answers.** One that finds nothing it can do opens no PR and says why in a comment on the
+  issue. That issue is not dispatched again: the pass lists it under `for the owner:` ("answered dispatch
+  ...", with the link) until a newer comment by an owner, a member or the App (a refill routine that is backing off sees
+  one up to 4 hours later; `cloud-dispatch` by hand is immediate). A worker writes with the owner's login, so an owner's comment
+  during a run whose worker says nothing is taken for the answer; the line shows its link. A merged `work/<N>-auto` PR frees
+  it too. "Blocked by #N" is no answer: the issue goes again once #N is closed. The `main-red` issue is never
+  held up this way. By the journals and comments of `tinkworks` (2026-12-24 23:40 to 2026-12-25 15:30 UTC) this
+  would have stopped 38 dispatches; of the 24 of them that had ended, 1 led to a merged PR.
 - **Triage and the fix lane take turns.** No issue is dispatched while `cloud-triage` or
   `cloud-triaging` is on it. Left on the `main-red` issue by a dead run, they go after 3 hours.
 - **What is left.** A label added by somebody else, or by a CI tick, in the minute between the start and
@@ -490,7 +498,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    PR is never pushed to: on a conflict the pass comments `@dependabot rebase`, once per head; a
    failing check waits for the host.
 7. **Dispatch.** (Steps 7 and its Route are refill's while that routine is alive.) Add `cloud-dispatched`, then `cloud-dispatch`, to `cloud-ready` issues that have no `hold` label,
-   no other engine on them (`hive: in progress`, `hive-ready`, an active `lanes.tsv` row, a dispatch of the
+   no answer by their last worker (above), no other engine on them (`hive: in progress`, `hive-ready`, an active `lanes.tsv` row, a dispatch of the
    last day in `cloud-sessions.tsv`), no PR that counts and no open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
    by an owner, a member or the App), up to the
    workers in flight (above).

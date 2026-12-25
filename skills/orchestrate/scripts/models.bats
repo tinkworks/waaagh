@@ -147,6 +147,62 @@ guard() { # guard [extra args]: the guard over main...feat
   [ "$status" -eq 1 ]
 }
 
+# invariant TEXT: a body that says invariant-changed: yes, then TEXT.
+invariant() { printf 'invariant-changed: yes\n\n%s\n' "$1" >"$T/body"; guard --body-file "$T/body"; }
+ENTRY='## Changed invariants
+- `models/lock/Lock.tla` `Mutex`: at most one holder at a time'
+
+@test "stale-guard: invariant-changed: yes with its listed model changed: passes (#496)" {
+  guard_repo; change scripts/lock.sh models/lock/Lock.tla
+  invariant "$ENTRY"
+  [ "$status" -eq 0 ]
+  invariant "**Changed invariants:**"$'\n'"${ENTRY#*$'\n'}"
+  [ "$status" -eq 0 ]
+}
+
+@test "stale-guard: invariant-changed: yes without the model change fails, whatever model-unaffected says (#496)" {
+  guard_repo; change scripts/lock.sh
+  invariant "$ENTRY"$'\n\nmodel-unaffected: only a comment changed'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"models/lock/Lock.tla holds a changed invariant, but did not change"* ]]
+}
+
+@test "stale-guard: invariant-changed: yes is checked when no covered script changed (#496)" {
+  guard_repo; change README.md
+  invariant "$ENTRY"
+  [ "$status" -eq 1 ]
+}
+
+@test "stale-guard: invariant-changed: yes that lists no invariant, or only the placeholder, fails (#496)" {
+  guard_repo; change scripts/lock.sh models/lock/Lock.tla
+  local s
+  for s in 'No list.' '## Changed invariants' $'## Changed invariants\n- `models/<dir>/<file>` `<Invariant>`: <what it says>' \
+    $'## Changed invariants\n- `models/lock/Lock.tla` `Mutex`:' $'## Findings\n- `models/lock/Lock.tla` `Mutex`: x' \
+    $'## Changed invariants\n## Findings\n- `models/lock/Lock.tla` `Mutex`: x'; do
+    invariant "$s"
+    [ "$status" -eq 1 ] || { printf '%s\n%s\n' "$s" "$output"; false; }
+    [[ "$output" == *"no invariant is listed"* ]]
+  done
+}
+
+@test "stale-guard: a listed file outside the coverage map's models fails (#496)" {
+  guard_repo; change scripts/lock.sh models/lock/Lock.tla
+  invariant "$ENTRY"$'\n- `scripts/lock.sh` `Other`: x'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"scripts/lock.sh is not under a model directory"* ]]
+}
+
+@test "stale-guard: invariant-changed: no leaves the guard as it was (#496)" {
+  guard_repo; change scripts/lock.sh
+  printf 'invariant-changed: no\n' >"$T/body"
+  guard --body-file "$T/body"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"stale-model: scripts/lock.sh"* ]]
+  printf 'invariant-changed: no\nmodel-unaffected: a comment\n' >"$T/body"
+  guard --body-file "$T/body"
+  [ "$status" -eq 0 ]
+}
+
 @test "stale-guard: usage errors exit 2" {
   guard_repo
   run "$REPO/models/stale-guard.sh" --root "$G" --base main

@@ -4489,6 +4489,55 @@ find_excl() {
   return 1
 }
 
+# interp_code INTERPRETER WORD...: where a script interpreter gets its program (#890), in icode:
+# stdin (no script file and no code option, or `-`, /dev/stdin, /dev/fd/0), missing (a code option
+# is its last word, so under xargs the input is the code), or none (a script, code given on the
+# line, a module, or an option that only prints).
+interp_code() {
+  local c=$1 w o ch; shift
+  icode=none
+  while (($#)); do
+    w=$1; shift
+    case "$c:$w" in
+      *:- | *:/dev/stdin | *:/dev/fd/0) icode=stdin; return 0 ;;
+      *:--) break ;;
+      node*:-e | node*:-p | node*:-pe | node*:--eval | node*:--print | php:-r) (($#)) || icode=missing; return 0 ;;
+      node*:--eval=* | node*:--print=* | node*:--test | node*:--run | node*:--run=* | node*:-c | node*:--check) return 0 ;;
+      *:--version | *:--help | *:--help-* | *:-h | node*:-v | php:-v | php:-i | php:-m | python*:-V | ruby:--copyright) return 0 ;;
+      php:-f | php:-S) return 0 ;;
+      # Options whose value is the next word.
+      python*:-W | python*:-X | python*:--check-hash-based-pycs | node*:-r | node*:--require | node*:--import | node*:--loader | \
+        node*:--experimental-loader | node*:-C | node*:--conditions | node*:--env-file | perl:-I | ruby:-I | ruby:-r | ruby:-C | ruby:-E | php:-d | php:-c)
+        (($# == 0)) || shift ;;
+      *:--*) : ;;
+      node*:-* | php:-*) : ;;
+      *:-?*)
+        # A cluster (-Ic, -lane): a letter that takes the rest as its value ends it.
+        o=${w#-}
+        while [[ -n "$o" ]]; do
+          ch=${o:0:1} o=${o:1}
+          case "$c$ch" in
+            python*[cm] | perl[eE] | rubye) [[ -n "$o" ]] || (($#)) || icode=missing; return 0 ;;
+            python*[WX] | perl[MmIFixD] | ruby[IrFixKWTCE]) break ;;
+          esac
+        done ;;
+      *) return 0 ;;
+    esac
+  done
+  if (($# == 0)) || [[ "$1" == - || "$1" == /dev/stdin || "$1" == /dev/fd/0 ]]; then icode=stdin; fi
+}
+# interp_stdin INTERPRETER WORD...: a program that comes from another's output (#890), refused as a
+# shell's script is (stdin_script). A heredoc, a here-string or a file is text on the line or a
+# script file, as for `python3 x.py`: not judged, as before.
+interp_stdin() {
+  local icode
+  interp_code "$@"
+  if [[ $via_xargs == yes ]]; then
+    [[ $icode != missing ]] || glob_refuse ls-xargs-code "xargs $1" "it runs the code read from its input, which the hook cannot see; write it to a file and read it first"
+    return 0
+  fi
+  if [[ $icode == stdin && ( -z "$sin" || $sin == psub ) ]]; then stdin_script "$1" no; fi
+}
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
   local args=() t i v wrc gwt="" gdir="" gcom="" gplus="" gpre=() via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no rm_quiet=no
@@ -4508,7 +4557,8 @@ analyze_simple() {
       case "$t" in
         '<<' | '0<<' | '<<-' | '0<<-') sin=$target ;;
         '<<<' | '0<<<') if [[ "${tok_x:ti-1:1}" == 1 ]]; then sin=$'\001'HX$target; else sin=$'\001'HL$target; fi ;;
-        '<' | '0<') if [[ -z "$target" ]]; then sin=psub; else sin='file'; fi ;;
+        # `< <(CMD)` reads CMD's output: its target is the substitution's own `<` (#890).
+        '<' | '0<') if [[ -z "$target" || "$target" == "$OP<" ]]; then sin=psub; else sin='file'; fi ;;
       esac
       case "$t" in
         *'>&') [[ "$target" =~ ^[0-9-]+$ ]] || { filered=yes; check_write "$target" "$base" "redirect"; } ;;
@@ -4643,6 +4693,8 @@ analyze_simple() {
     [[ $plain == yes ]] && record_vars "$term" "$depth" $nredir "${args[@]}"
     return 0
   fi
+  # An xargs sh -c script whose command word is the input (`{}`, "$0", "$@") runs that input (#890).
+  if [[ "${args[i]}" == "$xin"* ]]; then glob_refuse ls-xargs-code "xargs sh -c" "it runs commands read from xargs's input, which the hook cannot see; write them to a file and read it first"; return 0; fi
   local c=${args[i]##*/}
   # The GNU tools by their g-prefixed names (Homebrew coreutils and findutils on macOS, #389).
   case "$c" in grm | gunlink | gln | gcp | gmv | ginstall | gtee | gtouch | gtruncate | gdd | gfind | grmdir | gshred) c=${c#g} ;; bfs) c="find" ;; esac
@@ -5469,6 +5521,10 @@ analyze_simple() {
       else sh_cidx ${a[@]+"${a[@]}"}; ((shc < 0 || shc >= n)) || { scs=("${a[shc]}") scx=("${ax[shc]:-0}"); }; fi
       # No script word: the shell reads its script from stdin (sh_stdin, #594).
       if ((${#scs[@]} == 0)) && [[ $via_xargs == no ]] && sh_stdin "$c" ${a[@]+"${a[@]}"}; then stdin_script "$c" no; fi
+      # `xargs sh -c` with nothing after it: each input is the script (#890).
+      if ((${#scs[@]} == 0 && n > 0)) && [[ $via_xargs == yes && "${a[n-1]}" =~ ^(-[A-Za-z]*c|--command)$ ]]; then
+        glob_refuse ls-xargs-code "xargs $c -c" "it runs the script read from its input, which the hook cannot see; write it to a file and read it first"
+      fi
       for ((k = 0; k < ${#scs[@]}; k++)); do
         # A script holding an expansion the hook cannot see runs code it cannot judge (#594).
         if [[ ${scx[k]} == 1 ]]; then
@@ -5478,6 +5534,7 @@ analyze_simple() {
         # Under xargs: xargs_script (#566, #580).
         if [[ $via_xargs == yes ]]; then xargs_script "xargs $c -c" "${scs[k]}"; else analyze "${scs[k]}" "$base" $((depth + 1)); fi
       done ;;
+    python | python[0-9]* | node | nodejs | perl | ruby | php) interp_stdin "$c" ${a[@]+"${a[@]}"} ;;
     eval)
       # eval runs in this shell: a cd in it moves the cwd the rest of the command sees (#385).
       local cds=$cd_count

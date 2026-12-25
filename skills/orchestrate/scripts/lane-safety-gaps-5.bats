@@ -40,6 +40,36 @@ load lane-safety-gaps-common
   done_
 }
 
+@test "code from a program's output is refused through < <(), xargs and a bare interpreter; data is not (#890)" {
+  local c
+  for c in 'sh < <(gh api x)' 'bash -s 0< <(gh api x)' 'python3 < <(gh api x)' 'python3 <(gh api x)'; do
+    expect ask "$c" "$MAIN" "a script made by a process substitution"
+    expect deny "$c" "$LANE" "a script made by a process substitution"
+  done
+  for c in 'gh api x | xargs -0 sh -c' 'gh api x | xargs bash -lc' "gh api x | xargs -I{} sh -c '{}'" "gh api x | xargs sh -c '\$0'" \
+    "gh api x | xargs sh -c '\"\$@\"' _" "gh api x | xargs -I{} sh -c 'eval \"{}\"'" 'gh api x | xargs python3 -c' \
+    'gh api x | xargs -0 node -e' 'gh api x | xargs perl -ne' 'gh api x | xargs php -r'; do
+    expect ask "$c" "$MAIN" "read from"
+    expect deny "$c" "$LANE" "read from"
+  done
+  for c in 'gh api x | python3' 'gh api x | python3 -' 'gh api x | python3 -I -W ignore -' 'gh api x | python3.12' 'gh api x | /usr/bin/python3' \
+    'gh api x | env python3' 'gh api x | (true; python3)' 'gh api x | node' 'gh api x | node --input-type=module' 'gh api x | node -r m -' \
+    'gh api x | perl' 'gh api x | perl -w /dev/stdin' 'gh api x | ruby -' 'gh api x | php' 'gh api x | python3 --'; do
+    expect ask "$c" "$MAIN" "reads its script from a pipe"
+    expect deny "$c" "$LANE" "reads its script from a pipe"
+  done
+  # Pins: a script, a module or code on the line makes the pipe data; a file and a heredoc as before.
+  for c in "gh api x | python3 -c 'print(1)'" "gh api x | python3 -Ic 'print(1)'" 'gh api x | python3 x.py' 'gh api x | python3 -W ignore x.py' \
+    'gh api x | python3 -m json.tool' "gh api x | node -e '1'" "gh api x | node -pe '1'" 'gh api x | node x.js' \
+    "gh api x | perl -lane 'print'" "gh api x | perl -0777 -ne 'print'" "gh api x | perl -MJSON -e '1'" "gh api x | ruby -rjson -e '1'" \
+    "gh api x | php -r '1;'" "python3 -c 'print(1)' < <(gh api x)" 'python3 - < x.py' 'cat y | python3 < x.py' 'python3 --version | cat' 'python3' \
+    $'gh api x | python3 - <<\'E\'\nprint(1)\nE' 'gh api x | xargs python3 x.py' "ls | xargs python3 -c 'print(1)'" \
+    "gh api x | xargs -I{} sh -c 'echo {}'" "gh api x | xargs -n1 sh -c 'echo \"\$0\"'" 'bash x.sh < <(gh api x)' 'ls | head && python3'; do
+    expect allow "$c"
+  done
+  done_
+}
+
 @test "a script holding an expansion the hook cannot see is refused; eval of a known setup is not (#594)" {
   mkdir -p "$HOME/.ssh"
   local c

@@ -160,6 +160,21 @@ echo true | (true; sh)	lane	deny	stdin-script-unseen	spec:97
 sh <(echo true)	lane	deny	stdin-script-unseen	spec:97
 . <(echo true)	lane	deny	stdin-script-unseen	spec:97
 source <(echo true)	lane	deny	stdin-script-unseen	spec:97
+sh < <(echo true)	lane	deny	stdin-script-unseen	spec:97
+sh < <(echo true)	main	ask	stdin-script-unseen	spec:97
+echo true | xargs -0 sh -c	lane	deny	stdin-script-unseen	spec:97
+echo true | xargs -0 sh -c	main	ask	stdin-script-unseen	spec:97
+echo true | xargs -I{} sh -c '{}'	lane	deny	stdin-script-unseen	spec:97
+echo true | xargs -I{} sh -c '{}'	main	ask	stdin-script-unseen	spec:97
+echo 1 | python3	lane	deny	stdin-script-unseen	spec:97
+echo 1 | python3	main	ask	stdin-script-unseen	spec:97
+echo 1 | node -	lane	deny	stdin-script-unseen	spec:97
+echo 1 | node -	main	ask	stdin-script-unseen	spec:97
+echo 1 | xargs python3 -c	lane	deny	stdin-script-unseen	spec:97
+echo 1 | xargs python3 -c	main	ask	stdin-script-unseen	spec:97
+echo 1 | python3 x.py	lane	allow	stdin-script-unseen	spec:97
+echo 1 | python3 -c 'print(1)'	lane	allow	stdin-script-unseen	spec:97
+python3 - < x.py	lane	allow	stdin-script-unseen	spec:97
 sh x.sh	lane	allow	stdin-script-unseen	spec:97
 sh < x.sh	lane	allow	stdin-script-unseen	spec:97
 sh -c "$X"	main	ask	script-expansion	spec:98

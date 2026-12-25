@@ -254,7 +254,7 @@ age_min() { perl -e '$t = time - 60 * $ARGV[1]; utime($t, $t, $ARGV[0]) or exit 
   sleep 0 & dead=$!
   wait "$dead"
   mkdir -p "$L"
-  printf '%s\n%s\nlane-x\n' "$dead" "Thu Jan 1 00:00:00 2026" >"$L/owner"
+  printf '%s\n%s\nlane-x\n' "$dead" "Mon Jan 1 00:00:00 1990" >"$L/owner"
   # Another lane holds the flock (it is judging this lock, or has broken it and builds): hands off.
   hold_flock "$T/build/shared/$F--apk.flock"
   run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
@@ -276,7 +276,7 @@ age_min() { perl -e '$t = time - 60 * $ARGV[1]; utime($t, $t, $ARGV[0]) or exit 
 @test "a lock whose pid is alive with another start time (a reused pid) is broken (#523)" {
   F=$(fp "$T/a") L="$T/build/shared/$(fp "$T/a")--apk.lock"
   mkdir -p "$L"
-  printf '%s\n%s\nlane-x\n' "$$" "Thu Jan 1 00:00:00 2026" >"$L/owner"
+  printf '%s\n%s\nlane-x\n' "$$" "Mon Jan 1 00:00:00 1990" >"$L/owner"
   run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
   [ "$status" -eq 0 ]
   [[ "$stderr" == *"breaking the stale build lock of $F--apk (holder $$)"* ]]
@@ -312,14 +312,14 @@ age_min() { perl -e '$t = time - 60 * $ARGV[1]; utime($t, $t, $ARGV[0]) or exit 
   mkdir -p "$L"
   # Judged dead (pid 1 runs with another start time; kill -0 may be refused, ps still sees it), but
   # an older copy's owner lands before the re-read: not removed.
-  printf '1\n%s\nlane-x\n' "Thu Jan 1 00:00:00 2026" >"$L/owner"
+  printf '1\n%s\nlane-x\n' "Mon Jan 1 00:00:00 1990" >"$L/owner"
   printf '%s\n1000\nlane-old\n' "$$" >"$T/swap"
   PS_SWAP="$T/swap" PS_LOCK="$L" run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
   [ "$status" -eq 75 ]
   [[ "$stderr" == *"still being built by lane-old"* ]]
   [ "$(sed -n 1p "$L/owner")" = "$$" ]
   # Pid 1 with another start time and nothing else changing: broken.
-  printf '1\n%s\nlane-x\n' "Thu Jan 1 00:00:00 2026" >"$L/owner"
+  printf '1\n%s\nlane-x\n' "Mon Jan 1 00:00:00 1990" >"$L/owner"
   run --separate-stderr sb --class verify --name apk --dir "$T/a" --wait 0 -- mkapk
   [ "$status" -eq 0 ]
   [[ "$stderr" == *"breaking the stale build lock of $F--apk (holder 1)"* ]]
@@ -328,7 +328,7 @@ age_min() { perl -e '$t = time - 60 * $ARGV[1]; utime($t, $t, $ARGV[0]) or exit 
   wait "$dead"
   L2="$T/build/shared/$F--two.lock"
   mkdir -p "$L2"
-  printf '%s\n%s\nlane-y\n' "$dead" "Thu Jan 1 00:00:00 2026" >"$L2/owner"
+  printf '%s\n%s\nlane-y\n' "$dead" "Mon Jan 1 00:00:00 1990" >"$L2/owner"
   touch "$L2/other"
   run sb --class verify --name two --dir "$T/a" --wait 0 -- mkapk
   [ "$status" -eq 75 ]
@@ -413,7 +413,7 @@ paused() { wait_for "$T/p/buried"; }
   sleep 0 & dead=$!
   wait "$dead"
   mkdir -p "$R/$F--two.lock"
-  printf '%s\n%s\nlane-x\n' "$dead" "Thu Jan 1 00:00:00 2026" >"$R/$F--two.lock/owner"
+  printf '%s\n%s\nlane-x\n' "$dead" "Mon Jan 1 00:00:00 1990" >"$R/$F--two.lock/owner"
   ORCHESTRATE_SHARED_BUILD_TEST_PAUSE="$T/p" "$SCRIPTS/shared-build.sh" --class verify --name two --dir "$T/a" -- mkapk >/dev/null 2>&1 3>&- &
   a=$!
   paused

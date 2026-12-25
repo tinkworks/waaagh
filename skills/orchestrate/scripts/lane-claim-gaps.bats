@@ -91,7 +91,7 @@ add() { "$SCRIPTS/lane-claim.sh" add --worktree "$1" --branch "work/$2-x" --issu
   wait "$dead"
   mkdir "$STATE/.lanes.lock"
   echo "$dead" >"$STATE/.lanes.lock/pid"
-  echo "Thu Jan 1 00:00:00 2026" >"$STATE/.lanes.lock/start"
+  echo "Mon Jan 1 00:00:00 1990" >"$STATE/.lanes.lock/start"
   ORCHESTRATE_LANE_CLAIM_WAIT=2 run --separate-stderr add wt-a 1 a.ts
   [ "$status" -eq 0 ]
   [ "$output" = "ok: lane wt-a claimed issues 1 files a.ts" ]
@@ -104,7 +104,7 @@ add() { "$SCRIPTS/lane-claim.sh" add --worktree "$1" --branch "work/$2-x" --issu
   printf 'wt-a\twork/1-a\t1\ta.ts\t-\tactive\n' >"$STATE/lanes.tsv"
   mkdir "$STATE/.lanes.lock"
   echo "$$" >"$STATE/.lanes.lock/pid"
-  echo "Thu Jan 1 00:00:00 2026" >"$STATE/.lanes.lock/start"
+  echo "Mon Jan 1 00:00:00 1990" >"$STATE/.lanes.lock/start"
   ORCHESTRATE_LANE_CLAIM_WAIT=2 run --separate-stderr "$SCRIPTS/lane-claim.sh" set --worktree wt-a --status done --repo o/r
   [ "$status" -eq 0 ]
   [ "$output" = "lane wt-a: done" ]
@@ -225,7 +225,7 @@ tombs() { find "$STATE" -maxdepth 1 -name '.lanes.lock.dead.*' | wc -l | tr -d '
   wait "$dead"
   mkdir "$STATE/.lanes.lock"
   echo "$dead" >"$STATE/.lanes.lock/pid"
-  echo "Thu Jan 1 00:00:00 2026" >"$STATE/.lanes.lock/start"
+  echo "Mon Jan 1 00:00:00 1990" >"$STATE/.lanes.lock/start"
   ORCHESTRATE_LANE_CLAIM_TEST_PAUSE="$BATS_TEST_TMPDIR/p" "$SCRIPTS/lane-claim.sh" add --worktree wt-a --branch work/1-x --issues 1 --files a.ts --repo o/r >/dev/null 2>&1 3>&- &
   a=$!
   wait_for "$BATS_TEST_TMPDIR/p/buried"

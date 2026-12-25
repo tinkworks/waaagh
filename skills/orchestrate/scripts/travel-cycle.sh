@@ -127,8 +127,9 @@ while (($#)); do
     *) echo "travel-cycle.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-for v in "$merge_cap" "$review_cap" "$repair_cap" "$busy" "${wlimit:-0}" "$stale_h" "${route_low:-0}" "$route_cap" "$route_h" "$route_again_h"; do
-  [[ "$v" =~ ^[0-9]+$ ]] || { echo "travel-cycle.sh: caps and --stale-hours must be numbers" >&2; exit 2; }
+for v in merge_cap review_cap repair_cap busy wlimit stale_h route_low route_cap route_h route_again_h; do
+  [[ -n "${!v}" || "$v" != wlimit && "$v" != route_low ]] || continue   # not given: set below
+  [[ "${!v}" =~ ^[0-9]{1,9}$ ]] && printf -v "$v" %d "$((10#${!v}))" || { echo "travel-cycle.sh: caps and --stale-hours must be numbers" >&2; exit 2; }
 done
 route_low=${route_low:-$((busy * 2))}
 [[ "$repo" == */* && -n "$store" && -n "$holder" ]] || { echo "travel-cycle.sh: --repo, --store and --holder are required" >&2; exit 2; }

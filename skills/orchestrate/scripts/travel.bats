@@ -57,6 +57,28 @@ store_file() { git -C "$T/store" show "origin/main:o__r/$1" 2>/dev/null; }
   [[ "$output" == *"already says MODE=traveling"* ]]
 }
 
+@test "the ci-judge setting travels, and one the owner took off the host does not come back from the store (#755)" {
+  echo "mek my-mek" >"$SD/ci-judge"
+  tr_ enter --app-id 1 --apply >/dev/null
+  [ "$(store_file ci-judge)" = "mek my-mek" ]
+  # The cloud's scripts use the store as their state directory: mek judges there too.
+  run env ORCHESTRATE_STATE_DIR="$T/store" "$SCRIPTS/mek-check.sh" judge --repo o/r
+  [ "$status" -eq 0 ]
+  [ "$output" = my-mek ]
+  tr_ exit --apply >/dev/null
+  [ "$(cat "$SD/ci-judge")" = "mek my-mek" ]
+  rm "$SD/ci-judge"
+  run tr_ enter --app-id 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"o/r: would remove the store's old ci-judge (the host has none)"* ]]
+  [ -f "$T/store/o__r/ci-judge" ]
+  tr_ enter --app-id 1 --apply >/dev/null
+  [ "$(store_file MODE)" = traveling ]
+  [ -z "$(store_file ci-judge)" ]
+  run env ORCHESTRATE_STATE_DIR="$T/store" "$SCRIPTS/mek-check.sh" judge --repo o/r
+  [ "$status" -eq 3 ]
+}
+
 @test "enter refuses a live merge loop, a live device lock, or anything resembling a credential" {
   mkdir -p "$SD/loops"; touch "$SD/loops/merge.heartbeat"
   run tr_ enter --app-id 1 --apply

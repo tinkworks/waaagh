@@ -944,6 +944,7 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
 - **mek as the CI gate.** With the line `mek` in `<state dir>/ci-judge` (written on the owner's word, once
   mek's pipeline covers what CI does), `pr-ready.sh` and `main-health.sh` take mek's one check as the
   answer, and `"$SCRIPTS/mek-check.sh" why` says why it is red. Without the file nothing changes.
+  `travel.sh enter` takes the setting along; to switch it off during a trip, write `off` in the store's copy.
 - A classifier that reads only PR workflows misses push and default-branch runs; feed it both.
 - On slow platforms, setup and hook timeouts often surface as unnamed or anonymous failures:
   triage them as timeout headroom, not regression.

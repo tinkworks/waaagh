@@ -16,6 +16,10 @@
 #             an owner decision for the decision session (decision.sh send calls this): the reply
 #             contract is "ACK <id>" and "ANSWER <id>" with the owner's words, scope and what is
 #             open. Once acknowledged it is never overdue: the owner answers when it suits them.
+#   send ... --released ID   instead of --text and --owner-quote: the redacted text of a message to
+#             the same peer that was held, once released (outgoing.sh)
+#             Every send and resend is scanned with erk first. A finding holds it: nothing is
+#             recorded or printed to pass on, and stderr has the report for the owner (exit 11).
 #   resend --id ID   the resend-once rule for a queued Hive message past its window: prints the
 #             call again with a "same as before; ignore duplicates" note and restarts the window;
 #             a second resend is refused (exit 3): tell the owner the worker may be stuck.
@@ -66,6 +70,7 @@
 #       naming an id sent to another peer, a queue to an idle worker, a second resend, a guard)
 #       | 4 check found overdue messages | 5 reply had no ACK/DONE line for an open message of
 #       that peer | 6 hive-ack found a cursor jump | 7 another run holds the lock (nothing written)
+#       | 11 held: erk found a secret | 12 not scanned (no erk, or it failed), so not sent
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -73,6 +78,8 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 # shellcheck source=_ledger_lock.sh
 source "$here/_ledger_lock.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority normal
 
 usage() { orch_usage >&2; exit 2; }
@@ -84,7 +91,7 @@ case "$cmd" in
   *) usage ;;
 esac
 repo="" to="" text="" quote="" date="" ref="" id="" new="" evidence="" note="" from="" open=no
-hive="" intent="" session="" follow="" after="" conflict=""
+hive="" intent="" released="" outgoing_report="" session="" follow="" after="" conflict=""
 ack_within=30 done_within=240
 while (($#)); do
   case "$1" in
@@ -98,6 +105,7 @@ while (($#)); do
     --conflict) conflict=$2; shift 2 ;;
     --from) from=$2; shift 2 ;;
     --text) text=$2; shift 2 ;;
+    --released) released=$2; shift 2 ;;
     --owner-quote) quote=$2; shift 2 ;;
     --date) date=$2; shift 2 ;;
     --ref) ref=${2#\#}; shift 2 ;;
@@ -114,7 +122,8 @@ while (($#)); do
 done
 peer_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]*$ ]]; }
 case "$cmd" in
-  send) [[ "$intent" == decision && -z "$hive" ]] || [[ -n "$text" && -z "$hive$intent$new" ]] || [[ -n "$text" && -z "$to" ]] || usage
+  send) if [[ -n "$released" ]]; then [[ -z "$text$quote" ]] || usage; text=$released; fi # filled in below
+    [[ "$intent" == decision && -z "$hive" ]] || [[ -n "$text" && -z "$hive$intent$new" ]] || [[ -n "$text" && -z "$to" ]] || usage
     if [[ -n "$hive" ]]; then peer_ok "$hive" && [[ "$intent" == steer || "$intent" == queue ]] || usage; to="hive:$hive"; fi
     [[ -n "$text" ]] || usage
     peer_ok "$to" && [[ -z "$new" || "$new" =~ ^[a-z_-]+$ ]] || usage
@@ -203,19 +212,32 @@ used_ids() {
     { grep -oE ' — (sent|not delivered) \([0-9-]+, r[0-9]+\)' "$state/decisions.md" || true; } | sed 's/.*, //; s/)$//'
 }
 
+# compose: sets message, what the peer reads before the reply contract, once erk finds nothing in it.
+# It runs before the lock: a held message takes no id and leaves the ledger as it was.
+compose() {
+  local what="message to $to" line
+  if [[ -n "$released" ]]; then
+    message=$(outgoing_released "$state" "$released" "$what") || return $?
+    text=$message
+  else
+    [[ -n "$date" ]] || date=$(orch_iso "$now" | cut -c1-10)
+    message=""
+    if [[ -n "$quote" ]]; then
+      message+="Owner ($date), verbatim:"$'\n'
+      while IFS= read -r line || [[ -n "$line" ]]; do message+="> $line"$'\n'; done <<<"$quote"
+      message+=$'\n'
+    fi
+    message+="$text"
+  fi
+  outgoing_gate "$state" "$what" "$message"
+}
+
 send() {
   local n body
   # More than 9 digits is a damaged line, not an id.
   n=$(used_ids | awk '/^r[0-9]+$/ && length($0) <= 10 { v = substr($0, 2) + 0; if (v > m) m = v } END { print m + 1 }')
   id="r$n"
-  [[ -n "$date" ]] || date=$(orch_iso "$now" | cut -c1-10)
-  body=""
-  if [[ -n "$quote" ]]; then
-    body+="Owner ($date), verbatim:"$'\n'
-    while IFS= read -r line || [[ -n "$line" ]]; do body+="> $line"$'\n'; done <<<"$quote"
-    body+=$'\n'
-  fi
-  body+="$text"$'\n\n'
+  body="$message"$'\n\n'
   if [[ "$intent" == decision ]]; then
     body+="Reply \"ACK $id\" when this is in your queue. Ask the owner one question at a time, first the one that unblocks the most, when it suits them, and start no other work. Then reply \"ANSWER $id\" with the date, the owner's exact words (or the option they chose, marked \"wording mine, choice theirs\"), what it covers and what is still open. [relay $id]"
   else
@@ -242,6 +264,13 @@ resend() {
   # A Hive row from the relay.sh before #455 has no intent or resend count: steer, 0 resends.
   count=$(field "$r" 10) intent=$(field "$r" 9)
   if (("${count:-0}" >= 1)); then echo "relay.sh: $id was resent once already; send no more: tell the owner $peer may be stuck" >&2; return 3; fi
+  # A message from before the scan (#759) may hold a secret: then it is not sent again.
+  local scan=0
+  outgoing_scan "$(<"$state/relay/$id.txt")" || scan=$?
+  if ((scan == 1)); then
+    echo "relay.sh: $id not sent again: erk found what looks like a secret in it (${outgoing_report//$'\n'/, }); mark it failed and send a new message without it" >&2
+    return "$OUTGOING_HELD"
+  elif ((scan)); then return "$scan"; fi
   awk -F'\t' -v OFS='\t' -v id="$id" -v t="$now" '$1 == id { $5 = t; if ($9 == "") $9 = "steer"; $10 = $10 + 1 } { print }' "$ledger" >"$ledger.tmp.$$" &&
     mv "$ledger.tmp.$$" "$ledger"
   log "$id" "resend" "$peer" ""
@@ -480,7 +509,8 @@ check() {
 }
 
 case "$cmd" in
-  send) ledger_locked "$state" send ;;
+  send) compose || exit $?
+    ledger_locked "$state" send ;;
   mark) ledger_locked "$state" transition "$id" "$new" "$evidence" "$note" ;;
   reply) ledger_locked "$state" reply ;;
   say) say ;;

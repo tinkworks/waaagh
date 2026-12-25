@@ -64,6 +64,15 @@ expect it to reach.
   peer's events, then resend or mark it `failed` and reroute. An `overdue-done`: ask for status
   once; do not resend the work.
 
+**Every message is scanned with erk before it is printed** (#759; briefs too, `cloud-dispatch.sh`).
+A finding holds it: exit 11, no id, no ledger row, and a report of line, column and kind on stderr,
+never the secret. Show the owner that report and `outgoing.sh show --id hN`. Only once they agree,
+`outgoing.sh release --id hN` and send again with `--released hN` in place of `--text`: the redacted
+text goes out, never the original. `outgoing.sh list` names what is still held. Exit 12 means it was
+not scanned (no erk, or it failed) and not sent; never pass the text on by hand instead. erk 0.1.0
+takes Claude session and trigger IDs (`session_...`, `trig_...`) for secrets: name a session by its
+title. It is a best effort: a clean scan does not prove that a text holds no secret.
+
 **Hive workers** (`../manage-hive-worker/SKILL.md`) use the same ledger with peer `hive:<session>`.
 `send --hive S --intent steer|queue [--state <worker state>]` records the message and prints the
 `hive_message_session {to, text, intent}` call to make (it refuses `queue` to an idle or completed

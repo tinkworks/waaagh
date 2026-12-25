@@ -93,6 +93,7 @@
 #       | 3 refused (the decision session's commands; record: which question?)
 #       | 7 another run holds the lock of decisions.md and relay.tsv (nothing written; try again)
 #       | 5 a write failed (rerun finishes it) | 9 outcome unknown (record: no readback; rerun)
+#       | send: 11 held, erk found a secret in the question (ask again without it), 12 not scanned (no erk): nothing was sent or written
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac

@@ -45,6 +45,9 @@ An issue a Hive worker or local lane holds is not dispatched: check `lane-claim.
       "GATES"` prints the create object: `run_once_at` staggered 20 s after the last dispatched
       run (and at least 60 s out), `job_config.ccr.environment_id`, `session_context.sources` and
       `model`, and the brief as `events[0].data.message.content`. Exit 3: already dispatched, skip it.
+      Exit 11: erk found what looks like a secret in the brief, so it is held (#759): show the owner the
+      report, then `outgoing.sh release --id hN` and run `payload` again with `--released hN`. Exit
+      12: it was not scanned (no erk); dispatch nothing until `erk` runs.
       It first runs the **fixtures check** (`../device-cloud-handoff.md`): an issue that mentions
       captured fixtures must carry them (a `<details>` comment or a linked fixtures PR), and the
       brief then says "commit the fixtures from <url> verbatim". Exit 5: they are missing — `queue

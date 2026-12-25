@@ -11,7 +11,7 @@ setup() {
   mkdir -p "$ORCHESTRATE_STATE_DIR/o__r" "$BATS_TEST_TMPDIR/bin"
   F="$BATS_TEST_TMPDIR/findings.md"
   # shellcheck disable=SC2016 # Markdown backticks
-  printf 'input-meaning: unchanged\n\n- should-fix `a.sh:3` off by one\n' >"$F"
+  printf 'input-meaning: unchanged\ninvariant-changed: no\n\n- should-fix `a.sh:3` off by one\n' >"$F"
   export CALLS="$BATS_TEST_TMPDIR/calls" REVIEWS="$BATS_TEST_TMPDIR/reviews.json" POSTED="$BATS_TEST_TMPDIR/posted.md"
   echo '[]' >"$REVIEWS"
   cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'

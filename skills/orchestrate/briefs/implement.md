@@ -1,4 +1,4 @@
-<!-- waaagh-brief implement v8. Installed by waaagh's cloud-dispatch.sh briefs install; change it only by PR. -->
+<!-- waaagh-brief implement v9. Installed by waaagh's cloud-dispatch.sh briefs install; change it only by PR. -->
 # Cloud or Hive lane: implement one issue in {{REPO}}
 
 Your prompt names the issue (#N), your branch (BRANCH, `work/N-auto`) and any fixtures URLs. One issue per session: #N only. Your output is the PR and at most one issue comment (on Hive, also a final reply with the PR link).
@@ -12,7 +12,7 @@ Your prompt names the issue (#N), your branch (BRANCH, `work/N-auto`) and any fi
 7. Shared tables and registries: add your row after the related row; rewrap nothing.
 8. Gates, all passing before you push: {{GATES}}. Cheap checks first; give the local test run a budget of 10 minutes, then push anyway and name the unfinished gates in the PR body.
 9. Open a PR to `{{BASE}}`, ready for review, not as a draft. Body starts `Closes #N` only if everything the issue asks is verified here; else (a device, simulator or Xcode is needed) `Part of #N` and what is left.
-10. Get CI green, then one review round. Reply on each thread that counts (below): agreed and pushed, only the fix's commit SHA; disagreed, "Disagree:" and why; only if cosmetic, "Follow-up #M" (filed). Other words need <!-- waaagh:answer --> as the last line. Resolve nothing; never end with an agreed but unfixed thread.
+10. Get CI green, then one review round. Reread, then answer each thread that counts: agreed, only the pushed fix's commit SHA; only if cosmetic, "Follow-up #M" (filed); else "Disagree: why". All but a SHA or follow-up end with the line <!-- waaagh:answer -->. Resolve nothing; never end with an agreed but unfixed thread.
 11. Do not merge. No attribution lines (no Co-Authored-By, no "Generated with").
 12. One writer per branch: before every push once your PR is open, also when an event wakes you later, read the PR's comments. A "REPAIR-START" comment by a trusted author (below), or the PR turned draft, means a repair owns BRANCH: push and post nothing more. Never force-push.
 

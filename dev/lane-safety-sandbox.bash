@@ -37,12 +37,15 @@ mk_state() {
   printf '%s\twork/1-x\t1\tsrc/\tlane-agent\tactive\n' "$l" >"$s/state/o__r/lanes.tsv"
   printf '%s\n' "$s/main" >"$s/state/lane-forbidden"
 }
+# hook_env S: S's paths, and none of the caller's settings: its decision log would get every row.
 hook_env() {
   local s=$1
   export HOME="$s/home" WAAAGH_LANE_TEMP="$s/scratch" ORCHESTRATE_STATE_DIR="$s/state" WAAAGH_LANE_CASEFOLD=no
   unset CDPATH ANDROID_HOME ANDROID_SDK_ROOT WAAAGH_LANE_ROOT WAAAGH_LANE_ALLOW WAAAGH_PROTECTED_PATHS \
     WAAAGH_LANE_SAFETY ANDROID_SERIAL TMPDIR WAAAGH_QUIET_RM_OK GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR \
-    WAAAGH_OWNER_SIBLING_WORKTREES WAAAGH_SUBAGENT_ASK
+    WAAAGH_OWNER_SIBLING_WORKTREES WAAAGH_SUBAGENT_ASK WAAAGH_LANE_FORBID WAAAGH_LANE_SAFETY_DEADLINE \
+    WAAAGH_LANE_SAFETY_DUMP WAAAGH_LANE_SAFETY_LOG WAAAGH_LANE_SAFETY_LOG_MAX WAAAGH_LANE_SAFETY_PROBE \
+    WAAAGH_LANE_SAFETY_REWRITE WAAAGH_LANE_SAFETY_TEST_STALL
 }
 # judge S CWD CMD: prints allow, ask, deny or error (the hook failed), a tab, and the comma-separated
 # ls- rule ids of the reason (none for an allow, or for a hook from before the ids, #638).

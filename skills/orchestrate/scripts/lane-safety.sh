@@ -3487,10 +3487,10 @@ xin_splice() {
         if [[ $m == s && ${xpx[j]} != 1 && "$v" == *[$' \t\n\035']* ]]; then
           v=${v//[$'\n\035']/ } sp=()
           read -r -a sp <<<"$v" || true
-          for x in ${sp[@]+"${sp[@]}"}; do xsw+=("$x") xsx+=0; done
-        else xsw+=("$v") xsx+=${xpx[j]}; fi
+          for x in ${sp[@]+"${sp[@]}"}; do xsw+=("$x") xsx+="0"; done
+        else xsw+=("$v") xsx+="${xpx[j]}"; fi
       done
-      if [[ $p == a && $xpend == yes ]]; then xsw+=("$xin") xsx+=0; fi
+      if [[ $p == a && $xpend == yes ]]; then xsw+=("$xin") xsx+="0"; fi
       continue
     fi
     # Inside a longer word: $@ there stays input.
@@ -3499,7 +3499,7 @@ xin_splice() {
       if [[ $p != a ]]; then v=${xpw[p]}; [[ ${xpx[p]} != 1 ]] || f=1; fi
       w=${w//"$m"/"$v"}
     done
-    xsw+=("$w") xsx+=$f
+    xsw+=("$w") xsx+="$f"
   done
 }
 sh_cidx() {

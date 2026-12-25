@@ -73,6 +73,11 @@ issue is the one fix lane's claim, and every READY PR keeps merging. `MAIN_RED` 
      looking alive. Message the lane the label names to stop that PID or say what it waits on, and
      report it. Release no slot and kill nothing yourself. `slot-stalled unknown` (spectra missing or
      failed) holds nothing.
+   - `device-idle=<n>` (#616): each `device-idle name=<who> pid=<p> age=<s> idle=<s> [devices=<ids>]`
+     line is a live device or whole-host claim held for `ORCHESTRATE_DEVICE_IDLE_MINUTES` (30) with
+     no `device-lock.sh check` or `record` that long. Ask the lane it names to release it or say what it
+     measures (a `--host` measurement may run no check), and report it. Release nothing yourself.
+     `device-idle unknown` (the read failed) holds nothing.
    - `orphans=<n>` (#332): the `orphans <n> worktrees=<name>(<n>),...` line counts leftover
      processes under the lane worktrees (`spectra orphans`: parent gone, cwd in a worktree). Report
      them by worktree; if that lane is still running, message it to stop the PIDs it recorded. A

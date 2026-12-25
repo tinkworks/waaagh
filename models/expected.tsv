@@ -40,6 +40,15 @@ models/device-lock/DeviceLock_sharedname.cfg	violation	ci	NoForeignRelease	4	two
 models/device-lock/DeviceLock_flock.cfg	pass	ci	-	8	the fix of #503: all six properties hold
 models/device-lock/DeviceLock_flock_pidreuse.cfg	pass	ci	-	11	the fix of #503 with PID reuse
 models/device-lock/DeviceLock_flock_mixed.cfg	violation	ci	MutualExclusion	3	documented residual: an old copy and the fix together
+models/device-lock/DeviceClaims.cfg	pass	ci	-	3	#616: per-device locks, all-or-none claim, host exclusion and stand-ins beside an older copy; deaths and killed runs: all properties hold (48,592 distinct states)
+models/device-lock/DeviceClaims_onefile.cfg	pass	ci	-	3	#616: the same with the host claim in <path> (24,334 distinct states)
+models/device-lock/DeviceClaims_current.cfg	pass	ci	-	7	#616: three current copies (138,292 distinct states)
+models/device-lock/DeviceClaims_nomarker.cfg	violation	ci	Exclusion	1	#616 evidence: nothing in <path>; an older copy takes the host beside a live claim
+models/device-lock/DeviceClaims_stack.cfg	violation	ci	NoStacking	1	#616 item 5 evidence: before #629, a host claim beside its own name's device lock
+models/device-lock/DeviceClaims_aside.cfg	violation	ci	Exclusion	3	#616 evidence: a set-aside lock of a killed re-claim was deleted, so another name took the device
+models/device-lock/DeviceClaims_hostrm.cfg	violation	ci	Exclusion	3	#616 evidence: a host re-claim by rm then link; one that could not write lost the caller's claim
+models/device-lock/DeviceClaims_standinrm.cfg	violation	ci	Exclusion	2	#616 evidence: an out-of-date copy removed before the new one; a run killed between let an older copy in
+models/device-lock/DeviceClaims_shared.cfg	violation	ci	HeldLocked	2	one --name under two PIDs is one holder, by design (as DeviceLock_sharedname)
 models/lane-claim-lock/LaneClaimLock.cfg	pass	ci	-	1	#520, #531: the flock guards the stale break, removal by tombstone; deaths, a dead run's lock with or without its pid: MutualExclusion, NoLiveBreak, DeadHolderReclaimable, NoStrandedLock and NoLiveSweep hold (14,333 states)
 models/lane-claim-lock/LaneClaimLock_nodeath.cfg	pass	ci	-	0	#507, #520: nobody killed, no holder over 10 min: safety holds
 models/lane-claim-lock/LaneClaimLock_stall.cfg	pass	ci	-	1	#520: a live holder over 5 (and 10) min is never broken: only the flock holder judges, and a live pid is busy

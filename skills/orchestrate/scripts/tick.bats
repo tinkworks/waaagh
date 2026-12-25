@@ -97,6 +97,7 @@ tick() { "$SCRIPTS/tick.sh" "$@" --repo o/r; }
   [ -f "$ST/queue.md" ]
   [ -f "$ST/device-queue.md" ]
   [ "$(wc -l <"$ST/tick.md")" -le 60 ]
+  grep -qF '"$SCRIPTS/device-lock.sh" idle --repo o/r' "$ST/tick.md"   # #616
   run tick lint
   [ "$status" -eq 0 ]
   [ -z "$output" ]

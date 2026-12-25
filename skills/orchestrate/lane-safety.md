@@ -294,6 +294,13 @@ when the hook disagrees with it. A new example here needs its row; after moving 
 `--fix-lines`. It runs on every pull request (`dev-lane-safety-spec.bats`) and in the pre-push
 corpus gate.
 
+Corpus replay (#639): `dev/lane-safety-corpus.sh` judges every other corpus row (the bats cases of the
+literal-variable, quiet and first lane-safety suites, and commands harvested from a decision log)
+and prints a diff report of the decisions that changed. Its `--rev` judges with an older hook. It
+runs on every pull request (`dev-lane-safety-corpus.bats`) and in the pre-push corpus gate. A row is
+public: its `--harvest` scrubs a decision log into candidate rows, and a person reads each one, and
+sets the decision it should get, before it is committed.
+
 ### Rule ids and the decision log (#638)
 
 Every ask and deny names its rule: each part of the reason ends `[ID]`, and the id is stable, so

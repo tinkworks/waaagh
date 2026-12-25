@@ -24,7 +24,7 @@
 #   read. Not lane-safety.sh's tokenizer (that is a whole hook, not a library). Other tools log
 #   their tool name only. Without jq it logs nothing. It always exits 0 and prints nothing, so
 #   Claude Code asks the owner as before. The log rotates to requests.tsv.1 past 1 MB, under a
-#   mkdir lock so two hooks cannot rotate twice; a lock older than a minute is cleared.
+#   flock so two hooks cannot rotate twice, however long one of them is paused (needs perl).
 # report: requests counted, then count TAB auto|ro|- TAB tool TAB shape, most frequent first; a
 #   compound Bash request counts once per part. `auto` marks shapes Claude Code allows by itself
 #   (read in 2.1.329): what asked was another part, a redirection, or a hook, whose ask no allow rule
@@ -350,19 +350,21 @@ past_max() {
   ((${n:-0} > max_bytes))
 }
 
-# rotate: move a log past max_bytes to requests.tsv.1, under a mkdir lock: a hook that finds the
-# lock taken appends to the current file and leaves rotating to the holder, which checks the size
-# again, so a second rotation can never move a fresh log over the archived one.
+# rotate: move a log past max_bytes to requests.tsv.1. The size check and the move run under one flock
+# on rotate.flock, held by the process that does both (perl: macOS has no flock(1)). The kernel frees
+# it when that process ends, however it ends, and never while it is only paused (the Mac asleep), so
+# no lock is ever judged stale and a second rotation can't move a fresh log over the archived one. A
+# hook that finds the lock taken appends and leaves rotating to the holder. Without perl the log grows.
 rotate() {
-  local lock=$dir/rotate.lock
   past_max 2>/dev/null || return 0
-  if ! mkdir "$lock" 2>/dev/null; then
-    # A hook killed while holding the lock would stop rotation for good: clear a stale one.
-    [[ -z "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]] || rmdir "$lock" 2>/dev/null
-    return 0
-  fi
-  past_max 2>/dev/null && mv -f "$log" "$log.1" 2>/dev/null
-  rmdir "$lock" 2>/dev/null
+  # shellcheck disable=SC2016 # perl's variables, not the shell's
+  perl -e '
+    use Fcntl ":flock";
+    my ($lock, $log, $max) = @ARGV;
+    open(my $held, ">>", $lock) or exit 0;
+    flock($held, LOCK_EX | LOCK_NB) or exit 0;
+    rename($log, "$log.1") if (-s $log // 0) > $max;
+  ' "$dir/rotate.flock" "$log" "$max_bytes" >/dev/null 2>&1
   return 0
 }
 

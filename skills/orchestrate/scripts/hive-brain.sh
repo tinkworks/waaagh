@@ -9,18 +9,21 @@
 #   render [--out FILE] [--scope all|global] [--repo OWNER/REPO]...
 #             the Markdown document: global learnings first, then each repository's own, active
 #             learnings only (History sections left out). --repo limits it to those repositories.
-#             Refuses (exit 3) when anything in it looks like a credential.
+#             Refuses (exit 3) when erk (#759) or the patterns below find what looks like a
+#             credential, and (exit 12) when erk is missing or failed.
 #   status    [render options]   brain, brain_id, last_sync_at, last_sha, current_sha, learnings and
 #             stale (yes|no|never), one key=value per line
 #   record    --sha SHA [--brain NAME] [--brain-id ID]   remember a push of the render with that sha
 #             (the current_sha status printed), in <state root>/hive-brain.json
 # Env: ORCHESTRATE_STATE_DIR (default ~/.claude/orchestrate), ORCHESTRATE_NOW (tests only)
-# Exit: 0 ok | 2 usage | 3 a learning looks like it holds a credential
+# Exit: 0 ok | 2 usage | 3 a learning looks like it holds a credential | 12 not scanned (no erk, or it failed)
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 
 usage() { orch_usage >&2; exit 2; }
 cmd=${1:-}
@@ -29,7 +32,7 @@ case "$cmd" in
   -h | --help) orch_usage; exit 0 ;;
   *) usage ;;
 esac
-out="" scope=all sha="" brain="" brain_id="" repos=()
+outgoing_report="" out="" scope=all sha="" brain="" brain_id="" repos=()
 while (($#)); do
   case "$1" in
     --out) out=${2:-}; shift 2 ;;
@@ -119,7 +122,7 @@ INTRO
   ((n)) || printf '_No learnings recorded yet._\n'
 }
 
-# The patterns travel-store.sh's scan refuses, plus Hive keys.
+# The patterns travel-store.sh's scan refuses, plus Hive keys: some are too short or too regular for erk.
 secret_scan() {
   grep -nE -e 'gh[pousr]_[A-Za-z0-9]{30,}' -e 'github_pat_[A-Za-z0-9_]{30,}' -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' \
     -e 'xox[abposr]-[A-Za-z0-9-]{10,}' -e 'AKIA[0-9A-Z]{16}' -e 'sk-ant-[A-Za-z0-9_-]{20,}' -e 'sk-[A-Za-z0-9]{40,}' \
@@ -134,7 +137,10 @@ trap 'rm -f "$tmp"' EXIT
 case "$cmd" in
   render)
     render >"$tmp"
-    hits=$(secret_scan "$tmp")
+    hits=$(secret_scan "$tmp") scan=0
+    outgoing_scan "$(<"$tmp")" || scan=$?
+    if ((scan > 1)); then exit "$scan"; fi
+    hits=$(printf '%s\n%s\n' "$hits" "$(cut -d' ' -f2 <<<"$outgoing_report")" | awk 'NF' | sort -nu)
     if [[ -n "$hits" ]]; then
       echo "hive-brain.sh: refused: render lines $(tr '\n' ' ' <<<"$hits")look like a credential; fix the learning first" >&2
       exit 3

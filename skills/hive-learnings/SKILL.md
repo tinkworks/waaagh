@@ -35,9 +35,9 @@ one to verify is fine.
   them. Change a learning with `learning.sh` (`supersede`, `retire`) on the host; change the
   operating model or worker instructions by editing the file in `$HIVE`, after the user agrees to
   the change.
-- **Nothing secret leaves the host.** `hive-brain.sh render` refuses (exit 3) when a line looks
-  like a token or key; fix that learning, do not filter the output by hand. Check the other files
-  the same way before a push: no tokens, emails or home-directory paths.
+- **Nothing secret leaves the host.** `hive-brain.sh render` scans with erk and refuses (exit 3) when a line looks
+  like a token or key (exit 12: erk is missing or failed); fix that learning, do not filter the output by hand. Check the other files
+  with `outgoing.sh check --what NAME --file FILE` before a push: no tokens, emails or home-directory paths.
 - **Worker instructions stay under 4000 characters** (Hive's counter shows `N / 4000`) and apply
   to every worker started after the save, scheduled runs included. Running workers keep the old
   ones. Put the rules every brief would otherwise repeat here (one issue per worker, low-disk

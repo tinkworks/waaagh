@@ -122,8 +122,15 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
      worker, and rebuild the Snapshot (Repository Snapshots) before launching several. `stale=never`:
      no Snapshot recorded for the repository (build one, or record the one Hive lists).
 
+   Then scan the finished brief, and launch only with what this prints:
+   ```bash
+   "$SCRIPTS/outgoing.sh" check --what "brief for OWNER/REPO#<issue>" --file brief.md
+   ```
+   Exit 11 held it: erk found what looks like a secret. Show the owner the report, and once they
+   agree launch with the text `outgoing.sh release --id hN` prints. Exit 12: it was not scanned; don't launch.
+
    Then launch with `hive_launch_session`:
-   - `goal`: the brief (above), with the context pack. `repoUrl`: `https://github.com/OWNER/REPO`.
+   - `goal`: the scanned brief, with the context pack. `repoUrl`: `https://github.com/OWNER/REPO`.
    - `name`: the convention in `organize-hive-worker` (default `OWNER/REPO#<issue>: <short
      title>`), so `hive_workers` lists are readable and no rename is needed later.
    - `branch`: `work/<issue>-<slug>`, the waaagh lane convention.

@@ -207,6 +207,30 @@ jobs:
           # shellcheck disable=SC2086 # one word per capability
           SPECTRA="$bin/spectra" bash -c 'source skills/orchestrate/scripts/_lib.sh && orch_spectra_require "$@"' _ $caps
           echo "SPECTRA_BIN=$bin/spectra" >>"$GITHUB_ENV"
+      # erk (#759) from its pinned release (checksum checked), run through outgoing.sh: the suites use a
+      # stub, so this is what shows that the real one's output and exit codes are what _outgoing.sh reads.
+      - name: Check the gate on outgoing text with erk
+        env:
+          ERK_VERSION: 0.1.0
+          ERK_SHA256: e0376b485c8a863f2d4da6f958ea4f735f95bc94bb5d387a8ee75ffbbd07f236
+        run: |
+          d="$RUNNER_TEMP/erk" && mkdir -p "$d"
+          name="erk-$ERK_VERSION-x86_64-unknown-linux-gnu"
+          curl -fsSL -o "$d/erk.tar.gz" "https://github.com/tinkworks/erk/releases/download/v$ERK_VERSION/$name.tar.gz"
+          echo "$ERK_SHA256  $d/erk.tar.gz" | sha256sum -c -
+          tar xzf "$d/erk.tar.gz" -C "$d"
+          export ORCHESTRATE_ERK="$d/$name/erk" ORCHESTRATE_STATE_DIR="$d/state" XDG_DATA_HOME="$d/data"
+          out() { skills/orchestrate/scripts/outgoing.sh "$1" --repo o/r "${@:2}"; }
+          # A fake key, put together here so that no scanner takes this file for a leak.
+          key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+          test "$(out check --what clean <<<'Fix the docs.')" = 'Fix the docs.'
+          rc=0; got=$(out check --what brief <<<"Push with $key now.") || rc=$?
+          test "$rc" = 11 && test -z "$got"
+          text=$(out release --id h1)
+          echo "$text"
+          [[ "$text" == 'Push with [ERK:'*'] now.' ]]
+          test "$(out check --what brief <<<"$text")" = "$text"
+          if grep -rqF -- "$key" "$ORCHESTRATE_STATE_DIR"; then echo "the key was kept" >&2; exit 1; fi
       # Every spectra JSON field the scripts read (skills/orchestrate/spectra-contract.tsv, #370), run
       # against the release above: a field spectra renames or drops fails here. Read-only commands
       # under a scratch directory in the checkout (one idle process and a JVM, stopped on exit).

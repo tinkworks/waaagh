@@ -17,7 +17,7 @@
 #        cloud-dispatch.sh payload --issue N --env ENV_ID --source URL [--model M] [--at EPOCH]
 #                          [--base B] [--gates TEXT] [--fixtures REFS|none] [--lead S]
 #                          [--stagger S] [--brief-ref implement|repair|review [--pr P]] [--no-blocker-check]
-#                          [--branch B] [--note TEXT] [--repo R]
+#                          [--branch B] [--note TEXT] [--released ID] [--repo R]
 #        cloud-dispatch.sh briefs install [--dir D] [--kind K] [--base B] [--gates TEXT] [--force]
 #        cloud-dispatch.sh briefs check [--dir D | --remote] [--kind K] [--base B] [--repo R]
 #        cloud-dispatch.sh created [--issue N [--kind repair --pr P]] [--response FILE]
@@ -61,6 +61,10 @@
 #               --branch B names another branch than work/N-auto (a redispatch after a stalled
 #               run, #260); --note TEXT appends "Note from an earlier run: TEXT" (what that run
 #               learned) to the brief or the one-line prompt.
+#               brief and payload scan the text with erk before they print it (#759): on a finding
+#               the text is held, not printed, and stderr has the report for the owner (exit 11).
+#               --released ID then takes the redacted text of issue N's brief, once released
+#               (outgoing.sh), in place of a rendered one.
 #   payload     one JSON object for RemoteTrigger create: name, run_once_at, and job_config.ccr
 #               {environment_id, session_context {sources [{git_repository {url}}], model}, events
 #               [{data {message: <brief>}}]}. --source may instead be a JSON object (one sources
@@ -157,12 +161,15 @@
 # the issue or its timeline could not be read, and stalled when FILE is not runs JSON or a run
 # could not be judged.
 # Exit 10: a repair was recorded and marked but its REPAIR-START marker was not posted.
-# Exit: 0 ok | 2 usage | 3 refused (dispatched, repair in flight) | 4 no template | 5 | 6 | 7 | 8 | 9 | 10
+# Exit 11: held, erk found a secret in the brief. Exit 12: it could not be scanned (no erk, or it failed).
+# Exit: 0 ok | 2 usage | 3 refused (dispatched, repair in flight, not released) | 4 no template | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 if declare -F orch_gh_priority >/dev/null; then orch_gh_priority normal; fi
 
 usage() { orch_usage >&2; exit 2; }
@@ -175,7 +182,7 @@ fixtures="" require=no brief_ref="" pr="" dir=. kind="" force=no remote=no respo
 per_minute=5 seconds="" message="" trigger="" run_at="" blocker_check=yes
 hours=${ORCHESTRATE_DISPATCH_STALE_HOURS:-6} cap=${ORCHESTRATE_DISPATCH_CAP:-3}
 minutes=${ORCHESTRATE_RUN_STALL_MINUTES:-45} nopush_minutes=${ORCHESTRATE_RUN_NOPUSH_MINUTES:-30} no_push=0 unfired=${ORCHESTRATE_RUN_UNFIRED_MINUTES:-15}
-runs_file="" branch="" note=""
+runs_file="" branch="" note="" released=""
 nums=()
 while (($#)); do
   case "$1" in
@@ -213,6 +220,7 @@ while (($#)); do
     --nopush-minutes) nopush_minutes=$2; shift 2 ;;
     --branch) branch=$2; shift 2 ;;
     --note) note=$2; shift 2 ;;
+    --released) released=$2; shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
     [0-9]*) nums+=("${1#\#}"); shift ;;
     \#[0-9]*) nums+=("${1#\#}"); shift ;;
@@ -487,6 +495,16 @@ render_brief() {
     | (if $note != "" then sub("\n*$"; "\nNote from an earlier run: " + $note + "\n") else . end)' "$tpl"
 }
 
+# outgoing_brief: sets msg to the text a session of issue N gets, once erk finds nothing in it;
+# exits 11 when it is held, 12 when it could not be scanned.
+outgoing_brief() {
+  local what="brief for $repo#$issue"
+  if [[ -n "$released" ]]; then msg=$(outgoing_released "$state" "$released" "$what") || exit $?
+  elif [[ -n "$brief_ref" ]]; then msg=$(prompt_line) || exit $?
+  else msg=$(render_brief) || exit $?; fi
+  outgoing_gate "$state" "$what" "$msg" || exit $?
+}
+
 do_record() {
   [[ -n "$trigger" && -n "$run_at" ]] || { echo "cloud-dispatch.sh: record needs --trigger and --run-at" >&2; exit 2; }
   iso_epoch "$run_at" >/dev/null 2>&1 || { echo "cloud-dispatch.sh: --run-at must be ISO 8601 (2026-01-02T03:04:05Z)" >&2; exit 2; }
@@ -544,7 +562,8 @@ case "$cmd" in
     ;;
   brief)
     need_issue
-    if [[ -n "$brief_ref" ]]; then prompt_line; else render_brief; fi
+    outgoing_brief
+    printf '%s\n' "$msg"
     ;;
   briefs)
     resolve_base
@@ -613,7 +632,7 @@ case "$cmd" in
       src=$(jq -cn --arg u "$source_arg" '{git_repository: {url: $u}}')
     fi
     name="${repo##*/} #$issue cloud lane"
-    if [[ -n "$brief_ref" ]]; then msg=$(prompt_line); else msg=$(render_brief); fi
+    outgoing_brief
     if [[ "$brief_ref" == repair ]]; then name="${repo##*/} #$issue cloud repair of PR #$pr"; fi
     if [[ "$brief_ref" == review ]]; then name="${repo##*/} #$issue cloud review of PR #$pr"; fi
     uuid=$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-F' 'a-f')

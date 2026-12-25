@@ -58,6 +58,11 @@ unset ORCHESTRATE_GH_BUDGET GH_BUDGET_ACTIVE
 # No suite posts review comments unless it sets ORCHESTRATE_REVIEW_POST itself: waaagh's own
 # .claude/settings.json sets it to comment for every session in this repo (#362).
 unset ORCHESTRATE_REVIEW_POST
+# No suite runs the host's real erk (_outgoing.sh, #759), whose known-secret store is the user's: this stub
+# knows one kind of secret. A test of a missing erk points it at a path that does not exist.
+case "${BASH_SOURCE[0]}" in */*) _helper_dir=${BASH_SOURCE[0]%/*} ;; *) _helper_dir=. ;; esac
+ORCHESTRATE_ERK="$(cd "$_helper_dir" && pwd)/testdata/erk-stub"
+export ORCHESTRATE_ERK
 # No suite writes to the host's real Hive pool, nor pushes fixture beats to its real state store (#934).
 unset ORCHESTRATE_HIVE_POOL ORCHESTRATE_HIVE_STORE
 # Stubbing a sibling script (#233): put an executable stub of that one name in a directory and

@@ -75,8 +75,18 @@ setup_dirs() {
     "make && P=$LANE; cd \"\$P\"; rm -rf x" "P=sub; cd \"\$P\"; rm -rf x" "cd \"\$P\"; rm -rf x" \
     "MANPATH=$LANE; manpath=(/); cd \$MANPATH; rm -rf x" "MATCH=$LANE; [[ / =~ / ]]; cd \$MATCH; rm -rf x" \
     "IFS=a; P=$LANE; cd \$P; rm -rf x" "P=$LANE; export {P,Q}=/; cd \"\$P\"; rm -rf x"
-  # $PWD is no known directory while the shell may be in either; elsewhere such a value is as before.
-  each deny "$MAIN" "make; cd $LANE; B=\$PWD; cd \"\$B\" || exit 1; rm -rf src" \
-    "make; cd $LANE; B=\$PWD; C=\$B/src; cd \"\$C\" || exit 1; echo x > f"
-  each allow "$LANE" "make; cd $LANE; B=\$PWD/x; rm -rf \"\$B\"" "B=\$PWD/sub; cd \"\$B\" && rm -rf x"
+  # A value written with a $ may be quoted, or hold a $PWD of either directory: never followed.
+  mkdir -p "$HOME"; ln -s "$T" "$HOME/wt"
+  each deny "$MAIN" "P='\$HOME/wt/lane'; cd \"\$P\"; rm -rf src" "P=\\\$HOME/wt/lane; cd \"\$P\"; rm -rf src" \
+    "Q=$LANE; P='\$Q'; cd \"\$P\"; rm -rf src" "P='~/wt/lane'; cd \"\$P\"; rm -rf src" \
+    "make; cd $LANE; B=\$PWD; cd \"\$B\" || exit 1; rm -rf src"
+  each allow "$LANE" "make; cd $LANE; B=\$PWD/x; rm -rf \"\$B\""
+}
+
+@test "a quoted \$NAME, one set only later and zsh's chdir are not followed (review of #939)" {
+  setup_dirs
+  each deny "$MAIN" "P=$LANE; cd '\$P'; rm -rf src" "P=$LANE; cd \\\$P; rm -rf src" "P=$LANE; cd '\${P}'/sub; rm -rf src" \
+    "P=$LANE; cd '\$P' && git add -A"
+  each allow "$MAIN" "P=$LANE; cd \$P && rm -rf src" "P=$LANE; cd \"\${P}\"/sub && rm -rf src" "P=$LANE; builtin cd \"\$P\" && rm -rf src"
+  each deny "$LANE" "echo \"\$(cd \$P && rm -rf .ssh)\"; P=$LANE" "make; cd $LANE; chdir /; rm -rf etc"
 }

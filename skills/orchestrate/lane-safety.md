@@ -211,7 +211,7 @@ pipeline (zsh runs the last part in the current shell, bash none), in a backgrou
 the hook's environment or anywhere in the command; bash searches it before the current directory;
 `./DIR` is not searched). Chain with `&&`, or use absolute paths. One case is
 not given up as unknown (#699): after a top-level `cd` to an absolute path (written out, `~`,
-`$HOME`, or a `$NAME` holding a literal absolute path set earlier in the command) that may have
+`$HOME`, or a `$NAME` holding an absolute path set earlier in the command and written without a `$`) that may have
 failed, the shell is in that directory or still where it was, so each later command is judged in
 both, and refused when either refuses it. That holds until a relative `cd`, `pushd` or `popd`, and
 not inside a compound command nor once the command has a parenthesis, a brace group, a function or

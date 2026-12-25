@@ -1223,7 +1223,7 @@ local_props() {
 # names the shell itself sets or reads specially (RANDOM, _, SECONDS, HOME...) are never recorded.
 # vars_moved: " HOME PWD " and so on, the names of those three the command may set itself
 # (analyze): subst_word does not spell them out, and a bare cd loses the cwd (#645).
-var_names=() var_vals=() var_raw=() vars_lost="" vars_text="" vars_mask="" vars_blind=no vars_moved=" " vars_plain=no vars_code=""
+var_names=() var_vals=() var_raw=() vars_dollar="" vars_text="" vars_mask="" vars_blind=no vars_moved=" " vars_plain=no vars_code=""
 # bare_count NAME: occurrences of NAME in vars_text other than $NAME and ${NAME}. In a data span of
 # vars_mask (`tokenize ct`: a comment, or a quoted string, quoted heredoc body or -X option word
 # given to a SAFE command, when nothing in the text can make data code or a name) NAME counts only
@@ -3443,10 +3443,11 @@ head_word() {
   done
 }
 # shifts WORD: a command named WORD may move the shell with no cd the hook sees: it runs code in this
-# shell, now or later, changes what a name means, or is itself a directory (zsh's AUTO_CD).
+# shell, now or later, changes what a name means, is itself a directory (zsh's AUTO_CD), or is zsh's
+# other name for cd.
 shifts() {
   case "$1" in
-    . | .. | */ | eval | source | trap | alias | autoload | emulate | enable | disable | function | functions | mapfile | readarray | \
+    . | .. | */ | chdir | eval | source | trap | alias | autoload | emulate | enable | disable | function | functions | mapfile | readarray | \
       setopt | unsetopt | shopt | sched | zmodload | zle | add-zsh-hook | coproc | \
       *'$'* | *'`'* | *'*'* | *'?'* | *'['* | *'{'* | *'~'* | *'('*) [[ "$1" != "[" && "$1" != "[[" ]] ;;
     */*) [[ -d "$1" || ( "$1" != /* && -d "$cur/$1" ) ]] ;;
@@ -3571,8 +3572,9 @@ record_vars() {
     if subst_word "$val" "$cur"; then v=$sw
     elif v=$(subst_var "$val"); then :
     else continue; fi
-    # One made from $PWD while the cwd is lost, or from such a value, is no cd target (lit_dir, #699).
-    if [[ "$val" == *'$'* && "$cwd_lost$vars_lost" != "" ]]; then vars_lost+=" $name "; fi
+    # One written with a $ is no cd target (lit_dir, #699): it may be quoted (P='$HOME/x' names no
+    # home), which its spelling does not show, or hold a $PWD from a cwd the hook lost.
+    [[ "$val" != *'$'* ]] || vars_dollar+=" $name "
     # The value as written too, for a command word that names it (cmd_lit, #609).
     unmark "$val"
     var_names+=("$name") var_vals+=("$v") var_raw+=("$um")
@@ -4695,12 +4697,15 @@ lit_sure() {
   [[ "$um" =~ ^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$ ]] || return 1
   ! tied_moved "$um" && lsv=$(subst_var "$um") && [[ "$lsv" =~ ^[A-Za-z0-9_./@%+:,=*?\ -]+$ ]]
 }
-# lit_dir WORD BASE: sets lsv to the absolute path WORD, a cd target that starts with a $NAME the hook
-# recorded, spells (#699): plain characters only, so no shell splits or globs an unquoted one.
+# lit_dir WORD BASE FLAG: sets lsv to the absolute path WORD, a cd target that starts with a $NAME the
+# hook recorded, spells (#699): plain characters only, so no shell splits or globs an unquoted one.
+# FLAG is the word's (ax): only 1 is an expansion, as '$NAME' is a directory of that name. Not in a
+# substitution: they are judged last, when assignments that come after them are recorded too.
 lit_dir() {
+  [[ $3 == 1 && $cursub == 0 ]] || return 1
   unmark "$1"
   [[ "$um" == '$'* && "$vars_text" != *IFS* ]] && ! subst_word "$1" "$2" || return 1
-  [[ "$um" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*) && "$vars_lost" != *" ${BASH_REMATCH[1]} "* ]] || return 1
+  [[ "$um" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*) && "$vars_dollar" != *" ${BASH_REMATCH[1]} "* ]] || return 1
   ! tied_moved "$1" && lsv=$(subst_var "$um") && [[ "$lsv" =~ ^/[A-Za-z0-9_./@%+:,=-]*$ ]]
 }
 # unread K: word K of a holds an expansion the hook cannot spell out. The flags (ax) are only this
@@ -5646,7 +5651,7 @@ analyze_simple() {
           lost="$c $tw" why="CDPATH may send it elsewhere; use ./$tw or an absolute path"
         fi
         # $NAME holding a recorded absolute path is that path (#699).
-        if [[ -z "$lost" ]] && lit_dir "$tw" "$base"; then tw=$lsv lit_used=yes; fi
+        if [[ -z "$lost" ]] && lit_dir "$tw" "$base" "${ax[j]:-0}"; then tw=$lsv lit_used=yes; fi
       fi
       local old=$cur old_lost=$cwd_lost
       if [[ -n "$lost" ]]; then

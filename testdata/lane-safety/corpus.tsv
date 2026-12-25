@@ -882,3 +882,8 @@ P=<checkout>; cd "$P"; git add -A	lane	deny	ls-forbidden	bats:lane-safety-cd
 make; cd <lane>; (true); rm -rf build	lane	deny	ls-cwd-lost	bats:lane-safety-cd
 make; cd <lane>; cd sub; rm -rf build	lane	deny	ls-cwd-lost	bats:lane-safety-cd
 P=<lane>; P=/; cd "$P"; rm -rf etc	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+P=<lane>; cd '$P'; rm -rf build	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+P=<lane>; cd \$P; rm -rf build	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+P='$HOME/x'; cd "$P"; rm -rf build	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+echo "$(cd $P && rm -rf .ssh)"; P=<lane>	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+make; cd <lane>; chdir /; rm -rf etc	lane	deny	ls-cwd-lost	bats:lane-safety-cd

@@ -406,6 +406,21 @@ REAL=("Optional, but please fix the leak" "Disagree: this loses data" "Fixed in 
   [[ "$stderr" == *"thread-unclear #2 "*"commits could not all be read"* ]]
 }
 
+@test "thread-sweep: a reply that names the fix and says what still fails answers no thread, whoever started it" {
+  pr 1 "$(th T1 "bot:off by one" "dev:Fixed in abc1234 but Windows still fails")"
+  pr 2 "$(th T2 "owner:off by one" "app:Filed as #12, but this one still loses data")"
+  pr 3 "$(th T3 "bot:off by one" "dev:Fixed in \`abc1234\`: a missing cursor is unknown now, but not an error.")"   # how most answers read
+  pr 4 "$(th T4 "bot:off by one" "dev:Fixed in abc1234, but by another way than you proposed.$MARK")"
+  for path in graphql rest; do
+    "$path"
+    run --separate-stderr sweep scan
+    [ "$(awk -F'\t' '{ print $1, $3 }' <<<"$output")" = "1 open
+2 open
+3 fix
+4 fix" ] || { echo "$path: $output"; false; }
+  done
+}
+
 @test "a stranger's marker, or one by somebody who may be a member, changes nothing; the App's counts" {
   pr 1 "$(th T1 "stranger:rename it$MARK")"
   pr 2 "$(th T2 "stranger:rename it" "dev:please do" "stranger:Disagree: no$MARK")"

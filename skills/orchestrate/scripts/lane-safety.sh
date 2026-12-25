@@ -5534,7 +5534,7 @@ analyze_simple() {
         # Under xargs: xargs_script (#566, #580).
         if [[ $via_xargs == yes ]]; then xargs_script "xargs $c -c" "${scs[k]}"; else analyze "${scs[k]}" "$base" $((depth + 1)); fi
       done ;;
-    python | python[0-9]* | node | nodejs | perl | ruby | php) interp_stdin "$c" ${a[@]+"${a[@]}"} ;;
+    python | python[0-9]* | node | nodejs | ruby | php) interp_stdin "$c" ${a[@]+"${a[@]}"} ;;
     eval)
       # eval runs in this shell: a cd in it moves the cwd the rest of the command sees (#385).
       local cds=$cd_count
@@ -5680,6 +5680,7 @@ analyze_simple() {
       fi ;;
     sed | gsed | perl)
       local inplace=no script=no
+      [[ $c != perl ]] || interp_stdin "$c" ${a[@]+"${a[@]}"}
       for t in "${a[@]:-}"; do case "$t" in -i* | -pi* | -[a-z]*i*) inplace=yes ;; esac; done
       if [[ $inplace == yes ]]; then
         for ((j = 0; j < n; j++)); do

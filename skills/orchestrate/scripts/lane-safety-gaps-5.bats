@@ -58,6 +58,8 @@ load lane-safety-gaps-common
     expect ask "$c" "$MAIN" "reads its script from a pipe"
     expect deny "$c" "$LANE" "reads its script from a pipe"
   done
+  # perl -i's own write check stays beside the stdin one.
+  expect deny "perl -pi -e s/a/b/ $MAIN/f" "$LANE" "perl -i"
   # Pins: a script, a module or code on the line makes the pipe data; a file and a heredoc as before.
   for c in "gh api x | python3 -c 'print(1)'" "gh api x | python3 -Ic 'print(1)'" 'gh api x | python3 x.py' 'gh api x | python3 -W ignore x.py' \
     'gh api x | python3 -m json.tool' "gh api x | node -e '1'" "gh api x | node -pe '1'" 'gh api x | node x.js' \

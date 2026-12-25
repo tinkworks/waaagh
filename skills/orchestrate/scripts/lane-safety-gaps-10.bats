@@ -171,6 +171,57 @@ ways_out() {
   done_
 }
 
+@test "a for loop's words end at a newline too: find's own -exec in the body is no value (#902)" {
+  ways_out
+  expect allow $'for d in a b\ndo\n  find $d -type f -exec grep -l x {} +\ndone' "$LANE"
+  expect allow $'for d in "a" \'b\'\ndo\n  find $d -type f -exec grep -l x {} +\ndone' "$LANE"
+  local c
+  for c in $'for X in \'hm/ -delete\'\ndo\n  find $X\ndone' $'for X in a \\\n  \'hm/ -delete\'\ndo\n  find $X\ndone' \
+    "for X in 'a;b' 'hm/ -delete'; do find \$X; done" $'for X in "hm/\n-delete"; do find $X; done'; do
+    expect deny "$c" "$LANE" "[ls-cmd-expansion]"
+  done
+  done_
+}
+
+@test "a loop's body is judged with that loop's own values, not an earlier loop's (#902)" {
+  local c a='for f in ../main/a; do cat "$f"; done; '
+  for c in "$a"'for f in x y; do echo hi > "$f"; done' "$a"'for f in x y; do rm "$f"; done' $'for f in ../main/a\ndo\n  cat "$f"\ndone\nfor f in x y\ndo\n  rm "$f"\ndone' \
+    'cat list | while read -r f; do cat "$f"; done; for f in x y; do rm "$f"; done' "if true; then $a"'for f in x y; do rm "$f"; done; fi' \
+    "$a"'for f in x; do for g in y; do rm "$f" "$g"; done; done'; do
+    expect allow "$c" "$LANE"
+  done
+  # The name may still hold the earlier value: the second loop may not run, runs in a subshell, has a
+  # word the hook cannot read, or sets the name itself.
+  for c in "$a"'for f in $X; do :; done; rm "$f"' "$a"'for f in x; do :; done | cat; rm "$f"' "$a"'false && for f in x; do :; done; rm "$f"' \
+    "$a"'for f in $f; do rm "$f"; done' "$a"'for f in x $f; do rm "$f"; done' "$a"'for f in x; do f=../main/b; rm "$f"; done' \
+    "$a"'for g in x; do rm "$f"; done' "$a"'(for f in x; do rm "$f"; done); rm "$f"' \
+    'for f in ../main/a; do x=$(rm "$f"); done; for f in x; do echo "$f"; done'; do
+    expect deny "$c" "$LANE" "[ls-delete-outside]"
+  done
+  expect deny 'cat l | while read -r f; do cat "$f"; done; for f in x; do cat "$f"; done; rm "$f"' "$LANE" "[ls-read-delete]"
+  done_
+}
+
+@test "xargs -I: the replace string as the value of a find test is no start (#902)" {
+  mkdir -p "$LANE/sub"
+  local c x='cat names | xargs -I% find'
+  for c in "$x sub -name % -delete" "$x . -name '%.txt' -delete" "$x . -type f -name '%' -exec rm {} \\;" "$x sub -name '*.o' -newer % -delete" \
+    "$x \$PWD -name '%.txt' -delete" 'cat names | xargs -I{} find . -name {} -delete' "cat names | xargs -I{} find sub -name '{}.txt' -delete"; do
+    expect allow "$c" "$LANE"
+  done
+  # A start after all: the value of nothing, of a primary that some find lacks, or after words that
+  # may shift it; and find's own {} when that is the replace string.
+  for c in "$x sub -name % % -delete" "$x sub -name -name % -delete" "$x sub -newer \$X % -delete" "$x sub -name * % -delete" \
+    "$x sub -name {a,-name} % -delete" "$x sub -name x -fprint -name % -delete" "$x sub -fprintf out -name % -delete" "$x sub -exec grep x {} \\; % -delete" \
+    "$x sub -flags % -delete" 'cat names | xargs -I{} find sub -name {} -exec rm {} \;'; do
+    expect deny "$c" "$LANE" "[ls-xargs-delete]"
+  done
+  # The input may be the lane's own name.
+  expect deny "$x \$PWD -name % -exec rm -rf {} +" "$LANE" "[ls-rm-lane-root]"
+  expect deny "$x ../main -name % -delete" "$LANE" "[ls-delete-outside]"
+  done_
+}
+
 # owner CMD: the verdict in a worktree that is no registered lane, with a session id.
 owner() {
   local out

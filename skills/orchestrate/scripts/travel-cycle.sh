@@ -265,7 +265,7 @@ ended_empty() {
 # answer ITEM: the link of the comment in which ITEM's last worker said why it opened no PR, or nothing. On
 # 2026-12-25 23 of 24 dispatches made after one ended with no merged PR again. It is the only comment by someone
 # who counts since that dispatch, and made before it ended: a later one is news, and the issue may go again. A
-# worker writes with the owner's login, so an owner's only comment during a run is taken for it. "Blocked by #N" is no
+# worker writes with the owner's login, so an owner's only comment before that pass is taken for it. "Blocked by #N" is no
 # answer: open-blockers.sh reads it, and lets the issue go once #N is closed. Exit 1: unreadable.
 answer() {
   local span c
@@ -794,7 +794,7 @@ while read -r n; do
   if ! grep -qx "$n" <<<"$red_issues"; then
     said=$(answer "$n") || { say "not dispatched #$n: the comments since its last dispatch are unreadable"; unavailable=$((unavailable + 1)); continue; }
     if [[ -n "$said" ]]; then
-      for_owner <<<"answered dispatch #$n $said: its last worker opened no pull request, and that comment was made meanwhile; a newer one by you, a member or the App, or cloud-dispatch by hand, starts one more"
+      for_owner <<<"answered dispatch #$n $said: its last worker left no open or merged pull request, and that comment came before a pass found it ended; a newer one by you, a member or the App, or cloud-dispatch by hand, starts one more"
       unavailable=$((unavailable + 1)); continue
     fi
   fi

@@ -94,8 +94,9 @@ request and ten workers in three minutes (#904). The order of the labels now kee
 - **A worker that answers.** One that finds nothing it can do opens no PR and says why in a comment on the
   issue. That issue is not dispatched again: the pass lists it under `for the owner:` ("answered dispatch
   ...", with the link) until a newer comment by an owner, a member or the App (a refill routine that is backing off sees
-  one up to 4 hours later; `cloud-dispatch` by hand is immediate). A worker writes with the owner's login, so an owner's comment
-  during a run whose worker says nothing is taken for the answer; the line shows its link. A merged `work/<N>-auto` PR frees
+  one up to 4 hours later; `cloud-dispatch` by hand is immediate). A worker writes with the owner's login, so when a
+  worker says nothing, an owner's one comment made before a pass finds the run ended (3 hours without activity, and
+  the comment is activity) is taken for the answer; the line shows its link. A merged `work/<N>-auto` PR frees
   it too. "Blocked by #N" is no answer: the issue goes again once #N is closed. The `main-red` issue is never
   held up this way. By the journals and comments of `tinkworks` (2026-12-24 23:40 to 2026-12-25 15:30 UTC) this
   would have stopped 38 dispatches; of the 24 of them that had ended, 1 led to a merged PR.

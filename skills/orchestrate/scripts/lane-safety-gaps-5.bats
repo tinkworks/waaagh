@@ -48,7 +48,11 @@ load lane-safety-gaps-common
   done
   for c in 'gh api x | xargs -0 sh -c' 'gh api x | xargs bash -lc' "gh api x | xargs -I{} sh -c '{}'" "gh api x | xargs sh -c '\$0'" \
     "gh api x | xargs sh -c '\"\$@\"' _" "gh api x | xargs -I{} sh -c 'eval \"{}\"'" 'gh api x | xargs python3 -c' \
-    'gh api x | xargs -0 node -e' 'gh api x | xargs perl -ne' 'gh api x | xargs php -r'; do
+    'gh api x | xargs -0 node -e' 'gh api x | xargs perl -ne' 'gh api x | xargs php -r' \
+    "gh api x | xargs -I{} python3 -c '{}'" "gh api x | xargs -I{} python3 -Ic'{}'" "gh api x | xargs -I{} node -e '{}'" \
+    "gh api x | xargs -I{} node --eval='{}'" "gh api x | xargs -I% perl -ne '%'" "gh api x | xargs -I{} php -r '{}'" \
+    "gh api x | xargs -I{} sh -c 'python3 -c \"{}\"'" "gh api x | xargs sh -c 'ruby -e \"\$0\"'" \
+    "gh api x | xargs bash -c 'a=(\"\$@\"); \"\$@\"' _" "gh api x | xargs sh -c 'case x in a) ;; esac; \"\$0\"'"; do
     expect ask "$c" "$MAIN" "read from"
     expect deny "$c" "$LANE" "read from"
   done
@@ -58,6 +62,9 @@ load lane-safety-gaps-common
     expect ask "$c" "$MAIN" "reads its script from a pipe"
     expect deny "$c" "$LANE" "reads its script from a pipe"
   done
+  # parallel's commands are on the line: judged as such.
+  expect deny "parallel {} ::: 'rm -rf $MAIN'" "$LANE"
+  expect deny 'gh api x | parallel {}' "$LANE" "read from"
   # perl -i's own write check stays beside the stdin one.
   expect deny "perl -pi -e s/a/b/ $MAIN/f" "$LANE" "perl -i"
   # Pins: a script, a module or code on the line makes the pipe data; a file and a heredoc as before.
@@ -66,6 +73,9 @@ load lane-safety-gaps-common
     "gh api x | perl -lane 'print'" "gh api x | perl -0777 -ne 'print'" "gh api x | perl -MJSON -e '1'" "gh api x | ruby -rjson -e '1'" \
     "gh api x | php -r '1;'" "python3 -c 'print(1)' < <(gh api x)" 'python3 - < x.py' 'cat y | python3 < x.py' 'python3 --version | cat' 'python3' \
     $'gh api x | python3 - <<\'E\'\nprint(1)\nE' 'gh api x | xargs python3 x.py' "ls | xargs python3 -c 'print(1)'" \
+    "ls | xargs bash -c 'a=(\"\$@\"); echo \"\${#a[@]}\"' _" "ls | xargs bash -c 'a+=( \$@ ); echo' _" \
+    "ls | xargs sh -c 'case x in a) echo a ;; \"\$0\") echo b ;; y | \"\$1\") echo c ;; esac'" \
+    'parallel {} ::: ./a.sh ./b.sh' 'parallel ::: ./a.sh' "ls | xargs -I{} python3 -c 'print(1)' {}" \
     "gh api x | xargs -I{} sh -c 'echo {}'" "gh api x | xargs -n1 sh -c 'echo \"\$0\"'" 'bash x.sh < <(gh api x)' 'ls | head && python3'; do
     expect allow "$c"
   done

@@ -3282,7 +3282,25 @@ xargs_sh() {
   if [[ $mw == yes ]] && [[ "$v" == *'$'* || "$v" == *'`'* ]]; then
     glob_refuse ls-xargs-sh-pass "xargs sh -c" "its script passes xargs's input on through an expansion the hook cannot follow (a for loop's variable, \${1%...}, \$(...)); list the paths and name them"; return 0
   fi
+  xin_data
   analyze "$t" "$base" $((depth + 1))
+}
+# xin_data: the input as the first word of an array or as a case pattern is data, but analyze reads
+# the words there as a command. Puts `:` before it in xargs_sh's script (t), so it is judged as an
+# argument (#890 review). After `;;` a shell reads only a pattern or esac.
+xin_data() {
+  local out="" rest=$t re_arr re_pat
+  re_arr="[A-Za-z0-9_]\\+?=\\([[:space:]]*[\"']?$xin"
+  re_pat="(;;&?|;&)[[:space:]]*\\(?([^;()]*\\|)?[[:space:]]*[\"']?$xin"
+  while [[ "$rest" =~ $re_arr || "$rest" =~ $re_pat ]]; do
+    local m=${BASH_REMATCH[0]} q=""
+    out+=${rest%%"$m"*}
+    rest=${rest#*"$m"}
+    m=${m%"$xin"}
+    case "$m" in *[\"\']) q=${m: -1} m=${m%?} ;; esac
+    out+="$m: $q$xin"
+  done
+  t=$out$rest
 }
 sh_cidx() {
   local k=0 w o ch c=no skip=0
@@ -3463,7 +3481,7 @@ watch_opts() {
 # are refused. Options it does not list, a perl replacement string ({= =}), another directory
 # (--wd) are refused; --joblog and --results are writes.
 parallel_cmd() {
-  local k=0 w v s ci=0 cn=0 lits=() litx=() src=no xrepl='{}' irep="" m
+  local k=0 w v s ci=0 cn=0 lits=() litx=() src=no xrepl='{}' irep="" m nlit=0
   while ((k < n)); do
     w=${a[k]}
     case "$w" in
@@ -3495,7 +3513,7 @@ parallel_cmd() {
   m=""
   for ((; k < n; k++)); do
     case "${a[k]}" in
-      ::: | :::+) m=lit ;;
+      ::: | :::+) m=lit nlit=$((nlit + 1)) ;;
       :::: | ::::+) m=file src=yes ;;
       *) [[ $m != lit ]] || { lits+=("${a[k]}") litx+=("${ax[k]:-0}"); } ;;
     esac
@@ -3510,6 +3528,15 @@ parallel_cmd() {
   fi
   if [[ " ${ax[*]:ci:cn} " == *" 1 "* ]]; then glob_refuse ls-unspelled "parallel" "its command holds an expansion the hook cannot spell out, which the shell runs as code; put the commands in the script itself"; return 0; fi
   unmark "${a[*]:ci:cn}"; s=$um
+  # `parallel {} ::: CMD...`: the commands are on the line, judged as they are with no {} (#890 review).
+  v=${s//'{}'/}
+  if [[ $src == no && -z "$irep" && $nlit == 1 && "$s" == '{}'* && "$v" != *'{'* ]]; then
+    for ((k = 0; k < ${#lits[@]}; k++)); do
+      if [[ ${litx[k]} == 1 ]]; then glob_refuse ls-unspelled "parallel" "a command holds an expansion the hook cannot spell out, which the shell runs as code; run the commands directly"
+      else unmark "${lits[k]}"; analyze "${s//'{}'/$um}" "$base" $((depth + 1)); fi
+    done
+    return 0
+  fi
   if [[ "$s" == *'{='* ]]; then glob_refuse ls-parallel-perl "parallel" "a perl replacement string ({= ... =}) makes paths the hook cannot spell out; name them"; return 0; fi
   [[ -z "$irep" ]] || s=${s//"$irep"/'{}'}
   for v in . / // /. '#' %; do s=${s//"{$v}"/'{}'}; done
@@ -4501,8 +4528,9 @@ interp_code() {
     case "$c:$w" in
       *:- | *:/dev/stdin | *:/dev/fd/0) icode=stdin; return 0 ;;
       *:--) break ;;
-      node*:-e | node*:-p | node*:-pe | node*:--eval | node*:--print | php:-r) (($#)) || icode=missing; return 0 ;;
-      node*:--eval=* | node*:--print=* | node*:--test | node*:--run | node*:--run=* | node*:-c | node*:--check) return 0 ;;
+      node*:-e | node*:-p | node*:-pe | node*:--eval | node*:--print | php:-r) if (($#)); then icodew=$1; else icode=missing; fi; return 0 ;;
+      node*:--eval=* | node*:--print=*) icodew=${w#*=}; return 0 ;;
+      node*:--test | node*:--run | node*:--run=* | node*:-c | node*:--check) return 0 ;;
       *:--version | *:--help | *:--help-* | *:-h | node*:-v | php:-v | php:-i | php:-m | python*:-V | ruby:--copyright) return 0 ;;
       php:-f | php:-S) return 0 ;;
       # Options whose value is the next word.
@@ -4517,7 +4545,8 @@ interp_code() {
         while [[ -n "$o" ]]; do
           ch=${o:0:1} o=${o:1}
           case "$c$ch" in
-            python*[cm] | perl[eE] | rubye) [[ -n "$o" ]] || (($#)) || icode=missing; return 0 ;;
+            python*m) [[ -n "$o" ]] || (($#)) || icode=missing; return 0 ;;
+            python*c | perl[eE] | rubye) if [[ -n "$o" ]]; then icodew=$o; elif (($#)); then icodew=$1; else icode=missing; fi; return 0 ;;
             python*[WX] | perl[MmIFixD] | ruby[IrFixKWTCE]) break ;;
           esac
         done ;;
@@ -4530,9 +4559,15 @@ interp_code() {
 # shell's script is (stdin_script). A heredoc, a here-string or a file is text on the line or a
 # script file, as for `python3 x.py`: not judged, as before.
 interp_stdin() {
-  local icode
+  local icode icodew=""
   interp_code "$@"
-  if [[ $via_xargs == yes ]]; then
+  # Its code is the input itself: xargs's replace string, or what xargs_sh spelled as $xin.
+  if [[ -n "$icodew" ]]; then
+    unmark "$icodew"; icodew=$um
+    if [[ $via_xargs == yes && -n "$xrepl" ]]; then unmark "$xrepl"; [[ "$icodew" != "$um"* ]] || icode=missing; fi
+    if [[ "$icodew" == "$xin"* ]]; then icode=missing; fi
+  fi
+  if [[ $via_xargs == yes || $icode == missing && -n "$icodew" ]]; then
     [[ $icode != missing ]] || glob_refuse ls-xargs-code "xargs $1" "it runs the code read from its input, which the hook cannot see; write it to a file and read it first"
     return 0
   fi

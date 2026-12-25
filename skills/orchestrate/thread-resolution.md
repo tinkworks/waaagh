@@ -17,7 +17,7 @@ free text can't be told apart by its words, so nothing is guessed (`kind` in `_t
 
 | The whole reply | Meaning |
 |---|---|
-| a commit's SHA (7 to 40 hex digits, bare, in backticks or as a link to a commit of this repository), `Fixed in <sha>`, `Done in <sha>`, `Agreed, done in <sha>` or `Follow-up #N`, with nothing after it but a full stop | **answer**: clears the thread until one of them asks again |
+| a commit's SHA (7 to 40 hex digits, bare, in backticks or as a link to a commit of this repository), `Fixed in <sha>`, `Done in <sha>`, `Agreed, done in <sha>` or `Follow-up #N`, with nothing after it but a full stop | **answer**: clears the thread until one of them asks again; a SHA only when it is a commit of the pull request, else **unclear** |
 | anything whose last line is `<!-- waaagh:answer -->` | **answer** |
 | "thanks" or "thank you", with or without punctuation | nothing: named, the reply before it decides |
 | begins with "Disagree", "Optional", "Declined", "Fixed", "Done", "Agreed" or "Follow-up" and is none of these | **unclear**: holds the merge (`threads=unclear`, a `thread-unclear` line with who and link), no repair: a person looks |

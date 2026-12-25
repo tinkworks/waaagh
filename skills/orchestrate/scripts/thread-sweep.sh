@@ -28,7 +28,8 @@
 #                           A reply that starts "Disagree" is a stated disagreement and stays open.
 #                           Our account is ORCHESTRATE_SELF_LOGIN, else `gh api user`, read only
 #                           when such a reply exists (a failed read leaves the thread open)
-#                  | open   no reply yet, the thread's starter spoke last, or the reply names neither
+#                  | open   no reply yet, the thread's starter spoke last, or the reply names neither,
+#                           or it goes on "but", "however", "except", "still" ... right after the commit or issue
 #            Last line, on stderr (with --summary, the only line, on stdout):
 #              threads unresolved=<n> answered=<n> resolve-now=#a,#b|- repair=#c|- [stalled=#d,...] [ignored=#e,...] [unclear=#f,...]
 #            resolve-now: every unresolved thread on the PR is answered, so resolving them is all it
@@ -196,10 +197,14 @@ fi
 # The optional-finding markers: the same pattern as review-followup.sh's optional_re.
 optional_re='🟡|🟣|\(optional\)|<!--\s*severity:\s*(nit|optional|pre-existing)\s*-->'
 rows=$(jq -r --arg self "$self" --arg re "$optional_re" "$defs"'
+  # objects: "Fixed in abc1234 but Windows still fails": the commit or issue is named and the point stands.
+  # Under the marker the reply is an answer whatever its words.
+  def objects: (own_lines.mark | not) and ((.body // "")
+    | test("(?:\\b[0-9a-f]{7,40}\\b|#[0-9]+|/issues/[0-9]+)[`)\\]]*[ \\t,;.:]*(?:but|however|except|although|though|yet|still)\\b"; "i"));
   def answer($n; $oids; $h):
     (.last // .answer // {}) as $l
     | if .unsure or (.lead == null and .answer == null) then ["ignored", .by] elif .doubt then ["unclear", (.last | by_whom)]
-      elif .lead != null and (.strange or (answered | not)) then ["open", "-"]
+      elif .lead != null and (.strange or (answered | not) or ($l | objects)) then ["open", "-"]
       else ($l.body // "") as $b
       | ([$b | (scan("(?:^|[^\\w&/])#([0-9]+)"), scan("/issues/([0-9]+)")) | .[0]
           | select(. != ($n | tostring))] | first) as $iss

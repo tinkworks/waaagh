@@ -3,7 +3,8 @@
 # checked by dev/lane-safety-spec.sh; <lane> and <checkout> stand for the fixture's paths.
 # Every other row is replayed by dev/lane-safety-corpus.sh, which also checks that it is scrubbed; <nl>
 # stands for a newline. bats:<suite>: a case of that suite. The litvar suite runs in a linked worktree
-# that is no known lane, so what it asks is a deny here, from the lane.
+# that is no known lane, so what it asks is a deny here, from the lane. Of lane-safety-2 to -5 and the
+# gaps suites there is a sample: two cases per cwd class, decision and rule ids, and some allows of each.
 rm -rf $HOME/Library/Android/sdk >/dev/null 2>&1 & true	lane	deny	rm-protected	spec:5
 rm -rf $HOME/Library/Android/sdk >/dev/null 2>&1 & true	main	deny	rm-protected	spec:5
 xargs kill	lane	deny	kill-search	spec:18
@@ -596,3 +597,242 @@ find <lane>/build -execdir mv ./{}.tmp ./{} \;	lane	allow	-	bats:lane-safety
 find <lane> -mindepth 1 -maxdepth 1 -name main -execdir rm -rf -- --a/../../../main \;	lane	deny	ls-find-execdir-rel	bats:lane-safety
 find <lane>/build -exec rm -rf -- --x/../../out {} +	lane	deny	ls-delete-outside	bats:lane-safety
 find <lane>/build -execdir rm -rf -- {} +	lane	allow	-	bats:lane-safety
+find -L -P . -name hm -exec rm {} \;	lane	allow	-	bats:lane-safety-2
+find . -name hm -exec rm -f {} \;	lane	allow	-	bats:lane-safety-2
+find <lane>/src -exec mv {} {}.bak \;	lane	allow	-	bats:lane-safety-2
+find hmstart -name id -delete	lane	allow	-	bats:lane-safety-2
+rm -rf "<lane>/[h]x/l"	lane	allow	-	bats:lane-safety-2
+rm -rf <lane>/[q]z/x <lane>/src/*.o	lane	allow	-	bats:lane-safety-2
+find -L many -name x -delete	lane	ask	ls-find-links	bats:lane-safety-2
+find many -exec sh -c 'rm -rf "$1"/x' _ {} \;	lane	ask	ls-find-sh	bats:lane-safety-2
+find -L sub -exec rm -rf {}/.ssh \;	lane	deny	ls-delete-outside,ls-protected	bats:lane-safety-2
+find $HOME/.ssh/known_hosts -execdir ln -s <lane>/x/authorized_keys \;	lane	deny	ls-find-ln-one	bats:lane-safety-2
+find hm -exec mv f {} \;	lane	deny	ls-protected,ls-write-outside	bats:lane-safety-2
+find $HOME/x -execdir cp {} ../.ssh/ \;	main	ask	ls-find-execdir-rel	bats:lane-safety-2
+find $X -exec rm -rf {}/x \;	main	ask	ls-find-links	bats:lane-safety-2
+git clean -fdx -- .	lane	allow	-	bats:lane-safety-3
+git clean -fdx -e build	lane	allow	-	bats:lane-safety-3
+shred -u $HOME/.ssh/id	lane	deny	ls-delete-outside,ls-write-outside	bats:lane-safety-3
+find src -execdir tee ../../x {} \;	lane	deny	ls-find-execdir-rel,ls-write-outside	bats:lane-safety-3
+find <lane> -name .git -execdir git clean -fdx \;	lane	deny	ls-find-git-clean	bats:lane-safety-3
+read GIT_DIR; git clean -fdx	lane	deny	ls-git-clean-tree	bats:lane-safety-3
+find . -delete -name x	lane	deny	ls-rm-lane-root	bats:lane-safety-3
+cat l | xargs -I f sh -c 'cp x f'	lane	deny	ls-xargs-repl	bats:lane-safety-3
+cat l | xargs sh -c 'for f in "$@"; do cp x "$f"; done' _	lane	deny	ls-xargs-sh-pass	bats:lane-safety-3
+cat l | xargs truncate -s0	lane	deny	ls-xargs-write	bats:lane-safety-3
+cat l | xargs tee	main	allow	-	bats:lane-safety-3
+git -C $HOME	main	allow	-	bats:lane-safety-3
+git -C $HOME clean -ndx	main	allow	-	bats:lane-safety-3
+git -C $HOME status	main	allow	-	bats:lane-safety-3
+find $HOME -exec env -S 'nice rm' {} \;	main	ask	ls-env-string	bats:lane-safety-3
+export GIT_DIR=$X; git clean -fdx	main	ask	ls-git-clean-tree	bats:lane-safety-3
+find $HOME/.ssh -exec sudo -X x rm {} +	main	ask	ls-wrap-opt	bats:lane-safety-3
+cat l | xargs rmdir	main	ask	ls-xargs-delete	bats:lane-safety-3
+cat l | xargs sh -c 'cp x "${1%.c}"' _	main	ask	ls-xargs-sh-pass	bats:lane-safety-3
+rmdir ~	main	deny	ls-protected	bats:lane-safety-3
+env --help	lane	allow	-	bats:lane-safety-4
+stdbuf --help rm -rf ~	lane	allow	-	bats:lane-safety-4
+sudo --help	lane	allow	-	bats:lane-safety-4
+time --version	lane	allow	-	bats:lane-safety-4
+time -o out/t ls	lane	allow	-	bats:lane-safety-4
+find <lane> -exec env -S 'cp x y' \;	lane	ask	ls-env-string	bats:lane-safety-4
+find $X -exec sh -c 'cp x "$1"' _ {} \;	lane	ask	ls-find-sh	bats:lane-safety-4
+find . -maxdepth 0 -exec sh -c 'cd "$1"; cd ..; rm -rf other' _ {} \;	lane	deny	ls-cwd-lost,ls-delete-outside	bats:lane-safety-4
+find <lane>/build -execdir sh -c 'cp "$1" ~/.ssh' _ .{} \;	lane	deny	ls-find-brace-pos,ls-write-outside	bats:lane-safety-4
+find <lane>/build -exec sh -c 'cp "$1" ~/.ssh' _ {}/../x \;	lane	deny	ls-find-dotdot,ls-write-outside	bats:lane-safety-4
+find <lane>/build -execdir install -d -T ../x {} \;	lane	deny	ls-find-execdir-rel,ls-write-outside	bats:lane-safety-4
+find . -exec time -o {}.t ls \;	lane	deny	ls-find-time-o	bats:lane-safety-4
+find <lane> -exec env -i -- FOO=1 rm -rf $HOME/.ssh \;	lane	deny	ls-protected,ls-rm-lane-root	bats:lane-safety-4
+timeout --frob 5 ls	lane	deny	ls-wrap-opt	bats:lane-safety-4
+time -o $HOME/t ls	main	allow	-	bats:lane-safety-4
+find . -execdir time -o t ls \;	main	ask	ls-find-time-o	bats:lane-safety-4
+echo 'rm -rf ~<nl>pkill x'	lane	allow	-	bats:lane-safety-5
+grep -n "pkill" docs.md	lane	allow	-	bats:lane-safety-5
+kill -n 0 4242 2>/dev/null	lane	allow	-	bats:lane-safety-5
+ls >/dev/null 2>&1 &	lane	allow	-	bats:lane-safety-5
+rm -rf build	lane	allow	-	bats:lane-safety-5
+rm -rf build &	lane	ask	ls-backgrounded	bats:lane-safety-5
+kill $PID 2>/dev/null	lane	ask	ls-silenced	bats:lane-safety-5
+adb emu kill >/dev/null 2>&1	lane	deny	ls-adb-emu-kill	bats:lane-safety-5
+kill 'a<nl>b' -1	lane	deny	ls-kill-all	bats:lane-safety-5
+kill -0 4242; kill $(pgrep -f gradle)	lane	deny	ls-kill-search	bats:lane-safety-5
+xcrun simctl shutdown all 2>/dev/null	lane	deny	ls-simctl-all	bats:lane-safety-5
+cat scratch/logpid.txt | xargs kill 2>/dev/null	lane	deny	ls-xargs-kill	bats:lane-safety-5
+rsync -a $HOME/.gradle /tmp/x	main	allow	-	bats:lane-safety-5
+rm -f "$X"	lane	allow	-	bats:lane-safety-gaps
+rm -f hm	lane	allow	-	bats:lane-safety-gaps
+rm -rf ""	lane	allow	-	bats:lane-safety-gaps
+unlink hm	lane	allow	-	bats:lane-safety-gaps
+rm -f $X/{a,b}	lane	deny	ls-brace-var	bats:lane-safety-gaps
+cd s* && rm -f x	lane	deny	ls-cwd-lost	bats:lane-safety-gaps
+cd (hm) && rm -f .bashrc	lane	deny	ls-cwd-lost,ls-zsh-glob	bats:lane-safety-gaps
+rm hm/.bashrc	lane	deny	ls-delete-outside	bats:lane-safety-gaps
+echo x > */*/*/*/*/*/*/x; rm -f ~/.bashrc	lane	deny	ls-delete-outside,ls-glob-deep	bats:lane-safety-gaps
+nice env -S 'rm -rf x'	lane	deny	ls-env-string	bats:lane-safety-gaps
+rm -rf */*/*/x	lane	deny	ls-glob-deep	bats:lane-safety-gaps
+touch {1..1000000}	lane	deny	ls-glob-many	bats:lane-safety-gaps
+rm -rf h?/	lane	deny	ls-protected	bats:lane-safety-gaps
+rm -rf ./	lane	deny	ls-rm-lane-root	bats:lane-safety-gaps
+rm -rf ${TMPDIR}/x	lane	deny	ls-rm-var	bats:lane-safety-gaps
+cp x hm/	lane	deny	ls-write-outside	bats:lane-safety-gaps
+rm -f ~/x	main	allow	-	bats:lane-safety-gaps
+timeout 5	main	allow	-	bats:lane-safety-gaps
+env -iS x	main	ask	ls-env-string	bats:lane-safety-gaps
+rm -f <lane>/*/*/*/*/*/*/*/x	main	ask	ls-glob-deep	bats:lane-safety-gaps
+env -Z x rm -rf ~/.ssh	main	ask	ls-wrap-opt	bats:lane-safety-gaps
+rm -rf (hm)	main	ask	ls-zsh-glob	bats:lane-safety-gaps
+FOO=1 pkill java	main	deny	ls-kill-name	bats:lane-safety-gaps
+sudo -u root killall Simulator	main	deny	ls-kill-name,ls-sim-quit	bats:lane-safety-gaps
+rm /	main	deny	ls-protected	bats:lane-safety-gaps
+simctl erase all	main	deny	ls-simctl-all	bats:lane-safety-gaps
+cat l | xargs -0 kill -9	main	deny	ls-xargs-kill	bats:lane-safety-gaps
+cat l | xargs rm -rf	main	deny	ls-xargs-rm-r	bats:lane-safety-gaps
+cp -l out/a hl	lane	allow	-	bats:lane-safety-gaps-2
+gln -s out nl	lane	allow	-	bats:lane-safety-gaps-2
+rm -f out/**	lane	allow	-	bats:lane-safety-gaps-2
+rm -rf out/**	lane	allow	-	bats:lane-safety-gaps-2
+tee out/a#b	lane	allow	-	bats:lane-safety-gaps-2
+uptime	lane	allow	-	bats:lane-safety-gaps-2
+rm -rf {hm/.ssh,\{}	lane	deny	ls-brace-quoted	bats:lane-safety-gaps-2
+cd {hm,'{'} && rm -f .bashrc	lane	deny	ls-brace-quoted,ls-cwd-lost	bats:lane-safety-gaps-2
+touch out/{1..99999999999}	lane	deny	ls-glob-many	bats:lane-safety-gaps-2
+rm -rf hm/**	lane	deny	ls-protected	bats:lane-safety-gaps-2
+mv -t $HOME src/x	lane	deny	ls-write-outside	bats:lane-safety-gaps-2
+gxargs rm <list	lane	deny	ls-xargs-delete	bats:lane-safety-gaps-2
+rm -f out/*#	lane	deny	ls-zsh-glob	bats:lane-safety-gaps-2
+rm -rf {hm/.ssh,'{'}	main	ask	ls-brace-quoted	bats:lane-safety-gaps-2
+xargs unlink <list	main	ask	ls-xargs-delete	bats:lane-safety-gaps-2
+cat <1-10>	lane	allow	-	bats:lane-safety-gaps-3
+cat <out/f	lane	allow	-	bats:lane-safety-gaps-3
+cp -ft out f	lane	allow	-	bats:lane-safety-gaps-3
+cp -tout f	lane	allow	-	bats:lane-safety-gaps-3
+echo x > out/a<b	lane	allow	-	bats:lane-safety-gaps-3
+rsync -t f out/x	lane	allow	-	bats:lane-safety-gaps-3
+cd <1-3> && rm -rf x	lane	deny	ls-cwd-lost,ls-zsh-glob	bats:lane-safety-gaps-3
+cat l | xargs -I{} sh -c 'mv x out/{}'	lane	deny	ls-xargs-delete,ls-xargs-sh-inword	bats:lane-safety-gaps-3
+cat l | xargs -I{} sh -c 'cp x x{}y'	lane	deny	ls-xargs-sh-inword	bats:lane-safety-gaps-3
+cat l | xargs sh -c 'for f in "$@"; do chmod 600 "$f"; done' _	lane	deny	ls-xargs-sh-pass	bats:lane-safety-gaps-3
+rm -rf <1->	lane	deny	ls-zsh-glob	bats:lane-safety-gaps-3
+cat l | xargs -n1 sh -c 'rm -rf out/"$0"'	main	ask	ls-xargs-delete,ls-xargs-sh-inword	bats:lane-safety-gaps-3
+cat l | xargs -n1 sh -c 'cp -tout/"$0" x'	main	ask	ls-xargs-sh-inword	bats:lane-safety-gaps-3
+rm -rf <1-10>	main	ask	ls-zsh-glob	bats:lane-safety-gaps-3
+A=/usr/bin/env ls	lane	allow	-	bats:lane-safety-gaps-4
+IFS=$'\n'; echo x	lane	allow	-	bats:lane-safety-gaps-4
+X+=1 ls	lane	allow	-	bats:lane-safety-gaps-4
+echo $$'\cA'	lane	allow	-	bats:lane-safety-gaps-4
+env -- -i rm -rf ~	lane	allow	-	bats:lane-safety-gaps-4
+function f	lane	allow	-	bats:lane-safety-gaps-4
+echo $'a\	lane	deny	ls-ansi-c	bats:lane-safety-gaps-4
+$CMD; git clean -fdx	lane	deny	ls-cmd-expansion,ls-git-clean-tree	bats:lane-safety-gaps-4
+sh -c 'cd /<nl>rm -rf x'	lane	deny	ls-delete-outside	bats:lane-safety-gaps-4
+GIT_WORK_TREE=$(pwd)/.. sh -c 'git clean -fdx'	lane	deny	ls-git-clean-tree	bats:lane-safety-gaps-4
+GIT_COMMON_DIR+=x git clean -fdx	lane	deny	ls-git-common-dir	bats:lane-safety-gaps-4
+GIT_DIR+=x/.git git clean -fdx	lane	deny	ls-git-env-append	bats:lane-safety-gaps-4
+ls ~ | /usr/bin/xargs rm -rf	lane	deny	ls-xargs-rm-r	bats:lane-safety-gaps-4
+xargs -n1 sh -c 'time -o out/"$0" true'	lane	deny	ls-xargs-sh-inword	bats:lane-safety-gaps-4
+sh -c $'a\cAb'	main	ask	ls-ansi-c	bats:lane-safety-gaps-4
+$(echo export GIT_WORK_TREE=~); git clean -fdx	main	ask	ls-cmd-expansion,ls-git-clean-tree	bats:lane-safety-gaps-4
+GIT_COMMON_DIR+=x git clean -fdx	main	ask	ls-git-common-dir	bats:lane-safety-gaps-4
+GIT_DIR+=x/.git git clean -fdx	main	ask	ls-git-env-append	bats:lane-safety-gaps-4
+bash	lane	allow	-	bats:lane-safety-gaps-5
+fd -x wc -l	lane	allow	-	bats:lane-safety-gaps-5
+fish x.fish	lane	allow	-	bats:lane-safety-gaps-5
+ls | xargs sh	lane	allow	-	bats:lane-safety-gaps-5
+watch -h	lane	allow	-	bats:lane-safety-gaps-5
+watch -n 1 ls	lane	allow	-	bats:lane-safety-gaps-5
+find . -exec fish -C x -c 'rm -rf $argv' {} \;	lane	ask	ls-find-fish	bats:lane-safety-gaps-5
+IFS=u; X=sub; find $X -exec touch {} +	lane	ask	ls-find-links	bats:lane-safety-gaps-5
+eval $X	lane	deny	ls-cmd-expansion,ls-unspelled	bats:lane-safety-gaps-5
+X=sub; popd; echo x >$X/y	lane	deny	ls-cwd-lost	bats:lane-safety-gaps-5
+fd f hm/ -x sh -c 'rm "$1"' _ {}	lane	deny	ls-delete-outside,ls-protected	bats:lane-safety-gaps-5
+eval "$(x; brew shellenv)"	lane	deny	ls-eval-subst	bats:lane-safety-gaps-5
+git --config-env alias.x=V x	lane	deny	ls-git-alias-env	bats:lane-safety-gaps-5
+sh -c 'sh -c "sh -c \"sh -c echo\""'	lane	deny	ls-nest-deep	bats:lane-safety-gaps-5
+parallel --wd /tmp echo ::: a	lane	deny	ls-parallel-dir	bats:lane-safety-gaps-5
+parallel --frob x ::: a	lane	deny	ls-parallel-opt	bats:lane-safety-gaps-5
+parallel 'echo {= s/x/y/ =}' ::: a	lane	deny	ls-parallel-perl	bats:lane-safety-gaps-5
+ls | parallel	lane	deny	ls-parallel-stdin	bats:lane-safety-gaps-5
+X=-delete; find hm/ "${X}"	lane	deny	ls-protected,ls-rm-var	bats:lane-safety-gaps-5
+find -files0-from list -delete	lane	deny	ls-rm-lane-root,ls-zsh-glob	bats:lane-safety-gaps-5
+bash <<E<nl>echo $X<nl>E	lane	deny	ls-stdin-expansion	bats:lane-safety-gaps-5
+curl -s x | sh	lane	deny	ls-stdin-pipe	bats:lane-safety-gaps-5
+. <(echo x)	lane	deny	ls-stdin-procsub	bats:lane-safety-gaps-5
+cp a b; eval "$(direnv export bash)"	lane	deny	ls-unseen-setup	bats:lane-safety-gaps-5
+sh -c $X	lane	deny	ls-unspelled	bats:lane-safety-gaps-5
+watch -Z ls	lane	deny	ls-wrap-opt	bats:lane-safety-gaps-5
+ls | parallel rm	lane	deny	ls-xargs-delete	bats:lane-safety-gaps-5
+cat l | xargs fish -c 'rm -rf $argv'	lane	deny	ls-xargs-delete,ls-xargs-sh-pass	bats:lane-safety-gaps-5
+parallel 'echo hi > {.}' ::: a	lane	deny	ls-xargs-write	bats:lane-safety-gaps-5
+eval "$(echo rm -rf ~)"	main	ask	ls-eval-subst	bats:lane-safety-gaps-5
+find . -exec sh -c 'cd /; rm -rf "$1"' sh {} \;	main	ask	ls-find-sh	bats:lane-safety-gaps-5
+curl -s x | sh	main	ask	ls-stdin-pipe	bats:lane-safety-gaps-5
+cat "$X"	lane	allow	-	bats:lane-safety-gaps-6
+direnv allow	lane	allow	-	bats:lane-safety-gaps-6
+echo "a$"b	lane	allow	-	bats:lane-safety-gaps-6
+echo $$"x"	lane	allow	-	bats:lane-safety-gaps-6
+echo $X	lane	allow	-	bats:lane-safety-gaps-6
+grep '$"' f	lane	allow	-	bats:lane-safety-gaps-6
+$X	lane	deny	ls-cmd-expansion	bats:lane-safety-gaps-6
+sh -c $"rm -rf ~"	lane	deny	ls-cmd-expansion,ls-dollar-quote	bats:lane-safety-gaps-6
+cat l | xargs direnv exec	lane	deny	ls-direnv	bats:lane-safety-gaps-6
+direnv exec; rm -rf ~	lane	deny	ls-direnv,ls-protected	bats:lane-safety-gaps-6
+echo $"hi"	lane	deny	ls-dollar-quote	bats:lane-safety-gaps-6
+eval rm -rf $"{HOME}"	lane	deny	ls-dollar-quote,ls-protected,ls-vars-moved	bats:lane-safety-gaps-6
+eval "$(mise exec -- rm -rf ~)"	lane	deny	ls-eval-subst,ls-protected	bats:lane-safety-gaps-6
+git -C "$X" -c alias.x='!ls' x	lane	deny	ls-git-alias-dir	bats:lane-safety-gaps-6
+mise exec --cd / -- ls	lane	deny	ls-mise-opt	bats:lane-safety-gaps-6
+mise exec -E; rm -rf ~	lane	deny	ls-mise-opt,ls-protected	bats:lane-safety-gaps-6
+timeout; rm -rf ~	lane	deny	ls-protected,ls-wrap-short	bats:lane-safety-gaps-6
+cat l | xargs direnv exec . rm -rf ~	lane	deny	ls-protected,ls-xargs-rm-r	bats:lane-safety-gaps-6
+X=rm; sh -c "$X -rf ~"	lane	deny	ls-unspelled	bats:lane-safety-gaps-6
+cat l | xargs -I	lane	deny	ls-wrap-short	bats:lane-safety-gaps-6
+cat l | xargs -I{} git -C {} reset --hard	lane	deny	ls-xargs-git	bats:lane-safety-gaps-6
+cat l | xargs chown -R me	lane	deny	ls-xargs-recursive	bats:lane-safety-gaps-6
+cat l | xargs tar -xf a.tar -C	lane	deny	ls-xargs-tar	bats:lane-safety-gaps-6
+$X -rf build	main	ask	ls-cmd-expansion	bats:lane-safety-gaps-6
+echo $"hi"	main	ask	ls-dollar-quote	bats:lane-safety-gaps-6
+eval "$(mise exec -- ./gen.sh)"	main	ask	ls-eval-subst	bats:lane-safety-gaps-6
+git --git-dir=.git -c alias.x='!ls' x	main	ask	ls-git-alias-dir	bats:lane-safety-gaps-6
+cat l | xargs direnv exec . rm -rf ~	main	deny	ls-protected,ls-xargs-rm-r	bats:lane-safety-gaps-6
+command -V "$X"	lane	allow	-	bats:lane-safety-gaps-7
+command -v "$X"	lane	allow	-	bats:lane-safety-gaps-7
+echo $~X	lane	allow	-	bats:lane-safety-gaps-7
+mise --version	lane	allow	-	bats:lane-safety-gaps-7
+$=X -rf ~	lane	deny	ls-cmd-expansion	bats:lane-safety-gaps-7
+HOME=/; rm -rf ~/etc	lane	deny	ls-delete-outside,ls-vars-moved	bats:lane-safety-gaps-7
+eval "$(mise -q exec -- cat x)"	lane	deny	ls-eval-subst	bats:lane-safety-gaps-7
+eval "$(mise --cd / exec -- cat x)"	lane	deny	ls-eval-subst,ls-mise-opt	bats:lane-safety-gaps-7
+x=$(cat <<E<nl>a<nl>E)<nl>rm -rf /	lane	deny	ls-heredoc,ls-protected	bats:lane-safety-gaps-7
+mise --cd=/ x -- ls	lane	deny	ls-mise-opt	bats:lane-safety-gaps-7
+MEND=<lane>/x; rm -rf $MEND	lane	deny	ls-rm-var	bats:lane-safety-gaps-7
+TMPDIR=/; rm -rf $TMPDIR/etc	lane	deny	ls-rm-var,ls-vars-moved	bats:lane-safety-gaps-7
+PWD=/ rm -rf ${PWD}/etc	lane	deny	ls-vars-moved	bats:lane-safety-gaps-7
+cat l | xargs mise -q exec -- rm -rf	lane	deny	ls-xargs-rm-r	bats:lane-safety-gaps-7
+command -V "$X"	main	allow	-	bats:lane-safety-gaps-7
+command -v "$X"	main	allow	-	bats:lane-safety-gaps-7
+$=X -rf build	main	ask	ls-cmd-expansion	bats:lane-safety-gaps-7
+cat <<'E<nl>ok	main	ask	ls-heredoc	bats:lane-safety-gaps-7
+HOME=/; rm -rf ~/etc	main	ask	ls-vars-moved	bats:lane-safety-gaps-7
+HOME=/; cd; rm -rf etc	main	deny	ls-cwd-lost	bats:lane-safety-gaps-7
+PATH=<lane>/bin; rm -rf $PATH	lane	allow	-	bats:lane-safety-gaps-8
+echo $'a\x41'; rm -rf $PWD/build	lane	allow	-	bats:lane-safety-gaps-8
+export X{A,B}=1; rm -rf $PWD/build	lane	allow	-	bats:lane-safety-gaps-8
+for f in *.txt; do echo "$f"; done; rm -rf $PWD/build	lane	allow	-	bats:lane-safety-gaps-8
+ls src/*; rm -rf $PWD/build	lane	allow	-	bats:lane-safety-gaps-8
+read -r a[0] <<<x; rm -rf $PWD/build	lane	allow	-	bats:lane-safety-gaps-8
+declare H*E=/; rm -rf ~/etc	lane	deny	ls-delete-outside,ls-vars-moved	bats:lane-safety-gaps-8
+local T''MPDIR=/; rm -rf $TMPDIR/etc	lane	deny	ls-rm-var,ls-vars-moved	bats:lane-safety-gaps-8
+export P{W,$x}D=/; rm -rf $PWD/etc	lane	deny	ls-vars-blind	bats:lane-safety-gaps-8
+P{W,}D=/; rm -rf $PWD/etc	lane	deny	ls-vars-moved	bats:lane-safety-gaps-8
+PATH=<lane>/x; path=(~); rm -rf $PATH	main	ask	ls-rm-var	bats:lane-safety-gaps-8
+declare H''OME=/; rm -rf ~/etc	main	ask	ls-vars-moved	bats:lane-safety-gaps-8
+[[ a ]] && { ls; }	lane	allow	-	bats:lane-safety-gaps-9
+a=(b c) # it's	lane	allow	-	bats:lane-safety-gaps-9
+cat <(ls) # it's	lane	allow	-	bats:lane-safety-gaps-9
+f() { ls; }; f	lane	allow	-	bats:lane-safety-gaps-9
+ls *(N)	lane	allow	-	bats:lane-safety-gaps-9
+{ ls; } | cat	lane	allow	-	bats:lane-safety-gaps-9
+echo $((1+$((: ]; rm -rf ~/.ssh))))	lane	deny	ls-cmd-expansion,ls-protected,ls-vars-blind	bats:lane-safety-gaps-9
+echo ${x:-{}; rm -rf ~/.ssh; echo }	lane	deny	ls-protected,ls-subst	bats:lane-safety-gaps-9
+echo $((\(; rm -rf ~/.ssh))	lane	deny	ls-protected,ls-vars-blind	bats:lane-safety-gaps-9
+printf $(echo -v) P{W..W}D %s /; rm -rf $PWD/etc	lane	deny	ls-vars-blind,ls-vars-moved	bats:lane-safety-gaps-9

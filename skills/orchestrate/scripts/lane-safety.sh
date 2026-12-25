@@ -1900,9 +1900,9 @@ check_ln() {
 # ln_again WORD...: this ln runs once per word of a loop or per line of xargs -I, to one link name, with
 # a target that changes and that the hook cannot read: from the second run on, ln follows the link the
 # run before made when that leads to a directory, and writes there. Not with -n, -h or -T, which do not
-# follow it, nor with a name that is a directory now.
+# follow it, nor with a name that is a directory now, or that an earlier mkdir makes one (mk_dir).
 ln_again() {
-  local t ops=() ends=no d
+  local t ops=() ends=no
   [[ $via_xargs == yes && -n "$xrepl" ]] || { [[ $via_xargs == no ]] && ((${loops:-0} > 0)); } || return 1
   for t; do
     if [[ $ends == no && "$t" == -- ]]; then ends=yes
@@ -1912,8 +1912,16 @@ ln_again() {
   done
   ((${#ops[@]} == 2)) || return 1
   ln_varies "${ops[0]}" && ! ln_varies "${ops[1]}" || return 1
-  ! d=$(expand "${ops[1]}" "$base") || [[ -L "$d" || ! -d "$d" ]]
+  ! dir_then "${ops[1]}"
 }
+# dir_then WORD: WORD, a destination, is a directory and no link when its command runs: it is one now,
+# or an earlier mkdir makes it (mk_dir). A name the line set is read as its value (subst_var).
+dir_then() {
+  local d
+  d=$(dir_word "$1") || return 1
+  [[ ! -L "$d" ]] && { [[ -d "$d" ]] || mk_dir "$d"; }
+}
+dir_word() { expand "$1" "$base" || { d=$(subst_var "$1") && expand "$d" "$base"; }; }
 ln_varies() {
   if [[ $via_xargs == yes ]]; then [[ "${1//$'\021\022'/'{}'}" == *"${xrepl//$'\021\022'/'{}'}"* ]]; return; fi
   [[ "$1" == *['$`']* ]] && ! subst_word "$1" "$base" && ! subst_var "$1" >/dev/null
@@ -3001,6 +3009,10 @@ analyze() {
   local dstack=() cdepth=0 cd_ctx=0 func_seen=no fs_calm=yes calm=no cd_moved="" cd_unsure="" prev_paren=""
   local ch_cd="" ch_any="" ch_or=no ch_exit=no ch_pipe=no
   local sv_cur=() sv_lost=() sv_ch=() sv_n=() sv_stk=() id made=()
+  # The mkdirs a later command can count on (mk_step, mk_dir): mk_d, `p:DIR` with -p, else `n:DIR`;
+  # mk_l, the compound commands open around it; mk_s, its state. mk_ch[L]: the commands so far of the
+  # list at level L let its next one run. mk_new: those of the command judged last (analyze_simple).
+  local mk_d=() mk_l=() mk_s=() mk_ch=() mk_new=()
   # tok_x: the current command's per-token flags (tokenize); pipe_at: the nesting level (subshells
   # and compound commands) of the last `|`, -1 once its list ends there, so every command until
   # then reads the pipe (in_pipe: `... | sh`, `... | (true; sh)`), and so does a substitution in
@@ -3101,6 +3113,7 @@ analyze() {
     prev_paren=""
     if [[ "$term" == op ]]; then
       list_end "$rest" ""
+      ((cursub > 0)) || mk_step "$rest"
       ((cursub > 0)) || prev_term=$rest
       pipe_mark "$rest"
       continue
@@ -3123,7 +3136,8 @@ analyze() {
     for t in "${toks[@]}"; do
       case "$t" in
         if | while | until) cdepth=$((cdepth + 1)); [[ $t == if ]] || loops=$((loops + 1)) ;;
-        then | do | else | elif | '!') ;;
+        else | elif) ((cursub > 0)) || mk_drop $((cdepth - 1)) ;;
+        then | do | '!') ;;
         '{' | '}') ((cursub > 0)) || loose=no ;;
         # zsh's repeat N do ... done may run its body no times: nothing after it is straight.
         repeat | foreach | coproc | always) ((cursub > 0)) || loose=no straight=no; break ;;
@@ -3153,8 +3167,9 @@ analyze() {
     if ((cursub == 0 && ${#toks[@]} == 2)) && [[ "${toks[0]}" == cd && "${toks[1]}" != -* && "$term" =~ ^(\;|nl|\&\&|end)$ ]] &&
       [[ "$prev_term" != "|" && "$prev_term" != "||" && ( "$prev_term" != "&&" || $prev_cd == yes ) ]] &&
       expand "${toks[1]}" "$cur" lex >/dev/null; then inert=yes is_cd=yes; fi
-    plain=yes calm=no cd_moved="" cd_unsure=""
+    plain=yes calm=no cd_moved="" cd_unsure="" mk_new=()
     analyze_simple "$term" "$cur" "$depth" "${toks[@]}"
+    ((cursub > 0)) || mk_step "$term" "${toks[@]}"
     if ((cursub == 0)); then
       for t in "${toks[@]}"; do
         [[ ! "$t" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
@@ -3202,6 +3217,83 @@ made_ok() {
       while [[ ! -e "$e" && "$e" == /*/* ]]; do e=${e%/*}; done
     else e=${d%/*} e=${e:-/}; fi
     [[ -d "$e" && -w "$e" ]] && return 0
+  done
+  return 1
+}
+# mk_step TERM [WORD...]: records what the command WORD... (none: an operator after a `)`), ended by
+# TERM, means for the directories earlier mkdirs make (#902; analyze's dynamic scope). A mkdir counts
+# only where the shell is sure to run it: not in a pipeline, a function, near a parenthesis or a brace
+# group, or after a `||`. Its state: set, its list has ended; on, its list goes on; and, it ran only if
+# an earlier command of the list succeeded, so it holds up to the list's end; off, after `||`, where
+# it may have failed. All end with the compound command's body they stand in.
+mk_step() {
+  local t=$1 k c="" p=no d w; shift
+  # In a subshell the operators belong to its own lists.
+  ((${#sv_cur[@]} == 0)) || return 0
+  while [[ "${1:-}" =~ ^(if|then|else|elif|do)$ ]]; do shift; done
+  if (($#)); then c=$1; shift; fi
+  case "$c" in
+    mkdir)
+      if [[ $loose == yes && $func_seen == no && $in_pipe == no && "$t" != "|" ]]; then
+        for d in ${mk_new[@]+"${mk_new[@]}"}; do
+          mk_d+=("$d") mk_l+=("$cdepth")
+          if [[ ${mk_ch[cdepth]:-yes} == yes ]]; then mk_s+=(on); else mk_s+=(and); fi
+          p=${d%%:*}
+        done
+      fi ;;
+    cd) [[ -n "$cd_unsure$cwd_lost" ]] || p=p ;;
+    # `[ -d DIR ] || mkdir DIR`: with no DIR now, the mkdir runs.
+    '[' | '[[' | test) [[ "$t" != '||' || "${1:-}" != -d ]] || ! d=$(expand "${2:-}" "$cur") || [[ -d "$d" ]] || p=or ;;
+    rm | rmdir | unlink | mv)
+      while (($#)); do
+        w=$1; shift
+        # mv's last word is where it moves to.
+        [[ $c != mv || $# -gt 0 ]] || break
+        [[ "$w" != -* ]] && d=$(expand "$w" "$cur") || continue
+        for ((k = 0; k < ${#mk_d[@]}; k++)); do
+          # shellcheck disable=SC2053
+          [[ "${mk_d[k]#*:}" != $d && "${mk_d[k]#*:}" != $d/* ]] || mk_s[k]=gone
+        done
+      done ;;
+  esac
+  case "$t" in
+    '&&') [[ $p == p ]] || mk_ch[cdepth]=no ;;
+    '||') [[ $p == or ]] || mk_ch[cdepth]=no ;;
+    '|') ;;
+    *) mk_ch[cdepth]=yes ;;
+  esac
+  mk_drop "$cdepth"
+  for ((k = 0; k < ${#mk_d[@]}; k++)); do
+    ((mk_l[k] == cdepth)) || continue
+    case "$t:${mk_s[k]}" in
+      '||:on') mk_s[k]=off ;;
+      '||:and' | '&:on' | '&:and' | '&:off' | ';:and' | nl:and) mk_s[k]=gone ;;
+      ';:on' | ';:off' | nl:on | nl:off) mk_s[k]='set' ;;
+    esac
+  done
+}
+# mk_drop LEVEL: the mkdirs in bodies deeper than LEVEL no longer count.
+mk_drop() {
+  local k
+  for ((k = 0; k < ${#mk_d[@]}; k++)); do ((mk_l[k] <= $1)) || mk_s[k]=gone; done
+}
+# mk_dir DIR: DIR is not there yet, and an earlier mkdir is sure to have made it (mk_step) and can.
+mk_dir() {
+  local k d e
+  [[ ${cursub:-1} == 0 && ! -e "$1" && ! -L "$1" ]] || return 1
+  for ((k = 0; k < ${#mk_d[@]}; k++)); do
+    d=${mk_d[k]#*:}
+    case "${mk_s[k]}" in gone | off) continue ;; esac
+    if [[ ${mk_d[k]} == p:* ]]; then
+      [[ "$1" == "$d" ]] || inside "$d" "$1" || continue
+      e=$d
+      while [[ ! -e "$e" && "$e" == /*/* ]]; do e=${e%/*}; done
+    else
+      [[ "$1" == "$d" ]] || continue
+      e=${d%/*} e=${e:-/}
+      ! mk_dir "$e" || return 0
+    fi
+    [[ ! -d "$e" || ! -w "$e" ]] || return 0
   done
   return 1
 }
@@ -3862,12 +3954,15 @@ find_links_list() {
   (($4 < 0)) || fd=(-maxdepth "$4")
   { perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' "$3" find "$5" "$1" -mindepth "$2" ${fd[@]+"${fd[@]}"} -type l -print0 && printf 'END\0'; } 2>/dev/null
 }
-# find_links_again: judges as written where each link leads that find can hand to mv or cp (dynamic
+# find_links_again DEST: judges as written where each link leads that find can hand to mv or cp (dynamic
 # scope: a j xw base and find_links's). It has its own scan, of the links find's -name tests may pass
-# (link_named): a tree's other links neither count against link_max nor refuse the command.
+# (link_named): a tree's other links neither count against link_max nor refuse the command. Into a
+# destination in a variable the hook does not know, a write it lets pass (check_write), only the links
+# the scan found are judged: what it could not list is no reason to ask.
 find_links_again() {
   local link_named=yes fl_done=no fl_why="" fls=() fla=() flx=() k
-  find_links || ask ls-find-links "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"
+  find_links || { [[ "$1" == *['$`']* ]] && ! dir_word "$1" >/dev/null; } ||
+    ask ls-find-links "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"
   for ((k = 0; k < ${#fls[@]}; k++)); do
     [[ ${flx[k]} == yes ]] && link_fits "${fls[k]}" || continue
     more=yes check_write "${fla[k]}" "$base" "find ${a[j]} $xw (a link the next run follows)"
@@ -5035,6 +5130,7 @@ analyze_simple() {
       done
       for t in ${mops[@]+"${mops[@]}"}; do
         ! lost_rel "$t" || continue
+        if v=$(dir_word "$t"); then mk_new+=("$mp:$v"); fi
         if t=$(expand "$t" "$base" lex); then made+=("$mp:$t"); fi
       done ;;
     popd)
@@ -5600,8 +5696,8 @@ analyze_simple() {
         t=${xa[${#xa[@]}-1]}
         if [[ "$t" != *'{}'* && "$t" != */ && ( -z "$ftp" || "$ftp" == *l* || $fcx == yes ) ]] &&
           { [[ $xc == mv ]] || [[ $xc == cp && " ${xa[*]:1} " =~ [[:space:]](-[A-Za-z]*[aPdRr]|--archive|--no-d|--recursive|--preserve) ]]; } &&
-          { ! xs=$(expand "$t" "$base") || [[ -L "$xs" || ! -d "$xs" ]]; }; then
-          find_links_again
+          ! dir_then "$t"; then
+          find_links_again "$t"
         fi
       done
       # -delete takes what a glob start makes too: `find -H h? -delete` empties ~ through hm.

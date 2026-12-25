@@ -138,6 +138,44 @@ ways_out() {
   done_
 }
 
+@test "ln in a loop into a directory an earlier mkdir makes is allowed (#902)" {
+  ways_out
+  local c l='for f in $(ls sub); do ln -s "$PWD/sub/$f" links/; done' n='for f in $(ls sub); do ln -s "$PWD/sub/$f" links; done'
+  for c in "mkdir -p links; $l" "mkdir -p links; $n" "mkdir links && $n" "mkdir -p links/a && $n" "mkdir links; mkdir links/a; ${n/links;/links/a;}" \
+    "cd sub && mkdir -p links; ${n/ls sub/ls}" "mkdir -p links || exit 1; $n" "[ -d links ] || mkdir links; $n" "D=links; mkdir -p \"\$D\"; ${n/links;/\"\$D\";}" \
+    'for f in $(ls sub); do mkdir -p links; ln -s "$PWD/sub/$f" links; done' "if true; then mkdir links; $n; fi" "mkdir links; mv x1 links; $n" \
+    'mkdir -p links && ls sub | xargs -I{} ln -s "$PWD/sub/{}" links' "bash -c 'mkdir links; for f in \$(ls sub); do ln -s \"\$f\" links; done'" $'mkdir -p links\n'"$n"; do
+    expect allow "$c" "$LANE"
+  done
+  # The mkdir may not have run, may have failed, or its directory is gone again.
+  for c in "$n" "mkdir other; $n" "true || mkdir links; $n" "false && mkdir links; $n" "mkdir links || $n" "mkdir links & $n" "mkdir links | cat; $n" \
+    "if false; then mkdir links; fi; $n" "if x; then mkdir links; else $n; fi" "mkdir links; rm -rf links; $n" "mkdir links; rmdir l*; $n" "mkdir links; mv links z; $n" \
+    "mkdir gone/links; $n" "mkdir gone/links; ${n/links;/gone/links;}" "f() { mkdir links; }; $n" "false && (true; mkdir links); $n" "false && { true; mkdir links; }; $n" \
+    "xargs mkdir links <l; $n" "$n; mkdir links" "mkdir x1; ${n/links;/x1;}" "[ -d build ] || mkdir links; $n" "for g in \$X; do mkdir links; done; $n"; do
+    expect deny "$c" "$LANE" "[ls-ln-again]"
+  done
+  done_
+}
+
+@test "find -exec mv or cp -R: a directory mkdir makes, or a destination in a variable, does not ask (#902)" {
+  ways_out
+  mkdir -p "$LANE/bin"
+  local i c
+  for i in {1..20}; do ln -s ../sub/b.txt "$LANE/bin/l$i"; done
+  for c in "mkdir -p logs && find . \\( -name '*.log' -o -name '*.out' \\) -exec mv {} logs \\;" "find \"\$BUILD\" -name '*.app' -exec cp -R {} \"\$OUT\" \\;" \
+    "OUT=\$(mktemp -d); find \"\$SRC\" -name '*.app' -exec cp -R {} \"\$OUT\" \\;" "D=build; find . -type l -exec mv {} \"\$D\" \\;" \
+    "find bin -exec cp -R {} \"\$OUT\" \\;"; do
+    expect allow "$c" "$LANE"
+  done
+  expect ask "find bin \\( -name '*.log' -o -name '*.out' \\) -exec mv {} logs \\;" "$LANE" "[ls-find-links]"
+  expect ask "true || mkdir logs; find bin -exec mv {} logs \\;" "$LANE" "[ls-find-links]"
+  expect ask "find \"\$BUILD\" -name '*.app' -exec cp -R {} new \\;" "$LANE" "[ls-find-links]"
+  expect ask "D=new; find \"\$BUILD\" -name '*.app' -exec cp -R {} \"\$D\" \\;" "$LANE" "[ls-find-links]"
+  # A link the scan did find is still judged.
+  expect deny "find . -name 'h*' -exec cp -R {} \"\$OUT\" \\;" "$LANE" "[ls-write-outside]"
+  done_
+}
+
 @test "fd -x: a variable that may end it leaves paths and commands behind (#902)" {
   ways_out
   local c

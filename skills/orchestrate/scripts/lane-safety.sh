@@ -1603,7 +1603,11 @@ quiet_ok() {
   hp=$(phys "$home")
   if inside "$t" "$home" || inside "$t" "$hp"; then th=yes; fi
   IFS=: read -r -a ok <<<"${WAAAGH_QUIET_RM_OK:-}"
-  roots=(/tmp /private/tmp /var/folders "${TMPDIR:-}" "$state_root" "$lane" "$lane_phys" ${ok[@]+"${ok[@]}"})
+  # /var/folders holds every user's caches: only a user's temp dir there, X/Y/T (#768).
+  for r in /var/folders /private/var/folders; do
+    if [[ $th == no && "$t" =~ ^"$r"/[^/]+/[^/]+/T/. ]]; then return 0; fi
+  done
+  roots=(/tmp /private/tmp "${TMPDIR:-}" "$state_root" "$lane" "$lane_phys" ${ok[@]+"${ok[@]}"})
   for r in "${roots[@]}"; do
     [[ "$r" == /* ]] || continue
     for r2 in "$(norm "$r")" "$(phys "$(norm "$r")")"; do
@@ -1614,7 +1618,11 @@ quiet_ok() {
   for h in "$home" "$hp"; do
     for r in worktrees.noindex worktrees; do
       rest=${t#"$h/$r/"}
-      if [[ "$rest" != "$t" && "$rest" == ?*/?*/?* ]]; then return 0; fi
+      # A registered lane's worktree, never its .git (#768).
+      if [[ "$rest" != "$t" && "$rest" == ?*/?*/?* ]]; then
+        w=${rest#*/*/} rest=${rest%"/$w"}
+        if [[ "$w" != .git && "$w" != .git/* ]] && lane_lookup "$h/$r/$rest" "" "$state_root" "$home"; then return 0; fi
+      fi
     done
   done
   return 1
@@ -1663,8 +1671,11 @@ judge_delete() {
   [[ $rec == yes ]] || pg=self
   if [[ $rec == yes || $glob == no ]]; then
     if r=$(protected "$t" "$pg" "$prefix"); then deny ls-protected "$what: protected path $r"; return 0; fi
-    [[ "$rt" == "$t" ]] || phys_roots
-    if [[ "$rt" != "$t" ]] && r=$(protected "$rt" "$pg" "$prefix" phys); then
+    # A root reached through a symlink ($HOME behind a link) counts by its physical path too, though the
+    # deletion is spelled physically (#768).
+    [[ -n "$home_p" ]] || home_p=$(phys "$home")
+    [[ "$rt" == "$t" && "$home_p" == "$home" ]] || phys_roots
+    if [[ "$rt" != "$t" || "$home_p" != "$home" ]] && r=$(protected "$rt" "$pg" "$prefix" phys); then
       deny ls-protected "$what: protected path $r (through a symlink: $rt)"; return 0
     fi
   fi
@@ -1693,7 +1704,7 @@ judge_delete() {
 # phys, T is a physical path and each root counts by its physical
 # path as well. The comparisons fold case when fold is on (#467).
 # phys_roots: fills exacts_p and trees_p (each root and its physical path) once, in this shell.
-phys_roots=no exacts_p=() trees_p=()
+home_p="" phys_roots=no exacts_p=() trees_p=()
 phys_roots() {
   local r
   [[ $phys_roots == no ]] || return 0
@@ -1741,6 +1752,7 @@ del_ok() {
 # passes, a glob anywhere in it is expanded within bounds and every match judged as well (#384).
 check_write() {
   [[ "$1" == /dev/* || -z "$1" ]] || line_dw=yes
+  case "$1" in .git | */.git | .git/config | */.git/config | .git/config.worktree | */.git/config.worktree | */commondir) git_made="earlier write of $1" ;; esac
   [[ -n "$lane" || ${#forbid[@]} -gt 0 ]] || return 0
   local w=$1 base=$2 what=$3 m mk rc=0
   case "$w" in /dev/null | /dev/stdout | /dev/stderr | /dev/tty | /dev/fd/* | "") return 0 ;; esac
@@ -1979,7 +1991,61 @@ xargs_refuse() {
 }
 # xin_holds WORD: WORD comes from xargs's input (#609): it holds the -I replace string under xargs,
 # or xin (an xargs sh -c script's input, xargs_sh). Dynamic scope: via_xargs xrepl.
-xin_holds() { [[ "$1" == *"$xin"* ]] || [[ $via_xargs == yes && -n "$xrepl" && "$1" == *"$xrepl"* ]]; }
+# Quoted braces arrive marked, so `-I {}` and '{}' are compared spelled back.
+xin_holds() { [[ "$1" == *"$xin"* ]] || [[ $via_xargs == yes && -n "$xrepl" && "${1//$'\021\022'/'{}'}" == *"${xrepl//$'\021\022'/'{}'}"* ]]; }
+# xin_leads WORD: WORD starts with xargs's input, so the input decides where it leads (#768). One with
+# a literal directory first (`build/{}`) does not count.
+xin_leads() { [[ "$1" == "$xin"* ]] || [[ $via_xargs == yes && -n "$xrepl" && "${1//$'\021\022'/'{}'}" == "${xrepl//$'\021\022'/'{}'}"* ]]; }
+# xin_out LETTERS OTHERS LONGS WORD...: an option that names an output (a letter of LETTERS, a word
+# of LONGS) has its value from xargs's input: it starts with it, or is missing at the end, where xargs
+# appends the input. OTHERS: the other letters that take a value, which end a cluster (#768).
+xin_out() {
+  local s=$1 v=$2 l=" $3 " t o ch; shift 3
+  while (($#)); do
+    t=$1 o=""; shift
+    case "$t" in
+      --) return 1 ;;
+      --*=*) if [[ "$l" == *" ${t%%=*} "* ]] && xin_leads "${t#*=}"; then return 0; fi; continue ;;
+      --*) [[ "$l" == *" $t "* ]] || continue ;;
+      -?*)
+        o=${t#-} ch=""
+        while [[ -n "$o" ]]; do
+          ch=${o:0:1} o=${o:1}
+          [[ "$s$v" != *"$ch"* ]] || break
+        done
+        if [[ "$s" != *"$ch"* ]]; then
+          if [[ "$v" == *"$ch"* && -z "$o" ]] && (($#)); then shift; fi
+          continue
+        fi
+        if [[ -n "$o" ]]; then if xin_leads "$o"; then return 0; fi; continue; fi ;;
+      *) continue ;;
+    esac
+    if (($# == 0)); then [[ $via_xargs == yes && -z "$xrepl" ]]; return; fi
+    if xin_leads "$1"; then return 0; fi
+    shift
+  done
+  return 1
+}
+# xin_link WORD...: ln's link name or -t directory comes from xargs's input: it starts with the replace
+# string, or with none xargs appends it as the last operand (#768).
+xin_link() {
+  local t lop="" nop=0 dir="" td=no
+  [[ $via_xargs == yes ]] || return 1
+  while (($#)); do
+    t=$1; shift
+    case "$t" in
+      --target-directory=*) td=yes dir=${t#*=} ;;
+      --target-directory | -t | -[A-Za-z]*t) td=yes dir=${1:-}; (($# == 0)) || shift ;;
+      -t?*) td=yes dir=${t#-t} ;;
+      -S | --suffix) (($# == 0)) || shift ;;
+      -?*) ;;
+      *) lop=$t nop=$((nop + 1)) ;;
+    esac
+  done
+  if [[ $td == yes ]]; then xin_leads "$dir"; return; fi
+  if [[ -z "$xrepl" ]]; then return 0; fi
+  ((nop > 1)) && xin_leads "$lop"
+}
 # xin_rec WORD...: chmod/chown/chgrp/chflags with -R (--recursive) whose operands come from xargs's
 # input: under xargs (appended, or the replace string), or xin in a word (#609).
 xin_rec() {
@@ -1989,12 +2055,20 @@ xin_rec() {
     elif [[ $ends == no && ( "$t" == --recursive || "$t" =~ ^-[A-Za-z]*R ) ]]; then r=yes
     elif xin_holds "$t"; then fin=yes; fi
   done
-  [[ $r == yes ]] && [[ $via_xargs == yes || $fin == yes ]]
+  [[ $r == yes ]] && [[ $via_xargs == yes || $fin == yes || "$base" == "$xin"* || "$cwd_lost" == *"$xin"* ]]
 }
 # xin_tar WORD...: tar's -C DIR (-CDIR, a cluster ending in C, --directory[=]DIR) comes from xargs's
 # input: holds it (xin_holds), or is the last word under xargs, which appends the input (#609).
+# So does tar's old style, a first word of letters with no dash, whose values follow in order (`tar
+# xfC a.tar {}`, #768).
 xin_tar() {
-  local t v
+  local t v k=0
+  if [[ "${1:-}" =~ ^[A-Za-z]*C ]]; then
+    t=${1%%C*}; shift
+    while [[ -n "$t" ]]; do [[ "${t:0:1}" != [bfFgHIKLNTVX] ]] || k=$((k + 1)); t=${t:1}; done
+    if ((k < $#)); then v=${*:k+1:1}; if xin_holds "$v"; then return 0; fi
+    elif [[ $via_xargs == yes && -z "$xrepl" ]]; then return 0; fi
+  fi
   while (($#)); do
     t=$1; shift
     case "$t" in
@@ -2010,25 +2084,35 @@ xin_tar() {
 # xin_git WORD...: git's -C, --work-tree, --git-dir or -c core.worktree (or GIT_WORK_TREE / GIT_DIR
 # for the command: gwt, gdir) comes from xargs's input (xin_holds, or an option left last under
 # xargs) and its subcommand rewrites a tree or the index (xg_sub; xin_mayw's list) (#609).
-xg_sub=""
+# So does the directory it runs in, after a `cd` to the input (`xargs sh -c 'cd "$0" && git reset
+# --hard'`), and a name a loop reads from its input (`while read d; do git -C "$d" reset --hard`; xg_how);
+# an absolute -C after it leads elsewhere. reset --soft moves the branch only (#768).
+xg_sub="" xg_how=""
 xin_git() {
   local t fin=no
-  xg_sub=""
+  xg_sub="" xg_how="xargs"
+  if [[ "$base$cwd_lost" == *"$xin"* ]]; then fin=yes
+  elif from_read "$cwd_lost"; then fin=yes xg_how="read"; fi
   if xin_holds "${gwt:-}" || xin_holds "${gdir:-}"; then fin=yes; fi
   while (($#)); do
     t=$1; shift
     case "$t" in
       -C | --work-tree | --git-dir | -c)
         if (($# == 0)); then [[ $via_xargs == no ]] || fin=yes; break; fi
-        if [[ "$t" != -c ]] || git_cwt "$1"; then if xin_holds "$1"; then fin=yes; fi; fi
+        if [[ "$t" != -c ]] || git_cwt "$1"; then
+          if xin_holds "$1"; then fin=yes
+          elif from_read "$1"; then fin=yes xg_how="read"
+          elif [[ "$t" == -C && "$1" == /* ]]; then fin=no; fi
+        fi
         shift ;;
-      --work-tree=* | --git-dir=*) if xin_holds "${t#*=}"; then fin=yes; fi ;;
-      --namespace) (($# == 0)) || shift ;;
+      --work-tree=* | --git-dir=*) if xin_holds "${t#*=}"; then fin=yes; elif from_read "$t"; then fin=yes xg_how="read"; fi ;;
+      --namespace | --config-env) (($# == 0)) || shift ;;
       -*) ;;
       *) xg_sub=$t; break ;;
     esac
   done
   [[ $fin == yes ]] || return 1
+  if [[ "$xg_sub" == reset && " $* " == *" --soft "* ]]; then return 1; fi
   case "$xg_sub" in clean | reset | checkout | restore | stash | switch | rm | mv | apply | am | rebase | merge | pull | read-tree | checkout-index | update-index | cherry-pick | revert | submodule | sparse-checkout | worktree) return 0 ;; esac
   return 1
 }
@@ -2101,7 +2185,7 @@ check_git() {
 # as well as the command without it (#580). A git dir the hook cannot spell out or read, or such an
 # earlier value it cannot spell out (env_gbad), is refused (denied in a lane, asked elsewhere).
 git_clean() {
-  local base=$1 w="" t o ch dry=no ends=no ps=() sub=no wt=no gd=${gdir:-} v wts=() gbad="" gds=() cwt=(); shift
+  local base=$1 w="" t o ch dry=no ends=no ps=() sub="" wt=no gd=${gdir:-} v wts=() gbad="" gds=() cwt=() made=$git_made; shift
   gc_dirs=() gc_found=""
   while (($#)); do
     case "$1" in
@@ -2112,15 +2196,23 @@ git_clean() {
       --git-dir=*) gd=${1#*=}; shift; continue ;;
       # -c core.worktree=X names a work tree too (#609; git 2.54 reads it from the config file only).
       -c) if git_cwt "${2:-}"; then cwt+=("${2#*=}"); fi; shift; if (($#)); then shift; fi; continue ;;
+      --config-env | --config-env=*)
+        t=${1#--config-env=}
+        if [[ "$1" == --config-env ]]; then t=${2:-}; shift; fi
+        if git_cwt "$t"; then made="--config-env $t"; fi
+        if (($#)); then shift; fi; continue ;;
       --namespace) shift; if (($#)); then shift; fi; continue ;;
       -*) shift; continue ;;
-      clean) sub=yes; shift; break ;;
+      clean) sub=clean; shift; break ;;
+      reset | checkout | restore | switch | stash) sub=$1; shift; break ;;
       *) return 0 ;;
     esac
     if [[ "$t" == /* || -z "$w" ]]; then w=$t; else w="$w/$t"; fi
   done
-  [[ $sub == yes ]] || return 0
-  while (($#)); do
+  [[ -n "$sub" ]] || return 0
+  if [[ $sub == reset || $sub == restore ]] || [[ $sub == checkout && " $* " =~ \ (--|-f|--force|\.)\  ]]; then if git_rewrites "$sub" "$@"; then line_tree=yes; fi; fi
+  if [[ $sub != clean ]]; then git_rewrites "$sub" "$@" && [[ -n "$lane" && $wt == no && -z "${gwt:-}" ]] || return 0; fi
+  while [[ $sub == clean ]] && (($#)); do
     t=$1; shift
     if [[ $ends == no && "$t" == -?* ]]; then
       case "$t" in
@@ -2147,11 +2239,22 @@ git_clean() {
   # its extensions.worktreeConfig and core.worktree, from another directory (#580 review).
   # A work tree given outright still decides (--work-tree, GIT_WORK_TREE for the command).
   v=${gcom:-$env_gcom}
-  if [[ -n "$v" && $wt == no && -z "${gwt:-}" ]]; then glob_refuse ls-git-common-dir "git clean ($v)" "GIT_COMMON_DIR moves the config that names the work tree git cleans; unset it, or give --work-tree a literal path"; return 0; fi
+  if [[ -n "$v" && $wt == no && -z "${gwt:-}" ]]; then glob_refuse ls-git-common-dir "git $sub ($v)" "GIT_COMMON_DIR moves the config that names the work tree git changes; unset it, or give --work-tree a literal path"; return 0; fi
+  # core.worktree set where the hook cannot read it: earlier on the line, whose files are not there yet
+  # (git_made), or for the command through --config-env or GIT_CONFIG_* (#768).
+  for v in ${gpre[@]+"${gpre[@]}"}; do
+    case "$v" in GIT_CONFIG_KEY_*=* | GIT_CONFIG_PARAMETERS=*) if names_cwt "$v"; then made=${v%%=*}; fi ;; esac
+  done
+  local why="it may set the work tree git changes, which the hook cannot read yet"
+  if [[ $sub != clean ]]; then
+    if [[ -n "$made" ]]; then glob_refuse ls-git-clean-tree "git $sub ($made)" "$why; run that step on its own first, or give --work-tree a literal path"; else git_moved; fi
+    return 0
+  fi
   # The work wts it may clean: --work-tree; else GIT_WORK_TREE for the command; else each earlier
   # GIT_WORK_TREE on the line and the git dir's (each git dir: for the command, or each earlier one
   # and none). A relative work tree is read after -C, as git does.
-  local why="a git dir the hook cannot spell out or read"
+  local madewhy=$why
+  why="a git dir the hook cannot spell out or read"
   if [[ $wt == yes ]]; then wts=("$w")
   elif [[ -n "${gwt:-}" ]]; then wts=("$(gc_rel "$gwt")")
   else
@@ -2163,6 +2266,7 @@ git_clean() {
     for v in "${gds[@]}"; do
       if gc_tree "$v"; then wts+=("${gcts[@]}"); else gbad="git dir ${v:-$gc_found}"; fi
     done
+    if [[ -z "$gbad" && -n "$made" ]]; then gbad=$made why=$madewhy; fi
     # Each -c core.worktree as well, a relative one read from each git dir (#609).
     for v in ${cwt[@]+"${cwt[@]}"}; do
       if [[ "$v" == /* || "$v" == '~'* || "$v" == '$'* ]]; then wts+=("$v"); continue; fi
@@ -2179,6 +2283,66 @@ git_clean() {
       if [[ -n "$lane" ]] && o=$(expand "$t" "$base") && [[ "$o" == "$lane" || "$o" == "$lane_phys" ]]; then t="${t%/}/*"; fi
       check_delete "$t" "$base" "git clean"
     done
+  done
+}
+# git_rewrites SUB ARG...: git SUB ARG... overwrites or deletes files of its work tree (#768).
+git_rewrites() {
+  local sub=$1 a; shift
+  a=" $* "
+  case "$sub" in
+    reset) [[ "$a" == *" --hard "* || "$a" == *" --merge "* || "$a" == *" --keep "* ]] ;;
+    restore) [[ ! "$a" =~ \ (--staged|-S)\  || "$a" =~ \ (--worktree|-W|-SW|-WS)\  ]] ;;
+    stash) case "${1:-}" in list | show | create | store | drop | clear | branch) return 1 ;; esac ;;
+    checkout | switch) ;;
+    *) return 1 ;;
+  esac
+}
+# git_moved: from git_clean (dynamic scope), for a git command that rewrites its work tree in a lane:
+# a core.worktree in the config git reads (or given with -c) sends it to another tree than the one it
+# seems to run in. That tree is judged as a write (#768). The directory itself is not: `git -C DIR reset
+# --hard` names it, and only a forbidden root refuses it (check_git).
+git_moved() {
+  local v t top
+  if ! gc_tree "$gd"; then return 0; fi
+  wts=("${gcts[@]}")
+  # A relative -c core.worktree is left out: git 2.54 ignores a command-line one.
+  for v in ${cwt[@]+"${cwt[@]}"}; do
+    if [[ "$v" == /* || "$v" == '~'* || "$v" == '$'* ]]; then wts+=("$v"); fi
+  done
+  top=""
+  [[ "$gc_found" != */.git ]] || top=$(phys "${gc_found%/.git}")
+  for v in "${wts[@]}"; do
+    [[ -n "$v" && "$v" != "$w" ]] || continue
+    t=$(expand "$v" "$base") || continue
+    [[ "$(phys "$t")" != "$top" ]] || continue
+    judge_write "$t" "$base" "git $sub (core.worktree $v)"
+  done
+}
+# git_made: what earlier on the line may set a core.worktree the hook cannot read yet: a `.git` or its
+# config written (check_write), or git config naming core.worktree, an include or worktreeConfig (#768).
+git_made=""
+names_cwt() { [[ "$(tr '[:upper:]' '[:lower:]' <<<"$1")" =~ core\.worktree|include(if)?\.|extensions\.worktreeconfig ]]; }
+# git_al: the aliases given to this git command, or saved earlier on the line with git config
+# (alias.NAME=VALUE); git_alx: their flags (tokenize). git_note WORD...: a git command's own words.
+git_al=() git_alx=()
+git_note() {
+  local k=0 v nw=("$@")
+  while ((k < ${#nw[@]})); do
+    case "${nw[k]}" in
+      -C | -c | --git-dir | --work-tree | --namespace | --config-env) k=$((k + 2)) ;;
+      -*) k=$((k + 1)) ;;
+      config) break ;;
+      *) return 0 ;;
+    esac
+  done
+  ((k < ${#nw[@]})) || return 0
+  v=" ${nw[*]:k+1} "
+  if [[ "$v" =~ \ (--get[a-z-]*|--list|-l|--unset|--unset-all|get|list|unset)\  ]]; then return 0; fi
+  for ((k = k + 1; k + 1 < ${#nw[@]}; k++)); do
+    case "${nw[k]}" in
+      [Aa][Ll][Ii][Aa][Ss].?*) git_al+=("${nw[k]}=${nw[k+1]}") git_alx+=("${ax[k+1]:-0}"); return 0 ;;
+    esac
+    if names_cwt "${nw[k]}"; then git_made="git config ${nw[k]}"; return 0; fi
   done
 }
 # git_cwt WORD: WORD (a git -c value) sets core.worktree, its key in any case (#609).
@@ -2273,6 +2437,7 @@ git_env_note() {
       GIT_DIR=*) env_gdir+=("${w#*=}") ;;
       GIT_WORK_TREE+=* | GIT_DIR+=*) env_gbad=$w ;;
       GIT_WORK_TREE | GIT_DIR) case "$c" in export | declare | typeset | local | readonly | unset) ;; *) env_gbad="$c $w" ;; esac ;;
+      GIT_CONFIG_KEY_*=* | GIT_CONFIG_PARAMETERS=*) if names_cwt "$w"; then git_made="earlier ${w%%=*}"; fi ;;
       GIT_COMMON_DIR=* | GIT_COMMON_DIR+=*) env_gcom=$w ;;
       GIT_COMMON_DIR) case "$c" in export | declare | typeset | local | readonly | unset) ;; *) env_gcom="$c $w" ;; esac ;;
     esac
@@ -3025,11 +3190,23 @@ tokenize() {
 destructive=no cd_count=0 cdpath=no
 # unseen_ev: eval "$(CMD)" of a known environment setup (eval_sub); line_dw: something on the line
 # writes or deletes (check_write, check_delete). Together: refused (#594).
-unseen_ev=() line_dw=no lit_used=no
+# line_tree: the line rewrites a tree without naming its paths: git reset --hard, checkout -- PATH,
+# restore, chmod -R (for unseen_ev; #768).
+unseen_ev=() line_dw=no lit_used=no line_tree=no
 analyze() {
   local text=$1 cur=$2 depth=${3:-0} line term rest toks
   # A bash -c or eval body starts where its caller stands: a lost cwd stays lost in it.
   local cwd_lost=$cwd_lost
+  # sin_up: the stdin the commands here start with (analyze_simple's sin forms, or pipe); line_sil: yes
+  # after `exec 2>/dev/null`; grp: what rd_sh and dest held when each open group started; grp_rd,
+  # grp_ds: that of the group just closed (group_end); arr_at: the subshell level of an open array
+  # `NAME=(`, whose words are no commands; last_words: the last command's (#768).
+  local sin_up=${sin_up:-} line_sil=${line_sil:-no} grp=() grp_rd=0 grp_ds=0 arr_at=-1 last_words=""
+  if ((depth > 0)); then
+    if [[ ${via_xargs:-no} == yes ]]; then sin_up='file'
+    elif [[ -n "${sin:-}" ]]; then sin_up=$sin
+    elif [[ ${in_pipe:-no} == yes ]]; then sin_up=pipe; fi
+  fi
   local saw_kill=no saw_pidsrc=no cmd_subs="" cursub=0 quiet_kills=() subn=() subtoks=() q
   # prefix_ok: every top-level command so far is inert (a plain `cd DIR` the hook resolved, a quiet
   # kill, or a read-only command with no file redirection), so nothing in this text can have
@@ -3083,6 +3260,7 @@ analyze() {
   unmark "$text"; text=$um
   [[ "$text" != *$'\035'* ]] || text=${text//$'\035'/$'\n'}
   if ((depth == 0)); then
+    git_made="" git_al=() git_alx=() rd_sh=() dest=() line_tree=no
     vars_text=$text vars_code="" var_names=() var_vals=() var_raw=() env_gwt=() env_gdir=() env_gbad="" env_gcom=""
     straight=yes vars_blind=no
     vars_mask=$(tokenize ct <<<"$text") || vars_mask=$'1\nblind'
@@ -3158,8 +3336,15 @@ analyze() {
       # A ( or ) the shell reads (a subshell, function, array, case pattern; not one in quotes, a
       # comment or a heredoc body) ends the straight-line prefix (record_vars).
       ((cursub > 0)) || prefix_ok=no straight=no loose=no
-      if [[ "$rest" == "(" ]]; then scope_push; prev_paren="("
+      if [[ "$rest" == "(" ]]; then
+        scope_push; prev_paren="("
+        # A `<(...)` starts before the redirections after it: they are not its own.
+        if [[ "$last_words" =~ ${OP}[0-9]*[\<\>]$US?$ ]]; then grp+=("999999:999999"); else grp+=("${#rd_sh[@]}:${#dest[@]}"); fi
+        if ((arr_at < 0)) && [[ "$last_words" =~ (^|$US)[A-Za-z_][A-Za-z0-9_]*\+?=$ ]]; then arr_at=${#sv_cur[@]}; fi
+        last_words=""
       else
+        if ((arr_at == ${#sv_cur[@]})); then arr_at=-1; fi
+        grp_pop
         # `name()`: a function definition, whose body runs only when it is called.
         [[ "$prev_paren" != "(" ]] || func_seen=yes
         scope_pop; prev_paren=")"
@@ -3176,6 +3361,7 @@ analyze() {
     fi
     IFS=$US read -r -a toks <<<"$rest"
     ((${#toks[@]})) || continue
+    last_words=$rest
     # After a `||` that follows an unsure cd, this runs only when something failed, perhaps the cd.
     if [[ $ch_or == yes ]]; then
       ch_or=no
@@ -3191,13 +3377,15 @@ analyze() {
     cd_ctx=$cdepth
     for t in "${toks[@]}"; do
       case "$t" in
-        if | while | until) cdepth=$((cdepth + 1)); [[ $t == if ]] || loops=$((loops + 1)) ;;
+        if | while | until) grp+=("${#rd_sh[@]}:${#dest[@]}"); cdepth=$((cdepth + 1)); [[ $t == if ]] || loops=$((loops + 1)) ;;
         else | elif) ((cursub > 0)) || mk_drop $((cdepth - 1)) ;;
         then | do | '!') ;;
-        '{' | '}') ((cursub > 0)) || loose=no ;;
+        '{' | '}')
+          ((cursub > 0)) || loose=no
+          if [[ "$t" == '{' ]]; then grp+=("${#rd_sh[@]}:${#dest[@]}"); else grp_pop; fi ;;
         # zsh's repeat N do ... done may run its body no times: nothing after it is straight.
         repeat | foreach | coproc | always) ((cursub > 0)) || loose=no straight=no; break ;;
-        fi | done | 'esac') ((cdepth == 0)) || cdepth=$((cdepth - 1)); [[ "$t" != "done" || $loops == 0 ]] || loops=$((loops - 1))
+        fi | done | 'esac') grp_pop; ((cdepth == 0)) || cdepth=$((cdepth - 1)); [[ "$t" != "done" || $loops == 0 ]] || loops=$((loops - 1))
           ((cdepth > lo_at)) || loop_end ;;
         for | select | case)
           # Only a loop whose every word the hook recorded (note_loop, may_set).
@@ -3205,6 +3393,7 @@ analyze() {
           if [[ $t == for && $lo_on == no ]] && ((hold > 0 && ${#toks[@]} >= hold + 3)) && [[ "${toks[${#toks[@]}-hold-3]}" == for ]]; then
             lo_at=$cdepth lo_n=$((${#may_n[@]} - hold)) lo_nm=${may_n[${#may_n[@]}-1]}
           fi
+          grp+=("${#rd_sh[@]}:${#dest[@]}")
           cdepth=$((cdepth + 1)); [[ $t == case ]] || loops=$((loops + 1)); break ;;
         *) break ;;
       esac
@@ -3370,6 +3559,15 @@ mk_dir() {
   done
   return 1
 }
+# grp_pop: a group closed (analyze's grp): what it started with goes to grp_rd and grp_ds; all of the
+# line when the hook lost count.
+grp_pop() {
+  local k=$((${#grp[@]} - 1))
+  grp_rd=0 grp_ds=0
+  ((k >= 0)) || return 0
+  grp_rd=${grp[k]%%:*} grp_ds=${grp[k]#*:}
+  unset "grp[k]"
+}
 # pipe_mark TERM: a `|` starts feeding the commands after it (pipe_at, analyze's dynamic scope); a
 # list operator at or above that nesting level ends it (#594).
 pipe_mark() {
@@ -3492,6 +3690,24 @@ scope_pop() {
   unset 'sv_cur[k]' 'sv_lost[k]' 'sv_ch[k]' 'sv_n[k]'
 }
 
+# group_silenced FROM: a group, a loop, sh -c or eval was silenced (or, after `exec 2>/dev/null`, the
+# rest of the line): a destructive command in it (dest, from FROM on) is asked as one silenced itself,
+# but an rm of paths a silenced rm may take (quiet_ok) (#768).
+dest=()
+group_silenced() {
+  local k t q fs=()
+  for ((k = $1; k < ${#dest[@]}; k++)); do
+    q=no
+    if [[ "${dest[k]}" == "rm$US"* ]]; then
+      q=yes
+      IFS=$US read -r -a fs <<<"${dest[k]#*"$US"}" || true
+      for t in ${fs[@]+"${fs[@]}"}; do if ! quiet_ok "$t"; then q=no; break; fi; done
+    fi
+    [[ $q == no ]] || continue
+    ask ls-silenced "silenced destructive command (${dest[k]%%"$US"*} ... in a group, a shell or a line sent to /dev/null): $quiet_fix"
+    return 0
+  done
+}
 # quiet_kill BASE IDS: a `kill $(cat PIDFILE) 2>/dev/null` (substitution IDS, cwd BASE). Silence
 # hides only "no such process" when every PID comes from a pidfile the hook has read: each
 # substitution is exactly `cat FILE` or `<FILE` (its own 2>/dev/null allowed), and FILE exists and
@@ -3951,10 +4167,41 @@ sh_stdin() {
             *[oO] | fish[dfp]) (($# == 0)) || shift ;;
           esac
         done ;;
-      *) [[ "$w" == /dev/stdin || "$w" == /dev/fd/0 ]]; return ;;
+      *) set -- "$w"; break ;;
     esac
   done
+  if (($#)) && [[ "$1" =~ ^/(dev|proc/self)/fd/([1-9])$ ]]; then fd_text "${BASH_REMATCH[2]}"; return; fi
   (($# == 0)) || [[ "$1" == /dev/stdin || "$1" == /dev/fd/0 ]]
+}
+# fd_text N: fd N is a heredoc or here-string of this command (fdt): sin becomes it (#768); else 1.
+fd_text() {
+  local e
+  for e in ${fdt[@]+"${fdt[@]}"}; do if [[ "${e%%:*}" == "$1" ]]; then sin=${e#*:}; return 0; fi; done
+  return 1
+}
+# group_end: from analyze_simple, for each command (dynamic scope: args sin silenced base grp_rd
+# grp_ds): one that ends a group, a loop, an if or a subshell with a redirection. A shell in it that
+# read its script from the stdin it was given (rd_sh, from grp_rd on) reads this one, and a destructive
+# command in it (from grp_ds on) is silenced. A call of a function the line defines gives its shells
+# this stdin too (#768).
+rd_sh=()
+group_end() {
+  local w=${args[*]:-} n=${#rd_sh[@]} k=$grp_rd e re
+  [[ -n "$sin" || $silenced == yes || $in_pipe == yes ]] || return 0
+  case "$w" in
+    "" | '}' | "done" | fi | 'esac')
+      [[ $silenced == no ]] || group_silenced "$grp_ds"
+      [[ -n "$sin" ]] || return 0 ;;
+    *)
+      ((n)) && [[ "${args[0]}" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || return 0
+      re="(^|[^A-Za-z0-9_-])(${args[0]}[[:space:]]*\\([[:space:]]*\\)|function[[:space:]]+${args[0]}([^A-Za-z0-9_-]|\$))"
+      [[ "$vars_text" =~ $re ]] || return 0
+      k=0 ;;
+  esac
+  for ((; k < n; k++)); do
+    e=${rd_sh[k]}
+    base=${e#*"$US"} stdin_script "${e%%"$US"*}" no
+  done
 }
 # stdin_script CMD SAME: the script CMD reads from stdin (sin, analyze_simple's; #594): a literal
 # heredoc or here-string is judged as the script (SAME=yes: it runs in this shell, as `source`
@@ -3962,15 +4209,22 @@ sh_stdin() {
 # substitution, or a pipe (in_pipe: `curl ... | sh`) is refused. A file (`sh < x.sh`) is a script
 # file, which the hook does not read, as `sh x.sh`.
 stdin_script() {
-  local cds=$cd_count
-  case "$sin" in
+  # With no redirection of its own, the stdin of the shell, group or exec around it (sin_up); one
+  # with none is noted for the group's end (rd_sh, group_end; #768). What the script runs reads on in it.
+  local cds=$cd_count from=$sin
+  if [[ -z "$from" && $in_pipe == no ]]; then
+    from=${sin_up:-}
+    case "$1" in python* | node* | ruby | php | perl) [[ "$from" == pipe ]] || from="" ;; *) [[ -n "$from" ]] || rd_sh+=("$1$US$base") ;; esac
+  fi
+  local sin='file'
+  case "$from" in
     $'\001'HL*)
-      analyze "${sin:3}" "$base" $((depth + 1))
+      analyze "${from:3}" "$base" $((depth + 1))
       [[ $2 == no ]] || ((cd_count == cds)) || { lose "$1" "a cd inside it"; cd_moved=$1; } ;;
     $'\001'HX*) glob_refuse ls-stdin-expansion "$1 <<" "its script comes from a heredoc or here-string holding an expansion the hook cannot spell out (\$NAME, \$(...), a backquote or backslash); quote the delimiter (<<'E') or run the commands directly" ;;
     psub) glob_refuse ls-stdin-procsub "$1 <(...)" "it runs a script made by a process substitution, which the hook cannot see; write it to a file and read it first" ;;
     file) ;;
-    *) [[ $in_pipe == no ]] || glob_refuse ls-stdin-pipe "| $1" "it reads its script from a pipe, which the hook cannot see; write the script to a file and read it first, or run the commands directly" ;;
+    *) [[ $in_pipe == no && "$from" != pipe ]] || glob_refuse ls-stdin-pipe "| $1" "it reads its script from a pipe, which the hook cannot see; write the script to a file and read it first, or run the commands directly" ;;
   esac
 }
 # xargs_script LABEL SCRIPT: a shell's script under xargs or parallel (dynamic scope: xrepl base
@@ -4021,6 +4275,34 @@ fish_cidx() {
     k=$((k + 1))
   done
 }
+# setup_form TOOL WORD...: TOOL WORD... is the form that prints environment settings (eval_sub, #768).
+setup_form() {
+  local c=$1 t sub="" next=""; shift
+  [[ $c != mise && $c != rtx ]] || { mise_pre "$@" || true; shift "$wn"; }
+  while (($#)); do
+    t=$1; shift
+    case "$c:$t" in
+      *:"$OP"*) (($# == 0)) || shift ;;
+      ssh-agent:-[atEOP] | gpg-agent:--homedir | gpg-agent:--options | gpg-agent:--log-file | gpg-agent:--*-ttl) (($# == 0)) || shift ;;
+      gpg-agent:--*-program*) return 1 ;;
+      *:-?*) ;;
+      *) sub=$t next=${1:-}; break ;;
+    esac
+  done
+  case "$c" in
+    ssh-agent | gpg-agent) [[ -z "$sub" ]] ;;
+    brew) [[ "$sub" == shellenv ]] ;;
+    direnv) [[ "$sub" == hook || "$sub" == export ]] ;;
+    pyenv | rbenv | nodenv | goenv | jenv | plenv) [[ "$sub" == init || "$sub" == virtualenv-init ]] ;;
+    fnm) [[ "$sub" == env || "$sub" == completions ]] ;;
+    mise | rtx) [[ "$sub" =~ ^(activate|deactivate|env|hook-env|completion)$ ]] ;;
+    zoxide) [[ "$sub" == init ]] ;;
+    starship) [[ "$sub" == init || "$sub" == completions ]] ;;
+    opam) [[ "$sub" == env || "$sub $next" == "config env" ]] ;;
+    conda) [[ "$sub" == shell.* ]] ;;
+    luarocks) [[ "$sub" == path ]] ;;
+  esac
+}
 # eval_sub ID: eval "$(CMD ...)" (analyze's ev_subs, #594): CMD's output is code the hook cannot
 # see. One simple command of a known environment setup (ssh-agent, gpg-agent, keychain, brew
 # shellenv, direnv, pyenv, rbenv, nodenv, goenv, jenv, plenv, fnm, mise, rtx, zoxide, starship,
@@ -4036,6 +4318,8 @@ eval_sub() {
   local r=0
   [[ $w != mise && $w != rtx ]] || mise_pre "${st[@]:1}" || r=$?
   if [[ $w == direnv && "${st[1]:-}" == exec ]] || [[ ($w == mise || $w == rtx) && ($r == 0 || $r == 1) ]]; then w="$w exec"; fi
+  # Only its setup form: `brew ruby -e`, `ssh-agent CMD` and `pyenv exec` run other code (#768).
+  if [[ -n "$w" && "$w" != *" exec" ]] && ! setup_form "$w" "${st[@]:1}"; then w="$w ..."; fi
   case "$w" in
     ssh-agent | gpg-agent | keychain | brew | direnv | pyenv | rbenv | nodenv | goenv | jenv | plenv | fnm | mise | rtx | zoxide | starship | opam | conda | dircolors | gdircolors | luarocks | path_helper)
       unseen_ev+=("eval \"\$($w ...)\"") ;;
@@ -4055,15 +4339,18 @@ watch_opts() {
       --) k=$((k + 1)); break ;;
       --help | --version) wrc=3; return 0 ;;
       --exec) wch_x=yes ;;
-      --interval | --equexit | --shotsdir) k=$((k + 1)) ;;
-      --interval=* | --equexit=* | --shotsdir=* | --differences | --differences=* | --beep | --color | --no-color | --errexit | --chgexit | --precise | --no-rerun | --no-title | --no-wrap | --no-linewrap) : ;;
+      --interval | --equexit) k=$((k + 1)) ;;
+      --shotsdir) k=$((k + 1)); check_write "${wws[k]:-}" "$base" "watch $w" ;;
+      --shotsdir=*) check_write "${w#*=}" "$base" "watch --shotsdir" ;;
+      --interval=* | --equexit=* | --differences | --differences=* | --beep | --color | --no-color | --errexit | --chgexit | --precise | --no-rerun | --no-title | --no-wrap | --no-linewrap) : ;;
       --*) wrc=1 wbad=$w; return 0 ;;
       -?*)
         o=${w#-}
         while [[ -n "$o" ]]; do
           ch=${o:0:1} o=${o:1}
           case "$ch" in
-            [nqs]) [[ -n "$o" ]] || k=$((k + 1)); o="" ;;
+            s) if [[ -z "$o" ]]; then k=$((k + 1)) o=${wws[k]:-}; fi; check_write "$o" "$base" "watch -s"; o="" ;;
+            [nq]) [[ -n "$o" ]] || k=$((k + 1)); o="" ;;
             d) o="" ;;
             x) wch_x=yes ;;
             [bcCegprtw]) : ;;
@@ -4092,8 +4379,8 @@ parallel_cmd() {
       :::*) break ;;
       --) k=$((k + 1)); break ;;
       --help | --version | -h | -V) return 0 ;;
-      --joblog | --results | --res) check_write "${a[k+1]:-}" "$base" "parallel $w"; k=$((k + 1)) ;;
-      --joblog=* | --results=* | --res=*) check_write "${w#*=}" "$base" "parallel ${w%%=*}" ;;
+      --joblog | --results | --res | --tmpdir | --tempdir) check_write "${a[k+1]:-}" "$base" "parallel $w"; k=$((k + 1)) ;;
+      --joblog=* | --results=* | --res=* | --tmpdir=* | --tempdir=*) check_write "${w#*=}" "$base" "parallel ${w%%=*}" ;;
       --wd | --workdir | --wd=* | --workdir=*)
         v=${w#*=}; [[ "$v" != "$w" ]] || { v=${a[k+1]:-}; k=$((k + 1)); }
         [[ "$v" == . ]] || { glob_refuse ls-parallel-dir "parallel $w" "it runs the commands in another directory, which the hook cannot follow; cd there first"; return 0; } ;;
@@ -4101,8 +4388,8 @@ parallel_cmd() {
       -I?*) irep=${w#-I} ;;
       -a | --arg-file) src=yes; k=$((k + 1)) ;;
       -a?* | --arg-file=*) src=yes ;;
-      -[jPnNLsdCE] | --jobs | --max-procs | --max-args | --max-replace-args | --max-lines | --max-chars | --delimiter | --colsep | --arg-sep | --arg-file-sep | --tmpdir | --tempdir | --timeout | --delay | --halt | --halt-on-error | --retries | --memfree | --load | --nice | --tagstring | --tag-string | --block | --block-size | --recstart | --recend | --eof | --env | --termseq | --limit | --header | --sshlogin | --sshloginfile | --slf | -S) k=$((k + 1)) ;;
-      -[jPnNLsdCES]?* | --jobs=* | --max-procs=* | --max-args=* | --max-replace-args=* | --max-lines=* | --max-chars=* | --delimiter=* | --colsep=* | --arg-sep=* | --arg-file-sep=* | --tmpdir=* | --tempdir=* | --timeout=* | --delay=* | --halt=* | --halt-on-error=* | --retries=* | --memfree=* | --load=* | --nice=* | --tagstring=* | --tag-string=* | --block=* | --block-size=* | --recstart=* | --recend=* | --eof=* | --env=* | --termseq=* | --limit=* | --header=* | --sshlogin=* | --sshloginfile=*) : ;;
+      -[jPnNLsdCE] | --jobs | --max-procs | --max-args | --max-replace-args | --max-lines | --max-chars | --delimiter | --colsep | --arg-sep | --arg-file-sep | --timeout | --delay | --halt | --halt-on-error | --retries | --memfree | --load | --nice | --tagstring | --tag-string | --block | --block-size | --recstart | --recend | --eof | --env | --termseq | --limit | --header | --sshlogin | --sshloginfile | --slf | -S) k=$((k + 1)) ;;
+      -[jPnNLsdCES]?* | --jobs=* | --max-procs=* | --max-args=* | --max-replace-args=* | --max-lines=* | --max-chars=* | --delimiter=* | --colsep=* | --arg-sep=* | --arg-file-sep=* | --timeout=* | --delay=* | --halt=* | --halt-on-error=* | --retries=* | --memfree=* | --load=* | --nice=* | --tagstring=* | --tag-string=* | --block=* | --block-size=* | --recstart=* | --recend=* | --eof=* | --env=* | --termseq=* | --limit=* | --header=* | --sshlogin=* | --sshloginfile=*) : ;;
       -[kvq0Xmutr] | --keep-order | --verbose | --quote | --null | --xargs | --ungroup | --group | --line-buffer | --lb | --tag | --dry-run | --dryrun | --bar | --eta | --progress | --pipe | --spreadstdin | --pipepart | --pipe-part | --no-run-if-empty | --will-cite | --shuf | --nonall | --onall | --tty | --fg | --bg | --keep-going | --no-notice | --silent | --linebuffer | --color | --colour | --ctag | --round-robin | --round | --cat | --fifo | --files | --files0 | --resume | --resume-failed | --retry-failed | --compress) : ;;
       *) [[ "$w" != -?* ]] || { glob_refuse ls-parallel-opt "parallel $w" "an option the hook does not know, which may change what runs or where; run the commands directly"; return 0; }
         break ;;
@@ -4190,6 +4477,26 @@ parallel_codes() {
     analyze "$cmd$rest" "$base" $((depth + 1))
   done
 }
+# git_own NAME: a command of git itself, for which it ignores an alias (#768).
+git_own() {
+  case "$1" in
+    add | am | annotate | apply | archive | bisect | blame | branch | bundle | cat-file | check-ignore | checkout | checkout-index | cherry | cherry-pick | clean | clone | commit | commit-tree | config | count-objects | describe | diff | diff-files | diff-index | diff-tree | fetch | for-each-ref | format-patch | fsck | gc | grep | hash-object | help | init | log | ls-files | ls-remote | ls-tree | maintenance | merge | merge-base | merge-tree | mv | name-rev | notes | prune | pull | push | range-diff | read-tree | rebase | reflog | remote | repack | replace | rerere | reset | restore | rev-list | rev-parse | revert | rm | shortlog | show | show-ref | sparse-checkout | stash | status | submodule | switch | symbolic-ref | tag | update-index | update-ref | var | verify-commit | version | worktree | write-tree) return 0 ;;
+  esac
+  return 1
+}
+# requote WORD: sets rq to WORD as shell text that reads as the same one word: one without quoted
+# characters, or holding an expansion, as it is; a leading ~ or $NAME stays bare, so its path is judged.
+rq=""
+requote() {
+  local v
+  unmark "$1"; v=$um rq=""
+  if [[ -n "$v" && "$v" == "$1" && "$v" != *[$' \t\n\035;&|<>"\'\\']* || "$v" == *['$`']* ]]; then rq=$v; return 0; fi
+  # shellcheck disable=SC2088 # the word's own text
+  if [[ "$v" == '~/'* ]]; then rq='~/' v=${v#'~/'}; fi
+  rq+="'"
+  while [[ "$v" == *"'"* ]]; do rq+=${v%%"'"*}"'\\''" v=${v#*"'"}; done
+  rq+="$v'"
+}
 # git_alias: an alias git runs (#594), from analyze_simple (dynamic scope: a ax n base depth gpre):
 # `git -c alias.NAME=VALUE ... NAME ARG...` runs VALUE: `!SCRIPT` through sh -c in the directory
 # git runs it in (alias_dirs), its ARGs after it; else as git's own words. Either is judged as that
@@ -4232,8 +4539,12 @@ alias_dirs() {
     ads+=("$t")
   done
 }
+# Aliases saved earlier on the line (git_al, git_note) and, for a name git does not know, in the
+# config git reads now are looked up too; a chain (`-c alias.y='!CMD' -c alias.x=y x`) is followed, as
+# the command an alias makes is judged with the same aliases. An ARG that was quoted stays one word
+# (requote). Git ignores an alias named as one of its own commands (git_own; #768).
 git_alias() {
-  local k=0 w v nm sub="" al=() alx=() pre=() val="" vx=0 top j
+  local k=0 w v nm sub="" al=(${git_al[@]+"${git_al[@]}"}) alx=(${git_alx[@]+"${git_alx[@]}"}) pre=() val="" vx=0 top j saved=${#git_al[@]} d=$base tail="" ptxt=""
   for w in ${gpre[@]+"${gpre[@]}"}; do
     case "$w" in
       GIT_CONFIG_KEY_*=[Aa][Ll][Ii][Aa][Ss].* | GIT_CONFIG_PARAMETERS=*[Aa][Ll][Ii][Aa][Ss].*)
@@ -4257,22 +4568,36 @@ git_alias() {
     esac
     k=$((k + 1))
   done
-  [[ -n "$sub" && ${#al[@]} -gt 0 ]] || return 0
+  [[ -n "$sub" ]] || return 0
   sub=$(printf '%s' "$sub" | tr '[:upper:]' '[:lower:]')
   # The last -c for the name wins, as in git; names are case-insensitive.
-  for ((j = 0; j < ${#al[@]}; j++)); do
+  j=0
+  if git_own "$sub"; then j=$saved; fi
+  for ((; j < ${#al[@]}; j++)); do
     nm=${al[j]%%=*} nm=${nm#*.}
     nm=$(printf '%s' "$nm" | tr '[:upper:]' '[:lower:]')
     [[ "$nm" == "$sub" && "${al[j]}" == *=* ]] || continue
     val=${al[j]#*=} vx=${alx[j]}
   done
+  if [[ -z "$val" && "$sub" =~ ^[a-z0-9][a-z0-9-]*$ ]] && ! git_own "$sub"; then
+    for ((j = 0; j + 1 < ${#pre[@]}; j++)); do
+      if [[ "${pre[j]}" == -C ]]; then d=$(expand "${pre[j+1]}" "$d") || return 0; fi
+    done
+    # A directory the line makes first is not there yet: the aliases git reads here, then.
+    [[ -d "$d" ]] || d=$base
+    val=$(git -C "$d" config --get "alias.$sub" 2>/dev/null) || val=""
+    if [[ "$val" =~ $mark_re ]]; then glob_refuse ls-unspelled "git alias $sub" "its saved value holds control characters the hook cannot judge; run the command directly"; return 0; fi
+  fi
   [[ -n "$val" ]] || return 0
+  local git_al=(${al[@]+"${al[@]}"}) git_alx=(${alx[@]+"${alx[@]}"})
+  for w in "${a[@]:k}"; do requote "$w"; tail+=" $rq"; done
+  for w in ${pre[@]+"${pre[@]}"}; do requote "$w"; ptxt+=" $rq"; done
   if [[ $vx == 1 ]]; then glob_refuse ls-unspelled "git alias $sub" "its value holds an expansion the hook cannot spell out, which git runs as code; run the command directly"; return 0; fi
   if [[ "$val" == '!'* ]]; then
     if ! alias_dirs; then glob_refuse ls-git-alias-dir "git alias $sub ($adwhy)" "the hook cannot tell which directory git runs it in; run the command directly"; return 0; fi
-    for top in "${ads[@]}"; do analyze "${val#!} ${a[*]:k}" "$top" $((depth + 1)); done
+    for top in "${ads[@]}"; do analyze "${val#!}$tail" "$top" $((depth + 1)); done
   else
-    analyze "git ${pre[*]:-} $val ${a[*]:k}" "$base" $((depth + 1))
+    analyze "git$ptxt $val$tail" "$base" $((depth + 1))
   fi
 }
 # Symlinks among find's matches (#541). find yields a symlink below a start as a match without
@@ -5263,6 +5588,37 @@ mise_pre() {
   wn=$n
   return 5
 }
+# xargs_opts WORD...: the words after `xargs`: sets wn to the number of its options and their values
+# and xrepl to the replace string (-I, BSD -J, GNU -i and --replace). A cluster is read letter by
+# letter, so `-0I{}` names one, and BSD's -R and -S and GNU's long options take their value (#768).
+xargs_opts() {
+  local t o ch n=0
+  wn=0 xrepl=""
+  while (($#)) && [[ "$1" == -* ]]; do
+    t=$1 o=""
+    shift; n=$((n + 1))
+    case "$t" in
+      --) break ;;
+      --replace) xrepl='{}' ;;
+      --replace=*) xrepl=${t#*=} ;;
+      --arg-file | --delimiter | --max-args | --max-procs | --max-chars | --process-slot-var) o=v ;;
+      --*) ;;
+      *)
+        o=${t#-}
+        while [[ -n "$o" ]]; do
+          ch=${o:0:1} o=${o:1}
+          case "$ch" in
+            I | J) if [[ -n "$o" ]]; then xrepl=$o o=""; else xrepl=${1:-} o=v; fi; break ;;
+            i) xrepl=${o:-'{}'} o=""; break ;;
+            e | l) o=""; break ;;
+            [nPLdEsaRS]) if [[ -n "$o" ]]; then o=""; else o=v; fi; break ;;
+          esac
+        done ;;
+    esac
+    if [[ "$o" == v ]]; then n=$((n + 1)); (($# == 0)) || shift; fi
+  done
+  wn=$n
+}
 # rejudge TERM BASE DEPTH INDEX...: analyze_simple on the caller's args/argx words at INDEX..., in
 # order: a second reading of a wrapper's words (direnv exec, #609 review).
 rejudge() {
@@ -5287,6 +5643,8 @@ find_excl() {
     if [[ -n "$rs" && "${w//$'\021\022'/'{}'}" == *"$rs"* ]]; then
       w=${w//$'\021\022'/'{}'} w=${w//"$rs"/$'\001'}
     else rs=""; fi
+    # The input in an xargs sh -c script may be any text too (#768).
+    w=${w//"$xin"/$'\001'}
     # An unquoted * or { (quoted ones arrive marked, MK) or any ? is expanded by the shell first:
     # `{l..l}ane` reaches find as `lane` (#566 review 3).
     [[ "$w" != *[*?\{]* ]] || continue
@@ -5388,6 +5746,8 @@ interp_rest() {
     [[ "${l%%$'\036'*}" == sub && "${lines[k]:-}" == $'paren\036('* ]] || return 0
   done
 }
+# re_codew: code of an interpreter that may write, delete or run something (#768).
+re_codew='rmtree|unlink|remove|rmdir|rename|truncate|system|popen|spawn|exec|eval|subprocess|shutil|open *\(|[Ww]rite|chmod|chown|symlink|copy|move|rmSync|rm\(|FileUtils|`'
 # interp_stdin INTERPRETER WORD...: a program that comes from another's output (#890), refused as a
 # shell's script is (stdin_script). A heredoc, a here-string or a file is text on the line or a
 # script file, as for `python3 x.py`: not judged, as before.
@@ -5401,6 +5761,8 @@ interp_stdin() {
     unmark "$icodew"; icodew=$um
     if [[ $via_xargs == yes && -n "$xrepl" ]]; then unmark "$xrepl"; [[ "$icodew" != "$um"* ]] || icode=missing; fi
     if [[ "$icodew" == "$xin"* ]]; then icode=missing; fi
+    # The input spliced into code that writes, deletes or runs something (#768).
+    if [[ $icode != missing ]] && xin_holds "$icodew" && [[ "$icodew" =~ $re_codew ]]; then icode=missing; fi
   fi
   if [[ $via_xargs == yes || $icode == missing && -n "$icodew" ]]; then
     [[ $icode != missing ]] || xin_refuse "xargs $1" "it runs the code read from its input"
@@ -5411,12 +5773,13 @@ interp_stdin() {
 }
 analyze_simple() {
   local term=$1 base=$2 depth=$3; shift 3
-  local args=() t i v wrc gwt="" gdir="" gcom="" gplus="" gpre=() via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no rm_quiet=no
+  local args=() t i v wrc gwt="" gdir="" gcom="" gplus="" gpre=() via_xargs=no xrepl="" silenced=no nredir=0 only_err=no kill_quiet=no kill_literal=no filered=no stop_named=no rm_quiet=no xwi=0 ds0=${#dest[@]}
   # argx: each word's flag (tokenize: 1, an expansion the hook cannot spell out); sin: where stdin
   # comes from, for a shell that reads its script there (#594): "\001H" L|X TEXT for a heredoc
   # or here-string (L: literal), psub for a process substitution (`<(...)`), file for `< FILE`.
   # psw: yes when that `<(...)` is a word (a file name), not the target of a `<`; psin: sin before it.
-  local argx=() ti=0 sin="" psw="" psin=""
+  # fdt: what `N<<<` or `N<<` gives another fd, "N:" before the same form (`bash /dev/fd/3 3<<<...`; #768).
+  local argx=() ti=0 sin="" psw="" psin="" fdt=()
   # The words an xargs sh -c script takes from the line (xargs_words, #890).
   if ((${#xpw[@]})) && [[ "$*" == *"$xin."* ]]; then
     xin_splice "$@"
@@ -5436,7 +5799,11 @@ analyze_simple() {
         '<<' | '0<<' | '<<-' | '0<<-') sin=$target ;;
         '<<<' | '0<<<') if [[ "${tok_x:ti-1:1}" == 1 ]]; then sin=$'\001'HX$target; else sin=$'\001'HL$target; fi ;;
         # `< <(CMD)` reads CMD's output: its target is the substitution's own `<` (#890).
-        '<' | '0<') if [[ -z "$target" ]]; then psw=yes psin=$sin sin=psub; elif [[ "$target" == "$OP<" ]]; then sin=psub; else sin='file'; fi ;;
+        [1-9]'<<<') if [[ "${tok_x:ti-1:1}" == 1 ]]; then fdt+=("${t%%<*}:"$'\001'HX"$target"); else fdt+=("${t%%<*}:"$'\001'HL"$target"); fi ;;
+        [1-9]'<<' | [1-9]'<<-') fdt+=("${t%%<*}:$target") ;;
+        '<&' | '0<&') fd_text "$target" || true ;;
+        # `< /dev/stdin` is the stdin it already has (#768).
+        '<' | '0<') if [[ "$target" == /dev/stdin || "$target" == /dev/fd/0 || "$target" == /proc/self/fd/0 ]]; then :; elif [[ -z "$target" ]]; then psw=yes psin=$sin sin=psub; elif [[ "$target" == "$OP<" ]]; then sin=psub; else sin='file'; fi ;;
       esac
       case "$t" in
         *'>&') [[ "$target" =~ ^[0-9-]+$ ]] || { filered=yes; check_write "$target" "$base" "redirect"; } ;;
@@ -5451,11 +5818,14 @@ analyze_simple() {
       ti=$((ti + 1))
     fi
   done
+  group_end
   ((${#args[@]})) || return 0
   # strip prefixes: assignments, wrappers, keywords
   i=0
   while ((i < ${#args[@]})); do
     t=${args[i]}
+    # zsh's =NAME is NAME's path (#768).
+    [[ "$t" != =[A-Za-z_./]* ]] || { t=${t#=}; args[i]=$t; }
     # A wrapper or xargs named by its path (/usr/bin/env, ./x/../usr/bin/nice) is that wrapper.
     [[ "$t" =~ ^[A-Za-z_][A-Za-z0-9_]*\+?= || "$t" != */* ]] || t=${t##*/}
     case "$t" in
@@ -5542,19 +5912,8 @@ analyze_simple() {
         i=$((mi + 1 + wn)) ;;
       xargs | gxargs)
         via_xargs=yes; ((i += 1))
-        while ((i < ${#args[@]})) && [[ "${args[i]}" == -* ]]; do
-          case "${args[i]}" in
-            # -I (BSD -J too) names the replace string a script may hold (#566).
-            -I | -J) xrepl=${args[i+1]:-}; ((i += 2)) ;;
-            -I?*) xrepl=${args[i]#-I}; ((i += 1)) ;;
-            -i | --replace) xrepl='{}'; ((i += 1)) ;;
-            # GNU's -iR and --replace=R name another replace string (#580).
-            -i?*) xrepl=${args[i]#-i}; ((i += 1)) ;;
-            --replace=*) xrepl=${args[i]#*=}; ((i += 1)) ;;
-            -n | -P | -L | -d | -E | -s | -a) ((i += 2)) ;;
-            *) ((i += 1)) ;;
-          esac
-        done ;;
+        xargs_opts "${args[@]:i}"
+        ((i += wn)); xwi=$i ;;
       *) break ;;
     esac
   done
@@ -5564,9 +5923,16 @@ analyze_simple() {
   if [[ -n "$gplus" ]] && ((i < ${#args[@]})); then
     glob_refuse ls-git-env-append "$gplus" "it appends to a GIT_WORK_TREE or GIT_DIR the hook cannot see, so it cannot tell which work tree git uses; set it with ="; return 0
   fi
+  # A wrapper with no command under xargs (`xargs sudo`) runs the input as one (#768).
+  if [[ $via_xargs == yes ]] && ((i == ${#args[@]} && i > xwi)); then xin_refuse "xargs ${args[*]:xwi}" "it runs a command read from its input"; return 0; fi
   if ((i == ${#args[@]})); then
     # Assignments only: record the literal ones (subst_var). They change no file (#385).
     [[ $filered == yes ]] || calm=yes
+    # `exec <<<...` and `exec 2>/dev/null` alone: for the rest of this shell (#768).
+    if [[ "${args[i-1]##*/}" == exec ]]; then
+      [[ -z "$sin" ]] || sin_up=$sin
+      [[ $silenced == no ]] || line_sil=yes
+    fi
     git_env_note "" "${args[@]}"
     t=${#var_names[@]}
     [[ $plain != yes ]] || record_vars "$term" "$depth" $nredir "${args[@]}"
@@ -5574,7 +5940,9 @@ analyze_simple() {
     return 0
   fi
   # An xargs sh -c script whose command word is the input (`{}`, "$0", "$@") runs that input (#890).
-  if [[ "${args[i]}" == "$xin"* ]]; then xin_refuse "xargs sh -c" "it runs a command read from xargs's input"; return 0; fi
+  # So does one with the input inside it (`/bin/"$0"`), and xargs -I with its replace string there (#768).
+  if [[ "${args[i]}" == *"$xin"* ]]; then xin_refuse "xargs sh -c" "it runs a command read from xargs's input"; return 0; fi
+  if [[ $via_xargs == yes ]] && xin_holds "${args[i]}"; then xin_refuse "xargs ${args[i]}" "it runs a command named by its input"; return 0; fi
   local c=${args[i]##*/}
   # The GNU tools by their g-prefixed names (Homebrew coreutils and findutils on macOS, #389).
   case "$c" in grm | gunlink | gln | gcp | gmv | ginstall | gtee | gtouch | gtruncate | gdd | gfind | grmdir | gshred) c=${c#g} ;; bfs) c="find" ;; esac
@@ -5605,7 +5973,32 @@ analyze_simple() {
       for k in ${lw[@]+"${lw[@]}"}; do tok_x+="0"; done
       for ((k = i + 1; k < ${#args[@]}; k++)); do tok_x+=${argx[k]:-0}; done
       analyze_simple "$term" "$base" "$depth" "${args[@]:0:i}" ${lw[@]+"${lw[@]}"} "${args[@]:i+1}"
+      [[ $silenced == no ]] || group_silenced "$ds0"
       return 0
+    fi
+  fi
+  # A brace expansion or a glob makes the command word (`{rm,-rf,~}`, `/bin/r? -rf ~`; #768), but in an
+  # array or a case pattern (a word with no operand). The brace's words are judged as the command; a
+  # glob is refused when it names a path, or matches a file here.
+  if ((arr_at < 0)); then
+    if [[ "${args[i]}" == *'{'*[,.]*'}'* ]]; then
+      local prc=0
+      pre_words "${args[i]}" "$base" "$um" || prc=$?
+      if ((prc == 2)); then return 0; fi
+      if ((prc == 0)) && { ((n > 0)) || ! globbed "${args[i]}"; }; then
+        local bwc=("${bw[@]}") tok_x="" k
+        for ((k = 0; k < i; k++)); do tok_x+=${argx[k]:-0}; done
+        for k in "${bwc[@]}"; do tok_x+="0"; done
+        for ((k = i + 1; k < ${#args[@]}; k++)); do tok_x+=${argx[k]:-0}; done
+        analyze_simple "$term" "$base" "$depth" "${args[@]:0:i}" "${bwc[@]}" "${args[@]:i+1}"
+        [[ $silenced == no ]] || group_silenced "$ds0"
+        return 0
+      fi
+    fi
+    if ((n > 0)) && globbed "${args[i]}" && [[ "${args[i]}" != '[' && "${args[i]}" != '[[' ]]; then
+      if [[ "${args[i]}" == */* ]] || { glob_words "${args[i]}" "$base"; ((${#gw[@]})); }; then
+        glob_refuse ls-cmd-expansion "${args[i]}" "the command is named by a glob, so the hook cannot tell what runs; name the command"; return 0
+      fi
     fi
   fi
 
@@ -5727,7 +6120,7 @@ analyze_simple() {
       [[ "$c" != source && "$c" != . ]] || { var_names=() var_vals=() var_raw=(); }
       # A script read from stdin or made by a process substitution runs in this shell, as eval's
       # does (#594): stdin_script.
-      if [[ "$c" == source || "$c" == . ]] && { [[ $n == 0 && $sin == psub ]] || [[ "${a[0]:-}" == /dev/stdin || "${a[0]:-}" == /dev/fd/0 ]]; }; then stdin_script "$c" yes; fi ;;
+      if [[ "$c" == source || "$c" == . ]] && { [[ $n == 0 && $sin == psub ]] || [[ "${a[0]:-}" == /dev/stdin || "${a[0]:-}" == /dev/fd/0 ]] || { [[ "${a[0]:-}" =~ ^/(dev|proc/self)/fd/([1-9])$ ]] && fd_text "${BASH_REMATCH[2]}"; }; }; then stdin_script "$c" yes; fi ;;
     grep | egrep | fgrep | head | tail | cut | cat | echo | printf | ls | wc | tr | sleep | date | pwd)
       # Read-only with no file redirection, wrapper or substitution: it cannot write a pidfile or
       # move the cwd, so a quiet kill may follow it.
@@ -5867,6 +6260,7 @@ analyze_simple() {
       done ;;
     ln)
       ! ln_again ${a[@]+"${a[@]}"} || glob_refuse ls-ln-again "ln ${a[*]}" "run again, it follows the link it made before and writes where that leads; use ln -sfn, or name the links"
+      if [[ -n "$lane" ]] && xin_link ${a[@]+"${a[@]}"}; then lane_deny ls-xargs-write "xargs ln: it makes a link at the path read from its input, which the hook cannot see; name literal paths"; fi
       check_ln "$base" "${a[@]:-}" ;;
     find)
       # Start paths (find_starts), wherever they stand: of the words as typed, and of those with a variable's value split.
@@ -6414,9 +6808,9 @@ analyze_simple() {
     git)
       [[ " ${a[*]:-} " != *" worktree remove "* && " ${a[*]:-} " != *" clean "* ]] || destructive=yes
       # git_clean reads gwt / gdir, GIT_WORK_TREE / GIT_DIR set for the command (#566).
-      ((n == 0)) || { git_alias; check_git "$base" "${a[@]}"; git_clean "$base" "${a[@]}"; }
+      ((n == 0)) || { git_alias; git_note "${a[@]}"; check_git "$base" "${a[@]}"; git_clean "$base" "${a[@]}"; }
       # Its work tree or git dir from xargs's input, for a subcommand that rewrites a tree (#609).
-      if [[ -n "$lane" ]] && ((n > 0)) && xin_git "${a[@]}"; then lane_deny ls-xargs-git "xargs git $xg_sub: it runs in the work tree read from its input (-C, --work-tree, --git-dir, GIT_WORK_TREE), which the hook cannot see; name literal paths"; fi ;;
+      if [[ -n "$lane" ]] && ((n > 0)) && xin_git "${a[@]}"; then lane_deny ls-xargs-git "$xg_how git $xg_sub: it runs in the work tree read from its input (-C, --work-tree, --git-dir, GIT_WORK_TREE or a cd), which the hook cannot see; name literal paths"; fi ;;
     bash | sh | zsh | dash | ksh | fish)
       # The scripts after the shell's options, `--` included (sh_cidx, #515; fish_cidx, #594).
       local scs=() scx=() k
@@ -6477,9 +6871,21 @@ analyze_simple() {
         for t in "${a[@]:-}"; do [[ "$t" == -* ]] || check_write "$t" "$base" "$c"; done
       fi ;;
     chmod | chown | chgrp | chflags)
+      [[ ! " ${a[*]:-} " =~ \ (-[A-Za-z]*R[A-Za-z]*|--recursive)\  ]] || line_tree=yes
       # -R under xargs, or on its input in an xargs sh -c script, changes every tree that input names,
       # which the hook cannot see: in a lane, refused, as xargs tee is (#609).
       if [[ -n "$lane" ]] && xin_rec "${a[@]:-}"; then lane_deny ls-xargs-recursive "xargs $c -R: it changes the trees read from its input, which the hook cannot see; name literal paths"; fi ;;
+    curl | wget | sort | gsort | unzip)
+      # An output named by xargs's input, in a lane, is refused as xargs tee is (#768). The same
+      # commands with a literal path are not judged.
+      local xo=("" "" "")
+      case "$c" in
+        curl) xo=(oDc AbCdeEFHKmPQrtTuUwxXyYz "--output --output-dir --dump-header --cookie-jar") ;;
+        wget) xo=(OPoa eUTtQlARDIXwBi "--output-document --directory-prefix --output-file --append-output") ;;
+        sort | gsort) xo=(o ktST "--output") ;;
+        unzip) xo=(d xP "") ;;
+      esac
+      if [[ -n "$lane" ]] && xin_out "${xo[@]}" ${a[@]+"${a[@]}"}; then lane_deny ls-xargs-write "xargs $c: it writes the path read from its input, which the hook cannot see; name literal paths"; fi ;;
     tar | bsdtar | gtar)
       # -C (--directory) from xargs's input extracts or writes where that input names (#609).
       if [[ -n "$lane" ]] && xin_tar "${a[@]:-}"; then lane_deny ls-xargs-tar "xargs $c -C: it writes in the directory read from its input, which the hook cannot see; name literal paths"; fi ;;
@@ -6544,6 +6950,12 @@ analyze_simple() {
         [[ -z "$last" ]] || srcs+=("$last")
         last=$w
       done
+      # Under xargs the destination is the input: the last operand it appends, or the replace string
+      # (mv is refused below; #768).
+      if [[ -n "$lane" && $via_xargs == yes && $c != mv && $idir == no ]]; then
+        if [[ -n "$tdir" ]]; then t=$tdir; else t=$last; fi
+        if [[ -z "$xrepl" && -z "$tdir" ]] || xin_leads "$t"; then lane_deny ls-xargs-write "xargs $c: it writes to the path read from its input, which the hook cannot see; name a literal destination"; fi
+      fi
       if [[ $idir == yes ]]; then
         for t in ${srcs[@]+"${srcs[@]}"} "$last" "$tdir" ${amb[@]+"${amb[@]}"}; do
           [[ -z "$t" || "$t" == -* ]] || check_write "$t" "$base" "install -d"
@@ -6615,8 +7027,15 @@ analyze_simple() {
     elif [[ $silenced == yes && $kill_quiet == yes ]]; then quiet_kills+=("$base"$'\036'"$cmd_subs")
     elif [[ $silenced == yes && $stop_named == yes ]]; then :
     elif [[ $silenced == yes && $rm_quiet == yes ]]; then :
-    elif [[ $silenced == yes ]]; then ask ls-silenced "silenced destructive command ($c ... >/dev/null): $quiet_fix"; fi
+    elif [[ $silenced == yes ]]; then ask ls-silenced "silenced destructive command ($c ... >/dev/null): $quiet_fix"
+    elif [[ $kill_literal == no && $stop_named == no ]]; then
+      # dest: noted for a group or shell around it that is silenced (#768).
+      if [[ $c == rm ]]; then dest+=("$(IFS=$US; printf '%s' "rm$US${files[*]:-}")"); else dest+=("$c"); fi
+      [[ ${line_sil:-no} == no ]] || group_silenced $((${#dest[@]} - 1))
+    fi
   fi
+  # sh -c, eval and the like, silenced: what they ran is.
+  [[ $silenced == no ]] || group_silenced "$ds0"
   destructive=no
 }
 
@@ -6643,7 +7062,7 @@ elif [[ "$tool" == Bash ]]; then
   # WAAAGH_LANE_SAFETY_DUMP=tokens: print what the hook judged instead of a decision (#641).
   # shellcheck source=lane-safety-dump.sh
   if [[ "${WAAAGH_LANE_SAFETY_DUMP:-}" == tokens ]]; then . "$(dirname "${BASH_SOURCE[0]}")/lane-safety-dump.sh"; dump_tokens "$cmd"; exit 0; fi
-  if ((${#unseen_ev[@]})) && [[ $line_dw == yes ]]; then
+  if ((${#unseen_ev[@]})) && [[ $line_dw$line_tree == *yes* ]]; then
     glob_refuse ls-unseen-setup "${unseen_ev[0]}" "it runs code the hook cannot see, and the line also writes or deletes, whose paths that code can change (cd, variables, functions); keep the setup apart from writes and deletions"
   fi
 elif t=$(expand "$cmd" "$cwd") && f=$(forbidden "$t"); then

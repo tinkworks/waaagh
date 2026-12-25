@@ -1,0 +1,189 @@
+#!/usr/bin/env bats
+# lane-safety-gaps.bats, part 11 (#112): the holes listed in #584's comments (#768). Helpers:
+# lane-safety-gaps-common.bash. Every command here is JSON text on the hook's stdin; none is ever run.
+
+load lane-safety-gaps-common
+
+# each VERDICT REASON CMD...: expect for each CMD in the lane; REASON "" checks the verdict alone.
+each() {
+  local v=$1 why=$2 c; shift 2
+  for c; do expect "$v" "$c" "$LANE" "$why"; done
+}
+
+@test "xargs options: clusters, BSD's -R and -S and GNU's long options take their values (#768)" {
+  each deny "[ls-xargs-rm-r]" 'cat l | xargs -R 1 rm -rf' 'cat l | xargs -S 255 rm -rf' 'cat l | xargs --max-args 1 rm -rf' 'cat l | xargs -0n 1 rm -rf'
+  each deny "[ls-xargs-delete]" "cat l | xargs -0I{} sh -c 'rm -rf {}'" "cat l | xargs -0I '{}' sh -c 'rm -f {}'"
+  each allow "" 'cat l | xargs -0I{} grep x {}' 'cat l | xargs -P 4 -n1 grep x' 'cat l | xargs' 'xargs -a l echo' 'cat l | xargs --max-args 1 echo'
+  done_
+}
+
+@test "xargs input as the command, whole or in its name, is refused (#768)" {
+  each deny "[ls-xargs-code]" 'cat l | xargs -I{} {} -rf ~' 'cat l | xargs -I{} /bin/{} -rf ~' 'cat l | xargs -I{} r{} -rf ~' "cat l | xargs -I '{}' /bin/{} x" \
+    'cat l | xargs sudo' 'cat l | xargs env A=1' "cat l | xargs sh -c '/bin/\"\$0\" x'"
+  expect ask 'cat l | xargs -I{} /bin/{} -rf ~' "$MAIN"
+  each allow "" 'cat l | xargs -I{} echo {}' 'cat l | xargs -I{} sudo ls {}'
+  done_
+}
+
+@test "xargs sh -c: \${@} and \$* are read as the input (#768)" {
+  each deny "[ls-xargs-write]" "cat l | xargs sh -c 'cp a.txt \"\${@}\"'" "cat l | xargs sh -c 'cp a.txt \$*'" "cat l | xargs sh -c 'cp a.txt \"\${*}\"'"
+  done_
+}
+
+@test "a writer whose output is xargs's input is refused in a lane (#768)" {
+  each deny "[ls-xargs-write]" 'cat l | xargs curl -o' 'cat l | xargs -I{} curl -fsSLo {} http://x' 'cat l | xargs -I{} curl http://x --output {}' \
+    'cat l | xargs -I{} wget -O {} http://x' 'cat l | xargs sort -o' 'cat l | xargs -I{} sort -o {} a.txt' 'cat l | xargs -I{} sort --output={} a.txt' \
+    'cat l | xargs unzip a.zip -d' 'cat l | xargs -I{} unzip a.zip -d {}' "cat l | xargs sh -c 'unzip a.zip -d \"\$0\"'" \
+    'cat l | xargs -I{} cp -R src {}' 'cat l | xargs cp a.txt' 'cat l | xargs -I{} rsync -a src/ {}' 'cat l | xargs -I{} cp -t {} a.txt' \
+    'cat l | xargs -I{} ln -sf x {}' 'cat l | xargs ln -s x' 'cat l | xargs -I{} ln -st {} x'
+  each deny "[ls-xargs-tar]" 'cat l | xargs -I{} tar xfC a.tar {}' 'cat l | xargs tar xfC a.tar'
+  each deny "[ls-xargs-code]" "cat l | xargs -I{} python3 -c \"import shutil; shutil.rmtree('{}')\"" "cat l | xargs -I{} perl -e \"unlink '{}'\""
+  expect allow 'cat l | xargs -I{} cp -R src {}' "$MAIN"
+  each allow "" 'cat l | xargs -I{} curl -s {}' 'cat l | xargs -I{} curl -o build/x {}' "cat l | xargs -I{} curl -H 'a: {}' http://x" 'cat l | xargs sort -u' \
+    'cat l | xargs -I{} sort {}' 'cat l | xargs -I{} unzip -l {}' 'cat l | xargs -I{} unzip -q {} -d build' 'cat l | xargs -I{} cp {} build/' \
+    'cat l | xargs cp -t build' 'cat l | xargs -J % cp % build' 'cat l | xargs -I{} rsync -a {} build/' 'cat l | xargs -I{} ln -s {} build/' \
+    'cat l | xargs -I{} tar xfC {} build' 'cat l | xargs -I{} tar tf {}' "cat l | xargs -I{} python3 -c \"print('{}')\""
+  done_
+}
+
+@test "git and chmod -R in the tree xargs or read names, through a cd too (#768)" {
+  each deny "[ls-xargs-git]" 'cat l | xargs -I{} git -C out/{} checkout -- .' 'cat l | xargs -I{} git -C out/{} restore .' 'cat l | xargs -I{} git -C out/{} stash -u' \
+    'cat l | xargs -I{} git --work-tree=out/{} checkout -f' "cat l | xargs -I{} sh -c 'cd {} && git reset --hard'" "cat l | xargs -I{} sh -c 'cd {}; git reset --hard'" \
+    "cat l | xargs sh -c 'cd \"\$0\" && git checkout -- .'" 'cat l | while read d; do git -C "$d" reset --hard; done' \
+    'cat l | while read -r d; do cd "$d" && git reset --hard; done'
+  each deny "[ls-xargs-recursive]" "cat l | xargs -I{} sh -c 'cd {} && chmod -R 777 .'"
+  each allow "" 'cat l | xargs -I{} git -C src/{} reset --soft' 'cat l | xargs -I{} git -C {} status' 'cat l | while read -r d; do git -C "$d" log; done' \
+    "cat l | xargs -I{} sh -c 'cd {} && git log'"
+  done_
+}
+
+@test "find -name with xargs's input as the pattern may empty its start (#768)" {
+  each deny "[ls-rm-lane-root]" "cat l | xargs -n1 sh -c 'find . -name \"\$0\" -delete'" "cat l | xargs -n1 sh -c 'find . -iname \"\$0\" -delete'"
+  each allow "" "cat l | xargs -n1 sh -c 'find . -name \"\$0\"'"
+  done_
+}
+
+@test "a core.worktree that sends git reset, checkout, restore or stash out of the lane is judged (#768)" {
+  mkdir -p "$LANE/x" "$LANE/in"
+  git -C "$LANE/x" init -q; git -C "$LANE/x" config core.worktree "$HOME"
+  git -C "$LANE/in" init -q; git -C "$LANE/in" config core.worktree "$LANE/sub"
+  each deny "[ls-write-outside]" 'cd x && git reset --hard' 'cd x && git checkout -- .' 'cd x && git restore .' 'cd x && git stash -u' 'git -C x reset --hard'
+  each deny "[ls-git-common-dir]" 'GIT_COMMON_DIR=~/x git reset --hard' 'GIT_COMMON_DIR=~/x git checkout -- .'
+  each allow "" 'cd x && git status' 'cd x && git reset --soft HEAD' 'cd x && git stash list' 'cd x && git restore --staged .' 'cd in && git reset --hard' \
+    'git reset --hard' 'git checkout -- .' 'git stash -u' 'git -C ../main status'
+  done_
+}
+
+@test "a core.worktree set where the hook cannot read it refuses git clean and the like (#768)" {
+  each deny "[ls-git-clean-tree]" 'git init -q y2 && git -C y2 config core.worktree ~ && cd y2 && git clean -fdx' \
+    "mkdir y3 && printf 'gitdir: T/evil.git' > y3/.git && cd y3 && git clean -fdx" "mkdir y3 && printf 'gitdir: x' >y3/.git && git -C y3 checkout -- ." \
+    'git config include.path ../inc; git clean -fdx' 'git --config-env=core.worktree=V clean -fdx' 'git --config-env core.worktree=V clean -fdx' \
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0=$HOME git clean -fdx' "GIT_CONFIG_PARAMETERS=\"'core.worktree'='x'\" git clean -fdx" \
+    'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree; git clean -fdx'
+  each allow "" 'git init -q y2 && cd y2 && git clean -fdx' 'git config user.name x; git clean -fdx sub' 'git config --get core.worktree; git clean -fdx sub' \
+    "printf 'gitdir: x' >y3/.git; git --work-tree=sub clean -fdx" 'git -c core.pager=cat clean -fdx sub'
+  done_
+}
+
+@test "git aliases: chains, quoted arguments and saved ones are judged (#768)" {
+  git -C "$MAIN" config alias.wipe '!rm -rf ~'
+  git -C "$MAIN" config alias.st status
+  git -C "$MAIN" config alias.odd $'!echo \002x'
+  expect deny 'git odd' "$LANE" "[ls-unspelled]"
+  each deny "[ls-protected]" "git -c alias.y='!rm -rf ~' -c alias.x=y x" "git -c alias.y='!rm' -c alias.x='y -rf' x ~" "git -c alias.x='!sh -c' x 'rm -rf ~'" \
+    "git config alias.x '!rm -rf ~'; git x" "git config --global alias.x '!rm -rf ~' && git x" 'git wipe' 'git -C sub wipe'
+  each allow "" 'git st' "git config alias.s status; git s" 'git config alias.wipe' "git -c alias.y=status -c alias.x=y x" "git -c alias.status=status status" \
+    "git -c alias.x='!echo' x 'a; rm -rf ~'" "git -c user.name='A B' -c alias.c=commit c -m 'a; rm -rf ~'"
+  done_
+}
+
+@test "a shell that reads the stdin of the shell, group, loop, exec or function around it (#768)" {
+  each deny "[ls-protected]" "sh -c sh <<<'rm -rf ~'" "eval sh <<<'rm -rf ~'" "{ sh; } <<<'rm -rf ~'" "(sh) <<<'rm -rf ~'" "(cd sub; sh) <<<'rm -rf ~'" \
+    "exec <<<'rm -rf ~'; sh" "while true; do sh; done <<<'rm -rf ~'" "for i in 1; do sh; done <<<'rm -rf ~'" "if true; then sh; fi <<<'rm -rf ~'" \
+    "f() { sh; }; f <<<'rm -rf ~'" "function f { sh; }; f <<<'rm -rf ~'" "bash /dev/fd/3 3<<<'rm -rf ~'" "source /dev/fd/4 4<<<'rm -rf ~'" "sh 3<<<'rm -rf ~' <&3" \
+    $'{ sh; } <<\'E\'\nrm -rf ~\nE'
+  each allow "" 'ls <&-' '{ ls; } <&3' 'exec <&-; ls'
+  each deny "[ls-stdin-pipe]" "echo 'rm -rf ~' | sh </dev/stdin" "echo x | sh -c sh" "f() { sh; }; echo x | f"
+  each deny "[ls-stdin-procsub]" '{ sh; } < <(cat x)'
+  each deny "[ls-stdin-expansion]" '{ sh; } <<<"$X"'
+  each allow "" "while read -r x; do echo \"\$x\"; done <<<'rm -rf ~'" "{ cat; } <<<'rm -rf ~'" "sh -c cat <<<'rm -rf ~'" "sh -c 'sh x.sh' <<<'rm -rf ~'" \
+    "{ sh; } <<<'echo hi'" "bash /dev/fd/3 3<<<'echo hi'" "{ python3; } <<<'print(1)'" "echo 1 | sh -c cat" $'bash <<\'E\'\nbash\necho hi\nE' \
+    "sh x.sh; { cat; } <<<'rm -rf ~'"
+  done_
+}
+
+@test "eval \"\$(SETUP)\": only the setup's own form, and no tree rewritten on the line (#768)" {
+  each deny "[ls-eval-subst]" 'eval "$(ssh-agent echo rm -rf ~)"' "eval \"\$(brew ruby -e 'puts 1')\"" 'eval "$(pyenv exec echo x)"' 'eval "$(opam exec -- echo x)"' \
+    'eval "$(gpg-agent --daemon echo x)"' 'eval "$(mise run x)"' 'eval "$(direnv dotenv bash x)"' 'eval "$(conda run echo x)"'
+  each deny "[ls-unseen-setup]" 'eval "$(ssh-agent -s)"; git reset --hard' 'eval "$(ssh-agent -s)"; git checkout -- .' 'eval "$(ssh-agent -s)"; git restore .' \
+    'eval "$(ssh-agent -s)"; chmod -R 700 .'
+  each allow "" 'eval "$(ssh-agent -s -t 3600)"' 'eval "$(ssh-agent -s)"; ssh-add k' 'eval "$(ssh-agent -s)"; git checkout main' 'eval "$(brew shellenv)"' \
+    'eval "$(mise -q activate zsh)"' 'eval "$(mise env)"' 'eval "$(pyenv init - 2>/dev/null)"' 'eval "$(conda shell.bash hook)"' 'eval "$(opam config env)"' \
+    'eval "$(direnv hook bash)"' 'eval "$(fnm env --use-on-cd)"' 'eval "$(starship init bash)"' 'eval "$(dircolors -b)"' 'eval "$(luarocks path)"'
+  done_
+}
+
+@test "watch --shotsdir and parallel --tmpdir are writes (#768)" {
+  each deny "[ls-write-outside]" 'watch --shotsdir ~/x ls' 'watch --shotsdir=../x ls' 'watch -s ~/x ls' 'watch -s../x ls' 'parallel --tmpdir ~/x echo ::: a' \
+    'parallel --tempdir=../x echo ::: a'
+  each allow "" 'watch -s build ls' 'watch -n 2 ls' 'parallel --tmpdir build echo ::: a'
+  done_
+}
+
+@test "a command named by braces, a glob or zsh's =NAME is judged or refused (#768)" {
+  each deny "[ls-protected]" '{rm,-rf,~}' 'sudo {rm,-rf,~}' '{rm,-rf} ~' '=rm -rf ~' '=sudo rm -rf ~'
+  each deny "[ls-cmd-expansion]" '/bin/r? -rf ~' '/bin/r[m] -rf ~' 'sudo /bin/r* x'
+  : >"$LANE/rm"
+  expect deny 'r? -rf ~' "$LANE" "[ls-cmd-expansion]"
+  each allow "" '{ls,-l,sub}' 'ls {a,b}' 'ls sub/*' '[ -f a.txt ] && ls' 'files=(src/*.sh docs/*.md); ls' 'files+=(src/*.sh docs/*.md)' 'arr[0]=x; ls' \
+    'case "$x" in src/*.sh | docs/*) ls ;; [a-z]*) pwd ;; esac' '(( n > 3 )) && ls'
+  done_
+}
+
+@test "silencing a group, a shell or the rest of the line silences the rm in it (#768)" {
+  local c
+  for c in '{ rm -rf ~/y; } 2>/dev/null' '(rm -rf ~/y) 2>/dev/null' 'bash -c "rm -rf ~/y" >/dev/null' 'exec 2>/dev/null; rm -rf ~/y' 'eval rm -rf ~/y 2>/dev/null' \
+    'for i in 1; do rm -rf ~/y; done 2>/dev/null' 'if true; then rm -rf ~/y; fi >/dev/null' '{rm,-rf,~/y} 2>/dev/null'; do
+    expect ask "$c" "$MAIN" "[ls-silenced]"
+  done
+  for c in '{ make; } 2>/dev/null' 'bash -c make 2>/dev/null' 'exec 2>/dev/null; ls' 'rm -rf ~/y; { ls; } 2>/dev/null' '{ rm -rf ~/y; ls 2>/dev/null; }' \
+    '{ rm -rf /tmp/x768/y; } 2>/dev/null' 'cat <(rm -rf ~/y) 2>/dev/null'; do
+    expect allow "$c" "$MAIN"
+  done
+  done_
+}
+
+@test "a silenced rm passes below a user's temp dir in /var/folders and in a registered lane only (#768)" {
+  local w="$HOME/worktrees/r"
+  mkdir -p "$w"
+  git -C "$MAIN" worktree add -q "$w/reg" -b reg
+  mkdir -p "$w/reg/build" "$w/other/build"
+  register_lane "$w/reg"
+  expect allow 'rm -rf /var/folders/cc/abc/T/x 2>/dev/null' "$MAIN"
+  expect allow 'rm -rf ~/worktrees/r/reg/build 2>/dev/null' "$MAIN"
+  local c
+  for c in 'rm -rf /var/folders/cc/* 2>/dev/null' 'rm -rf /var/folders/cc/abc 2>/dev/null' 'rm -rf /var/folders/cc/abc/C/x 2>/dev/null' \
+    'rm -rf ~/worktrees/r/other/build 2>/dev/null' 'rm -rf ~/worktrees/r/reg/.git 2>/dev/null'; do
+    expect ask "$c" "$MAIN" "[ls-silenced]"
+  done
+  done_
+}
+
+@test "a home reached through a symlink is protected by its physical path (#768)" {
+  local real
+  mkdir -p "$T/real/me/Library"
+  ln -s "$T/real" "$T/link"
+  real=$(cd "$T/real" && pwd -P)
+  export HOME="$T/link/me"
+  expect deny "rm -rf $real" "$MAIN" "[ls-protected]"
+  expect deny "rm -rf $real/me" "$MAIN" "[ls-protected]"
+  expect allow "rm -rf $real/other" "$MAIN"
+  done_
+}
+
+@test "a long line of expansions is decided well inside the deadline (#768)" {
+  local s=$SECONDS out
+  out=$("$SCRIPTS/lane-safety.sh" <<<"$(payload "echo $(printf '$x %.0s' $(seq 8000)); rm -rf ~" "$LANE")")
+  [[ "$out" == *'"deny"'* ]]
+  ((SECONDS - s < 30))
+}

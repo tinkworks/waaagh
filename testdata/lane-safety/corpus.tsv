@@ -269,6 +269,7 @@ set -e	lane	allow	plain	spec:284
 set -e	main	allow	plain	spec:284
 set -euo pipefail	lane	allow	plain	spec:284
 set -euo pipefail	main	allow	plain	spec:284
+xargs -I% find . -name % -delete	lane	deny	rm-lane-root	spec:349
 L=<lane>/l.sh; printf 'a (docs) b'; $L record	lane	allow	-	bats:lane-safety-litvar
 F=<lane>/f; python3 - <<'PY'<nl>print(open('a'))<nl>PY<nl>mv $F.new $F	lane	allow	-	bats:lane-safety-litvar
 L=$HOME; printf 'a (docs) b'; rm -rf $L	lane	deny	ls-protected	bats:lane-safety-litvar

@@ -504,7 +504,7 @@ escapes() {
     'X=-L; find $X sub -type f ../main -exec touch {} +' 'X=sub; Y=../main; find "$X" -type f "$Y" -exec touch {} +'; do
     expect deny "$c" "$LANE"
   done
-  expect ask 'X=sub; find "$X" -name b.txt -fprint hm/zz -exec touch {} +' "$LANE"
+  expect deny 'X=sub; find "$X" -name b.txt -fprint hm/zz -exec touch {} +' "$LANE"
   done_
 }
 

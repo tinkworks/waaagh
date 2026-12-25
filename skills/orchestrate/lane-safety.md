@@ -137,7 +137,7 @@ owner is asked only when the same command comes back in the same session and dir
 `ls-cmd-expansion`, `ls-rm-var`, `ls-vars-blind`, `ls-vars-moved`, `ls-unspelled`,
 `ls-unseen-setup`, `ls-stdin-expansion`, `ls-xargs-sh-inword`,
 `ls-xargs-sh-pass`, `ls-xargs-repl`, `ls-heredoc`, `ls-subst`, `ls-ansi-c`, `ls-dollar-quote`,
-`ls-brace-var`, `ls-brace-quoted`, `ls-zsh-glob`. Everything else still asks at once: a write or
+`ls-brace-var`, `ls-brace-quoted`, `ls-zsh-glob`, `ls-read-delete`, `ls-ln-again`. Everything else still asks at once: a write or
 deletion outside the worktree, a silenced or backgrounded destructive command, and code from a
 program's output or on a line that names curl or wget, are the owner's to approve (saved to a file,
 that code would run with nobody asked). `WAAAGH_LANE_SAFETY_REWRITE=ask` asks at once for all of them, as does a payload with no
@@ -346,7 +346,9 @@ or rename an id.
 | `ls-backgrounded` | ask | a destructive command backgrounded with & |
 | `ls-xargs-code` | refuse | xargs running its input as code: sh -c or python3 -c with no script, or a script whose command word is the input |
 | `ls-xargs-rm-r` | deny | xargs rm -r |
-| `ls-xargs-delete` | refuse | xargs rm, unlink, rmdir, shred, rsync --delete, or an xargs/find script deleting its input |
+| `ls-xargs-delete` | refuse | xargs rm, unlink, rmdir, shred, rsync --delete, or an xargs/find script deleting its input; `xargs -I% find . -name % -delete` is `ls-rm-lane-root`, as a `*` in the input empties the lane |
+| `ls-read-delete` | refuse | rm, unlink or rmdir of a name that read, mapfile or a for loop over `$(...)` fills |
+| `ls-ln-again` | refuse | ln in a loop or under xargs -I, with a changing target and one link name, which the next run follows; a target of only the shell's PID and name characters, a lock, does not change; an earlier `mkdir` of that name in the same subshell is not read, so write `NAME/` |
 | `ls-xargs-write` | lane | xargs tee, truncate, dd, or another write of its input's paths |
 | `ls-xargs-move` | refuse | xargs mv |
 | `ls-xargs-recursive` | lane | xargs chmod/chown/chgrp/chflags -R |
@@ -356,7 +358,7 @@ or rename an id.
 | `ls-xargs-sh-inword` | refuse | xargs sh -c whose script holds the input inside a longer word |
 | `ls-xargs-sh-pass` | refuse | xargs sh -c passing the input on through another expansion |
 | `ls-glob-deep` | refuse | a glob with too many globbed path parts |
-| `ls-glob-many` | refuse | a glob or brace expansion with too many matches |
+| `ls-glob-many` | refuse | a glob or brace expansion with too many matches; not for the words of a for loop, whose directory and first matches are judged |
 | `ls-out-of-time` | refuse | globs or braces left unjudged when the time budget ran out, or a command too long to check |
 | `ls-word-long` | refuse | a word over 4096 characters |
 | `ls-zsh-glob` | refuse | unquoted zsh glob syntax |

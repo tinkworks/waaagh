@@ -205,6 +205,8 @@
 #   pushd/popd are tracked as a stack, and after a cd that may fail or not run (past `||`, at the
 #   end of its list), in a pipeline, a backgrounded list or eval, zsh's `cd OLD NEW`, or a relative
 #   cd with CDPATH set, the cwd is unknown: relative writes and deletes are denied (see analyze).
+#   After a top-level `cd ABS` that may have failed, the shell is in ABS or where it was: what
+#   follows is judged in each, and refused when either refuses it (may, #699).
 # A resolved `cd` into another linked worktree of the same repository makes that worktree
 #   writable too: a lane subagent starts in the orchestrator's working directory and reaches its
 #   own worktree by cd.
@@ -1121,9 +1123,11 @@ forbid_why() { printf '%s' "$1 is in the orchestrator's checkout $2 ($state_root
 # more (dynamic scope): yes while a finding is one more on a line that may be refused for a rewrite
 # anyway (#704): it does not turn that refusal into a question (own_ids: the ask_ids without it).
 # unread (dynamic scope): the text a finding could not read, whose known values go to value_hint.
+# may_note: where a command is judged when an earlier cd may have failed (analyze, #699), else empty.
+may_note=""
 denies="" asks="" line_bg=no deny_ids=() ask_ids=() own_ids=()
-deny() { denies="${denies:+$denies; }$2 [$1]"; deny_ids+=("$1"); }
-ask() { asks="${asks:+$asks; }$2 [$1]"; ask_ids+=("$1"); [[ "${more:-no}" == yes ]] || own_ids+=("$1"); [[ -z "${unread:-}" ]] || known_value "$unread"; }
+deny() { denies="${denies:+$denies; }$2$may_note [$1]"; deny_ids+=("$1"); }
+ask() { asks="${asks:+$asks; }$2$may_note [$1]"; ask_ids+=("$1"); [[ "${more:-no}" == yes ]] || own_ids+=("$1"); [[ -z "${unread:-}" ]] || known_value "$unread"; }
 # lane_deny ID MSG: a lane-mode rule; denied in a known lane, asked in the owner's own worktree session.
 lane_deny() {
   if is_known; then deny "$1" "$2"
@@ -1221,7 +1225,7 @@ local_props() {
 # names the shell itself sets or reads specially (RANDOM, _, SECONDS, HOME...) are never recorded.
 # vars_moved: " HOME PWD " and so on, the names of those three the command may set itself
 # (analyze): subst_word does not spell them out, and a bare cd loses the cwd (#645).
-var_names=() var_vals=() var_raw=() vars_text="" vars_mask="" vars_blind=no vars_moved=" " vars_plain=no vars_code=""
+var_names=() var_vals=() var_raw=() vars_dollar="" vars_text="" vars_mask="" vars_blind=no vars_moved=" " vars_plain=no vars_code=""
 # bare_count NAME: occurrences of NAME in vars_text other than $NAME and ${NAME}. In a data span of
 # vars_mask (`tokenize ct`: a comment, or a quoted string, quoted heredoc body or -X option word
 # given to a SAFE command, when nothing in the text can make data code or a name) NAME counts only
@@ -3046,6 +3050,11 @@ tokenize() {
 # - a cd in a pipeline (zsh runs the last element in this shell, bash none), in a backgrounded list,
 #   or inside an eval loses the cwd; so does zsh's two-operand `cd OLD NEW`, and a relative cd when
 #   CDPATH is set (in the environment, or anywhere in the command): bash searches it first.
+# Where only a top-level `cd ABS` that may have failed lost the cwd, the shell is in ABS or still
+# where it was (#699). may holds those directories, the likeliest first, while cwd_lost stays set: a
+# command that cannot move the shell is judged in each (may_judge), so it is refused when any of them
+# refuses it, and everything else is judged with the cwd lost. `set -e` does not make such a cd sure:
+# the Bash tool runs a command as `eval '...' && ...`, where bash ignores it.
 destructive=no cd_count=0 cdpath=no
 # unseen_ev: eval "$(CMD)" of a known environment setup (eval_sub); line_dw: something on the line
 # writes or deletes (check_write, check_delete). Together: refused (#594).
@@ -3088,6 +3097,11 @@ analyze() {
   # mk_l, the compound commands open around it; mk_s, its state. mk_ch[L]: the commands so far of the
   # list at level L let its next one run. mk_new: those of the command judged last (analyze_simple).
   local mk_d=() mk_l=() mk_s=() mk_ch=() mk_new=()
+  # may: see above. may_from: where the shell could be before the current list's first cd; may_to,
+  # where its cds lead; may_bad, one of them the hook cannot follow so. here: where the current command
+  # may run. worlds: the directories it is judged in one by one. shifty: a command so far may run
+  # code in this shell that the hook does not see (shifts).
+  local may=() may_from=() may_to=() may_bad=no here=() worlds=() shifty=no cw=""
   # tok_x: the current command's per-token flags (tokenize); pipe_at: the nesting level (subshells
   # and compound commands) of the last `|`, -1 once its list ends there, so every command until
   # then reads the pipe (in_pipe: `... | sh`, `... | (true; sh)`), and so does a substitution in
@@ -3199,7 +3213,7 @@ analyze() {
     if [[ $ch_or == yes ]]; then
       ch_or=no
       if [[ "${toks[0]}" == exit || "${toks[0]}" == return ]] && ((${#toks[@]} <= 2)); then ch_exit=yes
-      else lose "$ch_cd" "it may not have run: chain it with && or use an absolute path"; ch_cd=""; fi
+      else lose_cd; ch_cd=""; fi
     fi
     # A body's `do` comes before its first command's own assignments and reads.
     if [[ "${toks[0]}" == "do" && $lo_on == no ]] && ((lo_at >= 0 && cdepth == lo_at + 1)); then loop_only; fi
@@ -3230,11 +3244,21 @@ analyze() {
     done
     in_pipe=no
     ((pipe_at < 0)) || in_pipe=yes
+    head_word "${toks[@]}"
+    ((cursub > 0 || depth > 0)) || ! shifts "$cw" || shifty=yes
+    if [[ -z "$cwd_lost" ]]; then here=("$cur"); else here=(${may[@]+"${may[@]}"}); fi
+    worlds=()
+    if [[ -n "$cwd_lost" ]] && ((${#may[@]})) && may_ok; then
+      # An assignment is recorded once, and a cd moves the shell: both as after any lost cwd.
+      case "$cw" in "" | cd | pushd | popd | export | declare | typeset | local | readonly) ;; *) worlds=("${may[@]}") ;; esac
+    fi
     for id in ${cmd_subs//,/ }; do
-      hold=$in_pipe$US$cur$US$cwd_lost$'\036'
-      [[ $'\036'"${was[id]:-}" != *$'\036'"$hold"* ]] || continue
-      was[id]="${was[id]:-}$hold" todo[id]="${todo[id]:-}$hold"
-      ((id >= next)) || next=$id
+      for q in "${worlds[@]:-}"; do
+        if [[ -n "$q" ]]; then hold=$in_pipe$US$q$US$'\036'; else hold=$in_pipe$US$cur$US$cwd_lost$'\036'; fi
+        [[ $'\036'"${was[id]:-}" != *$'\036'"$hold"* ]] || continue
+        was[id]="${was[id]:-}$hold" todo[id]="${todo[id]:-}$hold"
+        ((id >= next)) || next=$id
+      done
     done
     if ((cursub > 0)); then subn[cursub]=$((${subn[cursub]:-0} + 1)); subtoks[cursub]=$rest; fi
     inert=no
@@ -3243,7 +3267,9 @@ analyze() {
       [[ "$prev_term" != "|" && "$prev_term" != "||" && ( "$prev_term" != "&&" || $prev_cd == yes ) ]] &&
       expand "${toks[1]}" "$cur" lex >/dev/null; then inert=yes is_cd=yes; fi
     plain=yes calm=no cd_moved="" cd_unsure="" mk_new=()
-    analyze_simple "$term" "$cur" "$depth" "${toks[@]}"
+    if ((${#worlds[@]})); then may_judge
+    else analyze_simple "$term" "$cur" "$depth" "${toks[@]}"; fi
+    [[ -z "$cd_moved" ]] || may_cd
     ((cursub > 0)) || mk_step "$term" "${toks[@]}"
     if ((cursub == 0)); then
       for t in "${toks[@]}"; do
@@ -3385,12 +3411,87 @@ pipe_mark() {
   elif ((pipe_at >= 0 && nest <= pipe_at)) && [[ "$1" =~ ^(\;|nl|\&|\&\&|\|\||end)$ ]]; then pipe_at=-1; fi
 }
 # lose LABEL [WHY]: the cwd is unknown from here on, after the command LABEL (lost_why).
-lose() { cwd_lost="\`$1\`${2:+ ($2)}"; }
+lose() { cwd_lost="\`$1\`${2:+ ($2)}"; may=(); }
+# lose_cd: the cd ch_cd may not have run. The shell is where the list's cds lead or where it was
+# before them, when the hook followed each of them (may, #699), at most four directories.
+lose_cd() {
+  local d e
+  lose "$ch_cd" "it may not have run: chain it with && or use an absolute path"
+  [[ $may_bad == no && ${#may_to[@]} != 0 && ${#may_from[@]} != 0 ]] || return 0
+  for d in "${may_to[@]}" "${may_from[@]}"; do
+    for e in ${may[@]+"${may[@]}"}; do [[ "$d" != "$e" ]] || continue 2; done
+    may+=("$d")
+  done
+  ((${#may[@]} <= 4)) || may=()
+}
+# may_ok: the hook sees all that could move the shell here: at the top level of the command, outside
+# every compound command (a loop's body runs again from where its last pass ended), with no
+# parenthesis, brace group, function or unseen code before it.
+may_ok() { [[ $cursub == 0 && $depth == 0 && $cdepth == 0 && $cd_ctx == 0 && $loose == yes && $func_seen == no && $shifty == no ]]; }
+# may_cd: the command just judged moved the shell. One that is only `cd ABS` (also ~, $HOME or a
+# recorded $NAME) adds where it leads; after any other the list's directories are not known. Nor are
+# they when an earlier command could have made ABS a symlink, but for git and a work tree's top.
+may_cd() {
+  local followed=no
+  may=()
+  if ((${#may_to[@]} == 0)); then may_from=(${here[@]+"${here[@]}"}); fi
+  if [[ "${toks[0]}" == cd && ${#toks[@]} == 2 && -z "$cwd_lost" ]] && may_ok; then
+    # shellcheck disable=SC2088 # the word's own text: an unquoted ~ (a quoted one is marked)
+    case "${toks[1]}" in /* | '~' | '~/'* | '$'*) followed=yes ;; esac
+  fi
+  [[ -z "$link_maker" || ( $link_maker == git && -e "$cur/.git" ) ]] || followed=no
+  if [[ $followed == yes ]]; then may_to=("$cur" ${may_to[@]+"${may_to[@]}"}); else may_bad=yes; fi
+}
+# may_judge: analyze_simple of the current command in each directory of worlds, until one denies it.
+# A refusal in any but the first names the directory. A command that moved the shell all the same (a
+# cd behind a wrapper) loses the cwd.
+may_judge() {
+  local d den wcur=$cur wlost=$cwd_lost wplain=yes wcalm=yes wmoved="" wx=$tok_x
+  for d in "${worlds[@]}"; do
+    cur=$d cwd_lost="" tok_x=$wx plain=yes calm=no cd_moved="" mk_new=() den=$denies
+    analyze_simple "$term" "$d" "$depth" "${toks[@]}"
+    [[ $plain == yes ]] || wplain=no
+    [[ $calm == yes ]] || wcalm=no
+    [[ -z "$cd_moved" ]] || wmoved=$cd_moved
+    [[ "$denies" == "$den" ]] || break
+    may_note=" (judged where the shell also may be, as $wlost)"
+  done
+  may_note="" cur=$wcur cwd_lost=$wlost plain=$wplain calm=$wcalm cd_moved=$wmoved cd_unsure=""
+  if [[ -n "$wmoved" ]]; then lose "$wmoved"; plain=no inert=no dstack=(A); fi
+  # Which directory it removed is not known, so no earlier mkdir's is sure to be there still.
+  case "$cw" in rm | rmdir | unlink | mv) mk_d=() mk_l=() mk_s=() made=() ;; esac
+}
+# head_word WORD...: sets cw to the command word, past keywords, assignments, redirections and the
+# prefixes that run a builtin in this shell; empty when there is none.
+head_word() {
+  cw=""
+  while (($#)); do
+    unmark "$1"
+    case "$um" in
+      "$OP"*) shift ;;
+      if | then | elif | else | do | while | until | '!' | '{' | '}' | time | builtin | command | exec | noglob | nocorrect | - | -[a-zA-Z] | --) ;;
+      *) [[ "$um" =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?= ]] || { cw=$um; return 0; } ;;
+    esac
+    (($# == 0)) || shift
+  done
+}
+# shifts WORD: a command named WORD may move the shell with no cd the hook sees: it runs code in this
+# shell, now or later, changes what a name means, is itself a directory (zsh's AUTO_CD), or is zsh's
+# other name for cd.
+shifts() {
+  case "$1" in
+    . | .. | */ | chdir | eval | source | trap | alias | autoload | emulate | enable | disable | function | functions | mapfile | readarray | \
+      setopt | unsetopt | shopt | sched | zmodload | zle | add-zsh-hook | coproc | \
+      *'$'* | *'`'* | *'*'* | *'?'* | *'['* | *'{'* | *'~'* | *'('*) [[ "$1" != "[" && "$1" != "[[" ]] ;;
+    */*) [[ -d "$1" || ( "$1" != /* && -d "$cur/$1" ) ]] ;;
+    *) return 1 ;;
+  esac
+}
 # list_end TERM MOVED: the list operator TERM after a command (MOVED: the cd, pushd or popd it was)
 # or a subshell, for analyze's cwd tracking (#385).
 list_end() {
   [[ -z "$2" ]] || ch_any=$2
-  if [[ -n "$2" ]] && [[ $ch_pipe == yes || "$1" == "|" ]]; then lose "$2" "in a pipeline: zsh runs its last part in this shell, bash none"; fi
+  if [[ -n "$2" ]] && [[ $ch_pipe == yes || "$1" == "|" ]]; then lose "$2" "in a pipeline: zsh runs its last part in this shell, bash none"; may_bad=yes; fi
   ch_pipe=no
   case "$1" in
     '&&' | sub) ;;
@@ -3398,8 +3499,8 @@ list_end() {
     '|') ch_pipe=yes ;;
     *)
       if [[ "$1" == "&" && -n "$ch_any" ]]; then lose "$ch_any" "in a backgrounded list"
-      elif [[ -n "$ch_cd" && $ch_exit == no ]]; then lose "$ch_cd" "it may not have run: chain it with && or use an absolute path"; fi
-      ch_cd="" ch_any="" ch_or=no ch_exit=no ;;
+      elif [[ -n "$ch_cd" && $ch_exit == no ]]; then lose_cd; fi
+      ch_cd="" ch_any="" ch_or=no ch_exit=no may_to=() may_from=() may_bad=no ;;
   esac
 }
 # scope_push / scope_pop: a subshell's `(` saves the cwd state and the list state; its `)` restores
@@ -3504,6 +3605,9 @@ record_vars() {
     if subst_word "$val" "$cur"; then v=$sw
     elif v=$(subst_var "$val"); then :
     else continue; fi
+    # One written with a $ is no cd target (lit_dir, #699): it may be quoted (P='$HOME/x' names no
+    # home), which its spelling does not show, or hold a $PWD from a cwd the hook lost.
+    [[ "$val" != *'$'* ]] || vars_dollar+=" $name "
     # The value as written too, for a command word that names it (cmd_lit, #609).
     unmark "$val"
     var_names+=("$name") var_vals+=("$v") var_raw+=("$um")
@@ -4626,6 +4730,17 @@ lit_sure() {
   [[ "$um" =~ ^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$ ]] || return 1
   ! tied_moved "$um" && lsv=$(subst_var "$um") && [[ "$lsv" =~ ^[A-Za-z0-9_./@%+:,=*?\ -]+$ ]]
 }
+# lit_dir WORD BASE FLAG: sets lsv to the absolute path WORD, a cd target that starts with a $NAME the
+# hook recorded, spells (#699): plain characters only, so no shell splits or globs an unquoted one.
+# FLAG is the word's (ax): only 1 is an expansion, as '$NAME' is a directory of that name. Not in a
+# substitution: they are judged last, when assignments that come after them are recorded too.
+lit_dir() {
+  [[ $3 == 1 && $cursub == 0 ]] || return 1
+  unmark "$1"
+  [[ "$um" == '$'* && "$vars_text" != *IFS* ]] && ! subst_word "$1" "$2" || return 1
+  [[ "$um" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*) && "$vars_dollar" != *" ${BASH_REMATCH[1]} "* ]] || return 1
+  ! tied_moved "$1" && lsv=$(subst_var "$um") && [[ "$lsv" =~ ^/[A-Za-z0-9_./@%+:,=-]*$ ]]
+}
 # unread K: word K of a holds an expansion the hook cannot spell out. The flags (ax) are only this
 # command's own at the top level: a command find runs is judged with its caller's.
 unread() {
@@ -5568,6 +5683,8 @@ analyze_simple() {
         if [[ -z "$lost" && $cdpath == yes ]] && subst_word "$tw" "$base" && cdpath_word "$sw"; then
           lost="$c $tw" why="CDPATH may send it elsewhere; use ./$tw or an absolute path"
         fi
+        # $NAME holding a recorded absolute path is that path (#699).
+        if [[ -z "$lost" ]] && lit_dir "$tw" "$base" "${ax[j]:-0}"; then tw=$lsv lit_used=yes; fi
       fi
       local old=$cur old_lost=$cwd_lost
       if [[ -n "$lost" ]]; then
@@ -5611,6 +5728,8 @@ analyze_simple() {
       done
       for t in ${mops[@]+"${mops[@]}"}; do
         ! lost_rel "$t" || continue
+        # One made in one of several directories the shell may be in (may_judge) is not sure to be there.
+        [[ ${#worlds[@]} == 0 ]] || ! cwd_lost=x lost_rel "$t" || continue
         if v=$(dir_word "$t"); then mk_new+=("$mp:$v"); fi
         if t=$(expand "$t" "$base" lex); then made+=("$mp:$t"); fi
       done ;;

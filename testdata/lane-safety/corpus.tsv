@@ -249,27 +249,28 @@ rm -r ~/.GRADLE	main	deny	casefold@casefold	spec:173
 rm -rf "<lane>/[h]x/l/.ssh"	lane	deny	glob-literal@brackets	spec:177
 root=/tmp; echo ~root	lane	allow	tilde-name	spec:193
 pushd d1 && ./build.sh; popd; echo ok > out.txt	lane	allow	pushd	spec:202
-rm -rf ~	main	deny	rm-protected	spec:253
-rm -rf ~	lane	deny	rm-protected	spec:253
-python -c "open('x', 'w')"	lane	allow	limit	spec:257
-sh x.sh	lane	allow	limit	spec:259
-sh < x.sh	lane	allow	limit	spec:259
-source x.sh	lane	allow	limit	spec:259
-make clean	lane	allow	limit	spec:259
+rm -rf ~	main	deny	rm-protected	spec:261
+rm -rf ~	lane	deny	rm-protected	spec:261
+python -c "open('x', 'w')"	lane	allow	limit	spec:265
+sh x.sh	lane	allow	limit	spec:267
+sh < x.sh	lane	allow	limit	spec:267
+source x.sh	lane	allow	limit	spec:267
+make clean	lane	allow	limit	spec:267
 xargs kill	lane	deny	kill-search	spec:82
 xargs kill	main	deny	kill-search	spec:82
-X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:261
-X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:261
+X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:272
+X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:272
 xargs rm -r	lane	deny	xargs-rm-r	spec:75
 xargs rm -r	main	deny	xargs-rm-r	spec:75
 /usr/bin/xargs rm -rf	main	deny	xargs-rm-r	spec:75
-S=$(date +%s)	lane	allow	plain	spec:279
-S=$(date +%s)	main	allow	plain	spec:279
-set -e	lane	allow	plain	spec:284
-set -e	main	allow	plain	spec:284
-set -euo pipefail	lane	allow	plain	spec:284
-set -euo pipefail	main	allow	plain	spec:284
-xargs -I% find . -name % -delete	lane	deny	rm-lane-root	spec:349
+while read -r f; do echo x > "$f"; done	lane	allow	plain	spec:268
+S=$(date +%s)	lane	allow	plain	spec:290
+S=$(date +%s)	main	allow	plain	spec:290
+set -e	lane	allow	plain	spec:295
+set -e	main	allow	plain	spec:295
+set -euo pipefail	lane	allow	plain	spec:295
+set -euo pipefail	main	allow	plain	spec:295
+xargs -I% find . -name % -delete	lane	deny	rm-lane-root	spec:360
 L=<lane>/l.sh; printf 'a (docs) b'; $L record	lane	allow	-	bats:lane-safety-litvar
 F=<lane>/f; python3 - <<'PY'<nl>print(open('a'))<nl>PY<nl>mv $F.new $F	lane	allow	-	bats:lane-safety-litvar
 L=$HOME; printf 'a (docs) b'; rm -rf $L	lane	deny	ls-protected	bats:lane-safety-litvar
@@ -869,3 +870,21 @@ echo $((1+$((: ]; rm -rf ~/.ssh))))	lane	deny	ls-cmd-expansion,ls-protected,ls-v
 echo ${x:-{}; rm -rf ~/.ssh; echo }	lane	deny	ls-protected,ls-subst	bats:lane-safety-gaps-9
 echo $((\(; rm -rf ~/.ssh))	lane	deny	ls-protected,ls-vars-blind	bats:lane-safety-gaps-9
 printf $(echo -v) P{W..W}D %s /; rm -rf $PWD/etc	lane	deny	ls-vars-blind,ls-vars-moved	bats:lane-safety-gaps-9
+make; cd <lane> && make test; git add -A && git commit -m x	lane	allow	-	bats:lane-safety-cd
+make; cd <lane><nl>git add -A && git commit -m x	lane	allow	-	bats:lane-safety-cd
+make; cd <lane>; rm -rf build	lane	allow	-	bats:lane-safety-cd
+P=<lane>; cd "$P" || exit 1<nl>rm -rf build && echo x > f	lane	allow	-	bats:lane-safety-cd
+P=<lane>; make; cd "$P"; rm -rf build	lane	allow	-	bats:lane-safety-cd
+make; cd <lane> || echo no; rm -rf build	lane	allow	-	bats:lane-safety-cd
+make; cd <checkout>; git add -A	lane	deny	ls-forbidden	bats:lane-safety-cd
+make; cd <checkout>; rm -rf src	lane	deny	ls-forbidden	bats:lane-safety-cd
+make; cd $HOME; rm -rf .ssh	lane	deny	ls-protected	bats:lane-safety-cd
+P=<checkout>; cd "$P"; git add -A	lane	deny	ls-forbidden	bats:lane-safety-cd
+make; cd <lane>; (true); rm -rf build	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+make; cd <lane>; cd sub; rm -rf build	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+P=<lane>; P=/; cd "$P"; rm -rf etc	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+P=<lane>; cd '$P'; rm -rf build	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+P=<lane>; cd \$P; rm -rf build	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+P='$HOME/x'; cd "$P"; rm -rf build	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+echo "$(cd $P && rm -rf .ssh)"; P=<lane>	lane	deny	ls-cwd-lost	bats:lane-safety-cd
+make; cd <lane>; chdir /; rm -rf etc	lane	deny	ls-cwd-lost	bats:lane-safety-cd

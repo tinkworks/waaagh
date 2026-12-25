@@ -137,6 +137,17 @@ thread-ignored #92 https://x/1 by stranger (NONE)\nthread-ignored #92 https://x/
   grep -qF 'from its line "for the owner:" on' "$SCRIPTS/../templates/routines/orchestrator.txt"
 }
 
+@test "the owner's part: somebody who may be a member comes before other ignored lines, so 25 strangers can't hide them" {
+  printf '90\tBLOCK\t%s\tMERGEABLE\t3\tthreads=unclear\n' "${H40:0:9}" >"$FX/rows"
+  stub pr-ready.sh 'cat "$FX/rows"; for i in $(seq 25); do echo "thread-ignored #92 https://x/$i by stranger (NONE)" >&2; done
+    echo "thread-ignored #93 https://z by maybe (CONTRIBUTOR), who may be a member whose membership this token does not show" >&2
+    echo "thread-unclear #90 https://y by stranger (NONE): dev (OWNER) replied https://y2, which begins like an answer" >&2'
+  pr 90
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\nfor the owner:\nthread-unclear #90 '*$'\nthread-ignored #93 https://z by maybe (CONTRIBUTOR), '*$'\nthread-ignored #92 https://x/1 '*$'\nand 7 more\npass merged='* ]] || { echo "$output"; false; }
+}
+
 # --- the readers of open PRs, against a gh that answers `gh pr list` (no association there) and REST
 # $FX/list.json: rows {number, login, assoc, fork, branch, body, closes}. $FX/rest-fails-<page>: that page fails.
 gh_prs() {

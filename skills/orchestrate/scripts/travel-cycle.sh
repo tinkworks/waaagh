@@ -87,7 +87,7 @@
 #   9 release   journal the pass and release the lease
 # Output: progress lines; then, when there is anything only the owner can look at (review threads and
 #   pull requests by people who don't count, replies nobody can judge, work given up on), "for the
-#   owner:" and a line for each with its link, those that hold a merge first, at most 20 and then "and <n> more"; last, always,
+#   owner:" and a line for each with its link, those that hold a merge first, then those by people who may be members, at most 20 and then "and <n> more"; last, always,
 #   one summary line. The routine's report ends with this part (templates/routines/orchestrator.txt):
 #   pass merged=<n> reviews=<n> repairs=<n> dispatched=<n> main=<green|red|unknown> [skipped=<why>] [store=<what>]
 #   store= appears only when the store missed a write: lease-not-released (it stays held until it
@@ -176,10 +176,11 @@ finish() {
   release
   [[ -z "$owner_lines" ]] || printf '%s' "$owner_lines" |
     sed -E "s|^(pr-ignored open PR #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|; s|^(not mergeable #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|" |
-    awk '/^(thread-(unclear|unknown|request)|not mergeable|gave up (review|repair)) / { hold[++h] = $0; next } { rest[++r] = $0 }
-      END { print "for the owner:"
-        for (i = 1; i <= h + r && i <= 20; i++) print (i <= h ? hold[i] : rest[i - h])
-        if (h + r > 20) print "and " (h + r - 20) " more" }'
+    awk '/^(thread-(unclear|unknown|request)|not mergeable|gave up (review|repair)) / { hold[++h] = $0; next }
+      / may be a member whose membership / { maybe[++m] = $0; next } { rest[++r] = $0 }
+      END { print "for the owner:"; n = h + m + r
+        for (i = 1; i <= n && i <= 20; i++) print (i <= h ? hold[i] : i <= h + m ? maybe[i - h] : rest[i - h - m])
+        if (n > 20) print "and " (n - 20) " more" }'
   ((lost_rows == 0)) || store_note="${store_note:+$store_note,}journal-rows-lost:$lost_rows"
   say "pass merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main${1:+ skipped=$1}${store_note:+ store=$store_note}"
   exit 0

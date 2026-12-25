@@ -88,7 +88,8 @@ one file per repository, `<owner>__<repo>/hive-demand`, in the same one-line for
   variable. Without it a machine sees only its own beats, and the others only as running counts.
 - **`beat`** writes the pool, then commits and pushes the file (`travel-store.sh hive-demand`). It
   needs no lease: each repository has its own file, and a push that lost a race is made again on
-  the newest history. If the push fails it exits 3 with the local beat in place; go on with the tick.
+  the newest history. If the push fails, or another beat's
+  push keeps this checkout busy, it exits 3 with the local beat in place; go on with the tick.
 - **`share`, `free`, `report` and `take`** read the checkout as that beat left it, with no fetch, so
   beat first. Of a repository's two beats the newer counts, and the 30-minute limit holds for both:
   after a trip the cloud's last beat goes stale by itself.

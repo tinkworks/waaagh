@@ -10,7 +10,9 @@
 #             <pool>/demand, under a flock on <pool>/demand.lock (temp file + mv). N: the issues
 #             engine-route.sh would give Hive with unlimited slots, plus PRs waiting on a Hive repair.
 #             With --store, then also <store>/<owner>__<repo>/hive-demand, committed and pushed
-#             (travel-store.sh hive-demand); a failed push is exit 3, the pool's line stays written.
+#             (travel-store.sh hive-demand), one beat at a time per checkout, under a flock on its
+#             .git/hive-demand.lock; a failed push, or that lock busy, is exit 3 and the pool's line
+#             stays written.
 #   share  (--workers FILE | --running SPEC)
 #             one line per repository with a beat or a running worker, highest share first:
 #             `<repo> share=<s> demand=<d> running=<r>` (demand 0 when its beat is stale)
@@ -146,11 +148,15 @@ if [[ -z "$pool" ]]; then
   [[ -n "$pool" ]] || { orch_state_root_into pool; pool="$pool/hive-pool"; }
 fi
 
+# flock_fd FD: lock an open descriptor, waiting at most ORCHESTRATE_HIVE_POOL_LOCK_WAIT seconds.
+flock_fd() {
+  perl -MFcntl=:flock -e '$SIG{ALRM} = sub { exit 1 }; alarm($ENV{ORCHESTRATE_HIVE_POOL_LOCK_WAIT} || 30); open(my $f, ">&=", $ARGV[0]) or exit 1; flock($f, LOCK_EX) or exit 1' "$1"
+}
+
 if [[ "$cmd" == beat ]]; then
   mkdir -p "$pool" 2>/dev/null || { echo "hive-pool.sh: cannot create $pool" >&2; exit 3; }
   { exec 9>>"$pool/demand.lock"; } 2>/dev/null || { echo "hive-pool.sh: cannot open $pool/demand.lock" >&2; exit 3; }
-  perl -MFcntl=:flock -e '$SIG{ALRM} = sub { exit 1 }; alarm($ENV{ORCHESTRATE_HIVE_POOL_LOCK_WAIT} || 30); open(my $f, ">&=", 9) or exit 1; flock($f, LOCK_EX) or exit 1' ||
-    { echo "hive-pool.sh: another beat holds $pool/demand.lock; nothing written" >&2; exit 3; }
+  flock_fd 9 || { echo "hive-pool.sh: another beat holds $pool/demand.lock; nothing written" >&2; exit 3; }
   at=""; orch_iso_into at "$(orch_now)"
   tmp="$pool/demand.tmp.$$"
   {
@@ -159,9 +165,12 @@ if [[ "$cmd" == beat ]]; then
   } >"$tmp" 2>/dev/null && mv "$tmp" "$pool/demand" ||
     { rm -f "$tmp"; echo "hive-pool.sh: cannot write $pool/demand" >&2; exit 3; }
   if [[ -n "$store" ]]; then
-    # Still under the lock: two campaigns' beats on one host never run git in this checkout at once.
-    # Git does not get the lock's descriptor: a background gc would hold it after this script ends.
-    "$here/travel-store.sh" hive-demand "$demand" --store "$store" --repo "$repo_as_given" >/dev/null 9>&- ||
+    # The pool's lock goes first: a slow push must not cost another campaign its local beat. The store
+    # step has a lock of its own, so two beats never run git in this checkout at once. Git does not
+    # get its descriptor: a background gc would hold it after this script ends.
+    exec 9>&-
+    { exec 8>>"$store/.git/hive-demand.lock"; } 2>/dev/null && flock_fd 8 &&
+      "$here/travel-store.sh" hive-demand "$demand" --store "$store" --repo "$repo_as_given" >/dev/null 8>&- ||
       { echo "hive-pool.sh: the beat is in $pool/demand but not in the store $store" >&2; exit 3; }
   fi
   echo "beat $repo demand=$((10#$demand)) at $at"

@@ -507,6 +507,38 @@ on() { local m=$1; shift; "$HP" "$@" --pool "$T/$m-pool" --store "$T/$m"; }
   [ -z "$(git -C "$T/host" status --porcelain)" ]
 }
 
+@test "store: a push that hangs never costs another campaign its local beat (#934 review)" {
+  two_stores
+  # Somebody's store step is stuck: hold its lock until this test ends it.
+  mkfifo "$T/end"
+  perl -MFcntl=:flock -e 'alarm 60; open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; open(my $r, ">", $ARGV[1]); close $r; open(my $e, "<", $ARGV[2]); <$e>' \
+    "$T/host/.git/hive-demand.lock" "$T/held" "$T/end" 3>&- &
+  local holder=$! i
+  for i in {1..100}; do [ ! -e "$T/held" ] || break; sleep 0.05; done
+  [ -e "$T/held" ]
+  on host beat --repo o/a --demand 4 >"$T/a.out" 2>&1 3>&- &
+  local a=$!
+  for i in {1..100}; do [ ! -e "$T/host-pool/demand" ] || break; sleep 0.05; done
+  # o/a now waits for the store; o/b's own beat lands, though its store step gives up.
+  ORCHESTRATE_HIVE_POOL_LOCK_WAIT=1 run on host beat --repo o/b --demand 2
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"not in the store"* ]]
+  grep -q $'^o/a\tdemand=4\t' "$T/host-pool/demand"
+  grep -q $'^o/b\tdemand=2\t' "$T/host-pool/demand"
+  # Once the store is free, the waiting beat goes through.
+  echo >"$T/end"
+  wait "$holder"
+  wait "$a"
+  [[ "$(git -C "$T/store.git" show main:o__a/hive-demand)" == $'o/a\tdemand=4\t'* ]]
+}
+
+@test "store: no suite inherits the host's pool or store (#934 review)" {
+  run env ORCHESTRATE_HIVE_STORE=/real/store ORCHESTRATE_HIVE_POOL=/real/pool BATS_TEST_TMPDIR="$BATS_TEST_TMPDIR" \
+    bash -c 'bats_require_minimum_version() { :; }; . "$1"; echo "store=${ORCHESTRATE_HIVE_STORE-unset} pool=${ORCHESTRATE_HIVE_POOL-unset}"' _ "$SCRIPTS/test_helper.bash"
+  [ "$status" -eq 0 ]
+  [ "$output" = "store=unset pool=unset" ]
+}
+
 @test "store: a push that fails is exit 3 and keeps the local beat; bad flags are exit 2 (#725)" {
   two_stores
   mv "$T/store.git" "$T/gone.git"

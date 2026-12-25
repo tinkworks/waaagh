@@ -43,7 +43,12 @@ Your prompt gives: the PR numbers and their worktrees, and the feedback policy (
    pass's one push (step 6), never as a push of its own. Generated-file conflicts
    ({{GENERATED_FILES}}): take `{{BASE}}`'s side and regenerate. Anything else: resolve only when
    both sides' intent is unambiguous, otherwise abort and report.
-4. **CI failures.** Get each failed job's log with `{{SCRIPTS}}/job-log.sh --repo {{REPO}} --pr <n>
+4. **CI failures.** On a repository mek judges (`{{SCRIPTS}}/mek-check.sh judge --repo {{REPO}}` exits 0)
+   ask mek first: `{{SCRIPTS}}/mek-check.sh why --repo {{REPO}} --pr <n>` gives mek's reason for a red
+   `mek`, what each failed job said, and why the Actions runs behind it are red. When your session has
+   mek's MCP server (`mek mcp`), its `run_list`, `run_why` and `run_log` answer the rest. Quote mek's
+   reason in your report. What mek doesn't answer (exit 9), a required check that isn't mek's, and every
+   repository mek doesn't judge (exit 3) go the usual way: get each failed job's log with `{{SCRIPTS}}/job-log.sh --repo {{REPO}} --pr <n>
    --check <check>` (job-scoped, so it works before the whole workflow finishes; it prints an
    excerpt and the saved path, or why the log is not available yet). Classify each with {{CI_CLASSIFIER}}: caused by the diff → fix; known flake or
    infrastructure → rerun the failed jobs ONCE and record it (an unnamed or anonymous failure on a

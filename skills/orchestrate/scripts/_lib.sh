@@ -310,6 +310,22 @@ orch_advisory_checks() {
   sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$f" | grep -v -e '^$' -e '^#' || true
 }
 
+# orch_ci_judge OWNER/REPO: who judges the repository's CI, from <state dir>/ci-judge (#755): prints
+# the slug of mek's GitHub App and returns 0 for a line `mek [app slug]` (default mek-tinkworks);
+# returns 1 with no file, no line or `off` (its own checks, as always); 2 for anything else.
+orch_ci_judge() {
+  local f l w slug rest
+  f="$(orch_state_root)/${1//\//__}/ci-judge"
+  [[ -e "$f" ]] || return 1
+  [[ -r "$f" ]] || return 2
+  l=$(sed -e 's/\r$//' -e 's/^[[:space:]]*//' "$f" | grep -v -e '^$' -e '^#') || return 1
+  [[ "$l" != *$'\n'* ]] || return 2
+  read -r w slug rest <<<"$l"
+  [[ "$w" != off || -n "$slug" ]] || return 1
+  [[ "$w" == mek && -z "$rest" && "${slug:=mek-tinkworks}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 2
+  echo "$slug"
+}
+
 # orch_state_dir OWNER/REPO -> the repo's durable campaign directory (created on demand).
 orch_state_dir() { local _orch_sd; orch_state_dir_into _orch_sd "$1"; echo "$_orch_sd"; }
 # orch_state_dir_into VAR OWNER/REPO: VAR=$(orch_state_dir OWNER/REPO) with no subshell. Like it, a

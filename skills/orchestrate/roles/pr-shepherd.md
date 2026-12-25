@@ -32,7 +32,8 @@ and a verdict anywhere else does not hold the PR.
    script lists one repair at a time; `wait ... repair-queued` lines wait for the next pass.
    A fix-first whose note starts `red:` (`review-ledger.sh latest --pr N`) came from a per-PR
    merge loop (`pr-merge.sh --route-red`, #666) on a head a ship covered: no reviewer findings, the
-   note names the failing checks and failure-triage.sh's call. It routes like any fix-first: a
+   note names the failing checks and failure-triage.sh's call (`red: mek: ...` is mek's own reason,
+   `mek-check.sh`: quote it in the repair's brief). It routes like any fix-first: a
    Hive PR (an engine that merges on green) prints `hold` first, then `repair engine:hive`; Hive and
    cloud repairs go to their engine as above, with the `red:` note as the findings; a local one is
    the PR doctor's CI step (`roles/pr-doctor.md`). It is not a review, so shepherd.sh never takes

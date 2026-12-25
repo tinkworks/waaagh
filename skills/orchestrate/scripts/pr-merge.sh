@@ -42,6 +42,9 @@
 #               `repair engine:<e>` (roles/pr-shepherd.md). A check whose log can never
 #               be read (job-log.sh exit 12 expired, 13 forbidden, 15 no Actions run, such as a
 #               third-party status) goes to repair too, `red: <check>: <why>`, nothing re-run (#734).
+#               On a repository mek judges (mek-check.sh, #755) a red `mek` is never re-run here: it goes to
+#               repair with mek's own reason, `red: mek: mek red <sha>: <title>: <job>: <its answer>`.
+#               mek's reason that can't be read, or a `mek` no longer red, is exit 9.
 #               A log not available yet (exit 11, 14), a failed log read, a head that moved before the
 #               verdict is written, or a read or write that fails: exit 9 (`unverified: ...`, nothing recorded), so the next poll
 #               tries again. Without --route-red such a row is exit 7.
@@ -395,6 +398,16 @@ route_red() {
   fi
   IFS=, read -r -a fl <<<"${fails#,}"
   for c in "${fl[@]}"; do
+    # mek's check has no Actions log: mek says why it is red (#755).
+    if [[ "$c" == mek ]] && orch_ci_judge "$repo" >/dev/null; then
+      jrc=0; jl=$(orch_run mek-check.sh why --repo "$repo" --sha "$full" --line 2>/dev/null) || jrc=$?
+      if ((jrc != 0)) || [[ -z "$jl" ]]; then
+        log "red: mek's reason unreadable (mek-check.sh exit $jrc)"
+        echo "unverified: PR $pr is red (mek) and mek's reason cannot be read (mek-check.sh exit $jrc); nothing was attempted"; exit 9
+      fi
+      reasons+="; mek: $jl"
+      continue
+    fi
     jrc=0; jl=$(orch_run job-log.sh --repo "$repo" --pr "$pr" --check "$c" 2>/dev/null | awk 'NR == 1') || jrc=$?
     lp="" run="" v=""
     case "$jrc" in

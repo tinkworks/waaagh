@@ -30,7 +30,7 @@ stub() {
 replay() { run "$CORPUS" --corpus "$T/c.tsv" --hook "$T/hook" -j 2; echo "$output"; }
 
 @test "the committed corpus: this checkout's hook agrees with every row" {
-  ! traced || skip "real hook calls are too slow under xtrace"
+  if traced; then skip "real hook calls are too slow under xtrace"; fi
   run "$CORPUS"
   echo "$output"
   [ "$status" -eq 0 ]
@@ -38,7 +38,7 @@ replay() { run "$CORPUS" --corpus "$T/c.tsv" --hook "$T/hook" -j 2; echo "$outpu
 }
 
 @test "the hook from before the literal-variable fix fails: its false asks, and a value it trusted" {
-  ! traced || skip "real hook calls are too slow under xtrace"
+  if traced; then skip "real hook calls are too slow under xtrace"; fi
   if ! git -C "$ROOT" cat-file -e "$PRE646^{commit}" 2>/dev/null; then
     [ "${SHFMT_REQUIRED:-}" != 1 ] || { echo "$PRE646 is not in this clone (CI fetches it)"; false; }
     skip "$PRE646 is not in this clone"

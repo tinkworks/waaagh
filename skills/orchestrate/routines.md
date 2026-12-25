@@ -133,10 +133,10 @@ Prerequisites, per target repository. Check each one, and fix any that is missin
 Then, for each repository:
 
 ```
-routines.sh render --role orchestrator --repo R --env ENV --minute M   # pick a minute per repo, e.g. 7 and 37
+routines.sh render --role orchestrator --repo R --env ENV --minute M   # pick a minute per repo, e.g. 7 and 22
   → RemoteTrigger create (body) → id → routines.sh record --role orchestrator --repo R --trigger-id ID
 for role in implement repair review triage refill:
-  routines.sh render --role $role --repo R --env ENV
+  routines.sh render --role $role --repo R --env ENV   # refill: --minute M2 too, e.g. 37 (the default) and 52
     → RemoteTrigger create → id → routines.sh record --role $role --repo R --trigger-id ID
   routines.sh hook --role $role --repo R --trigger-id ID → RemoteTrigger create_webhook_trigger
 ```
@@ -207,7 +207,7 @@ A repository whose routines were made before #666 has no `travel: refill`, and i
 dispatching. First push the orchestrator's prompt (`render --role orchestrator --update`): an older one sets no
 timeout, and its pass can now wait 5 minutes for refill's lease. Then, to add refill, run the lines of [Create](#create) with `role=refill`: render, create, record, hook, webhook
 trigger. It is made disabled; enable it with the others. From its first pass on, the orchestrator leaves dispatch to
-it. Pick a minute away from the orchestrator's.
+it. Pick a minute away from every orchestrator's (`--minute`; the default is 37), and pass it again with each `--update`.
 
 ## Tear down
 

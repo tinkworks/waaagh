@@ -100,12 +100,12 @@ What starts no run any more, and how long the work waits:
 
 | Event | Before | Now |
 |---|---|---|
-| An issue gets `cloud-ready`: routed by triage, by hand, or the fix of a red main | a pass at once | the next pass: a merge, a finished CI run or a review anywhere in the repository, at most an hour |
+| An issue gets `cloud-ready`: routed by triage, by hand, or the fix of a red main | a pass at once | the next pass: a merge, a finished CI run or a review anywhere in the repository, at most an hour. With a [refill](#refill) routine: a closed PR or its hourly start, also at most an hour |
 | Any label on a PR that still had `cloud-tick` | a pass, by accident | the next pass, at most an hour |
 | A PR that becomes ready while its repair's mark is on | a review at once | the first pass after the repair ends, at most an hour later |
 | A PR that turns red or gets threads while its review runs | a repair at once | the first pass after the review ends, at most an hour later |
 | New red runs on main while triage works on the `main-red` issue | a second triage run beside the first | the first pass after it ends, at most an hour later |
-| A ready issue beyond the workers in flight | dispatched at once, up to 10 | when a PR merges (that starts a pass), or 3 hours after a dispatch whose PR is still open |
+| A ready issue beyond the workers in flight | dispatched at once, up to 10 | when a PR merges (that starts a pass), or 3 hours after a dispatch whose PR is still open. With a refill routine: when a PR closes, or at its first hourly start after those 3 hours |
 | A routing run that dies | 6 hours | 6 hours; its issues 72 hours if it died between the two steps of its claim |
 
 ### Refill
@@ -120,7 +120,8 @@ that backs off as the fallback. It is the routine `travel: refill`, which runs `
 - **More issues.** When the dispatchable ones are fewer than twice the empty slots, it asks for routing
   ("Routing while traveling"). It plans no new issues.
 - **When.** At once when a PR closes, merged or not. Otherwise the hourly schedule compares the open issues,
-  PRs, labels and limits with the last pass. Changed: it runs. The same: it runs 1 hour after that pass, then
+  PRs, labels and limits with the last pass. Changed, or a worker slot has freed since because its dispatch is
+  now 3 hours old ("Workers in flight"): it runs. The same: it runs 1 hour after that pass, then
   2, then every 4, and a start in between ends with no lease and no write. That start is still a short Haiku
   session: a routine can't change its own schedule.
 - **With the orchestrator.** While refill's last pass is under 6 hours old, the orchestrator leaves dispatch and

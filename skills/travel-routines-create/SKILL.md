@@ -24,7 +24,8 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
 ## Steps
 
 1. **Repositories.** Confirm with the user which `owner/repo`s to set up, and which minute each
-   orchestrator runs at: different minutes, e.g. 7 and 37.
+   orchestrator and each refill runs at: all different, e.g. 7 and 22 for the orchestrators, 37 and 52 for
+   the refills.
 2. **Existing routines.** Run `RemoteTrigger list`. For each repository, look for routines named
    `travel: … (owner/repo)` and for rows in `"$SCRIPTS/routines.sh" list --repo R`. If some exist,
    stop and ask the user: refine them (`travel-routines-refine`), or tear them down first

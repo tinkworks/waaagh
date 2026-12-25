@@ -111,6 +111,45 @@ lease() { "$SCRIPTS/travel-store.sh" lease "$@" --store "$T/store" --repo o/r; }
   [[ "$(tail -2 "$T/store/o__r/journal.tsv")" == *"seen="*" idle=0"* ]]
 }
 
+@test "refill: a worker slot that frees with time alone runs it, once, though nothing it compares has changed" {
+  ready_issues 1 4
+  set_issue 4 '.labels += [{name: "cloud-dispatched"}]'
+  pr 50 "" work/4-auto
+  at() { jq -n --arg t "$(jq -rn --argjson t "$1" '$t | todateiso8601')" '[{event: "labeled", label: {name: "cloud-dispatched"}, created_at: $t}]' >"$FX/events-4.json"; }
+  at "$((ORCHESTRATE_NOW - 1800))"
+  run refill --workers 1
+  [ -z "$(started)" ]   # issue 4 fills the one slot, until 2.5 hours from now
+  later 3600
+  run refill --workers 1
+  [ -z "$(started)" ]
+  [[ "$output" != *skipped* ]]
+  # The next pass by the back-off is due 3 hours after the first.
+  later 3600
+  run refill --workers 1
+  [[ "$output" == *"skipped=unchanged"* ]]
+  later 1800
+  run refill --workers 1
+  [ "$(started)" = 1 ]
+  [[ "$(tail -2 "$T/store/o__r/journal.tsv")" == *" idle=0"* ]]
+}
+
+@test "refill: a freed slot that starts nobody is one change, not a pass at every start" {
+  ready_issues 4 4
+  set_issue 4 '.labels = [{name: "cloud-dispatched"}]'
+  pr 50 "" work/4-auto
+  jq -n --arg t "$(jq -rn --argjson t "$ORCHESTRATE_NOW" '$t | todateiso8601')" '[{event: "labeled", label: {name: "cloud-dispatched"}, created_at: $t}]' >"$FX/events-4.json"
+  ran=""
+  refill >/dev/null
+  for h in 1 2 3 4 5 6 7 8 9 10; do
+    later 3600
+    run refill
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"skipped=unchanged"* ]] || ran+="$h "
+  done
+  # 1 by the back-off, 3 because the slot frees, then 1, 2 and 4 hours after that.
+  [ "$ran" = "1 3 4 6 10 " ]
+}
+
 @test "refill: open issues that cannot be read are an error, not a change" {
   printf '#!/usr/bin/env bash\nexit 1\n' >"$S/gh-issues.sh"
   run refill

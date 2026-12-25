@@ -17,7 +17,10 @@
 #        app-broker.sh workflow [--ref REF | --sha SHA] [--repo OWNER/REPO]
 #        app-broker.sh doctor [--repo OWNER/REPO]
 #   status  dispatch op=status: the App posts orchestrate/review=STATE (default success) on SHA,
-#           which must still be the PR's head when the run starts
+#           which must still be the PR's head when the run starts. The run refuses without proof of a
+#           review of SHA (#675): a comment on PR N by a broker caller with a line of its own
+#           `<!-- waaagh:review SHA VERDICT -->`, whose newest VERDICT matches STATE (success: ship;
+#           failure: fix-first or rethink)
 #   merge   dispatch op=merge: the run merges PR N at SHA only if the newest orchestrate/review on
 #           SHA is success and was posted by the App itself
 #   rerun   dispatch op=rerun: the App re-runs the failed jobs of workflow run ID (--full: every

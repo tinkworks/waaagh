@@ -41,7 +41,9 @@ the routines, follow `../routines.md`, or use the `travel-routines-create`, `-re
 - **No identity of its own for a verdict or a merge.**
   - A session acts as the GitHub App only through the App broker in the target repository
     (`../traveling-mode.md`, #268).
-  - worker-review asks for the `orchestrate/review` status. The orchestrator asks for merges.
+  - worker-review asks for the `orchestrate/review` status, and nobody else does. The broker posts it
+    only when worker-review's comment on the PR names that head and the same verdict (#675).
+    The orchestrator asks for merges.
     worker-triage asks for a flake's re-run (#648): the session's own Actions API call is a 403.
     worker-implement and worker-repair ask for a post-merge workflow run on their `work/*` branch
     (#659), and read it back with `result`.

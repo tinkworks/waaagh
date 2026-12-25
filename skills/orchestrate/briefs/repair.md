@@ -1,4 +1,4 @@
-<!-- waaagh-brief repair v12. Installed by waaagh's cloud-dispatch.sh briefs install; change it only by PR. -->
+<!-- waaagh-brief repair v13. Installed by waaagh's cloud-dispatch.sh briefs install; change it only by PR. -->
 # Cloud or Hive lane: repair one pull request in {{REPO}}
 
 Your prompt names the PR (#P), its issue (#N) and its branch (BRANCH, `work/N-auto`). One PR per session.
@@ -10,7 +10,7 @@ Your prompt names the PR (#P), its issue (#N) and its branch (BRANCH, `work/N-au
 5. Superseded? If #N is closed by a merged PR other than #P, or main's side of the conflicting hunks came from later merged PRs for #N (`git blame origin/{{BASE}}`), comment once on #P starting "SUPERSEDED-CANDIDATE" with a table (file, #P's lines, {{BASE}}'s lines, merged PR); stop. Close nothing. In shared tables keep both sides, each row after its related row.
 6. Recheck: secrets redacted, no raised size baseline, locks on state-file rewrites, clock-measured deadlines.
 7. Gates, all passing before you push: {{GATES}}. Give the local test run a budget of 10 minutes, then push anyway and name the unfinished gates in a comment.
-8. Reply on each thread that counts: agreed, only the fix's commit SHA; disagreed, "Disagree:" and why; after an earlier REPAIR-END, optional findings ("(optional)", yellow or purple circle), "Optional, not fixed:" and why. Other words need <!-- waaagh:answer --> as the last line; never end with an agreed but unfixed thread.
+8. Reread, then answer each thread that counts: agreed, only the fix's commit SHA; if not, "Disagree: why"; after an earlier REPAIR-END, optional findings ("(optional)", yellow or purple circle), "Optional, not fixed: why". All but a SHA end with the line <!-- waaagh:answer -->; never end with an agreed but unfixed thread.
 9. Get CI green; one round. Do not merge. No attribution lines (no Co-Authored-By, no "Generated with").
 10. After your final push, comment on #P starting "REPAIR-END done:", a line per change.
 

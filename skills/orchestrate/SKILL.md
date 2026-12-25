@@ -183,7 +183,7 @@ engine's claims before dispatching, so that two engines never take the same issu
   `--device <id>` when you create them, and shared ones (goldens, a long-lived AVD) by name;
   lanes on disjoint devices never block each other. `--host` (or no `--device`) locks the whole
   host for a quiet-host measurement and is refused while any device claim is live; `status` lists
-  every holder. `claim` prints a token; release with `--token` (or `--name` once the
+  every holder, and the tick flags one with no device activity for 30 minutes (`idle`, #616). `claim` prints a token; release with `--token` (or `--name` once the
   holder PID is dead). From a short-lived subshell use `--no-pid`. Dead or reused-PID holders are
   reclaimable; a `--host` claim is one file for the whole host (`<state root>/host-claim.lock`,
   #626) unless `--state-dir`/`ORCHESTRATE_DEVICE_LOCK_DIR` names one shared dir. Never run
@@ -292,7 +292,8 @@ Record every verdict the moment it comes back, and only in the ledger:
 private `reviewed.tsv` in a scratchpad. A scratchpad ledger is invisible to the merge gates and
 lost when the session ends. A ship whose findings lack the
 `input-meaning:` line, or the callers section when it says `changed`, is recorded `incomplete`
-(exit 6) and holds the PR. With `ORCHESTRATE_REVIEW_POST=comment` the findings are also posted on
+(exit 6) and holds the PR. So is one without the `invariant-changed: yes|no` line, or a `yes` without
+its `## Changed invariants` list (#496): `record` prints each as `owner sign-off:`; put them to the owner. With `ORCHESTRATE_REVIEW_POST=comment` the findings are also posted on
 the PR as a COMMENT review, once per head and verdict; it never approves or requests changes, and
 the account that posts is whatever gh is authenticated as (a bot token or gh shim makes it the
 bot). Set it per repo in Claude Code's `env` settings: waaagh commits it in `.claude/settings.json`;

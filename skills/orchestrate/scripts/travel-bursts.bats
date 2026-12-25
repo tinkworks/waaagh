@@ -17,11 +17,11 @@ set -euo pipefail
 echo "gh $*" >>"$FX/calls"
 [ "${1:-}" = api ] || exit 9
 shift
-method=GET path="" labels=()
+method=GET path="" labels=() body=""
 while (($#)); do
   case "$1" in
     -X) method=$2; shift 2 ;;
-    -f) case "$2" in "labels[]="*) labels+=("${2#*=}") ;; esac; shift 2 ;;
+    -f) case "$2" in "labels[]="*) labels+=("${2#*=}") ;; body=*) body=${2#*=} ;; esac; shift 2 ;;
     --jq) shift 2 ;;
     --*) shift ;;
     *) path=$1; shift ;;
@@ -54,6 +54,7 @@ case "$method $p" in
     now_labels | jq -e --arg l "$l" 'index([$l]) != null' >/dev/null || { echo "gh: Label does not exist (HTTP 404)" >&2; exit 1; }
     edit --arg l "$l" 'map(if .number == $n then .labels |= map(select(.name != $l)) else . end)' ;;
   "GET issues/"*/comments*) echo '[]' ;;
+  "POST issues/"*/comments) [ ! -f "$FX/no-comment" ] || exit 1; jq -nc --argjson n "$n" --arg b "$body" '{n: $n, body: $b}' >>"$FX/comments" ;;
   "GET issues/"*) jq -c --argjson n "$n" '.[] | select(.number == $n) | .state = "open"' "$FX/issues.json" ;;
   *) ;;
 esac
@@ -212,6 +213,37 @@ touched() { # N FILE: something just happened on item N
   run -2 "$SCRIPTS/travel-claim.sh" take --repo o/r --label cloud-triage
 }
 
+@test "claim: a repair tells the PR's other sessions to stop pushing; each repair anew, a lost claim and other workers never" {
+  setup_burst
+  started() { [ -f "$FX/comments" ] || return 0; jq -r --argjson n "$1" 'select(.n == $n and (.body | startswith("REPAIR-START session "))) | .body | split(" ")[2] | rtrimstr(":")' "$FX/comments"; }
+  ready_issues 40 40
+  pr 10 cloud-review; pr 11 cloud-repair
+  run cyc
+  claim implement 40; claim review 10
+  [ ! -e "$FX/comments" ]
+  run -0 claim repair 11
+  one=$(started 11)
+  [[ -n "$one" && "$output" == "claimed #11"* && "$output" == *"REPAIR-START session $one is yours"* ]]
+  jq -e --arg k "<!-- waaagh:repairing pr=11 session=$one -->" '.body | contains($k)' "$FX/comments"
+  run -4 claim repair 11
+  [ "$(started 11)" = "$one" ]
+  finish repair 11
+  # The next repair is a new writer: the first one, if an event wakes it, stops too.
+  later 3700
+  gh api -X POST repos/o/r/issues/11/labels -f "labels[]=cloud-repair"
+  run -0 claim repair 11
+  [ "$(started 11 | sort -u | wc -l)" -eq 2 ]
+  [[ "$output" == *"REPAIR-START session $(started 11 | tail -1) is yours"* ]]
+  finish repair 11
+  # Not posted: the claim stands, and the worker is told to post it before it pushes.
+  later 3700
+  gh api -X POST repos/o/r/issues/11/labels -f "labels[]=cloud-repair"
+  touch "$FX/no-comment"
+  run -0 --separate-stderr claim repair 11
+  [[ "$output" == "claimed #11"* && "$output" == *"push nothing until this succeeds: "*"repair-writer.sh mark --repo o/r --pr 11 --session "* ]]
+  [ "$(started 11 | wc -l)" -eq 2 ]
+}
+
 @test "claim: a worker that dies between its two steps leaves no second start, and its item is found again" {
   setup_burst
   ready_issues 40 40
@@ -367,6 +399,33 @@ touched() { # N FILE: something just happened on item N
   [ "$(starts repair)" -eq 4 ]
 }
 
+@test "a repair that keeps pushing failing heads gets six in all, then the owner; a push starts none, a label by hand does" {
+  setup_burst
+  pr 11; pr 12
+  local i h
+  # Every repair pushes a new head that fails again. #12 alternates a failing check and a fix-first.
+  for i in 1 2 3 4 5 6 7 8 9; do
+    h=$(printf '%09x' "$((0xabc000 + i))")
+    if ((i % 2)); then printf '12\tBLOCK\t%s\tMERGEABLE\t2\tfail:lint\n' "$h" >"$FX/rows"
+    else printf '12\tSKIP\t%s\tMERGEABLE\t2\treview:fix-first\tREADY\n' "$h" >"$FX/rows"; app_status "$h" failure; fi
+    printf '11\tBLOCK\t%s\tMERGEABLE\t2\tfail:lint\n' "$h" >>"$FX/rows"
+    run cyc
+    if ((i <= 6)); then [[ "$output" != *"gave up"* && "$output" == *" repairs=2 "* ]]
+    else [[ "$output" == *" repairs=0 "* ]]; fi
+    for n in 11 12; do if [[ "$(labels_of "$n")" == *cloud-repair* ]]; then claim repair "$n"; finish repair "$n"; fi; done
+    later 3700
+  done
+  [ "$(starts repair)" -eq 12 ]
+  for n in 11 12; do [[ "$output" == *"for the owner:"*"gave up repair #$n https://github.com/o/r/pull/$n: 6 repairs in all"* ]]; done
+  [[ "$output" != *"a push, or"* ]]
+  gh api -X POST repos/o/r/issues/11/labels -f "labels[]=cloud-repair"
+  [ "$(starts repair)" -eq 13 ]
+  claim repair 11; finish repair 11
+  later 3700
+  run cyc --repair-total 7
+  [[ "$output" == *" repairs=2 "* ]]
+}
+
 @test "a held or fix-first PR whose one repair at that head changed nothing goes to the owner" {
   setup_burst
   pr 11; pr 12
@@ -405,6 +464,27 @@ touched() { # N FILE: something just happened on item N
   printf '10\tREADY\t%s\tMERGEABLE\t3\t-\tanswered:%s\n' "${H40:0:9}" "$(jq -nr --argjson t "$ORCHESTRATE_NOW" '$t | todate')" >"$FX/rows"
   run cyc
   [ "$(starts review)" -eq 4 ]
+}
+
+@test "a worker that dies before its claim: from the third label in a row that nobody took, the owner is told; a claim ends the row" {
+  setup_burst
+  pr 10
+  printf '10\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" >"$FX/rows"
+  told=""
+  for i in 1 2 3 4; do                      # each review label starts a run that never claims it
+    run cyc                                 # from the second round on this takes the stale label off
+    [[ "$output" != *"for the owner:"*"untaken cloud-review #10 https://github.com/o/r/issues/10: "* ]] || told+="$i "
+    touched 10 prs; run cyc; touched 10 prs # and this asks again
+    [[ " $(labels_of 10) " == *" cloud-review "* && "$output" != *"gave up"* ]]
+    later $((4 * 3600))
+  done
+  [ "$told" = "4 " ] || { echo "told: $told"; false; }
+  claim review 10; finish review 10         # this one worked, and posted no status
+  later 3700
+  run cyc; touched 10 prs
+  later $((4 * 3600))
+  run cyc
+  [[ "$output" == *"stale cloud-review on #10"* && "$output" != *"untaken"* ]] || { echo "$output"; false; }
 }
 
 @test "a label nobody took is no start: with the usage spent for hours, nothing is given up" {

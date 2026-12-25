@@ -42,6 +42,22 @@ load lane-safety-gaps-common
   done_
 }
 
+@test "under bash 3.2 a deletion through a tied name is judged, and its log line has a time" {
+  local old c log="$T/decisions.tsv"
+  if ! old=$(old_bash); then
+    [ "${BASH32_REQUIRED:-}" != 1 ] || { echo "BASH32_REQUIRED=1 but BASH32=${BASH32:-} is not a bash before 4.4"; false; }
+    skip "no bash before 4.4 (set BASH32 to one)"
+  fi
+  for c in 'rm -rf ~; rm -rf $PATH' 'rm -rf ~; rm -rf ${cdpath}/x'; do
+    : >"$log"
+    WAAAGH_LANE_SAFETY_LOG="$log" run "$old" "$SCRIPTS/lane-safety.sh" <<<"$(payload "$c" "$MAIN")"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"permissionDecision":"deny"'* ]]
+    [[ "$output" == *"[ls-protected]"* ]]
+    [[ "$(cat "$log")" =~ ^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'\t'deny$'\t' ]]
+  done
+}
+
 @test "bash 3.2's tail of a quoted heredoc substitution is judged as the quoted text it is (#644 review 2)" {
   local c
   for c in $'gh pr create --title "t" --body "$(cat <<\'EOF\'\n## Summary\n- handles a) and b)\n\n## Test plan\n- [x] `cargo t`\nEOF\n)"' \

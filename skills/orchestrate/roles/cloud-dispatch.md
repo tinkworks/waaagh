@@ -153,7 +153,8 @@ appends a row to `versions.tsv` (the bump rule, `../briefs/README.md`):
    wakes on P's CI, review and bot events and can push after the repair session has. So `record
    --kind repair --pr P` also posts one marker comment on P, starting `REPAIR-START session <trigger>:`
    with the hidden key `<!-- waaagh:repairing pr=P session=<trigger> -->` (`repair-writer.sh mark`;
-   it reads P's comments over REST first and posts nothing when an OWNER, MEMBER or the App already posted the key). The implement
+   it reads P's comments over REST first and posts nothing when an OWNER, MEMBER or the App already posted the key). While traveling the repair
+   session posts it itself, when it claims `cloud-repair` (`travel-claim.sh`). The implement
    brief (v4) reads P's comments before every push and stops at a `REPAIR-START`; the repair brief (v8) stops at a newer one and also at a head that is not the dispatched SHA or a descendant of it. Exit 10 means
    the row and the `repairing` mark stand but the marker was not posted: run the `repair-writer.sh
    mark` line it prints before the repair session starts. The triage tick runs `repair-writer.sh

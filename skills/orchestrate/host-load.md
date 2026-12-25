@@ -493,6 +493,10 @@ build overlapped. The lane count is the wrong unit; booted devices and boots per
   boot's own when its name is passed (`--lock-name`, or `ORCHESTRATE_DEVICE_LOCK_NAME`), its token
   is `ORCHESTRATE_DEVICE_LOCK_TOKEN` (never its holder PID: sibling lanes share one `claude`
   ancestor), so a lane that claims and then boots passes `--lock-name`; a claim with `--device` under the caller's own host claim records the device there.
+- **An idle claim is flagged, never taken** (#616): `device-lock.sh idle` lists each live claim at least
+  `ORCHESTRATE_DEVICE_IDLE_MINUTES` (30) old with no claim, `record` or passed `check` that long, and
+  `triage-tick.sh snapshot` turns it into `device-idle=<n>`. Older plugin copies' checks do not count
+  as activity.
 - **A host claim is host-wide** (#626): it lives in `<state root>/host-claim.lock`
   (`~/.claude/orchestrate/host-claim.lock`), whatever repo the claimant or the booting lane is in,
   or outside any repo. Device locks stay per repo; a host claim is refused while a device lock is

@@ -117,6 +117,8 @@ SCRIPTS is the orchestrate skill's scripts directory; the repository is $repo.
 6. Fill lanes up to the cap in owner-settings.md. Claim each with
    "\$SCRIPTS/lane-claim.sh" add. Next work and its gates: queue.md.
 7. Device checks: device-queue.md, one line each. Report its length. Never copy them here.
+   Claims nobody uses: "\$SCRIPTS/device-lock.sh" idle --repo $repo. For each line, ask the lane
+   it names to release the claim or say what it measures; release nothing yourself.
 8. Report only what changed, in the order of reporting.md; one line when nothing changed.
    History goes to tick.log, never back into this file or the prompt.
 

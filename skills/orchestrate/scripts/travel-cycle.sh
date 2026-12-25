@@ -6,7 +6,7 @@
 #
 # Usage: travel-cycle.sh run --repo OWNER/REPO --store DIR --holder ID [--app LOGIN]
 #                            [--merge-cap N] [--review-cap N] [--repair-cap N] [--busy N]
-#                            [--workers N] [--ready-label L] [--stale-hours H] [--route-low N] [--route-cap N]
+#                            [--repair-total N] [--workers N] [--ready-label L] [--stale-hours H] [--route-low N] [--route-cap N]
 #                            [--route-hours H] [--route-again-hours H] [--dry-run]
 #        travel-cycle.sh refill --repo OWNER/REPO --store DIR --holder cloud-refill:ID [--target N]
 #                            [--busy N] [--workers N] [the other options of run, --dry-run too]
@@ -16,6 +16,7 @@
 #             else tinkworks-bot[bot] on a tinkworks repository, else waaagh-bot[bot])
 #   caps      merges per pass (8), cloud-review labels per pass (6), cloud-repair labels per pass
 #             (4), worker labels live at once before dispatch stops (10)
+#   --repair-total  automatic repairs of one PR in all, whatever its heads (6; 0 starts none)
 #   --workers  implement workers in flight in this repository at once (#904). Default: the number in
 #              the store's <owner>__<repo>/workers file, else 3. 0 dispatches nothing
 #   --ready-label  issues a cloud worker may take (default cloud-ready)
@@ -96,13 +97,16 @@
 #               --route-hours of the last. A cloud-triage or cloud-triaging left on it longer is a
 #               failed run: the label is taken off and added again with the next batch (#672)
 #   Steps 5 to 7 give up after 3 automatic starts: a review with no App status since, a repair of a failing
-#               check at one head (the other repairs: 1), a dispatch with no merged PR since. A "gave
-#               up" line for the owner says so; the worker's label added by hand starts one more
+#               check at one head (the other repairs: 1), a dispatch with no merged PR since. A PR gets
+#               --repair-total repairs in all: a repair that pushes one failing head after another
+#               never reaches the limit per head, and a push does not start this count again. A "gave
+#               up" line for the owner says so; the worker's label added by hand starts one more. A label
+#               nobody took counts for none of these; from the third in a row an "untaken" line says so
 #   8 hygiene   strip Co-Authored-By and "Generated with" lines from bodies of PRs on work/*-auto
 #   9 release   journal the pass and release the lease
 # Output: progress lines; then, when there is anything only the owner can look at (review threads and
 #   pull requests by people who don't count, replies nobody can judge, work given up on), "for the
-#   owner:" and a line for each with its link, those that hold a merge first, at most 20 and then "and <n> more"; last, always,
+#   owner:" and a line for each with its link, those that hold a merge first, then those by people who may be members, at most 20 and then "and <n> more"; last, always,
 #   one summary line. The routine's report ends with this part (templates/routines/orchestrator.txt):
 #   pass merged=<n> reviews=<n> repairs=<n> dispatched=<n> main=<green|red|unknown> [skipped=<why>] [store=<what>]
 #   refill dispatched=<n> supply=<n> pipeline=<n> target=<n> [skipped=<why>] [store=<what>]
@@ -120,7 +124,7 @@ orch_gh_priority normal
 op=${1:-}
 [[ "$op" == run || "$op" == refill ]] || { [[ "${1:-}" == -h || "${1:-}" == --help ]] && { orch_usage; exit 0; }; orch_usage >&2; exit 2; }
 shift
-repo="" store="" holder="" app="" merge_cap=8 review_cap=6 repair_cap=4 busy=10 wlimit="" ready_label=cloud-ready stale_h=3 dry=no
+repo="" store="" holder="" app="" merge_cap=8 review_cap=6 repair_cap=4 repair_total=6 busy=10 wlimit="" ready_label=cloud-ready stale_h=3 dry=no
 route_low="" route_cap=10 route_h=6 route_again_h=72 target=""
 while (($#)); do
   case "$1" in
@@ -131,6 +135,7 @@ while (($#)); do
     --merge-cap) merge_cap=${2:-}; shift 2 ;;
     --review-cap) review_cap=${2:-}; shift 2 ;;
     --repair-cap) repair_cap=${2:-}; shift 2 ;;
+    --repair-total) repair_total=${2:-}; shift 2 ;;
     --busy) busy=${2:-}; shift 2 ;;
     --workers) wlimit=${2:-}; shift 2 ;;
     --target) target=${2:-}; shift 2 ;;
@@ -145,8 +150,9 @@ while (($#)); do
     *) echo "travel-cycle.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-for v in "$merge_cap" "$review_cap" "$repair_cap" "$busy" "${wlimit:-0}" "${target:-0}" "$stale_h" "${route_low:-0}" "$route_cap" "$route_h" "$route_again_h"; do
-  [[ "$v" =~ ^[0-9]+$ ]] || { echo "travel-cycle.sh: caps and --stale-hours must be numbers" >&2; exit 2; }
+for v in merge_cap review_cap repair_cap repair_total busy wlimit target stale_h route_low route_cap route_h route_again_h; do
+  [[ -n "${!v}" || "$v" != wlimit && "$v" != target && "$v" != route_low ]] || continue   # not given: set below
+  [[ "${!v}" =~ ^[0-9]{1,9}$ ]] && printf -v "$v" %d "$((10#${!v}))" || { echo "travel-cycle.sh: caps and --stale-hours must be numbers" >&2; exit 2; }
 done
 [[ "$op" == refill || -z "$target" ]] || { echo "travel-cycle.sh: --target goes with refill" >&2; exit 2; }
 [[ "$op" == refill ]] || route_low=${route_low:-$((busy * 2))}
@@ -198,10 +204,11 @@ finish() {
   release
   [[ -z "$owner_lines" ]] || printf '%s' "$owner_lines" |
     sed -E "s|^(pr-ignored open PR #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|; s|^(not mergeable #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|" |
-    awk '/^(thread-(unclear|unknown|request)|not mergeable|gave up (review|repair)) / { hold[++h] = $0; next } { rest[++r] = $0 }
-      END { print "for the owner:"
-        for (i = 1; i <= h + r && i <= 20; i++) print (i <= h ? hold[i] : rest[i - h])
-        if (h + r > 20) print "and " (h + r - 20) " more" }'
+    awk '/^(thread-(unclear|unknown|request)|not mergeable|gave up (review|repair)) / { hold[++h] = $0; next }
+      / may be a member whose membership / { maybe[++m] = $0; next } { rest[++r] = $0 }
+      END { print "for the owner:"; n = h + m + r
+        for (i = 1; i <= n && i <= 20; i++) print (i <= h ? hold[i] : i <= h + m ? maybe[i - h] : rest[i - h - m])
+        if (n > 20) print "and " (n - 20) " more" }'
   ((lost_rows == 0)) || store_note="${store_note:+$store_note,}journal-rows-lost:$lost_rows"
   local line="pass merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main"
   [[ "$op" == run ]] || line="refill dispatched=$dispatched supply=$supply pipeline=$pipeline target=$target"
@@ -227,6 +234,15 @@ starts() {
     $3 == "label" { last = ((h == "" || index($4 " ", " head=" h " ")) && $1 >= since && (t != "" || $4 !~ / kind=threads$/)) ? 1 : 0; c += last }
     $3 == "label-stale" { c -= last; last = 0 }
     END { print c + 0 }' "$sdir/journal.tsv"
+}
+# untaken ITEM LABEL: how many LABELs in a row nobody took off ITEM before they went stale. A label row that
+# no label-stale row follows was taken, and starts the count again.
+untaken() {
+  [[ -f "$sdir/journal.tsv" ]] || { echo 0; return; }
+  awk -F'\t' -v d="item=$1 label=$2 " 'index($4 " ", d) != 1 { next }
+    $3 == "label" { if (on) c = 0; on = 1 }
+    $3 == "label-stale" { c++; on = 0 }
+    END { print (on ? 0 : c) + 0 }' "$sdir/journal.tsv"
 }
 hours_since() { echo $(( (now - $(jq -rn --arg t "$1" '$t | fromdateiso8601' 2>/dev/null || echo "$now")) / 3600 )); }
 
@@ -448,6 +464,14 @@ for label in cloud-dispatch cloud-repair cloud-repairing cloud-review cloud-revi
     say "stale $label on #$n (${age}h idle): removed"
     if [[ "$label" == cloud-dispatch && "$prs_all" == yes ]] && ! has_open_pr "$n"; then drop_label "$n" cloud-dispatched; cleared+="$n "; fi
     journal label-stale "item=$n label=$label idle_h=$age"
+    # A run that starts and ends before its claim is paid for and leaves no trace but this: a label nobody
+    # took. Spent usage looks the same, so nothing is given up; the owner is told to look.
+    case "$label" in
+      cloud-dispatch | cloud-repair | cloud-review)
+        u=$(untaken "$n" "$label")
+        ((u < max_starts)) ||
+          for_owner <<<"untaken $label #$n https://github.com/$repo/issues/$n: $u in a row that no worker claimed; look at the routine's last runs (usage, environment, a failed script fetch): each may have been paid for" ;;
+    esac
   done < <(jq -r '.[] | "\(.number)\t\(.updatedAt)"' <<<"$items" 2>/dev/null)
 done
 # cloud-dispatched: on the issue from just before its dispatch, and a "Part of #N" PR leaves the
@@ -629,11 +653,18 @@ while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
       t=""; [[ "$kind" != threads ]] || t=threads
       ! head_repaired "$n" "$head" "$t" || spent=yes ;;
   esac
+  # All its heads and kinds together: a repair that pushes, and fails again, has a new head each time.
+  total=$(starts "$n" cloud-repair "" "" all)
+  ((total < repair_total)) || spent=total
   [[ -z "$(orch_run review-ledger.sh inflight --repo "$repo" --pr "$n" 2>/dev/null)" ]] || continue
   recent_repair "$n" && continue
-  if [[ "$spent" == yes ]]; then
+  if [[ "$spent" != no ]]; then
     why=$detail; [[ "$kind" != judged ]] || why=$judged
     [[ "$kind" != fix-first ]] || why="the review's fix-first"
+    if [[ "$spent" == total ]]; then
+      for_owner <<<"gave up repair #$n https://github.com/$repo/pull/$n: $total repairs in all and still $why at ${head:0:9}; cloud-repair by hand starts one more"
+      continue
+    fi
     for_owner <<<"gave up repair #$n https://github.com/$repo/pull/$n: repaired at ${head:0:9} and still $why; a push, or cloud-repair by hand, starts again"
     continue
   fi
@@ -815,7 +846,7 @@ fi
 
 if [[ "$dry" == yes && "$handed" == no ]]; then
   least() { local m=$1 v; for v in "$@"; do ((v >= m)) || m=$v; done; echo $((m < 0 ? 0 : m)); }
-  say "workers: limit $wlimit, $in_flight in flight; this pass could start $dispatched, the next $(least "$room" $((supply + coming))), or up to $(least "$wlimit" $((supply + coming))) if running ones end first ($supply ready now, $coming more once routed)"
+  say "workers: limit $wlimit, $in_flight in flight; this pass could start $dispatched, the next $(least "$room" $((supply + coming))), or up to $(least "$wlimit" "$busy" $((supply + coming))) if running ones end first ($supply ready now, $coming more once routed)"
 fi
 
 # --- 8 hygiene -------------------------------------------------------------------------------------

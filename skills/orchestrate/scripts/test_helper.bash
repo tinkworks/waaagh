@@ -344,3 +344,15 @@ thread_nodes() {
           + (if $n > 1 then .latest.nodes else [] end)))}})}}' "$@" | thread_fill
 }
 export -f thread_fill thread_nodes
+
+# A bash before 4.4, where "${a[@]}" of an empty array is unbound under set -u: $BASH32 (CI builds
+# bash 3.2.57 and sets it), else /bin/bash when it is one (macOS). BASH32_REQUIRED=1 (CI) makes a
+# missing one a failure, so the case cannot pass there by skipping.
+old_bash() {
+  local b
+  for b in "${BASH32:-}" /bin/bash; do
+    [[ -n "$b" && -x "$b" ]] || continue
+    "$b" -c '((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4)))' && { echo "$b"; return 0; }
+  done
+  return 1
+}

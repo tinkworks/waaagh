@@ -14,6 +14,18 @@ setup() {
   LOG=$ORCHESTRATE_STATE_DIR/permission-log/requests.tsv
 }
 
+# The background process a rotation test left behind when an assertion failed.
+teardown() { [ -z "${bg:-}" ] || pkill -9 -P "$bg" || true; [ -z "${bg:-}" ] || kill -9 "$bg" 2>/dev/null || true; }
+
+# await FIFO: wait for a line from FIFO, 30 s at most (opened both ways, so the open never blocks).
+await() {
+  local fd_line
+  exec 9<>"$1"
+  read -t 30 -r fd_line <&9
+  exec 9>&-
+  [ -n "$fd_line" ]
+}
+
 # bash_req CMD: a PermissionRequest payload for a Bash call running CMD.
 bash_req() { jq -cn --arg c "$1" '{hook_event_name:"PermissionRequest",session_id:"s",cwd:"/w",tool_name:"Bash",tool_input:{command:$c,description:"d"}}'; }
 
@@ -248,23 +260,34 @@ EOF
   [[ "$output" == *"requests=40001 "* ]]
 }
 
-@test "rotation: a hook that finds the rotate lock taken appends and does not rotate; a stale lock is cleared" {
-  mkdir -p "${LOG%/*}/rotate.lock"
+# big_log: a log past 1 MB, 40000 lines.
+big_log() {
+  mkdir -p "${LOG%/*}"
   awk 'BEGIN { for (i = 0; i < 40000; i++) printf "2025-12-01T00:00:00Z\tBash\tgit log\n" }' >"$LOG"
+}
+
+@test "rotation: while another hook holds the lock a hook appends and does not rotate; a holder that died holds nothing" {
+  big_log
+  mkfifo "$BATS_TEST_TMPDIR/held"
+  perl -e 'use Fcntl ":flock"; open(my $h, ">>", $ARGV[0]); flock($h, LOCK_EX); open(my $f, ">", $ARGV[1]); print $f "held\n"; close $f; sleep 60' \
+    "${LOG%/*}/rotate.flock" "$BATS_TEST_TMPDIR/held" 3>&- &
+  bg=$!
+  await "$BATS_TEST_TMPDIR/held"
+  # An old lock file is not a stale one.
+  touch -t 202001010000 "${LOG%/*}/rotate.flock"
   hook "git status"
   [ ! -e "$LOG.1" ]
   [ "$(wc -l <"$LOG")" -eq 40001 ]
-  touch -t 202001010000 "${LOG%/*}/rotate.lock"
+  kill -9 "$bg"
+  wait "$bg" || true
+  bg=""
   hook "git status"
-  [ ! -e "${LOG%/*}/rotate.lock" ]
-  hook "git status"
-  [ "$(wc -l <"$LOG.1")" -eq 40002 ]
+  [ "$(wc -l <"$LOG.1")" -eq 40001 ]
   [ "$(wc -l <"$LOG")" -eq 1 ]
 }
 
 @test "rotation: hooks racing past 1 MB never move a fresh log over the archived one" {
-  mkdir -p "${LOG%/*}"
-  awk 'BEGIN { for (i = 0; i < 40000; i++) printf "2025-12-01T00:00:00Z\tBash\tgit log\n" }' >"$LOG"
+  big_log
   req=$BATS_TEST_TMPDIR/req.json
   bash_req "git status" >"$req"
   for _ in 1 2 3 4 5 6 7 8; do
@@ -273,22 +296,53 @@ EOF
   wait
   [ "$(cat "$LOG.1" "$LOG" | wc -l)" -eq 40008 ]
   [ "$(wc -l <"$LOG.1")" -ge 40000 ]
-  [ ! -e "${LOG%/*}/rotate.lock" ]
 }
 
-@test "rotation: a log another hook moved before this one took the lock is not rotated again" {
-  mkdir -p "${LOG%/*}" "$BATS_TEST_TMPDIR/bin"
-  awk 'BEGIN { for (i = 0; i < 40000; i++) printf "2025-12-01T00:00:00Z\tBash\tgit log\n" }' >"$LOG"
-  # The other hook: it rotates just before this one gets the lock, and appends just before a move.
-  printf '#!/bin/bash\n[[ "$*" != *rotate.lock ]] || %q -f %q %q\nexec %q "$@"\n' "$(command -v mv)" "$LOG" "$LOG.1" "$(command -v mkdir)" >"$BATS_TEST_TMPDIR/bin/mkdir"
-  printf '#!/bin/bash\necho fresh >>%q\nexec %q "$@"\n' "$LOG" "$(command -v mv)" >"$BATS_TEST_TMPDIR/bin/mv"
-  chmod +x "$BATS_TEST_TMPDIR/bin/mkdir" "$BATS_TEST_TMPDIR/bin/mv"
+@test "rotation: a hook paused after its size check does not move a fresh log over the archive (#895)" {
+  big_log
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  # The paused hook: it saw a log past 1 MB, and before it goes on another hook rotates and appends.
+  printf '#!/bin/bash\n%q -f %q %q\necho fresh >>%q\nexec %q "$@"\n' \
+    "$(command -v mv)" "$LOG" "$LOG.1" "$LOG" "$(command -v perl)" >"$BATS_TEST_TMPDIR/bin/perl"
+  chmod +x "$BATS_TEST_TMPDIR/bin/perl"
   run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" WAAAGH_PERMISSION_LOG=on "$S" hook <<<"$(bash_req "git status")"
-  [ "$(wc -l <"$LOG.1")" -eq 40000 ]
   [ "$status" -eq 0 ]
   [ -z "$output" ]
+  [ "$(wc -l <"$LOG.1")" -eq 40000 ]
+  [ "$(wc -l <"$LOG")" -eq 2 ]
+}
+
+@test "rotation: a holder paused inside the lock for over a minute keeps it, and the archive (#895)" {
+  big_log
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  mkfifo "$BATS_TEST_TMPDIR/paused" "$BATS_TEST_TMPDIR/go"
+  # The real script's perl, stopped between its size check and its rename.
+  cat >"$BATS_TEST_TMPDIR/bin/Pause.pm" <<'EOF'
+package Pause;
+BEGIN {
+  *CORE::GLOBAL::rename = sub {
+    open(my $p, ">", $ENV{PAUSED}); print $p "paused\n"; close $p;
+    open(my $g, "<", $ENV{GO}); my $go = <$g>;
+    return CORE::rename($_[0], $_[1]);
+  };
+}
+1;
+EOF
+  bash_req "git status" >"$BATS_TEST_TMPDIR/req.json"
+  env PERL5OPT="-I$BATS_TEST_TMPDIR/bin -MPause" PAUSED="$BATS_TEST_TMPDIR/paused" GO="$BATS_TEST_TMPDIR/go" \
+    WAAAGH_PERMISSION_LOG=on "$S" hook <"$BATS_TEST_TMPDIR/req.json" 3>&- &
+  bg=$!
+  await "$BATS_TEST_TMPDIR/paused"
+  touch -t 202001010000 "${LOG%/*}/rotate.flock"
+  # Two more hooks: neither rotates, so the paused one still moves the only full log there is.
+  hook "git status"
+  hook "git status"
+  [ ! -e "$LOG.1" ]
+  echo go >"$BATS_TEST_TMPDIR/go"
+  wait "$bg"
+  bg=""
+  [ "$(wc -l <"$LOG.1")" -eq 40002 ]
   [ "$(wc -l <"$LOG")" -eq 1 ]
-  [ ! -e "${LOG%/*}/rotate.lock" ]
 }
 
 @test "bash 3.2 (/bin/bash on macOS): the hook logs an ISO time and exits 0" {

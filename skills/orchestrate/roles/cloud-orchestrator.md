@@ -12,6 +12,7 @@ The prompts are in `../templates/routines/`:
 | `implement.txt` | `travel: worker-implement (R)` | GitHub `issues` events (label `cloud-dispatch`, checked by the prompt) |
 | `repair.txt` | `travel: worker-repair (R)` | `pull_request` events, label `cloud-repair` |
 | `review.txt` | `travel: worker-review (R)` | `pull_request` events, label `cloud-review` |
+| `refill.txt` | `travel: refill (R)` | hourly, `M * * * *`, and every closed PR |
 
 These templates are the only copy of the prompts. `../scripts/routines.sh render` fills in
 `{{REPO}}`, `{{STORE}}` and `{{WAAAGH}}`, and builds each full create body: the sources, the model,

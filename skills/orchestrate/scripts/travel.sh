@@ -22,7 +22,8 @@
 #   --store  a checkout of the state store (kaeawc/orchestrate-state)
 #   --files  space-separated names in the state dir that travel (default: the ledgers waaagh's
 #            scripts read: reviews.tsv holds holds.log decisions.md campaign.json
-#            cloud-sessions.tsv check-domains failure-signatures.tsv learnings workers)
+#            cloud-sessions.tsv check-domains failure-signatures.tsv learnings workers
+#            refill-target)
 # The host's state dir is <ORCHESTRATE_STATE_DIR or ~/.claude/orchestrate>/<owner>__<repo>.
 # Repository variables and rulesets need admin, so gh runs as the owner (WAAAGH_GH_SHIM=off).
 # Exit: 0 done (or the dry run printed) | 3 refused (a loop, a device, a cloud lease, a secret) or
@@ -38,7 +39,7 @@ export WAAAGH_GH_SHIM=off
 op=${1:-}
 case "$op" in enter | exit | status) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
 repos=() store="" app=${WAAAGH_APP_ID:-} runner_var="" apply=no
-files="reviews.tsv holds holds.log decisions.md campaign.json cloud-sessions.tsv check-domains failure-signatures.tsv learnings workers"
+files="reviews.tsv holds holds.log decisions.md campaign.json cloud-sessions.tsv check-domains failure-signatures.tsv learnings workers refill-target"
 while (($#)); do
   case "$1" in
     --repo) repos+=("${2:-}"); shift 2 ;;
@@ -124,7 +125,7 @@ for r in "${repos[@]}"; do
     exit)
       lease=$(ts lease show)
       holder=$(sed -nE 's/.*holder=([^ ]*).*/\1/p' <<<"$lease") expires=$(sed -nE 's/.*expires=([0-9]+).*/\1/p' <<<"$lease")
-      [[ "$holder" != cloud-run:* ]] || ((${expires:-0} <= now)) || refuse "a cloud run holds the lease until $(orch_iso "$expires"): disable the routines and wait"
+      [[ "$holder" != cloud-run:* && "$holder" != cloud-refill:* ]] || ((${expires:-0} <= now)) || refuse "a cloud run holds the lease until $(orch_iso "$expires"): disable the routines and wait"
       if [[ "$apply" == yes ]]; then
         ts lease take --holder host --ttl 3600 >/dev/null || refuse "could not take the store's lease"
         ts set-mode local >/dev/null

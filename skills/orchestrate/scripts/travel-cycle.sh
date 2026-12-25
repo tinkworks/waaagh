@@ -8,6 +8,8 @@
 #                            [--merge-cap N] [--review-cap N] [--repair-cap N] [--busy N]
 #                            [--repair-total N] [--workers N] [--ready-label L] [--stale-hours H] [--route-low N] [--route-cap N]
 #                            [--route-hours H] [--route-again-hours H] [--dry-run]
+#        travel-cycle.sh refill --repo OWNER/REPO --store DIR --holder cloud-refill:ID [--target N]
+#                            [--busy N] [--workers N] [the other options of run, --dry-run too]
 #   --store   a checkout of the state store; its <owner>__<repo>/ folder is the state dir
 #   --holder  this run's lease holder id, e.g. cloud-run:<session id>
 #   --app     the App's login, whose orchestrate/review statuses count (default ORCHESTRATE_APP_LOGIN,
@@ -22,9 +24,22 @@
 #   --route-low    fewer dispatchable --ready-label issues than this asks for routing (default twice
 #                  --busy); --route-cap issues per request (10); --route-hours between requests (6);
 #                  --route-again-hours before an issue still unrouted is asked for again (72)
+#   --target   refill only: open non-draft PRs that count, plus workers in flight with no open PR, that
+#              it fills up to (#666). Default: the number in the store's <owner>__<repo>/refill-target
+#              file, else 6
 #   --dry-run  read everything, take no lease and write nothing: each write is printed as
 #              `would <action> ...` instead, and a "workers:" line says how many implement workers this
 #              pass and the next could start, with the issues it would have routed
+# refill (#666) is the supply of pull requests, a routine of its own ("travel: refill"): steps 1, 3, 7, 7b, 8
+#   and 9 below and no other, so it merges, reviews and repairs nothing. What differs:
+#   - First it compares the open issues and PRs (numbers, labels, drafts) and its limits with what its last pass
+#     saw. The same: that pass is repeated 1 hour after it, then 2, then every 4, and a start in between ends
+#     "skipped=unchanged" with no lease and no write. Anything changed: it runs at once.
+#   - Step 7 also stops at --target, except for a main-red issue; step 7b asks for routing when the dispatchable issues were fewer than
+#     twice the slots that were empty (--route-low sets a fixed number).
+#   - It journals "refill". While the last such row is under 6 hours old, run leaves steps 7 and 7b to it;
+#     with no refill routine, or a dead one, run does them itself.
+#   - run and refill start on the same merge: each waits up to 5 minutes for the other's lease.
 # Labels start paid runs, and a trigger's label filter matches every label the item carries, not the one
 #   just added (#904). So: a worker's label (cloud-dispatch, cloud-repair, cloud-review, cloud-triage) is
 #   always added alone and last; the worker takes it off first (travel-claim.sh) and carries a mark no
@@ -94,6 +109,7 @@
 #   owner:" and a line for each with its link, those that hold a merge first, then those by people who may be members, at most 20 and then "and <n> more"; last, always,
 #   one summary line. The routine's report ends with this part (templates/routines/orchestrator.txt):
 #   pass merged=<n> reviews=<n> repairs=<n> dispatched=<n> main=<green|red|unknown> [skipped=<why>] [store=<what>]
+#   refill dispatched=<n> supply=<n> pipeline=<n> target=<n> [skipped=<why>] [store=<what>]
 #   store= appears only when the store missed a write: lease-not-released (it stays held until it
 #   expires), lease-lost (it expired and another run took it), journal-rows-lost:<n>
 # Exit: 0 the pass ran, or was skipped (mode local, lease held) | 3 the store or GitHub could not be
@@ -105,10 +121,11 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 orch_gh_priority normal
 
-[[ "${1:-}" == run ]] || { [[ "${1:-}" == -h || "${1:-}" == --help ]] && { orch_usage; exit 0; }; orch_usage >&2; exit 2; }
+op=${1:-}
+[[ "$op" == run || "$op" == refill ]] || { [[ "${1:-}" == -h || "${1:-}" == --help ]] && { orch_usage; exit 0; }; orch_usage >&2; exit 2; }
 shift
 repo="" store="" holder="" app="" merge_cap=8 review_cap=6 repair_cap=4 repair_total=6 busy=10 wlimit="" ready_label=cloud-ready stale_h=3 dry=no
-route_low="" route_cap=10 route_h=6 route_again_h=72
+route_low="" route_cap=10 route_h=6 route_again_h=72 target=""
 while (($#)); do
   case "$1" in
     --repo) repo=${2:-}; shift 2 ;;
@@ -121,6 +138,7 @@ while (($#)); do
     --repair-total) repair_total=${2:-}; shift 2 ;;
     --busy) busy=${2:-}; shift 2 ;;
     --workers) wlimit=${2:-}; shift 2 ;;
+    --target) target=${2:-}; shift 2 ;;
     --ready-label) ready_label=${2:-}; shift 2 ;;
     --stale-hours) stale_h=${2:-}; shift 2 ;;
     --route-low) route_low=${2:-}; shift 2 ;;
@@ -132,27 +150,31 @@ while (($#)); do
     *) echo "travel-cycle.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-for v in merge_cap review_cap repair_cap repair_total busy wlimit stale_h route_low route_cap route_h route_again_h; do
-  [[ -n "${!v}" || "$v" != wlimit && "$v" != route_low ]] || continue   # not given: set below
+for v in merge_cap review_cap repair_cap repair_total busy wlimit target stale_h route_low route_cap route_h route_again_h; do
+  [[ -n "${!v}" || "$v" != wlimit && "$v" != target && "$v" != route_low ]] || continue   # not given: set below
   [[ "${!v}" =~ ^[0-9]{1,9}$ ]] && printf -v "$v" %d "$((10#${!v}))" || { echo "travel-cycle.sh: caps and --stale-hours must be numbers" >&2; exit 2; }
 done
-route_low=${route_low:-$((busy * 2))}
+[[ "$op" == refill || -z "$target" ]] || { echo "travel-cycle.sh: --target goes with refill" >&2; exit 2; }
+[[ "$op" == refill ]] || route_low=${route_low:-$((busy * 2))}
 [[ "$repo" == */* && -n "$store" && -n "$holder" ]] || { echo "travel-cycle.sh: --repo, --store and --holder are required" >&2; exit 2; }
 [[ -n "$app" ]] || orch_app_login_into app "$repo"
 [[ -d "$store/.git" ]] || { echo "travel-cycle.sh: --store must be a checkout of the state store" >&2; exit 2; }
 export ORCHESTRATE_STATE_DIR=$store ORCHESTRATE_GH_API=${ORCHESTRATE_GH_API:-rest}
 ns=${repo//\//__} sdir="$store/$ns"
 now=$(orch_now)
+# store_number VAR FILE DEFAULT: the number in the store's FILE, else DEFAULT.
+store_number() {
+  local w
+  printf -v "$1" '%s' "$3"
+  [[ -s "$sdir/$2" ]] || return 0
+  w=$(sed -E 's/#.*//; s/[[:space:]]//g' "$sdir/$2" | awk 'NF { print; exit }')
+  if [[ "$w" =~ ^[0-9]{1,3}$ ]]; then printf -v "$1" '%s' "$((10#$w))"
+  else echo "$2: $ns/$2 is not a number, using $3"; fi
+}
 # The one setting for the workers in flight (#904): --workers, else the store's file, else 3.
-if [[ -z "$wlimit" ]]; then
-  wlimit=3
-  if [[ -s "$sdir/workers" ]]; then
-    w=$(sed -E 's/#.*//; s/[[:space:]]//g' "$sdir/workers" | awk 'NF { print; exit }')
-    if [[ "$w" =~ ^[0-9]{1,3}$ ]]; then wlimit=$((10#$w))
-    else echo "workers: $ns/workers is not a number, using $wlimit"; fi
-  fi
-fi
-merged=0 reviews=0 repairs=0 dispatched=0 main=unknown leased=no lost_rows=0
+[[ -n "$wlimit" ]] || store_number wlimit workers 3
+[[ "$op" == run || -n "$target" ]] || store_number target refill-target 6
+merged=0 reviews=0 repairs=0 dispatched=0 main=unknown leased=no lost_rows=0 supply=0 pipeline=0 handed=no
 max_starts=3   # automatic starts of one worker for one item (a PR: at one head), each a paid run
 
 ts() { orch_run travel-store.sh "$@" --store "$store" --repo "$repo"; }
@@ -188,7 +210,9 @@ finish() {
         for (i = 1; i <= n && i <= 20; i++) print (i <= h ? hold[i] : i <= h + m ? maybe[i - h] : rest[i - h - m])
         if (n > 20) print "and " (n - 20) " more" }'
   ((lost_rows == 0)) || store_note="${store_note:+$store_note,}journal-rows-lost:$lost_rows"
-  say "pass merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main${1:+ skipped=$1}${store_note:+ store=$store_note}"
+  local line="pass merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main"
+  [[ "$op" == run ]] || line="refill dispatched=$dispatched supply=$supply pipeline=$pipeline target=$target"
+  say "$line${1:+ skipped=$1}${store_note:+ store=$store_note}"
   exit 0
 }
 read_json() { orch_run gh-read.sh --json -- api "$1" 2>/dev/null; }
@@ -225,17 +249,51 @@ hours_since() { echo $(( (now - $(jq -rn --arg t "$1" '$t | fromdateiso8601' 2>/
 # --- 1 lease -----------------------------------------------------------------------------------
 mode=$(ts mode) || { echo "travel-cycle.sh: the store could not be read" >&2; exit 3; }
 [[ "$mode" == traveling ]] || finish mode-local
+# The last refill pass, from the journal: its time, what it saw, and how many passes in a row saw the same.
+last_refill=$(awk -F'\t' '$3 == "refill" { t = $1; d = $4 } END { if (t != "") print t, d }' "$sdir/journal.tsv" 2>/dev/null || true)
+last_refill_at=${last_refill%% *}
+seen="" idle=0
+if [[ "$op" == refill ]]; then
+  # Read before the lease and journaled at the end, so a change during the pass is one the next start sees.
+  seen=$({ echo "[{\"number\": \"$target $wlimit $busy\"}]" && orch_run gh-issues.sh issues --repo "$repo" --limit 1000 --fields number,labels 2>/dev/null &&
+    orch_run gh-issues.sh prs-open --repo "$repo" --limit 1000 --fields number,labels,isDraft 2>/dev/null; } |
+    jq -c 'map([.number, .isDraft, ([.labels[]?.name | select(. != "cloud-tick")] | sort)]) | sort' | git hash-object --stdin) ||
+    { echo "travel-cycle.sh: open issues or PRs unreadable" >&2; exit 3; }
+  seen=${seen:0:12}
+  if [[ " $last_refill " == *" seen=$seen "* && "$last_refill" =~ \ idle=([0-9]+)$ ]]; then
+    idle=$((BASH_REMATCH[1] + 1))
+    # 1, 2, then 4 hours, less 10 minutes: an hourly schedule does not start on the second.
+    wait_h=$((idle < 3 ? 1 << (idle - 1) : 4))
+    [[ ! "$last_refill_at" > "$(orch_iso $((now - wait_h * 3600 + 600)))" ]] || finish unchanged
+  fi
+fi
 if [[ "$dry" == no ]]; then
-  rc=0; err=$(ts lease take --holder "$holder" 2>&1 >/dev/null) || rc=$?
+  # One merge starts both routines, and a skipped one would leave its work for an hour. Either waits for the
+  # other, never for its own kind.
+  other=cloud-refill:; [[ "$op" == run ]] || other=cloud-run:
+  wait_until=$((SECONDS + ${ORCHESTRATE_LEASE_WAIT:-300}))
+  while :; do
+    rc=0; err=$(ts lease take --holder "$holder" 2>&1 >/dev/null) || rc=$?
+    ((rc == 4 && SECONDS < wait_until)) || break
+    [[ "$(ts lease show 2>/dev/null || true)" == "holder=$other"* ]] || break
+    sleep "${ORCHESTRATE_LEASE_POLL:-15}"
+  done
+  now=$(orch_now)
   case "$rc" in 0) ;; 4) finish lease-held ;; *) printf '%s\n' "$err" >&2; finish store-unwritable ;; esac
   leased=yes
   trap release EXIT   # a pass that dies before finish
+  # The host may have come back while this pass waited.
+  mode=$(ts mode) || { echo "travel-cycle.sh: the store could not be read" >&2; exit 3; }
+  [[ "$mode" == traveling ]] || finish mode-local
 fi
 
 # --- 2 main health -------------------------------------------------------------------------------
+# refill leaves main, and below readiness and cloud-tick, to run: with no readiness rows, steps 4 to 6 do nothing.
+if [[ "$op" == run ]]; then
 rc=0; health=$(orch_run main-health.sh --repo "$repo" 2>/dev/null) || rc=$?
 case "$rc" in 0) main=green ;; 1) main=red ;; *) main=unknown ;; esac
 say "main $main"
+fi
 # Red: one open main-red issue names the red runs and carries cloud-triage, which fires the
 # worker-triage routine (Sonnet). A new set of red runs comments on that issue and re-adds the
 # label; the same runs seen again do nothing, so frequent passes file nothing twice.
@@ -303,7 +361,8 @@ prs_all=yes; (($(jq length <<<"$prs") < 1000)) || { prs_all=no; say "open PRs no
 # --answered-threads: a thread the PR's author answered (the repair worker cannot resolve it over
 # REST) no longer blocks; the review that follows judges each answer.
 ready_err=$(mktemp)
-rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --judged --answered-threads "${authors[@]}" 2>"$ready_err") || rows=""
+rows=""
+[[ "$op" == refill ]] || rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --judged --answered-threads "${authors[@]}" 2>"$ready_err") || rows=""
 # Threads that don't count block nothing and start nothing: these lines are all that tells the owner.
 for_owner < <(orch_thread_lines "$ready_err")
 rm -f "$ready_err"
@@ -326,7 +385,7 @@ ask_worker() {
 }
 # A tick has done its work once a pass runs. Left on, every later label would start another pass.
 while read -r n; do
-  [[ ! "$n" =~ ^[0-9]+$ ]] || drop_label "$n" cloud-tick
+  [[ "$op" == refill || ! "$n" =~ ^[0-9]+$ ]] || drop_label "$n" cloud-tick
 done < <(jq -r '.[] | select(any(.labels[]?; .name == "cloud-tick")) | .number' <<<"$prs")
 # app_state SHA: the newest orchestrate/review the App posted on SHA (success, failure, ...), or none.
 app_state() { local a; a=$(app_status "$1"); printf '%s\n' "${a%%$'\t'*}"; }
@@ -627,12 +686,20 @@ issues=$(jq -c --arg c "$cleared" '($c | split(" ") | map(select(. != "") | tonu
 live=$((live + $(jq '[.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name == "cloud-dispatched"))] | length' <<<"$issues")))
 closed_by=$(jq -r '[.[] | .closingIssuesReferences[]?.number] | unique | .[]' <<<"$pr_ours")
 [[ "$prs_all" == yes ]] || busy=0
+# The refill routine is alive: dispatch and routing are its work (#666).
+if [[ "$op" == run && -n "$last_refill_at" && "$last_refill_at" > "$(orch_iso $((now - 6 * 3600)))" ]]; then
+  say "dispatch and routing: left to the refill routine (last pass $last_refill_at)"
+  busy=0 route_low=0 handed=yes
+fi
 # Workers in flight (#904): dispatched, claimed or running. cloud-dispatched stays on until the PR merges,
 # long after its worker ended, so an issue with an open PR stops counting --stale-hours after its
 # dispatch: PRs that wait for the owner must not use up the limit for good.
 inflight=0
+# What refill fills up to --target: open non-draft PRs that count, and dispatched issues with no PR yet.
+pipeline=$(jq '[.[] | select(.isDraft != true)] | length' <<<"$pr_ours")
 while IFS=$'\t' read -r n unclaimed; do
   [[ "$n" =~ ^[0-9]+$ ]] || continue
+  has_open_pr "$n" || pipeline=$((pipeline + 1))
   if [[ "$unclaimed" == false ]] && has_open_pr "$n"; then
     at=$(dispatched_at "$n")
     [[ -z "$at" ]] || (($(hours_since "$at") < stale_h)) || continue
@@ -641,6 +708,16 @@ while IFS=$'\t' read -r n unclaimed; do
 done < <(jq -r '.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name == "cloud-dispatched"))
   | "\(.number)\t\(any(.labels[]; .name == "cloud-dispatch"))"' <<<"$issues" 2>/dev/null)
 in_flight=$inflight
+# slots: how many more workers may start now; room: how many of them --target leaves for issues other than main-red.
+slots=$((wlimit - inflight))
+((slots <= busy - live)) || slots=$((busy - live))
+((slots >= 0)) || slots=0
+room=$slots
+[[ "$op" == run ]] || ((room <= target - pipeline)) || room=$((target - pipeline))
+((room >= 0)) || room=0
+empty=$room
+# The PRs that fill the target may themselves fail until main is fixed, so that fix never waits for them.
+red_issues=$(jq -r '.[] | select(any(.labels[]?; .name == "main-red")) | .number' <<<"$issues")
 # Issues another engine holds, as "number<TAB>who": the claims engine-route.sh reads. A cloud dispatch
 # counts for a day: nothing marks its row as ended while the host is off.
 held_by=$({
@@ -670,7 +747,8 @@ while read -r n; do
     for_owner <<<"gave up dispatch #$n https://github.com/$repo/issues/$n: $max_starts workers ended without a merged PR; cloud-dispatch by hand starts one more"
     unavailable=$((unavailable + 1)); continue
   fi
-  ((live < busy && inflight < wlimit)) || continue
+  ((slots > 0)) || continue
+  ((room > 0)) || grep -qx "$n" <<<"$red_issues" || continue
   rc=0 ob=$(orch_run open-blockers.sh --repo "$repo" "$n" 2>&1) || rc=$?
   # A "Blocked by" comment that didn't count is passed on whatever the answer: nobody else reads this check.
   sed -n 's/^open-blockers\.sh: \(#[0-9]*\): ignored /blocker-ignored \1 /p' <<<"$ob"
@@ -691,7 +769,7 @@ while read -r n; do
   add_label "$n" cloud-dispatch || { drop_label "$n" cloud-dispatched; say "dispatch #$n: cloud-dispatch could not be added"; continue; }
   journal label "item=$n label=cloud-dispatch"
   say "dispatch #$n"
-  dispatched=$((dispatched + 1)) live=$((live + 1)) inflight=$((inflight + 1))
+  dispatched=$((dispatched + 1)) inflight=$((inflight + 1)) pipeline=$((pipeline + 1)) slots=$((slots - 1)) room=$((room - 1))
 done <<<"$candidates"
 
 # --- 7b route ---------------------------------------------------------------------------------------
@@ -699,6 +777,8 @@ done <<<"$candidates"
 # dispatch stops, however large the unrouted backlog (#672). Routing is judgment, so this pass only
 # notices the need and hands a bounded batch to worker-triage, the way step 2 hands it a red main.
 supply=$(($(grep -c . <<<"$candidates" || true) - dispatched - unavailable))
+# refill: twice the slots that were empty, counting what this pass has just dispatched.
+route_low=${route_low:-$((empty * 2 - dispatched))}
 coming=0   # issues a routing request, sent now or already out, could add to the supply
 if ((supply < route_low)); then
   # Not routable: routed already (hive-ready too), a skip label (issue-route.sh's defaults), the
@@ -764,9 +844,9 @@ if ((supply < route_low)); then
   fi
 fi
 
-if [[ "$dry" == yes ]]; then
+if [[ "$dry" == yes && "$handed" == no ]]; then
   least() { local m=$1 v; for v in "$@"; do ((v >= m)) || m=$v; done; echo $((m < 0 ? 0 : m)); }
-  say "workers: limit $wlimit, $in_flight in flight; this pass could start $dispatched, the next $(least $((wlimit - inflight)) $((busy - live)) $((supply + coming))), or up to $(least "$wlimit" "$busy" $((supply + coming))) if running ones end first ($supply ready now, $coming more once routed)"
+  say "workers: limit $wlimit, $in_flight in flight; this pass could start $dispatched, the next $(least "$room" $((supply + coming))), or up to $(least "$wlimit" "$busy" $((supply + coming))) if running ones end first ($supply ready now, $coming more once routed)"
 fi
 
 # --- 8 hygiene -------------------------------------------------------------------------------------
@@ -781,5 +861,6 @@ while IFS=$'\t' read -r n; do
 done < <(jq -r '.[] | select((.headRefName // "") | test("^work/[0-9]+-auto")) | .number' <<<"$pr_ours")
 
 # --- 9 release -------------------------------------------------------------------------------------
-journal pass "merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main"
+if [[ "$op" == run ]]; then journal pass "merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main"
+else journal refill "dispatched=$dispatched supply=$supply pipeline=$pipeline target=$target seen=$seen idle=$idle"; fi
 finish

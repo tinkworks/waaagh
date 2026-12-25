@@ -210,10 +210,10 @@ engine's claims before dispatching, so that two engines never take the same issu
 - **Long lanes use named, persistent worktrees.** An isolated agent worktree may be removed
   automatically if the agent returns before editing anything; create the lane's worktree yourself,
   under the repository's `.noindex` root so Spotlight skips it:
-  `git worktree add "$("$SCRIPTS/wt-root.sh" path <lane>)" -b <branch> origin/<base>` (jj:
-  `jj workspace add "$("$SCRIPTS/wt-root.sh" path <lane>)"`). On macOS the plugin's
-  `worktree-guard.sh` hook refuses any other path and any path it cannot spell out: resolve
-  `wt-root.sh path` first, then pass the literal path to `git worktree add`; see `skills/orchestrate/host-load.md` → Worktrees out of Spotlight.
+  `"$SCRIPTS/wt-root.sh" add <lane> -b <branch> origin/<base>` creates it there and prints its path
+  (jj: `jj workspace add "$("$SCRIPTS/wt-root.sh" path <lane>)"`). On macOS the plugin's
+  `worktree-guard.sh` hook refuses a `git worktree add` to any other path, or to a path held in a
+  variable; see `skills/orchestrate/host-load.md` → Worktrees out of Spotlight.
   In a Rust repository with `ORCHESTRATE_CARGO_SEED=1`, run `"$SCRIPTS/cargo-seed.sh" seed --dir <path>`
   next, before any edit (host-load.md → Cargo targets seeded from a main-branch baseline).
 - **Never edit a running shell script in place.** Bash reads scripts incrementally, so an in-place

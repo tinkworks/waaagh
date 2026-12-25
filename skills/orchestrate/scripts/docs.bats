@@ -22,6 +22,14 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   has "$ROLES/_common.md" "Keep your final report short"
 }
 
+@test "the worktree recipe is wt-root.sh add, never git worktree add of a computed path (#670)" {
+  for f in "$SKILL" "$ROLES/README.md" "$ROOT/skills/orchestrate/host-load.md"; do
+    has "$f" '"$SCRIPTS/wt-root.sh" add <lane> -b <branch> origin/<base>'
+    run grep -nF 'git worktree add "$(' "$f"
+    [ "$status" -eq 1 ]
+  done
+}
+
 @test "an interim 'waiting on background work' stop is not acted on, and gates run inline (#22)" {
   has "$SKILL" "An interim stop is not a result."
   has "$SKILL" "no merge, no relaunch, no verdict"

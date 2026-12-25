@@ -13,7 +13,8 @@
 #               (bare, in backticks, or a link to a commit of this repository), "Fixed in <sha>", "Done in
 #               <sha>", "Agreed, done in <sha>" or "Follow-up #N", with nothing after it but a full stop;
 #               or its last line is the hidden marker <!-- waaagh:answer -->, which the briefs and
-#               thread-resolve.sh write under every answer in free text. The App can answer too;
+#               thread-resolve.sh write under every answer in free text. The App can answer too. A SHA
+#               without the marker answers only when it is a commit of the pull request, else it is unclear;
 #   no-op       only "thanks" or "thank you": named, and the reply before it decides;
 #   unclear     begins like an answer ("Disagree", "Optional", "Declined", "Fixed", "Done", "Agreed",
 #               "Follow-up") and is none: an old brief's answer without the marker, or an objection. It
@@ -58,6 +59,9 @@ ORCH_THREAD_JQ="$ORCH_BY_OWNER_JQ"'
       elif $all | test("\\A(?:thanks|thank you)[ .!,]*\\z"; "i") then "noop"
       elif ($o.own | join("\n")) | test("\\A[\\s*_#]*(?:disagree|optional|declined|fixed|done|agreed|follow[- ]?up)(?![a-z0-9])"; "i") then "unclear"
       else "request" end;
+  # fix_sha: the commit an answer without the marker names, else null.
+  def fix_sha: if own_lines.mark or ((.body // "") | test("\\A\\s*follow-up"; "i")) then null
+    else [(.body // "") | ascii_downcase | scan("[0-9a-f]{7,40}")] | last end;
   def by_whom: "\(if login == "" then "unknown" else (.author.login // .user.login) end) (\((.authorAssociation // .author_association // "") | if . == "" then "no association" else . end))";
   def total: .latest.totalCount // .comments.totalCount;
   # The comments the thread already carries, null when some are missing.
@@ -85,6 +89,8 @@ ORCH_THREAD_JQ="$ORCH_BY_OWNER_JQ"'
 #   thanks   the thanks that is the latest reply by somebody trusted in a stranger's thread, else null
 #   strange  true when somebody who doesn't count started it; doubt: when its latest reply that decides is
 #            unclear (above), so that it holds the merge and starts no repair
+#   stray    why doubt holds for an answer that names a commit: "missing" when the pull request doesn't
+#            have it, "unread" when its commits could not all be read; absent otherwise
 #   unsure   true when somebody who may be the owner spoke last and the thread would not block otherwise
 #   unread   true when its comments could not all be read: the thread is then neither there nor not there
 # Comments the nodes lack are read here (GraphQL, every page). Exit 1 when the input is not such an array.
@@ -140,7 +146,19 @@ orch_threads() {
                 and any(range(($j.last // $j.answer // -1) + 1; $c | length) as $i | $c[$i];
                   unclear_author and (counts($t) | not) and login != "" and (.author.__typename // "") != "Bot")),
               by: ($c[0] | by_whom), at: ($c[0].url // "-"),
-              unclear: [$c[1:][] | select(unclear_author and (counts($t) | not)) | {by: by_whom, at: (.url // "-")}]}) end))' "$_orch_d/in" || _orch_rc=1
+              unclear: [$c[1:][] | select(unclear_author and (counts($t) | not)) | {by: by_whom, at: (.url // "-")}]}) end))' "$_orch_d/in" >"$_orch_d/out" || _orch_rc=1
+    # A commit that clears a thread has to be the pull request's own. Read only for such an answer.
+    : >"$_orch_d/shas"
+    ((_orch_rc != 0)) || for _orch_id in $(jq -r "$ORCH_THREAD_JQ"'[.[] | select(any(.threads[]; .strange and .answer != null and (.answer | fix_sha) != null)) | .number] | unique[]' "$_orch_d/out"); do
+      # GitHub lists 250 commits of a pull request at most: a full list proves no commit missing.
+      _orch_page=$(orch_pages "repos/$1/pulls/$_orch_id/commits?per_page=100") || _orch_page=null
+      jq -c --argjson n "$_orch_id" '{n: $n, shas: (if . == null then [] else map(.sha // "") end), whole: (. != null and length < 250)}' <<<"$_orch_page" >>"$_orch_d/shas"
+    done
+    ((_orch_rc != 0)) || jq -c --slurpfile s "$_orch_d/shas" "$ORCH_THREAD_JQ"'
+      map((.number as $n | first($s[] | select(.n == $n)) // null) as $p | if $p == null then . else .threads |= map(
+        (if .strange and .answer != null then (.answer | fix_sha) else null end) as $sha
+        | if $sha == null or any($p.shas[]; startswith($sha)) then .
+          else . + {lead: .answer, last: .answer, answer: null, doubt: true, stray: (if $p.whole then "missing" else "unread" end)} end) end)' "$_orch_d/out" || _orch_rc=1
   else _orch_rc=1; fi
   rm -rf "$_orch_d"
   return "$_orch_rc"
@@ -158,7 +176,7 @@ orch_threads_ignored() {
          + (.answer | if . then "; answered by \(by_whom) \(.url // "-")" else "" end)
          + (.thanks | if . then "; \(by_whom) only thanked \(.url // "-")" else "" end)
        elif .strange then "thread-\(if .doubt then "unclear" else "request" end) #\($n) \(.at) by \(.by): \(.last | by_whom) "
-         + (if .doubt then "replied \(.last.url // "-"), which begins like an answer but is not an exact one; it holds the merge, starts no repair, and a person has to look"
+         + (if .doubt then "replied \(.last.url // "-"), which " + (if .stray == "missing" then "names a commit this pull request doesn\u0027t have" elif .stray == "unread" then "names a commit, but the pull request\u0027s commits could not all be read" else "begins like an answer but is not an exact one" end) + "; it holds the merge, starts no repair, and a person has to look"
             else "asks for something \(.last.url // "-"); it holds the merge" end)
          + (.thanks | if . then "; \(by_whom) only thanked \(.url // "-")" else "" end)
        else empty end),

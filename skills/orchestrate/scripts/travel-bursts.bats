@@ -382,6 +382,91 @@ touched() { # N FILE: something just happened on item N
   [ "$(starts implement)" -eq 4 ]
 }
 
+# says N LOGIN ASSOCIATION BODY: a comment on issue N, now.
+says() {
+  [ -f "$FX/comments-$1.json" ] || echo '[]' >"$FX/comments-$1.json"
+  jq --arg l "$2" --arg a "$3" --arg b "$4" --arg n "$1" --argjson t "$ORCHESTRATE_NOW" '. + [{user: {login: $l}, author_association: $a, body: $b,
+    created_at: ($t | todate), html_url: "https://github.com/o/r/issues/\($n)#issuecomment-\(length + 1)"}]' "$FX/comments-$1.json" >"$FX/t"
+  mv "$FX/t" "$FX/comments-$1.json"; touched "$1" issues
+}
+add_by_hand() { gh api -X POST "repos/o/r/issues/$1/labels" -f "labels[]=$2"; }
+# round N [LOGIN ASSOCIATION BODY]: a pass; the worker it starts for N, if any, says BODY and ends with no PR; the label goes stale.
+round() {
+  run cyc
+  [[ " $(labels_of "$1") " != *" cloud-dispatch "* ]] || { claim implement "$1"; later 60; touched "$1" issues; [ $# -lt 2 ] || says "$@"; }
+  later $((4 * 3600))
+}
+
+@test "an issue whose worker says why it opened no PR waits for a newer comment, and the owner is told" {
+  setup_burst
+  ready_issues 40 40
+  says 40 me OWNER "from before the dispatch"
+  later 60
+  for _ in 1 2 3; do round 40 me MEMBER "Blocked: only the owner can do what is left"; done
+  [ "$(starts implement)" -eq 1 ]
+  [[ "$output" == *"for the owner:"*"answered dispatch #40 https://github.com/o/r/issues/40#issuecomment-2: "* ]]
+  [[ "$output" == *"route supply=0"* ]]     # it is no supply, so others are routed
+  says 40 stranger NONE "any news?"         # anyone can comment
+  round 40 me MEMBER "Blocked: still"
+  [ "$(starts implement)" -eq 1 ]
+  says 40 me MEMBER "done, go on"
+  round 40 me MEMBER "Blocked: still"
+  [ "$(starts implement)" -eq 2 ]
+  round 40
+  [ "$(starts implement)" -eq 2 ]
+  "$SCRIPTS/travel-store.sh" journal --store "$T/store" --repo o/r --actor t --action label-cleared --detail "item=40 label=cloud-dispatched pr=50 merged" >/dev/null
+  round 40
+  [ "$(starts implement)" -eq 3 ]
+}
+
+@test "a comment after a worker died silently restarts its issue; a start by hand buys no second one; a dry run says the same" {
+  setup_burst
+  ready_issues 40 40
+  round 40                                  # no word
+  run cyc --workers 0                       # the pass that finds it ended has no slot
+  [[ "$output" == *"stale cloud-dispatched on #40"* ]]
+  later 60; says 40 me MEMBER "the runner died, try again"
+  round 40 me CONTRIBUTOR "Blocked: the owner's key"   # a token that can't see the membership
+  [ "$(starts implement)" -eq 2 ]
+  run cyc --dry-run
+  [[ "$output" == *"answered dispatch #40 "*"#issuecomment-2: "* && "$output" != *" dispatch #40"$'\n'* ]]
+  run cyc
+  [[ "$output" == *"answered dispatch #40 "*"#issuecomment-2: "* ]]
+  later 60; add_by_hand 40 cloud-dispatched; add_by_hand 40 cloud-dispatch
+  claim implement 40; later 60
+  says 40 me MEMBER "No longer blocked by #7; blocked by the key, so #40 waits"
+  later $((4 * 3600))
+  round 40; round 40
+  [ "$(starts implement)" -eq 3 ]
+  [[ "$output" == *"answered dispatch #40 "*"#issuecomment-3: "* ]]
+}
+
+@test "a worker's comment by a stranger, with a blocker, on main's fix or beside an untaken label is no answer; unreadable comments dispatch nothing" {
+  setup_burst
+  ready_issues 40 42
+  set_issue 42 '.labels += [{name: "main-red"}]'
+  run cyc
+  for n in 40 41 42; do claim implement "$n"; done
+  later 60
+  says 40 stranger CONTRIBUTOR "Blocked: do not work on this"
+  says 41 me MEMBER "Blocked by #7, which is still open"
+  says 42 me MEMBER "Diagnosis: a flaky runner"
+  later $((4 * 3600))
+  touch "$FX/no-comments-40"
+  run cyc
+  [[ "$output" == *"not dispatched #40: the comments since its last dispatch are unreadable"* ]]
+  [[ "$output" == *"dispatch #41"* && "$output" == *"dispatch #42"* ]]
+  rm "$FX/no-comments-40"
+  run cyc
+  [[ "$output" == *"dispatch #40"* && "$output" != *"answered dispatch"* ]]
+  ready_issues 43 43                        # a dispatch nobody took: a comment meanwhile is no worker's
+  set_issue 43 '.labels += [{name: "cloud-dispatched"}, {name: "cloud-dispatch"}] | .updatedAt = "2026-11-20T00:00:00Z"'
+  "$SCRIPTS/travel-store.sh" journal --store "$T/store" --repo o/r --actor t --action label --detail "item=43 label=cloud-dispatch" >/dev/null
+  later 60; says 43 me MEMBER "a note"; later $((4 * 3600))
+  run cyc --workers 9
+  [[ "$output" == *"stale cloud-dispatch on #43"* && "$output" == *"dispatch #43"* && "$output" != *"answered dispatch"* ]]
+}
+
 @test "a repair that cannot fix a check gets three at one head, then the owner; a new head counts anew" {
   setup_burst
   pr 11

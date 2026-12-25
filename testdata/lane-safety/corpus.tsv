@@ -258,18 +258,19 @@ source x.sh	lane	allow	limit	spec:259
 make clean	lane	allow	limit	spec:259
 xargs kill	lane	deny	kill-search	spec:82
 xargs kill	main	deny	kill-search	spec:82
-X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:261
-X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:261
+X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:264
+X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:264
 xargs rm -r	lane	deny	xargs-rm-r	spec:75
 xargs rm -r	main	deny	xargs-rm-r	spec:75
 /usr/bin/xargs rm -rf	main	deny	xargs-rm-r	spec:75
-S=$(date +%s)	lane	allow	plain	spec:279
-S=$(date +%s)	main	allow	plain	spec:279
-set -e	lane	allow	plain	spec:284
-set -e	main	allow	plain	spec:284
-set -euo pipefail	lane	allow	plain	spec:284
-set -euo pipefail	main	allow	plain	spec:284
-xargs -I% find . -name % -delete	lane	deny	rm-lane-root	spec:349
+while read -r f; do echo x > "$f"; done	lane	allow	plain	spec:260
+S=$(date +%s)	lane	allow	plain	spec:282
+S=$(date +%s)	main	allow	plain	spec:282
+set -e	lane	allow	plain	spec:287
+set -e	main	allow	plain	spec:287
+set -euo pipefail	lane	allow	plain	spec:287
+set -euo pipefail	main	allow	plain	spec:287
+xargs -I% find . -name % -delete	lane	deny	rm-lane-root	spec:352
 L=<lane>/l.sh; printf 'a (docs) b'; $L record	lane	allow	-	bats:lane-safety-litvar
 F=<lane>/f; python3 - <<'PY'<nl>print(open('a'))<nl>PY<nl>mv $F.new $F	lane	allow	-	bats:lane-safety-litvar
 L=$HOME; printf 'a (docs) b'; rm -rf $L	lane	deny	ls-protected	bats:lane-safety-litvar

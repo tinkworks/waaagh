@@ -39,8 +39,9 @@
 #   ci-tick  the .github/workflows/ci-tick.yml for the checkout at --dir (default .): when a run of
 #            one of its pull_request workflows completes, the last one still running on that head, it re-adds cloud-tick to the run's open PRs,
 #            which fires the orchestrator (a routine has no CI-finished trigger of its own). Fork PRs and
-#            runs concluded action_required are skipped: each label is a paid run. Exit 2
-#            when the checkout has no pull_request workflow.
+#            runs concluded action_required are skipped: each label is a paid run. A workflow that
+#            labeled or unlabeled starts is left out, and named on stderr: it would tick without end.
+#            Exit 2 when the checkout has no other pull_request workflow.
 #   --store   the private state store (default: <owner>/orchestrate-state)
 #   --waaagh  the repository whose main every routine runs its scripts from (default
 #             tinkworks/waaagh)

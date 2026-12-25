@@ -15,7 +15,10 @@ routines while the owner's host is off. Each repository has six routines (and an
 The orchestrator's event triggers come from `routines.sh hook --role orchestrator`, which prints
 three bodies, one per line: send each with `RemoteTrigger create_webhook_trigger`. The ci-tick
 workflow comes from `routines.sh ci-tick --dir <checkout>` and goes in by PR, like the broker
-workflow; regenerate it when a pull-request workflow is added or renamed.
+workflow; regenerate it when a pull-request workflow is added or renamed. It leaves out a workflow
+that `labeled` or `unlabeled` starts, and says so: a pass takes `cloud-tick` off, so that workflow
+would run again and its end would start the next paid pass, without end. When such a workflow is the
+last to finish, the hourly run picks the pull request up.
 
 Each prompt lives in `templates/routines/<role>.txt`, which is the only copy. `{{REPO}}`, `{{STORE}}`
 and `{{WAAAGH}}` are filled in by `scripts/routines.sh render`. `roles/cloud-orchestrator.md`

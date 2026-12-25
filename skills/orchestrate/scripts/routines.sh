@@ -83,7 +83,20 @@ labels="cloud-ready cloud-dispatch cloud-dispatched cloud-repair cloud-repairing
 if [[ "$op" == roles ]]; then tr ' ' '\n' <<<"$roles"; exit 0; fi
 if [[ "$op" == ci-tick ]]; then
   # The workflow names (their `name:`) of every workflow with a pull_request trigger. workflow_run
-  # takes names; it has no wildcard.
+  # takes names; it has no wildcard. Not one that a label change starts (labeled or unlabeled among its
+  # pull_request types): a pass takes cloud-tick off, which would start it, and its end would put cloud-tick
+  # back, a paid run each time.
+  by_label() { # by_label FILE: prints "yes" when a pull request's label starts it
+    awk '
+      { sub(/(^|[[:space:]])#.*/, "") }
+      /^[^[:space:]]/ { on = /^["\047]?on["\047]?:/; pr = on && /pull_request/ }
+      !on || /^[[:space:]]*$/ { next }
+      { match($0, /^[[:space:]]*/); depth = RLENGTH }
+      /^[[:space:]]+pull_request(_target)?:/ { pr = 1; at = depth }
+      /^[[:space:]]/ && !/^[[:space:]]+pull_request(_target)?:/ && depth <= at { pr = 0 }
+      pr && /(^|[^[:alnum:]_])(un)?labeled([^[:alnum:]_]|$)/ { hit = 1 }
+      END { if (hit) print "yes" }' "$1"
+  }
   wf=()
   for f in "$dir"/.github/workflows/*.yml "$dir"/.github/workflows/*.yaml; do
     [[ -f "$f" ]] || continue
@@ -91,9 +104,10 @@ if [[ "$op" == ci-tick ]]; then
     grep -qE '^[[:space:]]*pull_request(_target)?:|^on:.*pull_request|^[[:space:]]*-[[:space:]]*pull_request[[:space:]]*$' "$f" || continue
     n=$(sed -nE 's/^name:[[:space:]]*["'\'']?([^"'\'']*)["'\'']?[[:space:]]*$/\1/p' "$f" | head -1)
     [[ -n "$n" ]] || n=${f#"$dir"/}
+    if [[ "$(by_label "$f")" == yes ]]; then echo "routines.sh: left out $n: a label change starts it" >&2; continue; fi
     wf+=("$n")
   done
-  ((${#wf[@]})) || bad "no pull_request workflow under $dir/.github/workflows"
+  ((${#wf[@]})) || bad "no pull_request workflow to watch under $dir/.github/workflows"
   list=$(printf '%s\n' "${wf[@]}" | sort -u | jq -R . | jq -sc .)
   # The template holds a valid YAML placeholder, ["__WORKFLOWS__"], so actionlint can lint it.
   sed 's|\["__WORKFLOWS__"\]|'"$list"'|' "$here/../templates/ci-tick.yml"

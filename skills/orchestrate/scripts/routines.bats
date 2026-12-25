@@ -151,6 +151,30 @@ ENV=env_0123abc
   [ "$status" -eq 2 ]
 }
 
+@test "ci-tick: a workflow that a label change starts isn't watched: each pass would start the next" {
+  d=$BATS_TEST_TMPDIR/co; mkdir -p "$d/.github/workflows"
+  w() { cat >"$d/.github/workflows/$1.yml"; }
+  # Left out: the types in one line, as a list, over several lines, quoted, and pull_request_target.
+  printf 'name: Flow\non:\n  pull_request:\n    types: [opened, synchronize, labeled]\njobs:\n' | w flow
+  printf 'name: Block\non:\n  push:\n  pull_request:\n    types:\n      - opened\n      - "unlabeled" # why\njobs:\n' | w block
+  printf 'name: Wrapped\non:\n  pull_request:\n    types: [opened,\n      labeled]\n' | w wrapped
+  printf 'name: Target\n"on":\n    pull_request_target:\n        types: [unlabeled]\n' | w target
+  printf 'name: Inline\non: {pull_request: {types: [labeled]}}\n' | w inline
+  # Watched: "labeled" in a comment, on another trigger, or in a job.
+  printf 'name: Comment\non:\n  pull_request: # not labeled\n    # types: [labeled]\n    types: [opened]\n' | w comment
+  printf 'name: Issues\non:\n  pull_request:\n    types: [opened]\n  issues:\n    types: [labeled]\n' | w issues
+  printf 'name: Job\non:\n  pull_request:\njobs:\n  a:\n    steps:\n      - run: echo labeled\n' | w job
+  run --separate-stderr rt ci-tick --dir "$d"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'    workflows: ["Comment","Issues","Job"]'* ]]
+  [[ "$output" == *"WORKFLOWS: '[\"Comment\",\"Issues\",\"Job\"]'"* ]]
+  for n in Flow Block Wrapped Target Inline; do [[ "$stderr" == *"left out $n: a label change starts it"* ]]; done
+  # Nothing else to watch is an error, not a workflow that never ticks.
+  rm "$d"/.github/workflows/{comment,issues,job}.yml
+  run rt ci-tick --dir "$d"
+  [ "$status" -eq 2 ]
+}
+
 @test "ci-tick: five workflows on one head are one tick, by the last to finish; runs that don't count hold nothing back" {
   f="$SCRIPTS/../templates/ci-tick.yml"
   cat >"$T/bin/gh" <<'STUB'

@@ -503,7 +503,10 @@ the same double hold:
 
 Update every copy together. The device-lock.sh header says so.
 
+The device locks, the host claim and the marker behind the guard have a model of their own,
+`models/device-lock/DeviceClaims.tla` (#616; models/README.md).
+
 Limits: `Die` always kills an agent together with its run, so a device-lock.sh run killed or timed
-out while its agent lives is not covered. An old-format guard (pid, no start) whose PID was reused
+out while its agent lives is not covered here (`DeviceClaims.tla` covers it for what the guard protects). An old-format guard (pid, no start) whose PID was reused
 is still waited on while the unrelated process lives, because that format has no start time.
 

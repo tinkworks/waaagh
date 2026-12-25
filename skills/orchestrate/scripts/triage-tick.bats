@@ -305,6 +305,26 @@ host_stub() {
   [[ "$(snap_line host)" == "host BACKOFF "* ]]
 }
 
+@test "a device claim with no device activity is flagged for its lane; unknown when it cannot be read (#616)" {
+  echo "beat=$ORCHESTRATE_NOW deadline=$((ORCHESTRATE_NOW + 60)) pid=0" >"$ST/merge-loop.beat"
+  echo '[]' >"$FX/issues.json"
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW - 3600)) "$SCRIPTS/device-lock.sh" claim --name lane-a --no-pid --device emulator-5554 --repo o/r
+  f="$ST/device.lock.d/emulator-5554.lock"
+  run snap
+  [ "${lines[0]}" = "verdict ok" ]
+  [[ "$output" != *device-idle* ]]
+  perl -e 'my $t = time - 3000; utime($t, $t, $ARGV[0]) or exit 1' "$f"
+  run snap
+  [ "${lines[0]}" = "verdict act device-idle=1" ]
+  [[ "$(snap_line device-idle)" == "device-idle name=lane-a pid=0 age=3600 idle=30"*" devices=emulator-5554" ]]
+  required_snapshot_lines
+  [ -e "$f" ]
+  ORCHESTRATE_DEVICE_IDLE_MINUTES=never run snap
+  [ "$status" -eq 0 ]
+  [ "$(snap_line device-idle)" = "device-idle unknown" ]
+  [ "${lines[0]}" = "verdict ok" ]
+}
+
 @test "leftover lane processes are reported from spectra orphans, by worktree; nothing is killed (#332)" {
   echo "beat=$ORCHESTRATE_NOW deadline=$((ORCHESTRATE_NOW + 60)) pid=0" >"$ST/merge-loop.beat"
   # No worktree root: no orphans line at all.

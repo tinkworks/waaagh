@@ -91,6 +91,11 @@
 #                  (spectra idle --pids, #333): a holder waiting on itself, or on nothing, holds every
 #                  other lane's build back while kill -0 still calls it alive. "unknown" when spectra
 #                  is missing or fails. Nothing is released or killed here.
+#       device-idle name=<who> pid=<p> age=<s> idle=<s> [devices=<id,...>] | device-idle unknown
+#                  one line per live device or whole-host claim held for at least
+#                  ORCHESTRATE_DEVICE_IDLE_MINUTES (30) with no device activity that long
+#                  (device-lock.sh idle, #616): it may keep other lanes off a device it does not
+#                  use. Omitted with none. Nothing is released here.
 #       holds n=<k> stale=<m>      merge-loop holds in <state dir>/holds (hold.sh); omitted with none.
 #                  Then one line per hold older than --hold-hours (default
 #                  ORCHESTRATE_HOLD_STALE_HOURS, 12) or of unknown age (an old-format line):
@@ -116,6 +121,8 @@
 #     it again), dispatch-capped=<m> (route it to a local lane, or read why its sessions ended),
 #     slot-stalled=<n> (an idle holder keeps a slot: message the lane named by its label to stop
 #     that PID or say what it waits on; release nothing yourself),
+#     device-idle=<n> (a claim with no device activity: ask the lane it names to release it or say
+#     what it measures; release nothing yourself),
 #     orphans=<n> (leftover lane processes: tell the lane that started them to stop the PIDs it
 #     recorded, or report them; kill nothing yourself),
 #     host-orphans=<n> (orphans host-wide past the threshold: report the evidence file and the
@@ -600,6 +607,16 @@ if ((${#cand[@]})); then
   fi
 fi
 
+# Device claims nobody uses (#616): live, past the idle age, no check or record that long.
+if didle=$(orch_run device-lock.sh idle --repo "$repo" 2>/dev/null); then
+  if [[ -n "$didle" ]]; then
+    didle=$(sed 's/^idle /device-idle /' <<<"$didle")
+    reasons+=("device-idle=$(awk 'END { print NR }' <<<"$didle")")
+  fi
+else
+  didle="device-idle unknown"
+fi
+
 # Leftover lane processes (spectra orphans, #332): evidence for the report; nothing here kills.
 orphans=""
 if wtroot=$(orch_worktree_root); then
@@ -713,6 +730,7 @@ echo "$host"
 [[ -z "$orphans" ]] || echo "$orphans"
 echo "$hosto"
 [[ -z "$stalled" ]] || printf '%s' "$stalled"
+[[ -z "$didle" ]] || echo "$didle"
 [[ -z "$holds_line" ]] || echo "$holds_line"
 [[ -z "$stale_holds" ]] || sed 's/^/hold-stale /' <<<"$stale_holds"
 [[ -z "$repairs_line" ]] || echo "$repairs_line"

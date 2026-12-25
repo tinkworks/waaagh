@@ -183,7 +183,7 @@ engine's claims before dispatching, so that two engines never take the same issu
   `--device <id>` when you create them, and shared ones (goldens, a long-lived AVD) by name;
   lanes on disjoint devices never block each other. `--host` (or no `--device`) locks the whole
   host for a quiet-host measurement and is refused while any device claim is live; `status` lists
-  every holder. `claim` prints a token; release with `--token` (or `--name` once the
+  every holder, and the tick flags one with no device activity for 30 minutes (`idle`, #616). `claim` prints a token; release with `--token` (or `--name` once the
   holder PID is dead). From a short-lived subshell use `--no-pid`. Dead or reused-PID holders are
   reclaimable; a `--host` claim is one file for the whole host (`<state root>/host-claim.lock`,
   #626) unless `--state-dir`/`ORCHESTRATE_DEVICE_LOCK_DIR` names one shared dir. Never run

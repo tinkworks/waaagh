@@ -41,7 +41,7 @@ updated with it.
 |---|---|---|
 | `main-sync.sh` | `<lock>` (flock) | `mkdir-lock/` |
 | `approval-refresh.sh` | `approval-refresh.flock` | `approval-refresh-lock/` |
-| `device-lock.sh` | `<host path>.flock` (`<state root>/host-claim.lock.flock`, or `<path>.flock` in a dir outside the state root), `<path>.guard` | `device-lock/`: one lock file, one flock and one guard; the split layout (#626) is not modelled |
+| `device-lock.sh` | `<host path>.flock` (`<state root>/host-claim.lock.flock`, or `<path>.flock` in a dir outside the state root), `<path>.guard` | `device-lock/`: `DeviceLock.tla`, the guard with one lock file; `DeviceClaims.tla`, the device locks, the host claim (split or not, one repo) and the stand-ins in `<path>` behind it (#616) |
 | `lane-claim.sh` | `.lanes.flock` (flock), then `.lanes.lock` (mkdir, owner pid and start) | `lane-claim-lock/` |
 | `hold.sh` | `holds.flock` (flock), then `holds.lock` (mkdir, owner pid and start) | `hold-lock/` |
 | `shared-build.sh` | `<key>.flock` (flock), then `<key>.lock` (mkdir, owner pid and start) | `shared-build-lock/` |
@@ -226,6 +226,35 @@ one `--name`. Not modelled: `record`, and the device probes of `check`. Times ar
 | `DeviceLock_flock.cfg` | the fix of #503 (`FlockGuard`): a flock on `<path>.flock`, then the old guard dir as old copies expect; deaths, every kind of leftover guard dir, a dead agent's or an empty lock | passes all six properties, GuardExclusion included (536,952 states, 12 s); without the flock (the dir alone) GuardExclusion fails in 18 states |
 | `DeviceLock_flock_pidreuse.cfg` | the fix with PID reuse (2 agents), a leftover new-format or pid-less guard dir | passes all six properties (865,072 states, about 23 s) |
 | `DeviceLock_flock_mixed.cfg` | agent 1 runs the old script, 2 and 3 the fix; nobody killed | MutualExclusion violated, 53 states: the residual. The old copy's out-of-date `kill -0` verdict leads to its `rm -rf` of a new run's guard. The same race exists between two old copies |
+
+`DeviceClaims.tla` (#616) models what the guard protects, with the guard as one variable (at most one
+run inside, which `DeviceLock_flock.cfg` checks; the mixed-guard residual is not repeated): the
+per-device files, the all-or-none claim with its set-aside locks and `give_back`, `record`, host
+versus device claims, the host claim in its own file (`Split`, #626), and the marker or copy in
+`<path>` that keeps an older copy out. Three agents claim, record and release any number of times
+over two devices; agent 3 runs an older copy. An agent may die at any step, and a current copy's run may
+be killed while its agent lives. Properties: `Exclusion` (two names never hold one device, nor one the
+host beside the other's anything), `NoStacking` (no live host claim beside a live device lock),
+`MarkerUp` (while anything is held, an older copy reads `<path>` as live), `AllOrNone` (a failed claim or
+record leaves the device locks as they were) and `HeldLocked` (what a live agent was told it holds has its lock).
+Not modelled: several repos under one state root, PID reuse, `--stale-hours`, `--no-pid`, partly
+written locks, a stand-in that cannot be written. Measured 2026-12-25 on a 4-CPU Linux container with
+`models/mkdir-lock/check.sh` (default workers); each takes 1 to 7 s.
+
+| Configuration | Question | Result |
+|---|---|---|
+| `DeviceClaims.cfg` | the script as it is, with an older copy | passes all five (48,592 distinct states) |
+| `DeviceClaims_onefile.cfg` | the host claim in `<path>` (a dir outside the state root) | passes all five (24,334) |
+| `DeviceClaims_current.cfg` | three current copies | passes all five (138,292) |
+| `DeviceClaims_nomarker.cfg` | nothing in `<path>` for older copies | Exclusion violated, 10 states |
+| `DeviceClaims_stack.cfg` | a host claim beside its own name's device lock (before #629) | NoStacking violated, 10 states |
+| `DeviceClaims_aside.cfg` | `sweep_old` deletes a set-aside lock | Exclusion violated, 22 states: a re-claim killed between its rm and its link lost the caller's device |
+| `DeviceClaims_hostrm.cfg` | a host re-claim removes the old lock, then links the new | Exclusion violated, 17 states: the new lock could not be written |
+| `DeviceClaims_standinrm.cfg` | an out-of-date copy is removed, then the new one linked | Exclusion violated, 15 states: a `record` killed between the two let an older copy take the host |
+| `DeviceClaims_shared.cfg` | two agents with one `--name` | HeldLocked violated, 12 states: by design, one name is one holder, and its lock follows the last claim's PID |
+
+The model found the `_aside`, `_hostrm` and `_standinrm` bugs; #616 fixed them with it, and
+`device-lock-killed.bats` replays each.
 
 ## The #507 models
 

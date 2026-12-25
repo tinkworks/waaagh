@@ -5573,14 +5573,6 @@ analyze_simple() {
         # destination, a link's target (xsl), mv's last operand, or any {} word under -L, is judged once more per symlink
         # find can yield (find_links), {} read as that link's path, and under -L as a match below it.
         [[ $xc != mv || "${xa[${#xa[@]}-1]}" != *'{}'* ]] || xsf=yes
-        # mv, and cp when it keeps links, of a link to one name that is no directory: the next run
-        # follows it there (#902), so where each link leads is judged as written.
-        t=${xa[${#xa[@]}-1]}
-        if [[ "$t" != *'{}'* && "$t" != */ && ( -z "$ftp" || "$ftp" == *l* || $fcx == yes ) ]] &&
-          { [[ $xc == mv ]] || [[ $xc == cp && " ${xa[*]:1} " =~ [[:space:]](-[A-Za-z]*[aPdRr]|--archive|--no-d|--recursive|--preserve) ]]; } &&
-          { ! xs=$(expand "$t" "$base") || [[ -L "$xs" || ! -d "$xs" ]]; }; then
-          find_links_again
-        fi
         if [[ $fl == yes || $xsf == yes || $xdir == yes || $xsl == yes ]] || ((xdi >= 0)); then
           find_links || ask ls-find-links "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"
           for ((xf = 0; xf < ${#fls[@]}; xf++)); do
@@ -5602,6 +5594,14 @@ analyze_simple() {
               analyze_simple ";" "$base" "$depth" "${xb[@]}"
             done
           done
+        fi
+        # mv, and cp when it keeps links, of a link to one name that is no directory: the next run
+        # follows it there (#902), so where each link leads is judged as written.
+        t=${xa[${#xa[@]}-1]}
+        if [[ "$t" != *'{}'* && "$t" != */ && ( -z "$ftp" || "$ftp" == *l* || $fcx == yes ) ]] &&
+          { [[ $xc == mv ]] || [[ $xc == cp && " ${xa[*]:1} " =~ [[:space:]](-[A-Za-z]*[aPdRr]|--archive|--no-d|--recursive|--preserve) ]]; } &&
+          { ! xs=$(expand "$t" "$base") || [[ -L "$xs" || ! -d "$xs" ]]; }; then
+          find_links_again
         fi
       done
       # -delete takes what a glob start makes too: `find -H h? -delete` empties ~ through hm.

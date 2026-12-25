@@ -243,12 +243,19 @@ esac
 command -v jq >/dev/null 2>&1 || { echo "lane-safety.sh: jq not found; lane safety not enforced" >&2; exit 1; }
 
 payload=$(cat)
-tool=$(jq -r '.tool_name // empty' <<<"$payload" 2>/dev/null) || { echo "lane-safety.sh: unreadable payload" >&2; exit 1; }
+[[ "$payload" == *[![:space:]]* ]] || exit 0
+fields=() x=""
+# One jq for the four fields, each ended by a NUL, and a fifth only when jq read all of the payload;
+# $(...) takes the trailing newlines off: ${x%...} in a loop is slow over a long command.
+while IFS= read -r -d '' x; do
+  [[ "$x" != *$'\n' ]] || x=$(printf '%s' "$x")
+  fields+=("$x")
+done < <(jq -j 'def f: (. // "") | tostring | gsub("\u0000"; "");
+  [.tool_name, (if .tool_name == "Bash" then .tool_input.command else .tool_input.file_path // .tool_input.notebook_path end), .cwd, .agent_id]
+  | map(f + "\u0000") | add' <<<"$payload" 2>/dev/null && printf 'end\0')
+((${#fields[@]} == 5)) || { echo "lane-safety.sh: unreadable payload" >&2; exit 1; }
+tool=${fields[0]} cmd=${fields[1]} cwd=${fields[2]} agent=${fields[3]}
 case "$tool" in Bash | Edit | Write | MultiEdit | NotebookEdit) ;; *) exit 0 ;; esac
-cmd=$(jq -r 'if .tool_name == "Bash" then .tool_input.command // empty
-  else .tool_input.file_path // .tool_input.notebook_path // empty end' <<<"$payload")
-cwd=$(jq -r '.cwd // empty' <<<"$payload")
-agent=$(jq -r '.agent_id // empty' <<<"$payload")
 [[ -n "$cwd" ]] || cwd=$PWD
 [[ -n "$cmd" ]] || exit 0
 
@@ -289,16 +296,15 @@ scrub_cmd() {
     -e 's/([Bb]earer|[Bb]asic) +[A-Za-z0-9._~+\/=-]+/\1 [REDACTED]/g' \
     -e 's#(://[^/:@ ]+:)[^@ ]+@#\1[REDACTED]@#g' \
     -e 's/((^|[ ;&|(])-?-?[A-Za-z0-9_]*'"$secret_re"'[-A-Za-z0-9_]*=)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g' \
-    -e 's/((^|[ ;&|(])--?[-A-Za-z0-9_]*'"$secret_re"'[-A-Za-z0-9_]* +)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g' |
-    cut -c1-500
+    -e 's/((^|[ ;&|(])--?[-A-Za-z0-9_]*'"$secret_re"'[-A-Za-z0-9_]* +)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g'
 }
 log_decision() {
   [[ -n "$log_file" ]] || return 0
   (
     umask 077
-    local dir=${log_file%/*} sz sha line
+    local dir=${log_file%/*} sz sha line now
     [[ -n "$dir" ]] || dir=/
-    mkdir -p "$dir"
+    [[ -d "$dir" ]] || mkdir -p "$dir"
     if [[ -f "$log_file" ]]; then
       sz=$(wc -c <"$log_file")
       if ((sz >= log_max)); then mv -f "$log_file" "$log_file.1"; fi
@@ -307,7 +313,12 @@ log_decision() {
     else sha=$(printf '%s' "$cmd" | shasum -a 256); fi
     sha=${sha%% *}
     line=$(printf '%s' "$cmd" | scrub_cmd)
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "${2:--}" "${3:-outside}" "$sha" "$line" >>"$log_file"
+    line=${line:0:500}
+    # printf's %(...)T needs bash 4.2; macOS /bin/bash is 3.2.
+    if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2))); then
+      TZ=UTC0 printf -v now '%(%Y-%m-%dT%H:%M:%SZ)T' -1
+    else now=$(date -u +%Y-%m-%dT%H:%M:%SZ); fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$1" "${2:--}" "${3:-outside}" "$sha" "$line" >>"$log_file"
   ) 2>/dev/null || true
 }
 # rule_ids ID...: the distinct ids, comma-separated, in first-seen order.
@@ -924,7 +935,7 @@ lane=${WAAAGH_LANE_ROOT:-} lane_phys=""
 if [[ -z "$lane" ]] && command -v git >/dev/null 2>&1; then
   gd=$(git -C "$cwd" rev-parse --path-format=absolute --git-dir --git-common-dir --show-toplevel 2>/dev/null || true)
   if [[ -n "$gd" ]]; then
-    g1=$(sed -n 1p <<<"$gd") g2=$(sed -n 2p <<<"$gd") top=$(sed -n 3p <<<"$gd")
+    { IFS= read -r g1; IFS= read -r g2; IFS= read -r top; } <<<"$gd" || true
     if [[ "$g1" != "$g2" && -n "$top" ]]; then
       lane_phys=$(norm "$top")
       lane=$(logical_top "$top" "$(norm "$cwd")")
@@ -1374,6 +1385,7 @@ tied_moved() {
   unmark "$1"
   [[ "$um" =~ ^\$\{?(CDPATH|FIGNORE|FPATH|MAILPATH|MANPATH|MODULE_PATH|PATH|PSVAR|cdpath|fignore|fpath|mailpath|manpath|module_path|path|psvar)([^A-Za-z0-9_]|$) ]] || return 1
   tdn=${BASH_REMATCH[1]}
+  # Not ${tdn~~}: bash 3.2 (macOS /bin/bash) stops on it, and the command goes unjudged.
   t=$(tr '[:upper:][:lower:]' '[:lower:][:upper:]' <<<"$tdn")
   [[ "$vars_text" == *"$t"* ]] || split_name "$vars_text" "$t" || split_name "$vars_text" "$tdn" || (($(bare_count "$tdn") > 1))
 }
@@ -3767,7 +3779,7 @@ git_alias() {
 # (a loop of links reaches it), a listing not done in time, a start it cannot spell out, an
 # unreadable directory, or a link whose path it cannot spell plainly. Nothing is listed once the
 # command is denied anyway.
-link_max=16 link_maker=""
+link_max=16 link_maker="" link_named=no
 find_links() {
   if [[ $fl_done == yes ]]; then [[ -z "$fl_why" ]]; return; fi
   fl_done=yes fls=() fla=() flx=()
@@ -3817,9 +3829,29 @@ find_links() {
 # absolute path ABS to fla; returns 1 with fl_why set past link_max or when it cannot be spelled
 # plainly.
 find_links_add() {
+  [[ $link_named == no || $fl == yes || $2 == no ]] || link_fits "$1" || return 0
   if ((${#fls[@]} >= link_max)); then fl_why="more than $link_max symlinks among the matches to judge"; return 1; fi
   if [[ ! "$1$3" =~ ^[A-Za-z0-9_./@%+:,=-]+$ ]]; then fl_why="the hook cannot spell out the symlink $1 plainly"; return 1; fi
   fls+=("$1") flx+=("$2") fla+=("$3")
+}
+# link_fits LINK: find's own -name and -iname tests (fnm) may pass LINK. Only a plain chain of tests
+# (fcx no), none of them from xargs, and a pattern find_excl would trust, rule a link out.
+link_fits() {
+  local b=$1 k p no=no
+  [[ $fcx == no && $via_xargs == no ]] || return 0
+  while [[ "$b" == */ ]]; do b=${b%/}; done
+  b=${b##*/}
+  case "$b" in '' | . | ..) return 0 ;; esac
+  for ((k = 1; k < ${#fnm[@]}; k += 2)); do
+    [[ "${fnm[k]}" != *[*?\{]* ]] || continue
+    unmark "${fnm[k]}"; p=$um
+    [[ "$p" != *'['* && "$p" != *\\* && "$p" != *'$'* && "$p" != *'`'* ]] || continue
+    [[ "${fnm[k-1]}" != -iname ]] || shopt -s nocasematch
+    # shellcheck disable=SC2053
+    [[ "$b" == $p ]] || no=yes
+    shopt -u nocasematch
+    [[ $no == no ]] || return 1
+  done
 }
 # find_links_list START MIN SECS MAX -H|-P: prints, NUL-separated, the symlinks below START at
 # depth MIN to MAX (none: -1), then END once the listing is whole. -H follows START itself when it
@@ -3829,6 +3861,17 @@ find_links_list() {
   local fd=()
   (($4 < 0)) || fd=(-maxdepth "$4")
   { perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' "$3" find "$5" "$1" -mindepth "$2" ${fd[@]+"${fd[@]}"} -type l -print0 && printf 'END\0'; } 2>/dev/null
+}
+# find_links_again: judges as written where each link leads that find can hand to mv or cp (dynamic
+# scope: a j xw base and find_links's). It has its own scan, of the links find's -name tests may pass
+# (link_named): a tree's other links neither count against link_max nor refuse the command.
+find_links_again() {
+  local link_named=yes fl_done=no fl_why="" fls=() fla=() flx=() k
+  find_links || ask ls-find-links "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"
+  for ((k = 0; k < ${#fls[@]}; k++)); do
+    [[ ${flx[k]} == yes ]] && link_fits "${fls[k]}" || continue
+    more=yes check_write "${fla[k]}" "$base" "find ${a[j]} $xw (a link the next run follows)"
+  done
 }
 # find_bare WORD: WORD is the match itself: {} or ./{}, then only / and . parts ({}/, {}//, {}/.;
 # #527), so a command taking it takes the start point itself as a bare {} does.
@@ -4223,8 +4266,11 @@ holds_action() {
   local r nm act='-(delete|rm|exec|execdir|ok|okdir|fprint0?|fprintf|fls)'
   # A for loop's words up to $act, which may stand inside quotes: a `;` or a newline ends them, but
   # not one that is quoted or after a backslash.
-  local dq='"([^"\\]|\\.)*' sq="'[^']*" list
-  list="([^;\"'\\"$'\n'"]|\\\\.|$dq\"|$sq')*($dq|$sq)?"
+  # The text of a `$(...)` (nested up to three deep) or of backticks is no value: a command runs there.
+  local sq="'[^']*" bt='`[^`]*`' sub='' dq list k
+  for k in 1 2 3; do sub="\\(([^()\"'\\]|\\\\.|\"([^\"\\]|\\\\.)*\"|$sq'${sub:+|$sub})*\\)"; done
+  dq="\"([^\"\\\$\`]|\\\\.|$bt|\\\$+([^\"\\\$\`(]|\\\\.|$bt|$sub))*\\\$*"
+  list="([^;\"'\\\$\`"$'\n'"]|\\\\.|$bt|$dq\"|$sq'|\\\$+([^;\"'\\\$\`("$'\n'"]|\\\\.|$bt|$dq\"|$sq'|$sub))*\\\$*($dq|$sq)?"
   unmark "$1"; r=$um
   [[ ! "$prev" =~ ^$re_findval$ ]] || ! quoted_one "$r" || return 1
   while [[ "$r" =~ \$\{?([A-Za-z_][A-Za-z0-9_]*) ]]; do
@@ -4331,6 +4377,9 @@ xin_start() {
     t=${a[k]//$'\021\022'/'{}'}
     if [[ "$t" == *"$rs"* ]]; then
       [[ $inx == no && $sure == yes && "$prev" =~ ^$re_findval$ && ! "$prev" =~ ^-[DSf] ]] || return 0
+      # Unquoted braces, a glob or an expansion in this word may make more words of it (`{a,%}`).
+      [[ "${t//'{}'/}" != *['*?[{']* ]] || return 0
+      if [[ "$t" == *['$`']* ]] && ! subst_word "$t" "$base"; then unmark "$t"; quoted_one "$um" || return 0; fi
       prev=""; continue
     fi
     # An expansion, a glob or braces may make more words than one, or none.
@@ -4696,14 +4745,14 @@ find_excl() {
     rs=""
     [[ ${via_xargs:-no} != yes ]] || rs=${xrepl//$'\021\022'/'{}'}
     if [[ -n "$rs" && "${w//$'\021\022'/'{}'}" == *"$rs"* ]]; then
-      [[ "$b" != . ]] || return 0
       w=${w//$'\021\022'/'{}'} w=${w//"$rs"/$'\001'}
-    fi
+    else rs=""; fi
     # An unquoted * or { (quoted ones arrive marked, MK) or any ? is expanded by the shell first:
     # `{l..l}ane` reaches find as `lane` (#566 review 3).
     [[ "$w" != *[*?\{]* ]] || continue
     unmark "$w"; p=${um//$'\001'/'*'}
     [[ "$p" != *'['* && "$p" != *\\* && "$p" != *'$'* && "$p" != *'`'* ]] || continue
+    [[ -z "$rs" || "$b" != . ]] || return 0
     [[ "${fnm[k-1]}" != -iname ]] || shopt -s nocasematch
     # shellcheck disable=SC2053
     if [[ "$b" != $p && "$b/" != $p ]]; then shopt -u nocasematch; return 0; fi
@@ -5530,10 +5579,7 @@ analyze_simple() {
         if [[ "$t" != *'{}'* && "$t" != */ && ( -z "$ftp" || "$ftp" == *l* || $fcx == yes ) ]] &&
           { [[ $xc == mv ]] || [[ $xc == cp && " ${xa[*]:1} " =~ [[:space:]](-[A-Za-z]*[aPdRr]|--archive|--no-d|--recursive|--preserve) ]]; } &&
           { ! xs=$(expand "$t" "$base") || [[ -L "$xs" || ! -d "$xs" ]]; }; then
-          find_links || ask ls-find-links "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"
-          for ((xf = 0; xf < ${#fls[@]}; xf++)); do
-            [[ ${flx[xf]} == no ]] || more=yes check_write "${fla[xf]}" "$base" "find ${a[j]} $xw (a link the next run follows)"
-          done
+          find_links_again
         fi
         if [[ $fl == yes || $xsf == yes || $xdir == yes || $xsl == yes ]] || ((xdi >= 0)); then
           find_links || ask ls-find-links "find ${a[j]} $xw: $fl_why; name the paths, or run the command on each match yourself"

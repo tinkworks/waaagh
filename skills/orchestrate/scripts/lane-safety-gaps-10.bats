@@ -116,6 +116,28 @@ ways_out() {
   done_
 }
 
+@test "find -exec mv or cp -R: only links that find's -name can match are judged (#902)" {
+  ways_out
+  mkdir -p "$LANE/bin" "$MAIN/build"
+  local i c
+  for i in {1..20}; do ln -s ../sub/b.txt "$LANE/bin/l$i"; done
+  ln -s "$HOME" "$MAIN/build/home"
+  for c in "mkdir -p logs && find . -name '*.log' -exec mv {} logs \\;" "find . -iname '*.LOG' -exec mv {} logs \\;" \
+    "OUT=\$(mktemp -d); find ../main/build -name '*.app' -exec cp -R {} \"\$OUT\" \\;"; do
+    expect allow "$c" "$LANE"
+  done
+  # A link the test may pass; too many of them; and tests that rule nothing out.
+  for c in "find . -name 'h*' -exec mv {} new \\;" "find . -iname 'H*' -exec mv {} new \\;" "find hm -name 'hm' -exec mv {} new \\;"; do
+    expect deny "$c" "$LANE" "[ls-write-outside]"
+  done
+  expect ask "find . -name 'l*' -exec mv {} new \\;" "$LANE" "[ls-find-links]"
+  for c in "find . -name x -o -name y -exec mv {} new \\;" "find . ! -name x -exec mv {} new \\;" \
+    "find . -name [hl]* -exec mv {} new \\;" "find . -exec mv {} new \\; -name x" "echo -o | xargs -I% find bin -name x % -exec mv {} new \\;"; do
+    expect deny "$c" "$LANE"
+  done
+  done_
+}
+
 @test "fd -x: a variable that may end it leaves paths and commands behind (#902)" {
   ways_out
   local c
@@ -180,6 +202,16 @@ ways_out() {
     "for X in 'a;b' 'hm/ -delete'; do find \$X; done" $'for X in "hm/\n-delete"; do find $X; done'; do
     expect deny "$c" "$LANE" "[ls-cmd-expansion]"
   done
+  # A command inside the word list has its own -exec: that is no value either.
+  for c in "for d in \$(find ../main -type d -exec test -e {}/Cargo.toml \\; -print); do find \"\$d\" -name '*.rs'; done" \
+    "for d in \$(find sub \\( -name a -o -name b \\) -exec grep -l \"\$(cat x)\" {} +); do find \$d -name x; done" \
+    "for d in \"\$(find sub -exec echo {} +)\"; do find \$d -name x; done" 'for d in `find sub -exec echo {} +`; do find $d -name x; done'; do
+    expect allow "$c" "$LANE"
+  done
+  for c in "for X in \$(ls sub) 'hm/ -delete'; do find \$X; done" "for X in \"\$(ls sub) -delete\"; do find \$X; done" \
+    "for X in \$HOME '\$(x) -delete'; do find \$X; done" "for X in '\$( -delete )'; do find \$X; done" "for X in \`ls\` \"\$HOME -delete\"; do find \$X; done"; do
+    expect deny "$c" "$LANE" "[ls-cmd-expansion]"
+  done
   done_
 }
 
@@ -213,7 +245,8 @@ ways_out() {
   # may shift it; and find's own {} when that is the replace string.
   for c in "$x sub -name % % -delete" "$x sub -name -name % -delete" "$x sub -newer \$X % -delete" "$x sub -name * % -delete" \
     "$x sub -name {a,-name} % -delete" "$x sub -name x -fprint -name % -delete" "$x sub -fprintf out -name % -delete" "$x sub -exec grep x {} \\; % -delete" \
-    "$x sub -flags % -delete" 'cat names | xargs -I{} find sub -name {} -exec rm {} \;'; do
+    "$x sub -flags % -delete" "$x sub -name {a,%} -delete" "$x . -name {a,%} -delete" "$x . -name *% -delete" "$x . -name [ab]% -delete" \
+    "$x . -name \$X% -delete" 'cat names | xargs -I{} find sub -name {} -exec rm {} \;'; do
     expect deny "$c" "$LANE" "[ls-xargs-delete]"
   done
   # The input may be the lane's own name.

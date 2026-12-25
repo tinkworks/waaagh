@@ -45,7 +45,7 @@ so the orchestrator also has three GitHub event triggers (`routines.sh hook --ro
 
 - `pull_request.labeled` with `cloud-tick`. A routine has no trigger for CI finishing, so each
   repository carries `.github/workflows/ci-tick.yml` (`routines.sh ci-tick`): when a run of one of
-  its pull-request workflows completes, it removes and re-adds `cloud-tick` on that PR (never on a fork's, nor for a run that waits for
+  its pull-request workflows completes and none of the others is still running on that head, it removes and re-adds `cloud-tick` on that PR (never on a fork's, nor for a run that waits for
   approval: anyone can open one, and each label starts a paid run). A pass
   starts minutes after CI turns a PR READY or red.
 - `pull_request.closed` when merged: main moved.
@@ -73,6 +73,9 @@ request and ten workers in three minutes (#904). The order of the labels now kee
 - **Claim.** A worker's first act is `travel-claim.sh take`: it takes its label off, then puts its mark
   on. GitHub takes a label off once, and answers 404 to the second worker, which stops. From then on
   no label starts another worker there. `travel-claim.sh done` takes the mark off as its last act.
+- **One writer per PR.** The session that opened a PR stays awake for its events and can push beside the
+  repair. So a repair's claim also posts a `REPAIR-START` comment, a new one for each repair, and the
+  briefs stop at it before a push: from the first repair on, only the latest repair writes to that branch.
 - **A PR has one worker at a time.** No review starts while a repair's label or mark is on, and no
   repair during a review: with both labels on, each would start the other's worker again.
 - **A tick is used up.** A pass takes `cloud-tick` off every PR it sees it on.
@@ -84,7 +87,8 @@ request and ten workers in three minutes (#904). The order of the labels now kee
   3 automatic starts a pass stops and lists the item under `for the owner:` ("gave up ..."): an issue
   with no merged PR since the first of them, a PR whose check still fails at the same head (its other
   repairs get 1), a PR whose review posted no status at that head. The issue's merged
-  `work/<N>-auto` PR, a push or a posted status starts the count again. A label nobody took, which the
+  `work/<N>-auto` PR, a push or a posted status starts the count again. One count never restarts: a PR gets 6 automatic repairs in all
+  (`--repair-total`), since a repair that pushes one failing head after another is always at a new head. A label nobody took, which the
   stale rule removes, is no start: spent usage or a dropped event gives nothing up. The worker's label, added by hand, starts one more at any time.
 - **Triage and the fix lane take turns.** No issue is dispatched while `cloud-triage` or
   `cloud-triaging` is on it. Left on the `main-red` issue by a dead run, they go after 3 hours.

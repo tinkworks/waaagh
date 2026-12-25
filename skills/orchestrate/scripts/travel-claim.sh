@@ -13,6 +13,10 @@
 #            cloud-triage    cloud-triaging
 #          LABEL goes first, so that no label added after it, the mark included, starts another worker.
 #          On a pull request cloud-tick goes too, so that the mark does not start the orchestrator.
+#          For cloud-repair it then posts this repair's own REPAIR-START comment on the pull request
+#          (repair-writer.sh mark): the session that opened it, and an earlier repair, can still wake on
+#          its events, and their briefs stop at that comment before a push. If it can't be posted the claim
+#          stands, and the line says which command must succeed before the worker pushes.
 #          Prints "claimed ...", with a note when the mark could not be added (the claim stands:
 #          travel-cycle.sh's journal keeps the item from a second worker for an hour).
 #   done   take the mark off, as the worker's last step. Not for cloud-dispatch.
@@ -75,5 +79,12 @@ case "$rc" in
   *) echo "not claimed #$item: GitHub did not answer. Stop here."; exit 5 ;;
 esac
 case "$label" in cloud-repair | cloud-review) drop cloud-tick 2>/dev/null || true ;; esac
-if add "$mark" || add "$mark"; then echo "claimed #$item"
-else echo "claimed #$item ($mark could not be added)"; fi
+said="claimed #$item"
+add "$mark" || add "$mark" || said+=" ($mark could not be added)"
+if [[ "$label" == cloud-repair ]]; then
+  session="cloud-repair-$(orch_now)"   # one claim, one marker: the label can be claimed once
+  if "$here/repair-writer.sh" mark --repo "$repo" --pr "$item" --session "$session" >/dev/null; then
+    said+="; the comment REPAIR-START session $session is yours"
+  else said+="; REPAIR-START is not posted, push nothing until this succeeds: $here/repair-writer.sh mark --repo $repo --pr $item --session $session"; fi
+fi
+echo "$said"

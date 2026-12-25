@@ -4,20 +4,22 @@
 load lane-safety-gaps-common
 
 @test "xargs sh -c: a 40 KB script decides well inside the hook's 10 s timeout (#580 review)" {
-  local s="" size=40000 traced="" cpu TIMEFORMAT='%U %S'
+  local s="" size=40000 traced="" cpu unit TIMEFORMAT='%U %S'
   # Under bashcov (xtrace) every hook line is traced, so the run is many times slower and the bound
   # means nothing: a 4 KB script still checks both decisions, and the bound is skipped.
   [[ ":${SHELLOPTS:-}:" != *:xtrace:* ]] || { size=4000; traced=1; }
   while ((${#s} < size)); do s+='echo "== {} =="; git -C src/{} log -1 -- "$0" 2>/dev/null; '; done
-  # CPU seconds, not wall time: a slow scan burns CPU, and the suites that share the runner only make
-  # this one wait (#930).
+  # CPU time, not wall time: a slow scan burns CPU, and the suites that share the runner only make this
+  # one wait (#930). A fixed bash loop, timed the same way just before, is the unit, since a busy or
+  # slower CPU takes longer over both. In its own bash: bats traces every step of a loop in a test.
+  { time { bash -c 'for ((i = 0; i < 300000; i++)); do :; done'; } 2>&3; } 3>&2 2>"$BATS_TEST_TMPDIR/cpu"
   { time {
     expect allow "cat l | xargs -I{} sh -c '$s'"
     expect deny "cat l | xargs -I{} sh -c '$s cp x {}.bak'" "$LANE" "inside a longer word"
-  } 2>&3; } 3>&2 2>"$BATS_TEST_TMPDIR/cpu"
-  cpu=$(awk '{ print $1 + $2 }' "$BATS_TEST_TMPDIR/cpu")
-  echo "cpu: $cpu s"
-  [ -n "$traced" ] || awk -v c="$cpu" 'BEGIN { exit !(c != "" && c + 0 > 0 && c <= 5) }'
+  } 2>&3; } 3>&2 2>>"$BATS_TEST_TMPDIR/cpu"
+  read -r unit cpu < <(awk '{ printf "%s ", $1 + $2 }' "$BATS_TEST_TMPDIR/cpu"; echo)
+  echo "cpu: $cpu s, unit: $unit s"
+  [ -n "$traced" ] || awk -v c="$cpu" -v u="$unit" 'BEGIN { print "ratio", c / u; exit !(u > 0 && c > 0 && c <= 25 * u) }'   # 6 to 8 measured, alone and 16 at once; the per-word scan it replaced took 13 s, about 40
   done_
 }
 

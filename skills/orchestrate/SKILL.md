@@ -303,7 +303,7 @@ lost when the session ends. A ship whose findings lack the
 its `## Changed invariants` list (#496): `record` prints each as `owner sign-off:`; put them to the owner. With `ORCHESTRATE_REVIEW_POST=comment` the findings are also posted on
 the PR as a COMMENT review, once per head and verdict; it never approves or requests changes, and
 the account that posts is whatever gh is authenticated as (a bot token or gh shim makes it the
-bot). erk scans them first (#759): on a finding nothing is posted, only the verdict is recorded. Tell the
+bot). erk scans them first (#759): on a finding, or when erk is missing or fails, nothing is posted, only the verdict is recorded. Tell the
 owner, take the secret out of the file and record the verdict again. Set it per repo in Claude Code's `env` settings: waaagh commits it in `.claude/settings.json`;
 a repo that keeps it out of version control puts it in `.claude/settings.local.json` (#362). The
 latest verdict is a merge gate (#206): anything but `ship` holds the PR on every merge path

@@ -21,8 +21,10 @@
 # Each close is journaled (<state dir>/ops/close-issue<N>.json) and its comment carries a hidden
 # marker, so a retry after a partial failure (comment posted, close lost, or no readback) finishes
 # the close without posting the comment again, and an already-finished close is reported once.
+# erk scans the evidence before it is posted (_outgoing.sh, #759); a rerun that posts no comment needs no scan.
 # Exit: 0 closed (or would close) | 3 refused | 5 close failed (rerun finishes it) | 9 outcome
-#       unknown (the issue could not be read back; rerun to reconcile).
+#       unknown (the issue could not be read back; rerun to reconcile) | 11 erk found what looks like a
+#       secret in the evidence | 12 the evidence could not be scanned. 11 and 12: nothing was posted or closed.
 # Appends one line per completed close to <state dir>/hygiene-actions.log. After a close, prints
 # one "stop: lane ..." line per active lane in lanes.tsv on the issue (lane-claim.sh on-issue):
 # whoever ran the close passes those on, and the orchestrator sends each lane a stop message.
@@ -31,6 +33,8 @@ set -euo pipefail
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority normal
 
 repo="" issue="" as="" pr="" of="" evidence="" dry=no platforms=""
@@ -147,6 +151,10 @@ esac
 if [[ "$dry" == yes ]]; then
   printf 'would close %s as %s:\n%s\n' "$issue" "$as" "$body"
   exit 0
+fi
+# The owner decision quoted in the comment is on the issue already, so only the caller's own text is scanned.
+if ! has_marker "$info"; then
+  outgoing_refuse "evidence" "$(printf '%s\n' "$evidence" ${devices[@]+"${devices[@]}"})" "close the issue again without it" || exit $?
 fi
 orch_journal "$journal" "$(jq -cn --arg repo "$repo" --argjson issue "$issue" --arg as "$as" --arg target "${pr:-$of}" \
   --arg marker "$marker" --arg at "$(orch_iso "$(orch_now)")" \

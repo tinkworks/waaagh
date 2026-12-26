@@ -1,6 +1,7 @@
 #!/usr/bin/env bats
 # issue-close.sh paths the other suites do not reach: an unknown --as, a custom --keep-label, the
-# verified close policy with --platforms none, and a close that fails before any comment (exit 5).
+# verified close policy with --platforms none, a close that fails before any comment (exit 5), and
+# evidence erk stops (exits 11 and 12).
 # Stubbed gh. Run: bats scripts/issue-close-gaps.bats
 
 setup() {
@@ -57,4 +58,37 @@ closes() { grep -c '^issue close' "$FX/calls" 2>/dev/null || true; }
   [ "$output" = "close failed (exit 1)" ]
   [ "$(jq -r .state "$STATE/ops/close-issue3.json")" = failed ]
   [ ! -e "$STATE/hygiene-actions.log" ]
+}
+
+@test "evidence with a secret closes nothing (exit 11), and says where, never the secret" {
+  secret=ghp_$(printf 'a%.0s' {1..36})
+  ic --as fixed --pr 9 --evidence "$(printf 'src/a.ts:10 is fixed\nseen with %s' "$secret")"
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"line 2 column 11 github-pat"*"close the issue again without it"* ]]
+  [[ "$output" != *"$secret"* ]]
+  [ "$(closes)" -eq 0 ]
+  [ ! -e "$STATE/ops/close-issue3.json" ]
+  # Device evidence goes into the comment too.
+  echo '{"close_policy":"verified"}' >"$STATE/campaign.json"
+  ic --as completed --pr 9 --platforms ios --device "ios=Phone, signed in with $secret"
+  [ "$status" -eq 11 ]
+  [[ "$output" != *"$secret"* ]]
+  [ "$(closes)" -eq 0 ]
+}
+
+@test "evidence that erk could not scan closes nothing (exit 12)" {
+  ERK_STUB_FAIL=1 ic --as fixed --pr 9
+  [ "$status" -eq 12 ]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/none" ic --as fixed --pr 9
+  [ "$status" -eq 12 ]
+  [ "$(closes)" -eq 0 ]
+  [ ! -e "$STATE/ops/close-issue3.json" ]
+}
+
+@test "a rerun whose comment is already posted needs no erk" {
+  jq -c '.comments = [{"body":"x\n\n<!-- waaagh:close issue=3 as=fixed pr=9 -->"}]' "$FX/issue.json" >"$FX/i" && mv "$FX/i" "$FX/issue.json"
+  ERK_STUB_FAIL=1 ic --as fixed --pr 9
+  [ "$status" -ne 12 ]
+  [ "$(closes)" -eq 1 ]
+  run ! grep -q -- '--comment' "$FX/calls"
 }

@@ -50,7 +50,7 @@ git -C "$tmp/main" worktree add -q "$tmp/lane" -b lane 2>/dev/null
 printf '%s\twork/1-x\t1\tsrc/\tlane-agent\tactive\n' "$tmp/lane" >"$tmp/state/o__r/lanes.tsv"
 unset CDPATH ANDROID_HOME ANDROID_SDK_ROOT WAAAGH_LANE_ROOT WAAAGH_LANE_ALLOW WAAAGH_PROTECTED_PATHS \
   WAAAGH_LANE_SAFETY ANDROID_SERIAL WAAAGH_QUIET_RM_OK WAAAGH_OWNER_SIBLING_WORKTREES GIT_DIR GIT_WORK_TREE
-export HOME="$tmp/home" WAAAGH_LANE_TEMP="$tmp/scratch" ORCHESTRATE_STATE_DIR="$tmp/state" TMPDIR="$tmp/tmp" WAAAGH_LANE_SAFETY_DEADLINE=20
+export HOME="$tmp/home" WAAAGH_LANE_TEMP="$tmp/scratch" ORCHESTRATE_STATE_DIR="$tmp/state" TMPDIR="$tmp/tmp" WAAAGH_LANE_SAFETY_DEADLINE=20 WAAAGH_LANE_SAFETY_LOG=off
 rc=0
 perl - "$tmp" "$base" "$hook" "$cases" "$seed" "$jobs" "$list" <<'PERL' || rc=$?
 use strict; use warnings;

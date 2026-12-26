@@ -87,7 +87,7 @@ load lane-safety-gaps-common
 
 @test "a timeout the worker never looked the lane up for still denies in a known lane (#707)" {
   local out L="$ORCHESTRATE_STATE_DIR/many/lanes.tsv"
-  export WAAAGH_LANE_SAFETY_TEST_STALL=4 WAAAGH_LANE_SAFETY_DEADLINE=1
+  export WAAAGH_LANE_SAFETY_TEST_STALL=4 WAAAGH_LANE_SAFETY_DEADLINE=1 WAAAGH_LANE_SAFETY_LOG=on
   many_rows 1000
   out=$("$SCRIPTS/lane-safety.sh" <<<"$(payload uptime "$LANE")")
   [ "$(jq -r .hookSpecificOutput.permissionDecision <<<"$out")" = deny ]

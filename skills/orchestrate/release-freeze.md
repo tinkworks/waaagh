@@ -16,6 +16,9 @@ release ran) is retired.
 3. **Keep merging.** PRs merge on their own green checks the whole time. If no recent SHA is
    verified green, the release waits for the `main-red` fix lane; merging still does not.
 
+A tinkworks crate skips steps 1 and 2: its release workflow picks the commit and makes the tag.
+`crate-publishing.md` has the steps and who decides.
+
 ## `freeze.sh` now
 
 - `freeze.sh start` is refused (exit 4) and writes nothing.

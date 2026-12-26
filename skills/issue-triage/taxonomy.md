@@ -21,7 +21,7 @@ Issues titled `decision: …` need only `needs-decision`.
 | `blocked` | Waits for other work, with a blocked-by link |
 | `queued` | Ready, for the next round. Never with `blocked` |
 | `needs-decision` | Only the owner can unblock it |
-| `decided` | On the decision's own issue: the owner's answer is recorded there, and the issue stays open as the record until its work is done |
+| `decided` | On the decision's own issue: the owner's answer is recorded there, and the issue stays open as the record until its work is done. One that `decision.sh record --new-issue` made is closed at once |
 | `from-decision` | On an issue or pull request whose work follows from a recorded owner decision. Never on the decision's own issue for being the record: that is `decided` |
 | `needs-evidence` | Needs a measurement, a repro or a log first |
 | `needs-plan` | Needs steps and acceptance criteria first |
@@ -44,7 +44,7 @@ because a label its file doesn't have may be removed again. Write one line in
 from-decision	<that repository's name for it>
 ```
 
-`decision.sh` then adds that name, and triage never makes the label there: `audit.md` says when the
+A line for `decided` works the same way. `decision.sh` then adds that name, and triage never makes the label there: `audit.md` says when the
 repository lacks it, and its own label file adds it. The two names may be the same.
 
 ## Where it can run

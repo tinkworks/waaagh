@@ -21,6 +21,10 @@ setup() {
 #!/usr/bin/env bash
 echo "$*" >>"$FX/calls"
 case "$*" in
+  # A waiting issue that has its link and its label already: nothing to write.
+  "api repos/o/r/issues/"*) n=${2##*/}
+    jq -n --argjson n "$n" '{id: ($n + 1000), number: $n, title: "t", state: "open", labels: [{name: "from-decision"}],
+      parent_issue_url: "https://api.github.com/repos/o/r/issues/12", issue_dependencies_summary: {total_blocked_by: 0}}' ;;
   "issue view"*) jq -n --slurpfile c "$FX/comments" --slurpfile l "$FX/labels" '{state: "OPEN", labels: $l[0], comments: $c[0]}' ;;
   "issue comment"*)
     while [ $# -gt 0 ]; do [ "$1" != --body ] || b=$2; shift; done
@@ -220,7 +224,8 @@ comments() { jq length "$FX/comments"; }
   ans --id r1 --chose three --covers "the API client" >/dev/null
   run ans --id r1 --chose three --covers "the API client"
   [ "$status" -eq 0 ]
-  [ "$output" = "already recorded: r1" ]
+  [ "$output" = $'already recorded: r1\nwaited on this decision:\n- #31: sub-issue of #12\nlabelled `from-decision`: #31' ]
+  [ "$(grep -cE '^(api -X|issue edit .*--add-label)' "$FX/calls" || true)" -eq 0 ]
   run ans --id r1 --chose five --covers "the API client"
   [ "$status" -eq 3 ]
   [[ "$output" == *"earlier: "*"chose three"* ]]
@@ -815,7 +820,7 @@ sent_again() {
   # The answer is known under both ids.
   run ans --id r2 --chose three --covers "the API client"
   [ "$status" -eq 0 ]
-  [ "$output" = "already recorded: r2" ]
+  [ "${lines[0]}" = "already recorded: r2" ]
   run ans --id r2 --chose five --covers "the API client"
   [ "$status" -eq 3 ]
   [[ "$output" == *"earlier: chose three"*"now: chose five"* ]]

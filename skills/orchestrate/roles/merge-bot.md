@@ -61,6 +61,8 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
    Save the rows to a file and run `{{SCRIPTS}}/shipped-blocked.sh --repo {{REPO}} --rows <file>`:
    each `shipped-blocked #<pr> verdict=<v> reason=<detail>` line is a PR with a ship verdict that
    is not READY (e.g. `reason=threads=1`, #269). Report every one; never drop BLOCK rows unread.
+   Run `{{SCRIPTS}}/issue-ref.sh --repo {{REPO}} --rows <file>` on the same file: each `no-issue-ref #<n>` line is a
+   PR whose description has neither `Fixes #N` nor `Part of #N`. Report it for whoever opened the PR; it holds nothing.
    Select PRs only this way: by author and readiness, excluding by hold and labels. Never filter
    the rows by branch name or prefix yourself; lanes name branches differently and a ready PR
    outside the pattern sits unmerged. If the summary shows `ready-but-skipped=<n>`, report it with
@@ -77,7 +79,7 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
    --workflow NAME]` each pass (`--max-untested` only reports commits past the last green run; it never holds), then sleep. It runs `hold.sh check --release`, pr-ready (the
    priority file's PRs in PR_READY_EXTRA), `shipped-blocked.sh`, `device-recheck.sh check` and
    pr-merge.sh as above, and reports `merged`, `hold`, `released`, `note` and `refresh` lines
-   (and supersede-label.sh's lines: it runs that step too; a failed read is one `warn supersede` line and the pass goes on). A `refresh <n> <head> only red check: <name>` row is a PR blocked only by an approval-file gate: run `{{SCRIPTS}}/approval-refresh.sh --repo {{REPO}} --pr <n>` (the approve command comes from `<state dir>/approval-refresh.env`), and report its result line and its `next:` command like a `shipped-blocked` line; it commits and pushes nothing, and `failed` is reported with its reason (`regression-gates.md` section 4). Still yours:
+   (and issue-ref.sh's `no-issue-ref` lines, and supersede-label.sh's lines: it runs that step too; a failed read is one `warn supersede` line and the pass goes on). A `refresh <n> <head> only red check: <name>` row is a PR blocked only by an approval-file gate: run `{{SCRIPTS}}/approval-refresh.sh --repo {{REPO}} --pr <n>` (the approve command comes from `<state dir>/approval-refresh.env`), and report its result line and its `next:` command like a `shipped-blocked` line; it commits and pushes nothing, and `failed` is reported with its reason (`regression-gates.md` section 4). Still yours:
    the review request for an exit 13 hold (below), the `fast`-mode steps 4 and later, and
    reporting each `shipped-blocked` line. `--main-sync <main checkout>` (or ORCHESTRATE_MAIN_SYNC)
    also fast-forwards the owner's checkout after each merge (`main-sync.sh`, best effort).
@@ -123,7 +125,7 @@ it and run the `gh pr edit N --base <branch>` it prints (the finished base PR's 
 Merged (number, merge SHA, admin + evidence if used); holds released this pass and holds kept
 (`#N until:<event>`, age, reason); `ready-but-skipped: <n> (<reasons>)` when
 pr-ready reported any; every `superseded-candidate:` / `superseded-conflict:` line (for the owner:
-close one?), `released` and `relabelled` line (the owner may remove the label again); every `shipped-blocked` line; every `refresh` row with the `approval-refresh.sh` result; per unmerged PR one line with the verdict and
+close one?), `released` and `relabelled` line (the owner may remove the label again); every `shipped-blocked` and `no-issue-ref` line; every `refresh` row with the `approval-refresh.sh` result; per unmerged PR one line with the verdict and
 reason (`conflict` → needs the rebase bot; `fail:` → failing check and your classification;
 `threads=` → needs a fix pass or a follow-up issue; `conversations=` → GitHub wants every conversation
 resolved and somebody who doesn't count opened one: the owner settles it); `threads=unclear` → a person has to look at the reply it names; every `thread-ignored`, `thread-unclear`, `thread-request`, `reply-ignored` and `thread-unknown` line, with who and link, also of merged PRs; `{{BASE}}` health; anything denied.

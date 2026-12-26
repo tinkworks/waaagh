@@ -546,7 +546,7 @@ pass_scripts() {
   mkdir -p "$st"
   for s in "$SCRIPTS"/*.sh; do
     case "${s##*/}" in
-      supersede-label.sh | review-ledger.sh | shipped-blocked.sh | device-recheck.sh | hold.sh | loops.sh | main-health.sh)
+      supersede-label.sh | review-ledger.sh | shipped-blocked.sh | issue-ref.sh | device-recheck.sh | hold.sh | loops.sh | main-health.sh)
         printf '#!/bin/sh\nexit 0\n' >"$st/${s##*/}"; chmod +x "$st/${s##*/}" ;;
       pr-merge.sh) printf '#!/usr/bin/env bash\necho "pr-merge $*" >>"$FX/calls"\n%s\n' "$1" >"$st/pr-merge.sh"; chmod +x "$st/pr-merge.sh" ;;
       *) ln -s "$s" "$st/" ;;

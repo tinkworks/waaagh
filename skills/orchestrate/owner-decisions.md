@@ -69,13 +69,29 @@ for a line without an id, or `--all` when the decision settles every one. Withou
 refuses and lists them. It ticks only that line, and `needs-decision` stays while another is open.
 When the decision answers none of the open questions, also when there is only one, say `--none`: it
 ticks nothing and `needs-decision` stays.
-Then `record`, and `answer` below, list the issues in the line's "blocks" field (and `--blocks`),
-each with the unblock to propose: remove `blocked`, or add the `blocked_by` link the answer implies.
-They change no link and no `blocked`: that waits for the owner's yes.
-They do label each open one `from-decision`, and say which they could not label (the repository may
+Then `record`, and `answer` below, link the issues in the line's "blocks" field (and `--blocks`), in
+other repositories too (#848), and print what holds now for each:
+
+- It becomes a sub-issue of the decision's issue. One that has a parent keeps it; it is then linked by
+  `blocked_by` if the decision's issue is closed, because a link to an open one would hold the work back.
+- It is marked blocked by the decision's issue while another open question there names it, or while
+  part of the answer is open (`--open`).
+- Otherwise the answer unblocks it. `blocked` comes off when no open question names it and
+  `open-blockers.sh` finds nothing else. A `blocked_by` link to the decision's issue comes off when that
+  issue is only the decision (titled "decision: …", or labelled `decided`) or the script made the link.
+  A link to an issue with work of its own stays, and `blocked` with it: the line says so, for you to judge.
+
+Run the same command again when a line says so: it changes only what is missing.
+
+A decision without an issue (a default taken with no `--issue`, or one the owner gave in chat) gets one:
+`record --new-issue --text "<decision>" [--question "<question>"] [--blocks "<issues>"]`. It is titled
+"decision: …", labelled `decided` and closed, because it records an answer and holds no work. It is as
+public as its repository.
+
+They also label each open one `from-decision`, and say which they could not label (the repository may
 lack the label: issue-triage makes it, `../issue-triage/taxonomy.md`, which also has the mapping for a
 repository with its own label file). `decided` is another label: it marks the decision's own issue,
-kept open as the record until its work is done. `from-decision` marks the work, and a lane carries it
+kept open as the record until its work is done (closed at once when `--new-issue` made it). `from-decision` marks the work, and a lane carries it
 from the issue to its pull request.
 Only a comment whose `author_association` is OWNER or MEMBER counts as a decision, for the scripts
 (`issue-close.sh`, `decision.sh steps`) and for a worker (the briefs say how to read the field over
@@ -240,8 +256,8 @@ and the answer is often "carry on", the same as doing nothing.
   (a question at the end of a turn that otherwise finished its work), so ticks keep firing.
 - **The next report lists every default taken.** `decision.sh defaults` prints one
   `- #N question → default (taken DATE)` line per open one; they go in the tick report's owner part
-  (`reporting.md`) until the owner answers. `decision.sh record` ticks the line; tick an issue-less
-  line by hand.
+  (`reporting.md`) until the owner answers. `decision.sh record` ticks the line; for one without an
+  issue, `record --new-issue --question "<question>"`.
 - **No safe default → one blocking question, at most one at a time.** Only when every option could
   do harm the owner must weigh (delete data, spend money, publish, force-push a shared branch) is a
   blocking question right, and never several open at once: queue the rest with `default`, or in
@@ -270,7 +286,7 @@ when one is available, otherwise as one message.
 
 On "apply all", launch one agent (hygiene-bot rights plus `decision.sh record` and
 `issue-close.sh --as completed`) that records each decision, with `record --question "<question>"`
-as the list has it, so that the right line is ticked when an issue has several, files any follow-up
+as the list has it (and `--new-issue` for one without an issue), so that the right line is ticked when an issue has several, files any follow-up
 issues first (a physical-device check left after an emulator pass), then closes what the policy now
 allows, and returns the owner steps.
 

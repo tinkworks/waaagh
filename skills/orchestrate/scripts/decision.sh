@@ -3,7 +3,7 @@
 # stated default instead of a blocking question, and list the steps only the owner can take.
 # Format and rules: owner-decisions.md.
 #
-# Usage: decision.sh record --issue N --text TEXT [--step TEXT]... [--date YYYY-MM-DD]
+# Usage: decision.sh record (--issue N | --new-issue) --text TEXT [--step TEXT]... [--date YYYY-MM-DD]
 #                           [--id rN | --question Q | --all | --none] [--blocks REFS]
 #                           [--label L] [--repo OWNER/REPO] [--dry-run] [--kind scope]
 #        decision.sh batch [--here] [--file PATH] [--repo OWNER/REPO]
@@ -32,8 +32,12 @@
 #           --question Q for a line without an id, or --all. Without that it is refused (exit 3).
 #           Only that line is ticked, and label L stays while another one is open. --none: the
 #           decision answers none of the open questions; no line is ticked and label L stays.
-#           Then, as answer does, it lists the issues that wait on the decision with the unblock to
-#           propose (below); --blocks REFS ("#N" or "OWNER/REPO#N") adds to its line's "blocks".
+#           Then, as answer does, it links the issues that waited on the decision (below); --blocks
+#           REFS ("#N" or "OWNER/REPO#N") adds to its line's "blocks".
+#           --new-issue: the decision has no issue. It makes one, "decision: QUESTION" (or the text's first
+#           line), records the decision there and closes it, labelled `decided`, so that the work has
+#           something to link to. --question Q names an open line of decisions.md without an issue, which
+#           gets the new number. A rerun finds the issue again. Not with --id, --all or --none.
 #   batch   prints ONE question for every open "- [ ]" line of decisions.md (default <state
 #           dir>/decisions.md): option 1 applies every recommendation and lists each, option 2 goes
 #           one at a time, option 3 leaves them. A line names its recommendation in a
@@ -46,8 +50,8 @@
 #           waiting: appends "- [ ] [#N ]Q — default taken (DATE): D — recommend: D — overridable"
 #           to decisions.md (default <state dir>/decisions.md) unless an open line for Q is already
 #           there, and one line to decisions.log. No GitHub call. Q and D must not contain " — ".
-#           The line stays open until the owner answers (record ticks it; an issue-less line is
-#           ticked by hand); batch offers it with D as the recommendation.
+#           The line stays open until the owner answers (record ticks it, with --new-issue
+#           for an issue-less line); batch offers it with D as the recommendation.
 #   defaults prints one "- [#N ]Q → D (taken DATE)" line per open stated default, for the report,
 #           or "no stated defaults".
 #   steps   prints one "- [ ] #N STEP" line per unchecked owner step in the decisions recorded on
@@ -90,14 +94,20 @@
 #           (both are printed, for the owner). The same answer again changes nothing.
 #           A question sent again after "gone" has two ids: an answer to either one answers it, and
 #           closes both messages.
-#   unblock (after record and answer, #823): every #N or OWNER/REPO#N in the "blocks" field of the
-#           lines it ticked, read once each, as "- #N: PROPOSAL": remove `blocked` (once nothing else
-#           blocks it), or add the blocked_by link the answer implies; closed, or could not be read.
-#           It changes no link and no `blocked`: the owner's yes applies it (issue-triage's plan).
-#           It does add one label to each open one, `from-decision` (#847): its work implements a
-#           recorded decision. A repository's own name for it is the line "from-decision<TAB>NAME" of
-#           labels.tsv in that repository's state dir. "labelled" and "not labelled" lines say which;
-#           a label that can't be added (the repository lacks it) is no failure of the decision.
+#   links   (after record and answer, #848): every #N or OWNER/REPO#N in the "blocks" field of the
+#           line it answered. Each open one becomes a sub-issue of the decision's issue, and one line
+#           says what holds now, so a rerun changes nothing and finishes what failed:
+#           - It keeps a parent it has. It is then marked blocked by the decision's issue only when that
+#             is closed: a link to an open one would hold the work back.
+#           - While another open question on the decision's issue names it, or part of the answer is still
+#             open (--open), it is marked blocked by the decision's issue.
+#           - Else a blocked-by link to the decision's issue goes, when that issue is only the decision
+#             ("decision: ..." or labelled `decided`) or this script made the link; and `blocked` goes when
+#             no other open question names it and open-blockers.sh finds no other blocker.
+#           Closed ones are left alone, and pull requests take no link. Each open one also gets the label
+#           `from-decision` (#847): its work implements a recorded decision. A repository's own name for it
+#           (or for `decided`) is the line "from-decision<TAB>NAME" of labels.tsv in that repository's state
+#           dir. A link or label that can't be written is named, and is no failure of the decision.
 #   withdraw  closes a question nobody needs answered and prints the message that says so. One asked
 #           here has no id: name it by --issue and --question. Until it is answered or withdrawn,
 #           send refuses the same question on every issue. Refused (exit 3): no such open question
@@ -128,7 +138,7 @@ if [[ -n "$cmd" ]]; then shift; fi
 repo="" issue="" issues="" text="" date="" label=needs-decision file="" dry=no question="" dflt=""
 kind="" id="" item="" note="" unchanged=no
 blocks="" meanwhile="" irreversible=no another=no said="" chose="" covers="" still_open="" why="" ask_here=no
-from="" all=no none=no undated=no
+from="" all=no none=no undated=no new_issue=no
 steps=() options=()
 while (($#)); do
   case "$1" in
@@ -162,6 +172,7 @@ while (($#)); do
     --from) from=$2; shift 2 ;;
     --all) all=yes; shift ;;
     --none) none=yes; shift ;;
+    --new-issue) new_issue=yes; shift ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "decision.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -172,7 +183,9 @@ field_ok() {
   for v in "$@"; do [[ -n "$v" && "$v" != *" — "* && "$v" != *$'\n'* ]] || return 1; done
 }
 case "$cmd" in
-  record) [[ "$issue" =~ ^[0-9]+$ && -n "$text" ]] || usage
+  record) [[ -n "$text" ]] || usage
+    if [[ "$new_issue" == yes ]]; then [[ -z "$issue$id${all%no}${none%no}" ]] || usage
+    else [[ "$issue" =~ ^[0-9]+$ ]] || usage; fi
     [[ -z "$date" || "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || usage
     [[ -z "$kind" || "$kind" == scope ]] || usage
     case "${id:+i}${question:+q}${all%no}${none%no}" in "" | i | q | yes) ;; *) usage ;; esac
@@ -221,7 +234,7 @@ recorded_since() {
 # post_comment BODY: BODY as one comment on the issue, never twice; leaves the issue in info. Exits
 # on a failure (5, 9); a --dry-run prints it and returns 1. note_answer runs as soon as the comment
 # may be there, before anything else can fail.
-keep_label=no info=""
+keep_label=no info="" decision_key=""
 post_comment() {
   local body=$1 key marker rc=0 s first
   if ((${#steps[@]})); then
@@ -257,6 +270,7 @@ $marker" >/dev/null 2>&1 8>&- || rc=$?
     jq -e --arg m "$marker" '[.comments[]?.body | select(contains($m))] | length > 0' <<<"$info" >/dev/null ||
       { echo "decision comment on $issue failed (exit $rc)"; exit 5; }
   fi
+  decision_key=$key
   note_answer
 }
 
@@ -315,8 +329,11 @@ record_pick() {
 record() {
   local l r picked
   [[ -n "$date" ]] || { undated=yes date=$(today); }
-  record_pick
+  [[ "$new_issue" == no ]] || own_issue
+  # A dry run's new issue has no number, so no line of decisions.md can be on it.
+  if [[ "$issue" =~ ^[0-9]+$ ]]; then record_pick; else picked="" keep_label=yes; fi
   post_comment "Owner decision ($date): $text" || return 0
+  note_waiting "$picked"
   drop_label
   if [[ -n "$picked" ]]; then
     # The owner answered here what the decision session was still to ask.
@@ -329,9 +346,10 @@ record() {
     done <<<"$picked"
     tick_lines "$picked" ""
   fi
+  [[ "$new_issue" == no ]] || close_own
   printf '%s\tdecision\tissue=%s\tsteps=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$issue" "${#steps[@]}" "$text" >>"$state/decisions.log"
   echo "recorded decision on $issue"
-  unblock_proposal "$picked"
+  link_waiting "$(logged_waiting)"
   if [[ "$kind" == scope ]]; then scope_checklist; fi
 }
 
@@ -515,7 +533,9 @@ answer_question() {
   fi
   case "$q_state" in
     withdrawn) refuse "$id was withdrawn; if the answer still matters, send the question again" ;;
-    answered) echo "already recorded: $id"; return 0 ;;
+    answered) echo "already recorded: $id"
+      link_waiting "$(waiting_refs "$q_line")" # finishes a run that stopped before its links
+      return 0 ;;
   esac
   if [[ "$q_line" == *" — can't be undone — "* ]]; then
     refuse "$id can't be undone or reaches outsiders: a relayed answer is no permission for it. The decision session does it itself, or the owner says it here (decision.sh record)"
@@ -547,53 +567,229 @@ answer_question() {
     relay_done "$r" "answered as $id: #$issue"
     echo "$r is the same question, sent again; tell the decision session: \"ANSWERED $r: the owner answered this as $id (#$issue, $q_text). Do not ask it.\""
   fi
-  blocks="" unblock_proposal "$q_line"
+  link_waiting "$(waiting_refs "$q_line")"
 }
 
-# from_decision_label OWNER/REPO: what that repository calls `from-decision`. It reads the mapping in
+# label_name NAME OWNER/REPO: what that repository calls the shared label NAME. It reads the mapping in
 # place: orch_state_dir would make a state dir for a repository that only an issue reference names.
-from_decision_label() {
+label_name() {
   local root name="" f
   orch_state_root_into root
-  f="$root/${1//\//__}/labels.tsv"
-  [[ ! -f "$f" ]] || name=$(awk -F'\t' '$1 == "from-decision" && $2 != "" { sub(/\r$/, "", $2); print $2; exit }' "$f")
-  echo "${name:-from-decision}"
+  f="$root/${2//\//__}/labels.tsv"
+  [[ ! -f "$f" ]] || name=$(awk -F'\t' -v l="$1" '$1 == l && $2 != "" { sub(/\r$/, "", $2); print $2; exit }' "$f")
+  echo "${name:-$1}"
 }
 
-# unblock_proposal LINES: the issues that wait on the decision just recorded, from the "blocks"
-# field of LINES (decisions.md lines) and --blocks, each with the unblock to propose. Reads each one
-# once; its only write is the from-decision label on the open ones. Nothing is printed when nothing waits.
-unblock_proposal() {
-  local refs="" r rp n info out="" l done_="" failed=""
-  for r in $( (printf '%s\n' "$1" | awk '{ n = split($0, f, " — "); for (i = 2; i <= n; i++) if (f[i] ~ /^blocks /) print substr(f[i], 8) }'
-    printf '%s\n' "$blocks") | grep -oE '([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+' || true); do
-    [[ "$r" != "$repo#"* ]] || r=${r#"$repo"}
-    [[ " $refs " == *" $r "* ]] || refs+="${refs:+ }$r"
-  done
-  [[ -n "$refs" ]] || return 0
-  for r in $refs; do
-    rp=${r%%#*} n=${r#*#}
-    [[ -n "$rp" ]] || rp=$repo
-    if ! info=$(exec 8>&-; orch_read_retry 3 gh issue view "$n" --repo "$rp" --json state,labels 2>/dev/null); then
-      out+=$'\n'"- $r: could not be read; check it by hand"
-      continue
-    elif [[ "$(jq -r '.state // "OPEN"' <<<"$info")" == CLOSED ]]; then
-      out+=$'\n'"- $r: closed; nothing to unblock"
-      continue
-    elif jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null; then
-      out+=$'\n'"- $r: remove \`blocked\` if nothing else blocks it (open-blockers.sh --repo $rp $n)"
-    else
-      out+=$'\n'"- $r: no \`blocked\` label; add the blocked_by link the answer implies, if it makes $r wait on other work"
+# rest PATH: one REST read. rest_write ARGS...: one REST write; its answer goes to stdout.
+rest() { (exec 8>&-; orch_read_retry 3 gh api "$1"); }
+rest_write() { gh api -X "$@" 2>/dev/null 8>&-; }
+
+# waiting_refs LINES: the issues in the "blocks" field of LINES (decisions.md lines), one per line and
+# once each, as #N in this repository and OWNER/REPO#N in another.
+waiting_refs() {
+  printf '%s\n' "$1" | awk '{ n = split($0, f, " — "); for (i = 2; i <= n; i++) if (f[i] ~ /^blocks /) print substr(f[i], 8) }' | refs_in_text
+}
+refs_in_text() {
+  { grep -oE '([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+' || true; } |
+    R="$repo#" awk 'index($0, ENVIRON["R"]) == 1 { $0 = substr($0, length(ENVIRON["R"])) } !seen[$0]++'
+}
+
+# note_waiting LINES: logs the issues that wait on the decision in the comment decision_key, before
+# its line is ticked, so that a rerun after a failure finds them. logged_waiting prints them.
+note_waiting() {
+  local refs
+  refs=$( (waiting_refs "$1"; printf '%s\n' "$blocks" | refs_in_text) | awk 'NF && !seen[$0]++' | tr '\n' ' ')
+  [[ -n "$refs" && " $(logged_waiting | tr '\n' ' ')" != *" $refs"* ]] || return 0
+  printf '%s\twaiting\tissue=%s\tkey=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$issue" "$decision_key" "${refs% }" >>"$state/decisions.log"
+}
+logged_waiting() {
+  [[ -f "$state/decisions.log" ]] || return 0
+  awk -F'\t' -v i="issue=$issue" -v k="key=$decision_key" '
+    $2 == "waiting" && $3 == i && $4 == k { n = split($5, r, " "); for (j = 1; j <= n; j++) if (!seen[r[j]]++) print r[j] }' "$state/decisions.log"
+}
+
+# open_waits: "REF ISSUE" for each issue in the "blocks" field of a question that is still open; ISSUE is
+# the one the question is on, "-" for a question without one.
+open_waits() {
+  local l r on
+  [[ -f "$state/decisions.md" ]] || return 0
+  while IFS= read -r l; do
+    on=-
+    if [[ "${l:6}" =~ ^(#[0-9]+)\  ]]; then on=${BASH_REMATCH[1]}; fi
+    for r in $(waiting_refs "$l"); do echo "$r $on"; done
+  done < <(grep -E '^- \[ \] .* — blocks ' "$state/decisions.md" || true)
+}
+
+# read_decision: the decision's issue as REST has it in d_info ("" when it can't be read), and what
+# follows from it: d_id, d_state, and d_own=yes when the issue is only the decision ("decision: ..." or
+# labelled `decided`), so that a link to it means nothing but the answer.
+d_info="" d_id="" d_state="" d_own=no
+read_decision() {
+  d_info=$(rest "repos/$repo/issues/$issue") || { d_info=""; return 1; }
+  IFS=$'\t' read -r d_id d_state d_own < <(jq -r --arg l "$(label_name decided "$repo")" '[.id, .state,
+    (if (.title // "" | test("^decision\\b"; "i")) or ([.labels[]?.name] | index([$l])) then "yes" else "no" end)] | @tsv' <<<"$d_info")
+}
+
+# link_decision REF: the native link between the open issue REF (info, wrp, wn) and the decision's issue, and
+# REF's `blocked` label, off once nothing blocks REF. Sets said to what holds now.
+#   said also names what is left for a person: this never replaces a parent, and never drops a
+#   blocked-by link that may mean more than the answer.
+link_decision() {
+  local r=$1 d="#$issue" id parent deps='[]' dep=no closed_dep=no on others="" own=no list rc=0 kept=""
+  [[ "$wrp" == "$repo" ]] || d="$repo#$issue"
+  if [[ "$wrp#$wn" == "$repo#$issue" ]]; then own=yes said="the decision is on it"; fi
+  if jq -e 'has("pull_request")' <<<"$info" >/dev/null; then said="a pull request, which takes no link"; return 0; fi
+  on=$(awk -v r="$r" '$1 == r { print $2 }' <<<"$waits")
+  # --open: a part of this question has no answer yet.
+  [[ -z "$still_open" ]] || on+=$'\n'"#$issue"
+  if [[ "$own" == no ]]; then
+    if [[ -z "$d_info" ]]; then said="not linked: #$issue could not be read; run this again"; return 0; fi
+    if jq -e 'has("pull_request")' <<<"$d_info" >/dev/null; then said="not linked: #$issue is a pull request"; return 0; fi
+    id=$(jq -r .id <<<"$info")
+    parent=$(jq -r '.parent_issue_url // "" | sub("^.*/repos/"; "") | sub("/issues/"; "#")' <<<"$info")
+    if [[ "$parent" == "$repo#$issue" ]]; then said="sub-issue of $d"
+    elif [[ -n "$parent" ]]; then
+      said="keeps its parent $parent, so it is no sub-issue of $d" closed_dep=yes
+    elif rest_write POST "repos/$repo/issues/$issue/sub_issues" -F "sub_issue_id=$id" >/dev/null; then said="sub-issue of $d"
+    else said="could not be made a sub-issue of $d; run this again"; closed_dep=yes; fi
+    if [[ "$(jq -r '.issue_dependencies_summary.total_blocked_by // 1' <<<"$info")" != 0 ]]; then
+      deps=$(orch_pages "repos/$wrp/issues/$wn/dependencies/blocked_by?per_page=100" 8>&-) ||
+        { said+="; its blocked-by links could not be read; run this again"; return 0; }
     fi
-    l=$(from_decision_label "$rp")
+    ! jq -e --argjson i "$d_id" 'any(.[]; .id == $i)' <<<"$deps" >/dev/null || dep=yes
+    if grep -qxF "#$issue" <<<"$on" || { [[ "$closed_dep" == yes && "$d_state" == closed ]]; }; then
+      # Still waiting for an answer there, or the only link left: a closed issue blocks nothing.
+      if [[ "$dep" == no ]]; then
+        if rest_write POST "repos/$wrp/issues/$wn/dependencies/blocked_by" -F "issue_id=$d_id" >/dev/null; then
+          dep=yes
+          printf '%s\tblocked-by\tissue=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$issue" "$r" >>"$state/decisions.log"
+        else said+="; could not be marked blocked by $d; run this again"; return 0; fi
+      fi
+      said+="; blocked by $d"
+      [[ "$d_state" != closed ]] || said+=", which is closed"
+    elif [[ "$dep" == yes && "$d_state" != closed ]]; then
+      if [[ "$d_own" == yes ]] || grep -qE "^[^"$'\t'"]+"$'\t'"blocked-by"$'\t'"issue=$issue"$'\t'"$r\$" "$state/decisions.log"; then
+        rest_write DELETE "repos/$wrp/issues/$wn/dependencies/blocked_by/$d_id" >/dev/null ||
+          { said+="; its blocked-by link to $d could not be removed; run this again"; return 0; }
+        said+="; no longer blocked by $d"
+      else
+        said+="; still blocked by $d, which is more than the decision: remove that link if only the answer was missing"
+      fi
+    fi
+  fi
+  others=$(awk 'NF && !seen[$0]++' <<<"$on" | tr '\n' ' ')
+  if [[ -n "$others" ]]; then
+    others=${others% }
+    said+="; still waits for an answer on ${others//-/a question without an issue}"
+    return 0
+  fi
+  jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null || return 0
+  list=$(orch_run open-blockers.sh --repo "$wrp" "$wn" 2>/dev/null 8>&-) || rc=$?
+  if ((rc == 3)); then
+    list=${list#*BLOCKED by }
+    # The answer is here, so a "Blocked by" line for it in the text blocks nothing any more.
+    if [[ "$d_own" == yes && "$own" == no && " $list " == *" $d "* ]]; then
+      list=" $list " list=${list/" $d "/ } list=${list# } list=${list% }
+      kept="; its text still says it is blocked by $d: edit that, or it is not dispatched while $d is open"
+    fi
+    if [[ -n "$list" ]]; then said+="; keeps \`blocked\`: $list"; return 0; fi
+  elif ((rc != 0)); then
+    said+="; keeps \`blocked\`: what blocks it could not be read; run this again"; return 0
+  fi
+  if gh issue edit "$wn" --repo "$wrp" --remove-label blocked >/dev/null 2>&1 8>&-; then said+="; \`blocked\` removed$kept"
+  else said+="; \`blocked\` could not be removed; run this again"; fi
+}
+
+# link_waiting REFS: links the issues that wait on the decision just recorded (#848) and labels them
+# from-decision (#847). One line per issue says what holds now, whether or not this run did it. Nothing is
+# printed when nothing waits.
+link_waiting() {
+  local refs r wrp wn info said out="" l done_="" failed="" waits
+  refs=$(printf '%s\n' "$1" | awk 'NF && !seen[$0]++')
+  [[ -n "$refs" ]] || return 0
+  touch "$state/decisions.log"
+  waits=$(open_waits)
+  [[ -n "$d_info" ]] || read_decision || true
+  for r in $refs; do
+    wrp=${r%%#*} wn=${r#*#}
+    [[ -n "$wrp" ]] || wrp=$repo
+    if ! info=$(rest "repos/$wrp/issues/$wn"); then
+      out+=$'\n'"- $r: could not be read; run this again"
+      continue
+    elif [[ "$(jq -r .state <<<"$info")" == closed ]]; then
+      out+=$'\n'"- $r: closed; left alone"
+      continue
+    fi
+    said=""
+    link_decision "$r"
+    out+=$'\n'"- $r: $said"
+    l=$(label_name from-decision "$wrp")
     if jq -e --arg l "$l" '[.labels[]?.name] | index($l)' <<<"$info" >/dev/null ||
-      gh issue edit "$n" --repo "$rp" --add-label "$l" >/dev/null 2>&1 8>&-; then
+      gh issue edit "$wn" --repo "$wrp" --add-label "$l" >/dev/null 2>&1 8>&-; then
       done_+=$'\n'"labelled \`$l\`: $r"
     else
-      failed+=$'\n'"not labelled \`$l\`: $r (does $rp have the label? issue-triage's plan makes it; then: gh issue edit $n --repo $rp --add-label '$l')"
+      failed+=$'\n'"not labelled \`$l\`: $r (does $wrp have the label? issue-triage's plan makes it; then: gh issue edit $wn --repo $wrp --add-label '$l')"
     fi
   done
-  printf 'waiting on this decision (propose; apply only with the owner'"'"'s yes):%s\n' "$out$done_$failed"
+  printf 'waited on this decision:%s\n' "$out$done_$failed"
+}
+
+# own_issue: the issue of a decision that has none (record --new-issue), found again or made, in
+# issue. Its title is the question, or the decision's first line. A hidden marker, and a decisions.log line, keep a rerun
+# from making a second one. The question's decisions.md line gets the issue's number.
+own_issue() {
+  local l want="" on key marker title body bare="" other="" list
+  if [[ -n "$question" ]]; then
+    want=$(same_question "$question")
+    if [[ -f "$state/decisions.md" ]]; then
+      while IFS= read -r l || [[ -n "$l" ]]; do
+        [[ "$l" == "- ["[\ x]"] "* ]] || continue
+        line_question "$l"
+        [[ "$(same_question "$q_text")" == "$want" ]] || continue
+        on=""
+        if [[ "${l:6}" =~ ^#([0-9]+)\  ]]; then on=${BASH_REMATCH[1]}; fi
+        if [[ -n "$on" ]]; then other=$on; elif [[ "$l" == "- [ ] "* ]]; then bare=$l; fi
+      done <"$state/decisions.md"
+    fi
+  fi
+  key=$(printf '%s' "${want:-$text}" | cksum | cut -d' ' -f1)
+  [[ ! -f "$state/decisions.log" ]] ||
+    issue=$(awk -F'\t' -v k="key=$key" '$2 == "own-issue" && $4 == k { n = substr($3, 7) } END { print n }' "$state/decisions.log")
+  if [[ -z "$issue" && -n "$want" && -z "$bare" ]]; then
+    [[ -z "$other" ]] || refuse "the question is on #$other already: record --issue $other --question \"$question\""
+    refuse "no open question \"$question\" without an issue in decisions.md; nothing recorded"
+  fi
+  title=$(jq -rn --arg t "${question:-$text}" '"decision: " + ($t | split("\n")[0] | .[0:200])')
+  marker="<!-- waaagh:decision-issue key=$key -->"
+  body="The record of an owner decision that had no issue of its own. The answer is in the comment below. The issues that implement it are linked to this one."
+  # Before anything goes out: post_comment scans the comment, but the title is sent first.
+  outgoing_refuse "decision" "$title"$'\n\n'"$text"$'\n'"${steps[*]-}" "give the decision again without the secret" || exit $?
+  if [[ "$dry" == yes ]]; then
+    [[ -n "$issue" ]] || issue="a new issue \"$title\", closed as decided"
+    return 0
+  fi
+  if [[ -z "$issue" ]]; then
+    l=$(label_name decided "$repo")
+    # Only whoever may label issues here can have put the label on one, so no stranger's marker counts.
+    list=$(orch_pages "repos/$repo/issues?state=all&labels=$(jq -rn --arg l "$l" '$l | @uri')&per_page=100" 8>&-) ||
+      { echo "unverified: the issues labelled $l could not be read, so nobody can tell whether this decision has one; nothing recorded"; exit 9; }
+    issue=$(jq -r --arg m "$marker" '[.[] | select(has("pull_request") | not) | select(.body // "" | contains($m)) | .number] | first // ""' <<<"$list")
+    if [[ -z "$issue" ]]; then
+      issue=$(rest_write POST "repos/$repo/issues" -f "title=$title" -f "body=$body"$'\n\n'"$marker" -f "labels[]=$l" | jq -r '.number // empty') || issue=""
+      [[ "$issue" =~ ^[0-9]+$ ]] || { echo "unverified: the decision's issue was sent but not confirmed; rerun to reconcile"; exit 9; }
+    fi
+    printf '%s\town-issue\tissue=%s\tkey=%s\n' "$(orch_iso "$(orch_now)")" "$issue" "$key" >>"$state/decisions.log"
+  fi
+  [[ -z "$bare" ]] || L="$bare" N="$issue" awk '$0 == ENVIRON["L"] { $0 = "- [ ] #" ENVIRON["N"] " " substr($0, 7) } { print }' "$state/decisions.md" | put_decisions
+}
+
+# close_own: closes the issue own_issue made, once the decision is on it.
+close_own() {
+  read_decision || { echo "decision recorded on $issue but the issue could not be read to close it; rerun to finish"; exit 5; }
+  [[ "$d_state" != closed ]] || return 0
+  rest_write PATCH "repos/$repo/issues/$issue" -f state=closed -f state_reason=completed >/dev/null ||
+    { echo "decision recorded on $issue but closing the issue failed; rerun to finish"; exit 5; }
+  d_state=closed
 }
 
 # withdraw_here: withdraws the question asked in this chat, which has no relay id.

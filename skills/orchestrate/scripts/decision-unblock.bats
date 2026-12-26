@@ -1,9 +1,13 @@
 #!/usr/bin/env bats
-# What decision.sh record and answer print after a decision (#823): the issues that wait on it, each
-# with the unblock to propose, and no write to them but the label from-decision (#847). Also the whole path of a found decision:
+# What decision.sh record and answer do for the issues that wait on a decision: the native link to the
+# decision's issue and the `blocked` label (#848), and the label from-decision (#847); the issue record
+# --new-issue makes for a decision without one; and the whole path of a found decision:
 # decision-queue.sh add, ask through the decision session, decision.sh answer --said, mark.
-# Stubbed gh: issue N's labels are $FX/labels-N (default none), "closed" in $FX/closed-N closes it,
-# $FX/unreadable-N makes it fail, and $FX/no-label-N refuses every label it is given. Run: bats scripts/decision-unblock.bats
+# The fake gh keeps its state in $FX, per issue N of o/r (other repositories: N prefixed with the
+# repository's name and "."): labels-N, title-N, body-N, parent-N ("OWNER/REPO/issues/M"), deps-N (database ids
+# that block it), closed-N, pr-N. An issue's database id is N + 1000 (N + 5000 in another repository).
+# unreadable-N and broken-N fail its read (404, 502), no-label-N every label it is given, and a file fail-WRITE (sub, dep, undep,
+# close) fails that write. Every write is a line of $FX/writes. Run: bats scripts/decision-unblock.bats
 
 setup() {
   load test_helper
@@ -20,18 +24,69 @@ setup() {
   cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"$FX/calls"
+fail() { echo "gh: $1" >&2; exit 1; }
+failing() { [ ! -e "$FX/fail-$1" ] || fail "Validation Failed (HTTP 422)"; }
+labels() { if [ -f "$FX/labels-$1" ]; then cat "$FX/labels-$1"; else echo '[]'; fi; }
+text() { if [ -f "$FX/$1" ]; then cat "$FX/$1"; else echo "${2:-}"; fi; }
+# issue KEY: one issue as REST gives it. KEY is N, or REPO.N outside o/r.
+issue() {
+  local n=${1##*.} base=1000 st=open deps=0
+  [ "$n" = "$1" ] || base=5000
+  [ ! -e "$FX/closed-$1" ] || st=closed
+  [ ! -s "$FX/deps-$1" ] || deps=$(grep -c . "$FX/deps-$1")
+  jq -n --argjson n "$n" --argjson id "$((base + n))" --argjson l "$(labels "$1")" --arg st "$st" --arg t "$(text "title-$1" "issue $n")" \
+    --arg b "$(text "body-$1")" --arg p "$(text "parent-$1")" --argjson d "$deps" --arg pr "$(ls "$FX/pr-$1" 2>/dev/null)" '
+    {id: $id, number: $n, title: $t, body: $b, state: $st, labels: $l, comments: 0,
+     parent_issue_url: (if $p == "" then null else "https://api.github.com/repos/" + $p end),
+     issue_dependencies_summary: {total_blocked_by: $d}} + (if $pr == "" then {} else {pull_request: {}} end)'
+}
+# key PATH: the KEY of repos/OWNER/REPO/issues/N...
+key() { local r n; r=${1#repos/*/} r=${r%%/*} n=${1#*/issues/} n=${n%%/*}; if [ "$r" = r ]; then echo "$n"; else echo "$r.$n"; fi; }
+if [ "$1 ${2:-}" = "api -X" ]; then
+  m=$3 p=$4 v=""; k=$(key "$p"); shift 4
+  case "$m $p" in
+    "POST repos/o/r/issues")
+      echo "create $*" >>"$FX/writes"
+      n=90; while [ -e "$FX/title-$n" ]; do n=$((n + 1)); done
+      while [ $# -gt 0 ]; do case "$2" in
+        title=*) echo "${2#title=}" >"$FX/title-$n" ;;
+        body=*) echo "${2#body=}" >"$FX/body-$n" ;;
+        labels*) jq -n --arg l "${2#*=}" '[{name: $l}]' >"$FX/labels-$n" ;;
+      esac; shift 2; done
+      [ ! -e "$FX/fail-create" ] || fail "502 (HTTP 502)"
+      issue "$n" ;;
+    "POST "*/sub_issues) failing sub; v=${2#sub_issue_id=}; echo "sub-issue $v of $k" >>"$FX/writes"
+      if [ "$v" -ge 5000 ]; then c=x.$((v - 5000)); else c=$((v - 1000)); fi
+      echo "o/r/issues/$k" >"$FX/parent-$c" ;;
+    "POST "*/blocked_by) failing dep; echo "$k blocked by ${2#issue_id=}" >>"$FX/writes"; echo "${2#issue_id=}" >>"$FX/deps-$k" ;;
+    "DELETE "*/blocked_by/*) failing undep; echo "$k not blocked by ${p##*/}" >>"$FX/writes"
+      grep -vx "${p##*/}" "$FX/deps-$k" >"$FX/d2"; mv "$FX/d2" "$FX/deps-$k" ;;
+    "PATCH "*) failing close; echo "close $k $*" >>"$FX/writes"; touch "$FX/closed-$k" ;;
+    *) echo "unexpected gh write: $m $p" >&2; exit 9 ;;
+  esac
+  exit 0
+fi
 n=${3:-0}
 case "$*" in
+  "api repos/o/r/issues?state=all&labels="*)
+    [ ! -e "$FX/fail-list" ] || fail "Not Found (HTTP 404)"
+    for f in "$FX"/labels-*; do k=${f##*-}; case "$k" in *.*) ;; *) issue "$k" ;; esac; done |
+      jq -s --arg l "$(sed 's/.*labels=//; s/&.*//' <<<"$2")" '[.[] | select(any(.labels[]; .name == $l))]' ;;
+  "api repos/"*/dependencies/blocked_by*) k=$(key "$2")
+    while read -r id; do if [ "$id" -ge 5000 ]; then issue "x.$((id - 5000))"; else issue "$((id - 1000))"; fi; done < <(text "deps-$k" | grep . || true) | jq -s . ;;
+  "api repos/"*/issues/*) k=$(key "$2"); [ ! -e "$FX/unreadable-$k" ] || fail "Not Found (HTTP 404)"
+    [ ! -e "$FX/broken-$k" ] || fail "Server Error (HTTP 502)"; issue "$k" ;;
   "issue view"*)
-    [ ! -e "$FX/unreadable-$n" ] || { echo "HTTP 404" >&2; exit 1; }
-    l='[]'; [ ! -f "$FX/labels-$n" ] || l=$(cat "$FX/labels-$n")
-    s=OPEN; [ ! -e "$FX/closed-$n" ] || s=CLOSED
-    jq -n --slurpfile c "$FX/comments" --argjson l "$l" --arg s "$s" '{state: $s, labels: $l, comments: $c[0]}' ;;
+    jq -n --slurpfile c "$FX/comments" --argjson l "$(labels "$n")" '{labels: $l, comments: $c[0]}' ;;
   "issue comment"*)
     while [ $# -gt 0 ]; do [ "$1" != --body ] || b=$2; shift; done
+    echo comment >>"$FX/writes"
     jq --arg b "$b" '. + [{body: $b}]' "$FX/comments" >"$FX/c2" && mv "$FX/c2" "$FX/comments" ;;
-  "issue edit"*) echo "$*" >>"$FX/edits"
-    [[ "$*" != *--add-label* || ! -e "$FX/no-label-$n" ]] || { echo "'${*: -1}' not found" >&2; exit 1; } ;;
+  "issue edit"*) echo "$*" >>"$FX/edits"; echo "$*" >>"$FX/writes"
+    k=$n; [ "$5" = o/r ] || k=${5#*/}.$n
+    [[ "$*" != *--add-label* || ! -e "$FX/no-label-$k" ]] || { echo "'${*: -1}' not found" >&2; exit 1; }
+    f='. + [{name: $l}]'; [ "$6" = --add-label ] || f='map(select(.name != $l))'
+    labels "$k" | jq --arg l "$7" "$f" >"$FX/l2"; mv "$FX/l2" "$FX/labels-$k" ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
@@ -44,27 +99,224 @@ d() { "$SCRIPTS/decision.sh" "$@" --repo o/r; }
 dq() { "$SCRIPTS/decision-queue.sh" "$1" --file "$Q" "${@:2}"; }
 name_it() { "$SCRIPTS/tick.sh" set decisions-go-to "Owner questions" --quote "send all decisions to Owner questions" --repo o/r >/dev/null; }
 
-@test "record lists what waits on the decision, with an unblock for each, and only labels the open ones" {
-  mkdir -p "$ST" && touch "$FX/closed-33" "$FX/unreadable-34"
-  echo "- [ ] #12 which retry cap? — three / five — recommend: three — blocks #31, #32, o/x#33 and o/r#34 — meanwhile: three" >"$ST/decisions.md"
-  run d record --issue 12 --text "three" --blocks "#35 #31"
+writes() { cat "$FX/writes" 2>/dev/null || true; }
+# line ON: a decisions.md with one open question on #12 that the issues ON wait for.
+line() { mkdir -p "$ST"; echo "- [ ] #12 which retry cap? — three / five — recommend: three — blocks $1 — meanwhile: three" >"$ST/decisions.md"; }
+rec() { run d record --issue 12 --text "three" "$@"; }
+
+@test "record makes what waited a sub-issue of the decision's issue, across repositories, and takes blocked off (#848)" {
+  touch "$FX/closed-x.33" "$FX/unreadable-34"
+  line "#31, #32, o/x#33, o/x#36 and o/r#34"
+  rec --blocks "#35 #31"
   [ "$status" -eq 0 ]
   [ "$output" = "recorded decision on 12
-waiting on this decision (propose; apply only with the owner's yes):
-- #31: remove \`blocked\` if nothing else blocks it (open-blockers.sh --repo o/r 31)
-- #32: no \`blocked\` label; add the blocked_by link the answer implies, if it makes #32 wait on other work
-- o/x#33: closed; nothing to unblock
-- #34: could not be read; check it by hand
-- #35: no \`blocked\` label; add the blocked_by link the answer implies, if it makes #35 wait on other work
+waited on this decision:
+- #31: sub-issue of #12; \`blocked\` removed
+- #32: sub-issue of #12
+- o/x#33: closed; left alone
+- o/x#36: sub-issue of o/r#12
+- #34: could not be read; run this again
+- #35: sub-issue of #12
 labelled \`from-decision\`: #31
 labelled \`from-decision\`: #32
+labelled \`from-decision\`: o/x#36
 labelled \`from-decision\`: #35" ]
-  grep -q -- '--repo o/x' "$FX/calls"
-  # Only the decision's own label came off, and the closed and the unreadable issue were left alone.
-  [ "$(cat "$FX/edits")" = "issue edit 12 --repo o/r --remove-label needs-decision
+  [ "$(writes)" = "comment
+issue edit 12 --repo o/r --remove-label needs-decision
+sub-issue 1031 of 12
+issue edit 31 --repo o/r --remove-label blocked
 issue edit 31 --repo o/r --add-label from-decision
+sub-issue 1032 of 12
 issue edit 32 --repo o/r --add-label from-decision
+sub-issue 5036 of 12
+issue edit 36 --repo o/x --add-label from-decision
+sub-issue 1035 of 12
 issue edit 35 --repo o/r --add-label from-decision" ]
+}
+
+@test "running record again changes nothing and says the same; after a failure it does what is left (#848)" {
+  line "#31 #32"
+  touch "$FX/fail-sub"
+  rec
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"- #32: could not be made a sub-issue of #12; run this again"* ]]
+  rm "$FX/fail-sub"
+  # The line is ticked by now: the issues come from the log.
+  rec
+  [[ "$output" == *$'\n- #31: sub-issue of #12\n- #32: sub-issue of #12\n'* ]]
+  before=$(writes)
+  grep -qx 'sub-issue 1032 of 12' "$FX/writes"
+  first=$output
+  rec
+  [ "$output" = "$first" ]
+  [ "$(writes)" = "$before" ]
+  [ "$(grep -c $'\twaiting\t' "$ST/decisions.log")" -eq 1 ]
+}
+
+@test "blocked stays while something else blocks the issue, or that can't be read (#848)" {
+  line "#31 #32"
+  echo '[{"name":"blocked"}]' >"$FX/labels-32"
+  echo 1040 >"$FX/deps-31"
+  echo "Blocked by #41" >"$FX/body-32"; touch "$FX/broken-41"
+  rec
+  [[ "$output" == *$'\n- #31: sub-issue of #12; keeps `blocked`: #40\n'* ]]
+  [[ "$output" == *$'\n- #32: sub-issue of #12; keeps `blocked`: what blocks it could not be read; run this again\n'* ]]
+  [ "$(grep -c -- '--remove-label blocked' "$FX/writes" || true)" -eq 0 ]
+}
+
+@test "a blocked-by link to a decision's own issue goes with the answer; one to an issue with work stays (#848)" {
+  line "#31"
+  echo 1012 >"$FX/deps-31"
+  rec
+  [[ "$output" == *'- #31: sub-issue of #12; still blocked by #12, which is more than the decision: remove that link if only the answer was missing; keeps `blocked`: #12'* ]]
+  [ -s "$FX/deps-31" ]
+  echo "decision: the retry cap" >"$FX/title-12"
+  echo "Blocked by #12" >"$FX/body-31"
+  rec
+  [[ "$output" == *'- #31: sub-issue of #12; no longer blocked by #12; `blocked` removed; its text still says it is blocked by #12: edit that'* ]]
+  [ ! -s "$FX/deps-31" ]
+  grep -qx '31 not blocked by 1012' "$FX/writes"
+}
+
+@test "an issue that waits for another answer is marked blocked by it until that one is recorded (#848)" {
+  line "#31"
+  echo "- [ ] #12 which log level? — info / debug — recommend: info — blocks #31 #32 — meanwhile: info" >>"$ST/decisions.md"
+  rec --question "which retry cap?"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'- #31: sub-issue of #12; blocked by #12; still waits for an answer on #12'* ]]
+  [ "$(cat "$FX/deps-31")" = 1012 ]
+  [ "$(grep -c 'issue edit 31 .*--remove-label' "$FX/writes" || true)" -eq 0 ]
+  # The link this made goes with the last answer, though #12 is an issue with work of its own.
+  run d record --issue 12 --question "which log level?" --text "info"
+  [[ "$output" == *'- #31: sub-issue of #12; no longer blocked by #12; `blocked` removed'* ]]
+  [ ! -s "$FX/deps-31" ]
+}
+
+@test "an issue waiting for a question elsewhere keeps blocked, and an answer with an open part unblocks nothing (#848)" {
+  line "#31"
+  echo "- [ ] #13 which log level? — info / debug — recommend: info — blocks #31 — meanwhile: info" >>"$ST/decisions.md"
+  echo "- [ ] pause? — default taken (2026-11-01): no — recommend: no — overridable — blocks #31" >>"$ST/decisions.md"
+  rec
+  [[ "$output" == *'- #31: sub-issue of #12; still waits for an answer on #13 a question without an issue'* ]]
+  [ ! -e "$FX/deps-31" ]
+  name_it
+  d send --issue 14 --question "which host?" --option "a: x" --option "b: y" --blocks "#32" --meanwhile m >/dev/null
+  run d answer --id r1 --from "Owner questions" --said "a, for now" --covers "staging" --open "production"
+  [[ "$output" == *'- #32: sub-issue of #14; blocked by #14; still waits for an answer on #14'* ]]
+}
+
+@test "a parent is never replaced; a closed decision issue is linked by blocked-by instead (#848)" {
+  line "#31"
+  echo "o/r/issues/7" >"$FX/parent-31"
+  rec
+  [[ "$output" == *'- #31: keeps its parent o/r#7, so it is no sub-issue of #12; `blocked` removed'* ]]
+  [ "$(cat "$FX/parent-31")" = "o/r/issues/7" ]
+  [ ! -e "$FX/deps-31" ]
+  touch "$FX/closed-12"
+  rec
+  [[ "$output" == *'- #31: keeps its parent o/r#7, so it is no sub-issue of #12; blocked by #12, which is closed'* ]]
+  [ "$(cat "$FX/deps-31")" = 1012 ]
+}
+
+@test "pull requests take no link, and a decision issue that can't be read links nothing (#848)" {
+  line "#31 #32"
+  touch "$FX/pr-32"
+  rec
+  [[ "$output" == *"- #32: a pull request, which takes no link"* ]]
+  [ ! -e "$FX/parent-32" ]
+  line "#35"; touch "$FX/unreadable-12"
+  rec
+  [[ "$output" == *"- #35: not linked: #12 could not be read; run this again"* ]]
+  rm "$FX/unreadable-12"; touch "$FX/pr-12"
+  rec
+  [[ "$output" == *"- #35: not linked: #12 is a pull request"* ]]
+}
+
+@test "a link write that fails is named, and a rerun finishes it (#848)" {
+  line "#31"
+  echo "decision: cap" >"$FX/title-12"
+  echo 1012 >"$FX/deps-31"; touch "$FX/fail-undep"
+  rec
+  [[ "$output" == *"its blocked-by link to #12 could not be removed; run this again"* ]]
+  [ "$(grep -c 'issue edit 31 .*--remove-label' "$FX/writes" || true)" -eq 0 ]
+  rm "$FX/fail-undep"
+  rec
+  [[ "$output" == *'- #31: sub-issue of #12; no longer blocked by #12; `blocked` removed'* ]]
+  echo "- [ ] #12 which log level? — info / debug — recommend: info — blocks #32 — meanwhile: info" >>"$ST/decisions.md"
+  touch "$FX/fail-dep"
+  rec --none --blocks "#32"
+  [[ "$output" == *"could not be marked blocked by #12; run this again"* ]]
+}
+
+@test "--new-issue: a decision without an issue gets one, closed as decided, once (#848)" {
+  d default --question "pause merging?" --default "keep merging" >/dev/null
+  run d record --new-issue --question "Pause merging" --text "never pause" --blocks "#31 #32" --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == 'would record on a new issue "decision: Pause merging", closed as decided:'* ]]
+  [ ! -e "$FX/calls" ]
+  echo "o/r/issues/7" >"$FX/parent-32"
+  new() { run d record --new-issue --question "pause merging?" --text "never pause" --blocks "#31 #32"; }
+  new
+  [ "$status" -eq 0 ]
+  [ "$output" = "recorded decision on 90
+waited on this decision:
+- #31: sub-issue of #90; \`blocked\` removed
+- #32: keeps its parent o/r#7, so it is no sub-issue of #90; blocked by #90, which is closed
+labelled \`from-decision\`: #31
+labelled \`from-decision\`: #32" ]
+  [ "$(cat "$FX/title-90")" = "decision: pause merging?" ]
+  [ "$(jq -r '.[].name' "$FX/labels-90")" = decided ]
+  grep -qx 'close 90 -f state=closed -f state_reason=completed' "$FX/writes"
+  [[ "$(jq -r '.[0].body' "$FX/comments")" == "Owner decision (2026-11-08): never pause"* ]]
+  grep -q '^- \[x\] #90 pause merging? — default taken' "$ST/decisions.md"
+  before=$(writes)
+  new
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\n- #31: sub-issue of #90\n- #32: keeps its parent o/r#7, '*"which is closed"* ]]
+  [ "$(writes)" = "$before" ]
+}
+
+@test "--new-issue: an issue made by a run that failed is found by its marker, not made again (#848)" {
+  touch "$FX/fail-create"
+  new() { run d record --new-issue --text "$1"; }
+  new "use one crate"
+  [ "$status" -eq 9 ]
+  [ ! -e "$ST/decisions.log" ]
+  rm "$FX/fail-create"; touch "$FX/fail-list"
+  new "use one crate"
+  [ "$status" -eq 9 ]
+  [[ "$output" == *"nothing recorded"* ]]
+  rm "$FX/fail-list"; touch "$FX/fail-close"
+  new "use one crate"
+  [ "$status" -eq 5 ]
+  [ "$output" = "decision recorded on 90 but closing the issue failed; rerun to finish" ]
+  rm "$FX/fail-close"
+  new "use one crate"
+  [ "$status" -eq 0 ]
+  [ "$output" = "recorded decision on 90" ]
+  [ "$(grep -c '^create ' "$FX/writes")" -eq 1 ]
+  [ "$(jq length "$FX/comments")" -eq 1 ]
+  [ -e "$FX/closed-90" ]
+}
+
+@test "--new-issue is refused for a question that has an issue or is not there, and with a way to name an issue (#848)" {
+  line "#31"
+  run d record --new-issue --question "which retry cap?" --text three
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"the question is on #12 already"* ]]
+  run d record --new-issue --question "which colour?" --text three
+  [ "$status" -eq 3 ]
+  for a in "--issue 12" "--id r1" --all --none; do
+    # shellcheck disable=SC2086 # a flag and its value
+    run d record --new-issue $a --text three
+    [ "$status" -eq 2 ]
+  done
+  run d record --text three
+  [ "$status" -eq 2 ]
+  # A secret stops it before the issue is made: the title would carry it.
+  run d record --new-issue --text "use ghp_$(printf 'a%.0s' {1..36})"
+  [ "$status" -eq 11 ]
+  [ ! -e "$FX/writes" ]
 }
 
 @test "from-decision: an issue that has it is not edited, and each repository's own name for it is used (#847)" {
@@ -105,11 +357,12 @@ issue edit 36 --repo o/y --add-label from-decision" ]
   run d answer --id r1 --from "Owner questions" --said "Three, and revisit in March" --covers "the API client"
   [ "$status" -eq 0 ]
   [[ "$output" == *"recorded relayed decision r1 on 31"* ]]
-  [[ "$output" == *$'waiting on this decision (propose; apply only with the owner\'s yes):\n- #31: remove `blocked`'*$'\n- #32: no `blocked` label'* ]]
+  [[ "$output" == *$'waited on this decision:\n- #31: the decision is on it; `blocked` removed\n- #32: sub-issue of #31\n'* ]]
   [[ "$output" == *$'\nlabelled `from-decision`: #31\nlabelled `from-decision`: #32' ]]
   # The comment quotes the owner exactly.
   [[ "$(jq -r '.[0].body' "$FX/comments")" == 'Owner decision (2026-11-08), relayed: "Three, and revisit in March"'* ]]
-  [ "$(cat "$FX/edits")" = "issue edit 31 --repo o/r --add-label from-decision
+  [ "$(cat "$FX/edits")" = "issue edit 31 --repo o/r --remove-label blocked
+issue edit 31 --repo o/r --add-label from-decision
 issue edit 32 --repo o/r --add-label from-decision" ]
   dq mark --id q1 --answered >/dev/null
   run dq add --repo o/r --question "Which retry cap" --option "a: x" --option "b: y" --blocks "#31"
@@ -133,7 +386,7 @@ issue edit 32 --repo o/r --add-label from-decision" ]
   [ "$cmd" != "${lines[1]}" ]
   run eval "\"\$SCRIPTS/decision.sh\" ${cmd#decision.sh } 'Three, for now'"
   [ "$status" -eq 0 ]
-  [[ "$output" == "recorded decision on 31"$'\n'*"- #31: remove \`blocked\`"*"- #32: no \`blocked\` label"* ]]
+  [[ "$output" == "recorded decision on 31"$'\n'*"- #31: the decision is on it"*"- #32: sub-issue of #31"* ]]
   [[ "$(jq -r '.[0].body' "$FX/comments")" == "Owner decision (2026-11-08): Three, for now"* ]]
   # Its own line is ticked, the other one stays open, and so does needs-decision.
   [ "$(grep -c '^- \[x\] #31 retry "three" or $(echo five)? — three / five — ' "$ST/decisions.md")" -eq 1 ]

@@ -159,10 +159,10 @@ are asked the same way, after the queue's top one if it unblocks more.
 since it was queued. If it is the same decision, drop it from the queue (`mark --dropped`).
 
 Then `"$D/decision-queue.sh" mark --file "$STATE/decisions-queue.md" --id qN --answered`, or
-`--dropped --why TEXT` for one nobody needs answered. `record` and `answer` list the issues that wait
-on the decision, each with the unblock to propose: remove `blocked` once nothing else blocks it, or
-add the `blocked_by` link the answer implies. They only add `from-decision` to them: put the
-unblocks in the next plan, and apply it only with a yes.
+`--dropped --why TEXT` for one nobody needs answered. `record` and `answer` link the issues that waited
+to the decision's issue, label them `from-decision`, and take `blocked` off where nothing else blocks
+them (`../orchestrate/owner-decisions.md`). They print one line per issue: run the command again where a line says so,
+and put what it leaves to you (a parent it kept, a link that may mean more) in the next plan.
 
 ## Rules
 

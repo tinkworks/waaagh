@@ -62,6 +62,11 @@ STUB
 #!/bin/sh
 echo "supersede-label $*" >>"$FX/calls"; cat "$FX/supersede" 2>/dev/null || true; exit "$(cat "$FX/supersede-rc" 2>/dev/null || echo 0)"
 STUB
+  # issue-ref: output from $FX/refs; fails when $FX/refs-fail exists.
+  cat >"$ST/issue-ref.sh" <<'STUB'
+#!/bin/sh
+echo "issue-ref $*" >>"$FX/calls"; [ ! -f "$FX/refs-fail" ] || exit 3; cat "$FX/refs" 2>/dev/null || true
+STUB
   cat >"$ST/shipped-blocked.sh" <<'STUB'
 #!/bin/sh
 echo "shipped-blocked $*" >>"$FX/calls"; cat "$FX/shipped" 2>/dev/null || true
@@ -101,6 +106,20 @@ mp() { run "$SCRIPTS/merge-pass.sh" --repo o/r "$@"; }
   grep -qx 'extra= 30 ' "$FX/calls"                       # priority PRs classified off-page too
   grep -q '^hold check --repo o/r --release$' "$FX/calls"
   grep -q '^shipped-blocked --repo o/r --rows ' "$FX/calls"
+}
+
+@test "a PR that names no issue is reported once per pass and still merges (#848)" {
+  echo 'no-issue-ref #7 add "Fixes #N", or "Part of #N" when it is one of several' >"$FX/refs"
+  mp
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = 'no-issue-ref #7 add "Fixes #N", or "Part of #N" when it is one of several' ]
+  [ "${lines[1]}" = "merged 7" ]
+  [ "$(grep -c '^issue-ref --repo o/r --rows ' "$FX/calls")" -eq 1 ]
+  touch "$FX/refs-fail"
+  mp
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "note issue-ref unknown (the open PRs could not be read)" ]
+  [ "${lines[1]}" = "merged 7" ]
 }
 
 @test "--cap stops the pass; a refused merge and a device hold are held, the pass goes on" {

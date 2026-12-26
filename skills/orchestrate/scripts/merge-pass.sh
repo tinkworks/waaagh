@@ -38,6 +38,8 @@
 #      superseded-candidate always), the
 #      priority file's PRs and every approved PR (review-ledger.sh shipped) in PR_READY_EXTRA; a short page is reported (`note pr-ready ...`), and
 #      shipped-blocked.sh prints each approved PR that is not READY.
+#      issue-ref.sh names each PR whose description has neither a closing reference nor `Part of #N` (#848): reported,
+#      never held.
 #   Serial groups: <state dir>/serial-groups, `NAME REGEX` per line; PRs whose title matches REGEX
 #      (extended, any case) merge one per pass (`hold <n> serial:NAME (one merge per pass)`).
 #      A PR whose only red check is the approval gate (APPROVAL_CHECK in <state dir>/approval-refresh.env,
@@ -49,6 +51,7 @@
 #      Then pr-merge.sh --pr N --head H. After a merge the rows are read again (mergeability of
 #      the others changes); `outage:` from pr-merge.sh ends the pass.
 # Output, one line each: `merged <n>` | `hold <n> <reason>` | `would merge <n>` (--dry-run)
+#   | `no-issue-ref #<n> ...` (issue-ref.sh), or `note issue-ref unknown (...)` when it could not read the PRs
 #   | `refresh <n> <head> only red check: <name> (approval-refresh.sh ...)`
 #   | `main <main-health line>` (main red or unknown: reported, the pass goes on)
 #   | `untested=<k|unknown> since=<sha> ...` (--max-untested: reported, the pass goes on) | `stop outage <line>`,
@@ -251,6 +254,9 @@ fi
 # Approved PRs that are not READY: a refresh row already says why, so it is not repeated as blocked.
 orch_run shipped-blocked.sh --repo "$repo" --rows "$rowfile" 2>/dev/null |
   RR="$refresh_rows" awk 'BEGIN { n = split(ENVIRON["RR"], l, "\n"); for (i = 1; i <= n; i++) { split(l[i], f, " "); if (f[1] != "") skip["#" f[1]] = 1 } } !($2 in skip)' || true
+# PRs that name no issue (#848): said before they merge, and nothing waits for it.
+if refs=$(orch_run issue-ref.sh --repo "$repo" --rows "$rowfile" 2>/dev/null); then [[ -z "$refs" ]] || printf '%s\n' "$refs"
+else echo "note issue-ref unknown (the open PRs could not be read)"; fi
 while ((merged < cap)); do
   next="" head=""
   while read -r n h; do

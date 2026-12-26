@@ -111,7 +111,7 @@ waits and the owner answers in one place.
 ```
 
 It is a line of `owner-settings.md`, so it survives a compaction. While it is set, `decision.sh
-batch` lists what to send and what is waiting instead of asking. The decision session asks from the
+batch` lists what to send and what is waiting, there or in this chat, instead of asking. The decision session asks from the
 messages it got: each has the id, the options and what they cost. It doesn't run `batch --here`, whose
 list has none of these; that is for asking in the working session's own chat although a session is named.
 
@@ -134,11 +134,13 @@ default (below). `decisions.md` is the list. `sent` prints each question's state
 | `withdrawn` | nobody needs the answer any more |
 | `unsent` | the session was gone; the question is still open here |
 
-`send` refuses a question that is on the list as sent or answered. It also refuses a second open
-question on the same issue, unless `--another` says it is a different decision. Compare by meaning
-too: the script recognizes the same words, not the same question in other words. When a question
-is no longer needed, run `"$SCRIPTS/decision.sh" withdraw --id rN --why "<reason>"` and pass on the
-line it prints.
+`send` refuses a question that is on the list as sent, asked here or answered, on this issue or
+another. It also refuses a second question on an issue while one sent there is open, unless
+`--another` says it is a different decision. Compare by meaning too: the script recognizes the same
+words, not the same question in other words. When a question is no longer needed, run
+`"$SCRIPTS/decision.sh" withdraw --id rN --why "<reason>"` and pass on the line it prints. A question
+asked in this chat (`send --here`, `decision-queue.sh ask --here`) has no id: withdraw it with
+`--issue N --question "<question>"` instead of `--id rN`.
 
 **An answer** comes back as `ANSWER rN`. Record it at once, but only when it came from the session
 the question was sent to. `--from` is the name of the session that really sent you the message, not

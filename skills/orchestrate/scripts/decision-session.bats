@@ -266,6 +266,61 @@ comments() { jq length "$FX/comments"; }
   [ "$(d sent | cut -f1,3 | tr '\t\n' '  ')" = "r1 withdrawn r2 sent " ]
 }
 
+@test "a question asked here is withdrawn by its issue and text, and then blocks no issue" {
+  ask 12 "which retry cap?" --here
+  ask 12 "which port?" --here
+  # Asked here blocks the question everywhere, and the refusal says how to close it.
+  run ask 13 "Which retry cap" --here
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"already asked on #12 (here): which retry cap? ("*"withdraw --issue 12 --question Q --why TEXT"* ]]
+  run ask 12 "which retry cap?" --here
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"already asked here: #12 which retry cap? ("*"withdraw --issue 12 "* ]]
+  cp "$ST/decisions.md" "$BATS_TEST_TMPDIR/before"
+  # Another issue, another question, and a call that names it by halves or twice change nothing.
+  run d withdraw --issue 13 --question "which retry cap?" --why x
+  [ "$status" -eq 3 ]
+  [[ "$output" == *'#13 has no open question "which retry cap?" that was asked here'* ]]
+  run d withdraw --issue 12 --question "which color?" --why x
+  [ "$status" -eq 3 ]
+  for a in "--issue 12" "--question q" "--id r1 --issue 12" "--id r1 --question q" ""; do
+    # shellcheck disable=SC2086
+    run d withdraw $a --why x
+    [ "$status" -eq 2 ] || { echo "accepted: $a"; false; }
+  done
+  run d withdraw --issue 12 --question "which retry cap?"
+  [ "$status" -eq 2 ]
+  cmp "$ST/decisions.md" "$BATS_TEST_TMPDIR/before"
+  run d withdraw --issue 12 --question "Which  retry CAP" --why "settled in #40"
+  [ "$status" -eq 0 ]
+  [[ "$output" == "withdrew #12 "* ]]
+  [ "$(sed -n 1p "$ST/decisions.md")" = "- [x] #12 which retry cap? — three / five — recommend: three — blocks #31 — meanwhile: three, easy to change later — asked here (2026-11-08) — withdrawn (2026-11-08): settled in #40" ]
+  [ "$(sed -n 2p "$ST/decisions.md")" = "$(sed -n 2p "$BATS_TEST_TMPDIR/before")" ]
+  run d withdraw --issue 12 --question "which retry cap?" --why again
+  [ "$status" -eq 3 ]
+  run ask 13 "which retry cap?" --here
+  [ "$status" -eq 0 ]
+  # One that was sent has an id, and is withdrawn by it: its session must hear of it.
+  name_it
+  ask 14 "which log level?" >/dev/null
+  run d withdraw --issue 14 --question "which log level?" --why x
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"withdrawn by its id"* ]]
+  [ ! -e "$FX/calls" ]
+}
+
+@test "batch lists a question asked in this chat, also while a decision session is named" {
+  ask 12 "which retry cap?" --here
+  name_it
+  run d batch
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'Asked in this chat, waiting for the owner ('*$'):\n   - #12 which retry cap?' ]]
+  [[ "$output" != *"no open decisions"* && "$output" != *"Not sent yet"* ]]
+  d withdraw --issue 12 --question "which retry cap?" --why x >/dev/null
+  run d batch
+  [[ "$output" == *"no open decisions" && "$output" != *"retry cap"* ]]
+}
+
 @test "a named session that is gone: questions stay open, sending stops until the owner names one again" {
   name_it
   run d gone

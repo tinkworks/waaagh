@@ -49,6 +49,7 @@ marketplaces do not auto-update by default; turn it on under `/plugin` → Marke
 | `skills/orchestrate/subagent-hygiene.md` | Background subagent hygiene: premise-first, monitor-free, line-budgeted briefs; stop message vs `TaskStop` for closed or noisy lanes; model choice by role |
 | `skills/orchestrate/roles/` | Brief templates for the standing roles: merge bot, rebase bot, hygiene bot, local sweep, verify batch, verification, implementation lane, PR doctor, conflict lane, reviewer |
 | `skills/orchestrate/host-load.md` | Host load: lane admission thresholds, acting on the load's cause (Spotlight/`fseventsd`, lanes, other), the worktree budget, the `.noindex` worktree root Spotlight skips, never removing a worktree that is a live process's cwd |
+| `skills/orchestrate/tinkworks-tools.md` | Read first on a `tinkworks/*` repository: working with mek and the tinkworks tools, what their own docs don't say, and the rules their reviews taught |
 | `skills/orchestrate/scripts/` | The scripts below, with stubbed-`gh` self-tests |
 | `skills/travel-routines-create/`, `-refine/`, `-teardown/` | Skills to set up, change and remove a repository's six traveling-mode cloud routines (`skills/orchestrate/routines.md`) |
 | `skills/orchestrate/briefs/` | The implement, repair and review briefs `cloud-dispatch.sh briefs install` writes into a repository for cloud routines and Hive workers, versioned (`versions.tsv`) and capped in size |

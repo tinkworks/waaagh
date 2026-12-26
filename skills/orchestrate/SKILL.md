@@ -253,7 +253,9 @@ Subagents share none of your context; each brief stands alone. For the standing 
 templates in `roles/` (see `roles/README.md`): fill the placeholders once into
 `<state dir>/briefs/`, keep repository-specific rules in `<state dir>/lane-rules.md`, and pass each
 pass's inputs in a short prompt ("Read `<state>/briefs/lane-prompt.md` and `lane-rules.md`, then:
-…"), never the rules pasted again.
+…"), never the rules pasted again. On a `tinkworks/*` repository, read
+[tinkworks-tools.md](tinkworks-tools.md) first, and point a brief to it instead of repeating what it
+says about mek and the tools.
 
 **Implementation spec** (to a lane; `roles/implementation-lane.md` wraps it). The model is the
 Agent call's `model` (Sonnet or Opus, per the routing table), not a line in the spec:

@@ -113,7 +113,8 @@
 #           Closed ones are left alone, and pull requests take no link. Each open one also gets the label
 #           `from-decision` (#847): its work implements a recorded decision. A repository's own name for it
 #           (or for `decided`) is the line "from-decision<TAB>NAME" of labels.tsv in that repository's state
-#           dir. A link or label that can't be written is named, with GitHub's reason when a rerun won't help, and is no failure of the decision.
+#           dir. A link or label that can't be written is named, a link with GitHub's reason when a rerun
+#           won't help, and is no failure of the decision.
 #   the line "Decision: <id>" (after record and answer, #849; its form: _decision_line.sh): the comment that
 #           records the decision ends with it, and each open issue that waited gets a comment that is
 #           only this line, once: rN when the question has an id, else #N, the issue it is recorded on.
@@ -339,7 +340,8 @@ partial_lines() {
 }
 
 # record_pick: sets picked to the open decisions.md lines that this decision answers (a line answered only
-# in part counts as open), and keep_label=yes when others on the issue stay open, or with --none. Exit 3 when it can't tell which ones.
+# in part counts as open), and keep_label=yes when others on the issue stay open, or with --none. Exit 3 when it
+# can't tell which ones.
 record_pick() {
   local l want="" this hits=0 open=0 ticks=0 list="" nl=$'\n' partial
   picked=""
@@ -853,10 +855,10 @@ link_waiting() {
 # waiting_line: link_waiting's step for one open issue (r, wrp, wn): the comment with the Decision lines that
 # no comment of ours, an owner or a member has there yet.
 waiting_line() {
-  local want=("${decision_refs[@]}") new=() com has i text
+  local lines=("${decision_refs[@]}") new=() com has i text
   if [[ "$wrp" != "$repo" ]]; then
     # An rN means nothing there, and the reference names this repository.
-    want=("$repo#$issue")
+    lines=("$repo#$issue")
     [[ -n "$public" ]] || public=$(exec 8>&-; orch_read_retry 3 gh api "repos/$repo" 2>/dev/null | jq -r '.private == false' 2>/dev/null) || public=""
     if [[ "$public" != true ]]; then
       public=no unlined+=$'\n'"no Decision line on $r: $repo is not known to be public, and the line would name it"
@@ -866,7 +868,7 @@ waiting_line() {
   com=$(exec 8>&-; orch_read_retry 3 gh issue view "$wn" --repo "$wrp" --json comments) ||
     { unlined+=$'\n'"no Decision line on $r: its comments could not be read; run this again"; return 0; }
   has=" $(jq -r "$ORCH_BY_OWNER_JQ$ORCH_DECISION_JQ"'[.comments[]? | select(by_owner or .viewerDidAuthor == true) | .body | decision_ids[]] | join(" ")' <<<"$com") "
-  for i in "${want[@]}"; do [[ "$has" == *" $i "* ]] || new+=("$i"); done
+  for i in "${lines[@]}"; do [[ "$has" == *" $i "* ]] || new+=("$i"); done
   if ((${#new[@]})); then
     text=$(decision_lines "${new[@]}")
     gh issue comment "$wn" --repo "$wrp" --body "$text" >/dev/null 2>&1 8>&- || {
@@ -874,7 +876,7 @@ waiting_line() {
       return 0
     }
   fi
-  lined+=$'\n'"Decision line on $r: ${want[*]}"
+  lined+=$'\n'"Decision line on $r: ${lines[*]}"
 }
 
 # own_issue: the issue of a decision that has none (record --new-issue), found again or made, in

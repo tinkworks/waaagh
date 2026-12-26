@@ -36,7 +36,10 @@
 #            on the PR as a COMMENT review (`gh pr review --comment`; never approve or request
 #            changes), with a hidden marker so the same PR, --head and verdict posts once. Whose
 #            account posts it is gh's auth: point it at a bot (GH_TOKEN, or a gh shim) to post as
-#            the bot. A failed post warns and leaves the exit code alone.
+#            the bot. A failed post warns and leaves the exit code alone. erk scans the findings
+#            first (#759): on a finding, or when erk is missing or fails, they are not posted, with
+#            the same warning. Only where ORCHESTRATE_GH_API=rest is set (a cloud session) and erk
+#            is not installed are they posted unscanned, and stderr says so.
 #   check    the header validation `record` runs on --findings, with no side effects: nothing is
 #            written to the state dir, ledger, holds or GitHub, and --pr/--head are not needed.
 #            Exit 0 when `record` would accept the findings' headers (--verdict defaults to ship;
@@ -101,6 +104,8 @@ set -euo pipefail
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority normal
 
 usage() { orch_usage >&2; exit 2; }
@@ -323,9 +328,9 @@ hold_after() {
 
 # post_review: post the findings file on the PR as a COMMENT review (never approve or request
 # changes), marked so the same PR, head and verdict is posted once. A failed post only warns: the
-# ledger row is the gate, the review is for people reading the PR.
+# ledger row is the gate, the review is for people reading the PR. So does a finding of erk's (#759).
 post_review() {
-  local mark body rc=0 revs
+  local mark body text rc=0 revs
   [[ -f "$findings" && -r "$findings" ]] || { echo "warning: review not posted: could not read $findings" >&2; return 0; }
   mark="<!-- waaagh-review pr=$pr head=${head:--} verdict=$verdict -->"
   if [[ -n "$head" ]]; then
@@ -335,12 +340,14 @@ post_review() {
       return 0
     fi
   fi
+  text=$(head -c 60000 "$findings")
+  outgoing_refuse_cloud "review text for PR $pr" "$text" "take it out of $findings and record the verdict again" ||
+    { echo "warning: review not posted on PR $pr; the verdict is still recorded" >&2; return 0; }
   body=$(mktemp "${TMPDIR:-/tmp}/waaagh-review.XXXXXX") || { echo "warning: review not posted: no temp file" >&2; return 0; }
   {
     # shellcheck disable=SC2016 # the backticks are Markdown, not expansions
     printf '**waaagh review**: `%s`%s\n\n' "$verdict" "${head:+ at \`$head\`}"
-    head -c 60000 "$findings"
-    printf '\n\n%s\n' "$mark"
+    printf '%s\n\n%s\n' "$text" "$mark"
   } >"$body"
   if gh pr review "$pr" --repo "$repo" --comment --body-file "$body" >/dev/null 2>&1; then
     echo "posted: review comment on PR $pr"

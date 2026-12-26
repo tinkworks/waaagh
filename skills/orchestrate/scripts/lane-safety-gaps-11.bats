@@ -229,6 +229,27 @@ each() {
   done_
 }
 
+@test "a [[ ]] that starts a function body or a case branch is a pattern; one that is an operand is not (#768)" {
+  each allow "" 'is_work() { [[ $1 =~ ^(work|fix)/[0-9]+ ]]; }' 'function is_work { [[ $1 =~ ^(work|fix)/[0-9]+ ]]; }' 'is_ver() { [[ $1 =~ ^(v|V)[0-9]{1,3}$ ]]; }' \
+    'case $x in (a) [[ $b =~ ^(a|b)/[0-9]+ ]] && ls ;; esac' 'function f() { [[ $1 =~ ^(a|b)/[0-9]+ ]]; }' 'f () { [[ $1 =~ ^(a|b)/[0-9]+ ]]; }' 'f(){ [[ $1 =~ ^(a|b)/[0-9]+ ]]; }' \
+    'f() [[ $1 =~ ^(a|b)/[0-9]+ ]]' 'f() ( [[ $1 =~ ^(a|b)/[0-9]+ ]] )' 'f() { if [[ $1 =~ ^(a|b)/[0-9]+ ]]; then ls; fi; }' 'ls; f() { ! [[ $1 =~ ^(a|b)/[0-9]+ ]]; }' \
+    '(case $x in a) [[ $b =~ ^(a|b)/[0-9]+ ]] && ls ;; b) [[ $b =~ ^(a|b)/[0-9]+ ]] ;; esac)' $'case $x in\n  (a|c) ls ;;\n  (b) [[ $b =~ ^(a|b)/[0-9]+ ]] ;;\nesac' \
+    'f() { case $1 in (a) case $2 in (b) ls ;; esac ;; (c) [[ $1 =~ ^(a|b)/[0-9]+ ]] ;; esac; }' 'if (ls) then [[ $b =~ ^(a|b)/[0-9]+ ]]; fi' \
+    'if (( a > 1 )) then [[ $b =~ ^(a|b)/[0-9]+ ]]; fi' 'for ((i=0;i<3;i++)) do [[ $b =~ ^(a|b)/[0-9]+ ]]; done' 'if [[ $a ]] then [[ $b =~ ^(a|b)/[0-9]+ ]]; fi'
+  each deny "[ls-cmd-expansion]" 'f() { /bin/r? -rf ~; }' 'f() /bin/r? -rf ~' 'function f { /bin/r? -rf ~; }' 'f() { [[ a ]]; /bin/r? -rf ~; }' 'f() { [[ a ]] || /bin/r? -rf ~; }' \
+    'x=() [[ a || /bin/r? -rf ~ ]]' 'x+=() [[ a || /bin/r? -rf ~ ]]' 'echo <() [[ a || /bin/r? -rf ~ ]]' 'echo @() [[ a || /bin/r? -rf ~ ]]' 'echo @(a) [[ a || /bin/r? -rf ~ ]]' \
+    'echo function f { [[ a || /bin/r? -rf ~ ]]' 'echo case x in (a) [[ a || /bin/r? -rf ~ ]]' '"case" x in (a) [[ a || /bin/r? -rf ~ ]]' 'echo <(case x in a) ls;; esac) [[ a || /bin/r? -rf ~ ]]' \
+    'case x in (x) /bin/r? -rf ~;; esac' 'case x in (x) ls;; (y)/bin/r? -rf ~;; esac' 'case x in (x) echo [[ a || /bin/r? -rf ~ ]];; esac' '(case x in x) echo (a) [[ a || /bin/r? -rf ~ ]];; esac)' \
+    'if (ls) then /bin/r? -rf ~; fi' "sh -c 'f() { [[ a || /bin/r? -rf ~ ]]; }'"
+  done_
+}
+
+@test "a command in a <( ) in an array is judged; the array's own words are not (#768)" {
+  each deny "[ls-cmd-expansion]" 'x=(<(/bin/r? -rf ~/y))' 'x=(a/* <(ls) <(/bin/r? -rf ~/y))' 'x=(<(y=(<(/bin/r? -rf ~/y))))' 'x=(<(ls)); /bin/r? -rf ~/y'
+  each allow "" 'x=(<(ls) src/*.rs b)' 'x=(src/*.rs b)' 'x=(<(ls src/*.rs) out/*.txt b)' 'x=(<(y=(src/*.rs b)) src/*.rs b)'
+  done_
+}
+
 @test "silencing a group, a shell or the rest of the line silences the rm in it (#768)" {
   local c
   for c in '{ rm -rf ~/y; } 2>/dev/null' '(rm -rf ~/y) 2>/dev/null' 'bash -c "rm -rf ~/y" >/dev/null' 'exec 2>/dev/null; rm -rf ~/y' 'eval rm -rf ~/y 2>/dev/null' \

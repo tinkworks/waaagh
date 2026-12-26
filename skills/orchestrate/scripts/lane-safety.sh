@@ -2547,6 +2547,7 @@ tokenize() {
     for (k in w) SK[w[k]] = 1
     split("ls cat head tail wc grep egrep fgrep rg sed awk jq sort uniq cut tr diff cmp comm stat file du echo printf test [ cp mv rm ln mkdir touch chmod tee basename dirname realpath readlink shasum sha256sum md5sum shellcheck bats", w, " ")
     for (k in w) OPR[w[k]] = 1
+    FNM = "^[A-Za-z_][A-Za-z0-9_:.-]*$"
     G = 0; B = 0; nd = 0; nh = 0; psn = 0; top = 0; nmk = 0
   }
   # plain(t): every shell reads t alike, each command in it is one that sets no variable, and its
@@ -2643,7 +2644,7 @@ tokenize() {
       if (word != "{" && word != "}" && ((wb > 0 && substr(word, 1, 1) == "{") || wb < 0)) doubt("a { or } that only some shells read as a word of its own; put blanks around it")
       if (CT && top && word ~ /^-[A-Za-z]+$/ && substr(cts, cpos - length(word), length(word)) == word) { ps_a[++psn] = cpos - length(word); ps_b[psn] = cpos - 1; ps_t[psn] = ntok + 1 }
       toks = toks (ntok ? US : "") word; xf = xf (wx ? "1" : "0"); qf = qf (wq ? "1" : "0"); ntok++; last = word
-      if (kp || db) wkind()
+      if (kp || db || cn) wkind()
       word = ""; have = 0
     }
     wx = 0; wq = 0; wb = 0
@@ -2654,11 +2655,24 @@ tokenize() {
   # db: inside a [[ ]] that [[ opened as a keyword (unquoted, where a command starts), dbp the paren
   # depth it opened at. hw: this command runs none of its operands (OPR, a git file command, the words
   # of `for NAME in`). kp: 1 where a command starts, 2 after an assignment, 3 and 4 after for and its
-  # name, 5 after git, 0 once settled.
+  # name, 5 after git, 6 after function, 7 after its name, 8 and 9 after case and its subject, 10 after a
+  # subshell, a (( )) or a [[ ]], where a then or a do may follow, 0 once settled.
+  # fnt: the token that may name a function, if a () comes next. cn: the open cases; cst: 1 where a
+  # pattern starts, 2 in one, 4 in one that began with a (, 3 in a branch; cdp: the paren depth of the case.
   function wkind() {
-    if (db && word == "]]" && !wq) db = 0
+    if (cn && cst[cn] != 3) { if (cst[cn] == 1) { if (word == "esac" && !wq) cn--; else cst[cn] = 2 } kp = 0; return }
+    if (db && word == "]]" && !wq) { db = 0; kp = 10; return }
+    if (kp == 10) { kp = !wq && (word in SK); if (word == "esac" && !wq && cn) cn--; return }
     if (kp == 1 && !wq && (word in SK)) return
+    if ((kp == 1 || kp == 6) && !wq && !db && word ~ FNM) fnt = ntok
     if (kp == 1 && !wq && word == "[[") { db = 1; dbp = pd; kp = 0 }
+    else if (kp == 1 && !wq && !db && word == "function") kp = 6
+    else if (kp == 6) kp = 7
+    else if (kp == 7) kp = !wq && word == "{"
+    else if (kp == 1 && !wq && !db && word == "case") kp = 8
+    else if (kp == 8) kp = 9
+    else if (kp == 9) { if (word == "in" && !wq) { cst[++cn] = 1; cdp[cn] = pd } kp = 0 }
+    else if (kp == 1 && !wq && word == "esac" && cn) { cn--; kp = 0 }
     else if (kp == 1 && !wq && word ~ /^(for|foreach|select)$/) kp = 3
     else if (kp == 3) kp = 4
     else if (kp == 4) { hw = word == "in" && !wq; kp = 0 }
@@ -2830,7 +2844,9 @@ tokenize() {
     else if (term ~ /^(&&|\|\||\||&|;|nl)$/) put("op\036" term "\036\036")
     # A [[ ]] runs on past && and ||, a line end after one, and a | in its parens; never past the rest.
     if (db && term !~ /^(sub|&&|\|\|)$/ && !(term == "|" && pd > dbp) && !(term == "nl" && !ntok && lop ~ /^(&&|\|\|)$/)) db = 0
-    lop = term; cs = db; ct = 0; hw = 0; kp = 1
+    # After a ;; (;& ;;& ;|) comes the next pattern of the case.
+    if (cn && cst[cn] == 3 && !ntok && lop == ";" && term ~ /^[;&|]$/) cst[cn] = 1
+    lop = term; cs = db; ct = 0; hw = 0; kp = 1; fnt = 0
     toks = ""; ntok = 0; cmdsubs = ""; last = ""; xf = ""; qf = ""
   }
   function optok(o) { flush(); kp = 0; toks = toks (ntok ? US : "") OP o; xf = xf "0"; qf = qf "0"; ntok++; last = OP o }
@@ -3064,9 +3080,9 @@ tokenize() {
   # scan(s): the commands of s. Where << is a shift or a pattern, not a heredoc (#644 review): in an
   # arithmetic command (( )) (pa: the paren depth pd it opened at), $[ ] (sb) or ${ } (sbr); a <<
   # there (sh) followed by a line end before it closes is refused, as a heredoc might start there.
-  function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip, hq, hb, rb, r, p, e, nx, pa, sb, sh, bq, bs, p0, am, g) {
+  function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip, hq, hb, rb, r, p, e, nx, pa, sb, sh, bq, bs, p0, am, g, fn, cb, gk) {
     sq = 0; dq = 0; word = ""; have = 0; toks = ""; ntok = 0; nhd = 0; wantdelim = 0; cmdsubs = ""; xf = ""; wx = 0; qf = ""; wq = 0; nout = 0
-    pd = 0; pa = 0; sb = 0; sbr = 0; sh = 0; wb = 0; db = 0; dbp = 0; cs = 0; ct = 0; hw = 0; kp = 1; lop = ""
+    pd = 0; pa = 0; sb = 0; sbr = 0; sh = 0; wb = 0; db = 0; dbp = 0; cs = 0; ct = 0; hw = 0; kp = 1; lop = ""; fnt = 0; cn = 0
     for (i = 1; i <= length(s); i++) {
       c = substr(s, i, 1); n = substr(s, i + 1, 1); n2 = substr(s, i + 2, 1); cpos = i
       if (sq) {
@@ -3158,6 +3174,9 @@ tokenize() {
         # redirection target or after a keyword) is zsh glob or extglob syntax (`h(m|x)`, `(hm)`):
         # it stays in the command as a word holding "(" for zsh_glob. The split below is unchanged,
         # so what follows is still judged as commands.
+        # fn: the () of a function definition, whose body starts after it: `f()`, `function f()`, zsh `()`.
+        fn = c == "(" && !db && !(cn && cst[cn] != 3) && substr(s, i + 1) ~ /^[ \t]*\)/ && (have ? (kp == 1 || kp == 6) && !wq && word ~ FNM : (fnt && fnt == ntok) || kp == 6 || (kp == 1 && !ntok))
+        gk = !have && kp == 3
         if (c == "(" && ntok > 0) {
           if (have && word !~ /^[A-Za-z_][A-Za-z0-9_]*\+?=$/) word = word "("
           else if (!have && substr(last, 1, 1) != OP && last !~ /^(in|time|!|if|then|else|elif|do|while|until|\{|function|coproc)$/) { word = "("; have = 1 }
@@ -3170,15 +3189,21 @@ tokenize() {
         # (wkind). A <( ), >( ) or zsh =( ) in a [[ ]] runs commands: no pattern until it closes.
         if (have) flush()
         g = (hw || ct) && n !~ /^[ \t\n)\\]?$/
+        # cb: the ) that ends a case pattern: its branch starts after it. Without a ( it closes nothing.
+        cb = c == ")" && cn && ((cst[cn] == 4 && pd == cdp[cn] + 1) || (cst[cn] < 3 && pd == cdp[cn]))
+        gk = gk || kp == 1
         k = pd
-        if (c == "(") pd++; else if (pd) pd--
+        if (c == "(") pd++; else if (pd && !(cb && cst[cn] < 3)) pd--
         if (pa && pd < pa) { pa = 0; if (!sb && !sbr) sh = 0 }
         emit("sub"); put("paren\036" c "\036\036" am)
         if (c == "(") {
           gct[pd] = g; gps[pd] = i > 1 && index("<>=", substr(s, i - 1, 1)); gdb[pd] = db; gdp[pd] = dbp
           if (gps[pd]) db = 0
+          gfn[pd] = fn; gkp[pd] = gk
+          if (cn && cst[cn] == 1) cst[cn] = 4
+        } else if (cb) { cst[cn] = 3; db = 0
         } else if (k) {
-          ct = gct[k]; kp = 0
+          ct = gct[k]; kp = gfn[k] ? 1 : gkp[k] ? 10 : 0
           if (gps[k]) { db = gdb[k]; dbp = gdp[k] } else if (pd < dbp) db = 0
         } else db = 0
         cs = db; continue
@@ -3296,10 +3321,11 @@ analyze() {
   # sin_up: the stdin the commands here start with (analyze_simple's sin forms, or pipe); line_sil: yes
   # after `exec 2>/dev/null`; grp: what rd_sh and dest held when each open group started; grp_rd,
   # grp_ds: that of the group just closed (group_end); arr_at: the subshell level of an open array
-  # `NAME=(`, whose words are no commands; ari_at: that of an open (( )) or $(( )), whose words are
+  # `NAME=(`, whose words are no commands; arr_sv: LEVEL:arr_at for each open `<( )` in an array, which
+  # runs commands; ari_at: that of an open (( )) or $(( )), whose words are
   # none either; pat_at: yes for a command that is the rest of a pattern (tokenize's "pat");
   # last_words: the last command's (#768).
-  local sin_up=${sin_up:-} line_sil=${line_sil:-no} grp=() grp_rd=0 grp_ds=0 arr_at=-1 ari_at=-1 pat_at=no last_words=""
+  local sin_up=${sin_up:-} line_sil=${line_sil:-no} grp=() grp_rd=0 grp_ds=0 arr_at=-1 arr_sv=() ari_at=-1 pat_at=no last_words=""
   # ari_sh: what the shell that runs this text reads as arithmetic: yes, (( )) and $(( )); exp,
   # $(( )) alone, as sh may be dash, which runs (( )) as subshells; no, neither (fish). The caller of
   # a nested script says so in ari_next.
@@ -3447,11 +3473,16 @@ analyze() {
         scope_push; prev_paren="("
         # A `<(...)` starts before the redirections after it: they are not its own.
         if [[ "$last_words" =~ ${OP}[0-9]*[\<\>]$US?$ ]]; then grp+=("999999:999999"); else grp+=("${#rd_sh[@]}:${#dest[@]}"); fi
+        if ((arr_at >= 0)) && [[ "$last_words" =~ (${OP}[0-9]*[\<\>]$US?|(^|$US)=)$ ]]; then arr_sv+=("${#sv_cur[@]}:$arr_at") arr_at=-1; fi
         if ((arr_at < 0)) && [[ "$last_words" =~ (^|$US)[A-Za-z_][A-Za-z0-9_]*\+?=$ ]]; then arr_at=${#sv_cur[@]}; fi
         case "$ari_sh:$tok_x" in yes:[ae] | exp:e) ((ari_at >= 0)) || ari_at=${#sv_cur[@]} ;; esac
         last_words=""
       else
         if ((arr_at == ${#sv_cur[@]})); then arr_at=-1; fi
+        if ((${#arr_sv[@]})); then
+          hold=${arr_sv[${#arr_sv[@]} - 1]}
+          if [[ "${hold%%:*}" == "${#sv_cur[@]}" ]]; then arr_at=${hold#*:}; unset "arr_sv[${#arr_sv[@]} - 1]"; fi
+        fi
         if ((ari_at == ${#sv_cur[@]})); then ari_at=-1; fi
         grp_pop
         # `name()`: a function definition, whose body runs only when it is called.

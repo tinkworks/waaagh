@@ -167,7 +167,7 @@ A git alias is looked up in the line's earlier `git config` and in the saved con
 other aliases: `git config alias.x '!rm -rf ~'; git x` is denied. A shell with no script reads the stdin
 of the group, loop, `sh -c`, `exec` or function around it: `{ sh; } <<<'rm -rf ~'` is denied. A command
 word made by braces is judged (`{rm,-rf,~}`), zsh's `=rm -rf ~` as `rm`, and one named by a glob
-(`/bin/r? -rf x`) is refused, but not in arithmetic (`(( a*100/b > 90 ))`), unless `sh` runs it: dash reads `(( ))` as subshells, nor as the rest of a pattern: `[[ $b =~ ^(work|fix)/[0-9]+ ]]`, or `grep -n foo @(a|b)/*.rs -l` for a plain command that runs none of its operands. A silenced group, loop, `sh -c` or `eval`, or a line after
+(`/bin/r? -rf x`) is refused, but not in arithmetic (`(( a*100/b > 90 ))`), unless `sh` runs it: dash reads `(( ))` as subshells, nor as the rest of a pattern: `[[ $b =~ ^(work|fix)/[0-9]+ ]]`, or `grep -n foo @(a|b)/*.rs -l` for a plain command that runs none of its operands. A function body or a `case` branch starts a command, so a `[[ ]]` there is a pattern too: `is_work() { [[ $1 =~ ^(work|fix)/[0-9]+ ]]; }`. A silenced group, loop, `sh -c` or `eval`, or a line after
 `exec 2>/dev/null`, silences what it runs: `{ rm -rf ~/y; } 2>/dev/null` is asked, and so is a kill by pidfile there, which alone may be quiet.
 
 Left as they are (#768): a literal `curl -o`, `sort -o` or `unzip -d` path is not judged, under xargs or

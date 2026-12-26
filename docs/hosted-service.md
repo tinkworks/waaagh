@@ -7,8 +7,9 @@ database, in place of shell scripts on one Mac. It watches every repository, sen
 decides what may merge, and asks the owner what only they can decide. You reach it from a web app, a
 command line, Slack, and any agent that speaks MCP.
 
-It starts as a full copy of the [rust-build](https://github.com/tinkworks/rust-build) template. The GitHub
-part is a library that [mek](https://github.com/tinkworks/mek), the CI service, depends on.
+It starts as a full copy of the [rust-build](https://github.com/tinkworks/rust-build) template. Webhook
+checks, App tokens and posting checks come from a crate it shares with
+[mek](https://github.com/tinkworks/mek), the CI service.
 
 ## Why
 
@@ -42,7 +43,7 @@ sessions, mek's runners, or on a Mac. The service holds merge rights, so nothing
 
 | Part | What it does |
 |---|---|
-| `waaagh-github` | Typed PRs, issues, checks and runs; the client and its budgets; webhook types and signatures; App tokens; the cache rules. **mek depends on this crate** |
+| `waaagh-github` | Typed PRs, issues, checks and runs; the client and its budgets; the cache rules. Webhook types and signatures, App tokens and posting checks come from the crate [shared with mek](#mek) |
 | `waaagh-rules` | Decisions only, no I/O: may this PR merge, may this command run, what is dispatched next |
 | `waaagh-server` | Webhooks, the method table, sign-in, MCP over HTTP, background jobs |
 | `waaagh-db`, `waaagh-jobs` | Postgres and the job queue, from the template |
@@ -226,7 +227,7 @@ one repository at a time.
 | Phase | Delivers | Done when |
 |---|---|---|
 | **0. Skeleton** | The renamed template on Fly and Neon, GitHub sign-in, the CLI, stdio MCP, one Rune page | The owner signs in on a phone and sees the service's health; a stranger sees nothing |
-| **1. GitHub** | `waaagh-github`, webhooks, the cache; `gh-read.sh`, `gh-snapshot.sh` and others read from it. mek can start depending on the crate | For one working day, calls on the owner's login are under a quarter of the day before, and sampled answers match GitHub |
+| **1. GitHub** | `waaagh-github`, webhooks, the cache; `gh-read.sh`, `gh-snapshot.sh` and others read from it. Uses the crate [shared with mek](#mek) | For one working day, calls on the owner's login are under a quarter of the day before, and sampled answers match GitHub |
 | **2. See everything** | The web app's pages for every project; reading a PR's diff, findings and checks; MCP over HTTP, read only | "Why isn't this PR merging" is answered from a phone, and by an agent. A 5,000-line diff scrolls smoothly on that phone |
 | **3. Send work** | Dispatch to Hive and Claude; the host agent; questions answered and reviews written in the web app; the Slack test, then Slack | A Hive worker is started, asks, is answered and opens a PR, all without a terminal |
 | **4. Merge** | State, review gate and merging move to the service, in shadow first | Shadow agrees with the shell on every merge decision for three days; then one repository for two days; then the rest |
@@ -238,14 +239,17 @@ says which.
 
 ## mek
 
-- **mek depends on `waaagh-github`**, pinned to an exact commit like its `tear-pbt`: webhook types and
-  signature check, App tokens, the budgeted client, posting checks, and the cache rules behind a `Store` trait.
-- **waaagh never depends on mek's code.** It reads mek's checks through GitHub, and can ask mek's API for a
+- **One crate, used by both** (the owner's decision, 2026-12-22, #839): webhook types and signatures, App
+  tokens and posting checks move out of mek's `mek-github` into a crate free of mek's internals. It is
+  [`mek-github-app`](https://github.com/tinkworks/mek/tree/main/crates/mek-github-app), in mek's repository;
+  waaagh pins it to an exact commit. The work is tinkworks/mek#559.
+- **waaagh depends on no other mek code.** It reads mek's checks through GitHub, and can ask mek's API for a
   job's log or a rerun.
 - **Separate GitHub Apps, databases and Fly apps.** mek runs code from pull requests; waaagh can merge them.
   A break-in at mek must not reach merge rights.
-- **Order:** webhook signatures, tokens and posting checks are the first things built in phase 1, because
-  mek's next two steps need them.
+- **Order:** on 2026-12-26 the crate had webhook signatures and the App's key, which signs the App's own
+  token. Installation tokens, webhook types and posting checks were still in `mek-github`, to move later
+  (tinkworks/mek#564). Phase 1 starts with what the crate has.
 
 ## Cost
 

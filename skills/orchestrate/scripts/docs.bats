@@ -179,6 +179,15 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   done
 }
 
+@test "the GitHub API lessons are written down and linked (#800)" {
+  A="$ROOT/skills/orchestrate/github-api.md"
+  has "$SKILL" "[github-api.md](github-api.md)"
+  for t in 'never in quotes on the command line' 'sub_issue_id' 'at most 100 sub-issues' '`GITHUB_TOKEN`' \
+    'older than 30 days' '`beforeOid`' '`performed_via_github_app`' 'no proof of a decision'; do has "$A" "$t"; done
+  has "$ROOT/skills/orchestrate/gh-budget.md" "belongs to the account"
+  has "$ROOT/skills/orchestrate/gh-budget.md" "do not count against it"
+}
+
 @test "crate publishing: one page with the checks before a release and who decides, linked (#802)" {
   P="$ROOT/skills/orchestrate/crate-publishing.md"
   has "$P" "Merging never publishes."

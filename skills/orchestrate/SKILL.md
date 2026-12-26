@@ -624,7 +624,7 @@ author you did not list. A red main (`MAIN_RED`) refuses nothing: the PR's own c
 are the gate (`forward-fix.md`); `--main-fix` is still accepted and does nothing.
 
 `pr-merge.sh` also refuses (exit 7) any non-admin merge whose fresh readiness row is not READY.
-A merge by hand is `gh pr merge N --repo O/R --squash --match-head-commit <sha>`, one PR at a time;
+A merge by hand is `gh pr merge N --repo O/R --squash --match-head-commit <sha> --subject "<title> (#N)" --body-file <file>`, one PR at a time;
 after each merge `mergeStateStatus` reads `UNKNOWN` for a few seconds, so re-read before skipping a PR.
 
 **Bot-review requirement** is the owner's policy (`review-gate.sh policy`: off, review-at-head,
@@ -939,6 +939,8 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
   `ORCHESTRATE_GH_BUDGET=1` so all `gh` calls go through `gh-budget.sh` by priority; a `budget`
   result (exit 9, or 75 from the pacer) means skip the pass until `retry-at`. Take one
   `gh-snapshot.sh` per pass instead of per-PR reads, and keep `gh run list` out of loops.
+- **GitHub API pitfalls** (writes, squash messages, issue links, Actions, refs as locks, trust):
+  [github-api.md](github-api.md).
 - **gh and shell flags.** Pass each flag value as its own quoted word: `--milestone "$M"`,
   `--label a --label b`. Never put several flags in one string variable. zsh does not split a
   variable into words, so `F="--milestone $M"; gh ... $F` reaches gh as the single unknown flag

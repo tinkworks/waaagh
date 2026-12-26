@@ -1054,6 +1054,16 @@ orch_journal() {
   printf '%s\n' "$2" >"$1.tmp.$$" && mv "$1.tmp.$$" "$1"
 }
 
+# orch_gh_answer FILE: the output of a gh command without the hint, tip and "new release" lines gh can
+# print around its answer (#800), so the last line is the answer. Prefer `--json`, or match the URL;
+# this is for output with neither (a merge).
+orch_gh_answer() {
+  awk '{ l = tolower($0) }
+    l ~ /^[ \t]*(hint|tip)[ \t]*:/ || l ~ /^a new release of gh is available/ || l ~ /^to upgrade, run:/ ||
+      l ~ /^https:\/\/github\.com\/cli\/cli\/releases\// { next }
+    { print }' "$1"
+}
+
 # orch_read_retry N CMD...: a bounded read. A `gh ...` read goes through gh-read.sh (typed errors,
 # backoff, rate-limit handling, at most N attempts, refuses writes); anything else is run up to N
 # times, ORCHESTRATE_READ_SLEEP seconds apart (default 2). Never wrap a mutation in it.

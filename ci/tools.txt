@@ -1,5 +1,5 @@
-# Every tool CI and `make tools` install, at one version each. Read by scripts/ci/tools.sh: CI's
-# taiki-e/install-action steps, `make tools` (cargo binstall) and scripts/lint.sh all use these, so
+# Every tool CI and `make tools` install, at one version each. Read by `ci-setup tools` for CI's
+# taiki-e/install-action steps, and by `make tools` (cargo binstall) and the scripts, so
 # a local run and CI run the same versions. Bump by hand: change the line, push, CI picks it up.
 # Pick versions taiki-e/install-action has a prebuilt binary for at its pinned commit (its
 # manifests/<tool>.json); for any other version it falls back to building or binstalling.
@@ -9,6 +9,7 @@
 # fetched and checked against ci/tools.sha256 (stay on a release: v1.8.0 is a pre-release rebuilt
 # daily, so its checksum changes), and kani-verifier is installed by hand when a crate has harnesses
 # (docs/verification.md).
+# lock-rules and repo-rules aren't here: the commit of tinkworks/ci-setup in ci.yml pins them.
 #
 # tool                 version   crate on crates.io for `cargo binstall` (- = not through binstall)
 cargo-binstall         1.30.0
@@ -24,6 +25,4 @@ typos                  1.53.0    typos-cli
 cargo-shear            1.14.1
 tla2tools              1.7.4     -
 kani-verifier          0.68.0    -
-lock-rules             0.5.0     -
-repo-rules             0.3.0     -
 ci-verdict             0.4.3     -

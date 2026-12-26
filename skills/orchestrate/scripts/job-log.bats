@@ -21,7 +21,7 @@ case "$all" in
     case "$mode" in
       ok) cat "$FX/log-$id" ;;
       escapes) # gh 2.108: refuses terminal codes unless told to pass them
-        [ "$esc" = yes ] || { echo "response contains terminal escape sequences; use --allow-escape-sequences to print it" >&2; exit 1; }
+        [ "$esc" = yes ] || { echo "the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway" >&2; exit 1; }
         cat "$FX/log-$id" ;;
       empty) : ;;
       403) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;;

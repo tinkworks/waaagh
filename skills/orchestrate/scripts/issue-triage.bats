@@ -38,6 +38,7 @@ if [[ -n "${SAML:-}" && "$all" == *graphql* ]]; then
   echo "HTTP 403: Resource protected by organization SAML enforcement" >&2; exit 1
 fi
 case "$all" in
+  "api rate_limit ") cat "$FIX/rate.json" ;;  # only the pacer asks; without the file it can't be read
   "api -X GET repos/o/api " | "api -X GET repos/o/web ") r=${all#*repos/o/}; r=${r% }
     echo "{\"full_name\":\"o/$r\",\"visibility\":\"$([[ $r == api ]] && echo public || echo private)\",\"default_branch\":\"main\"}" ;;
   *"repos/o/api/issues?state=open"*) cat "$FIX/api-rest.json" ;;
@@ -286,6 +287,189 @@ newer() {
   [[ "$output" == *"not of o/web"* ]]
 }
 
+@test "audit: an open blocker without the 'blocked' label is fixed mechanically, unless something else speaks for the issue (#827)" {
+  fixes() { # JQ: what it changes in o/api#5, whose blocker o/api#2 is open; prints its mechanical labels
+    snap
+    jq "$1" out/snapshot.json >x && mv x out/snapshot.json
+    "$PY" -I "$T" audit out >/dev/null
+    jq -r '.issues[] | select(.ref == "o/api#5") | .add_labels // [] | join(",")' out/mechanical.json
+  }
+  finding="## open blocker, no 'blocked' label (1)"
+  [ "$(fixes .)" = blocked ]
+  [[ "$(cat out/audit.md)" == *"$finding"$'\n\n'"- o/api#5 Format: o/api#2"* ]]
+  # The fix is what apply would write: that label and nothing else.
+  "$PY" -I "$T" merge plan.json out/mechanical.json
+  run check --only issues
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WOULD o/api#5 +blocked"* ]]
+  # A closed blocker beside the open one isn't named.
+  [ "$(fixes '.issues["o/api#5"].blocked_by["o/api#9"] = "CLOSED"')" = blocked ]
+  jq -e '.issues[] | select(.ref == "o/api#5") | .why == "blocked by o/api#2, which is open"' out/mechanical.json
+  # On its own it needs no judgment: without its decision lead the issue is in no shard.
+  [ "$(fixes '.issues["o/api#5"].body = "## Done when"')" = blocked ]
+  jq -se 'add | map(.ref) | index("o/api#5") == null' out/shards/*.json
+  none() { [ -z "$(fixes "$1")" ] && [[ "$(cat out/audit.md)" != *"open blocker, no 'blocked' label"* ]] || { echo "fixed anyway: $1"; return 1; }; }
+  none '.issues["o/api#5"].blocked_by["o/api#2"] = "CLOSED"'
+  none '.issues["o/api#5"].labels += ["blocked"]'
+  none '.issues["o/api#5"].labels += ["epic"]'
+  none 'del(.repos["o/api"].labels.blocked)'
+  # Queued or ready work that waits is a person's call, not a label to add.
+  none '.issues["o/api#5"].labels += ["cloud-ready"]'
+  [[ "$(cat out/audit.md)" == *"## 'cloud-ready', but it can't start (1)"*"- o/api#5 Format: o/api#2"* ]]
+  none '.issues["o/api#5"].labels += ["queued"]'
+  [[ "$(cat out/audit.md)" == *"## 'queued', but it can't start (1)"*"- o/api#5 Format: o/api#2"* ]]
+}
+
+@test "audit: an issue whose every sub-issue is closed needs judgment, one with an open one doesn't (#827)" {
+  subs() { # SUB_ISSUES of o/api#1, which nothing else puts in a shard
+    snap
+    jq --argjson s "$1" '.issues["o/api#1"].sub_issues = $s' out/snapshot.json >x && mv x out/snapshot.json
+    "$PY" -I "$T" audit out >/dev/null
+    jq -s 'add | map(select(.ref == "o/api#1") | .findings)' out/shards/*.json
+  }
+  subs '{"o/api#20":"CLOSED","o/web#21":"CLOSED"}' >got
+  jq -e '. == [["every sub-issue is closed: 2 closed"]]' got
+  [[ "$(cat out/audit.md)" == *"## every sub-issue is closed (1)"$'\n\n'"- o/api#1 Epic: 2 closed"* ]]
+  # It is only a lead: nothing is closed mechanically.
+  jq -e '.issues | map(.ref) | index("o/api#1") == null' out/mechanical.json
+  for s in '{"o/api#20":"CLOSED","o/api#6":"OPEN"}' '{}'; do
+    subs "$s" >got
+    jq -e '. == []' got
+    [[ "$(cat out/audit.md)" != *"every sub-issue is closed"* ]]
+  done
+}
+
+@test "audit: --since and --all choose what is judged, --shard-size and the epics how it is dealt (#827)" {
+  snap
+  shards() { # AUDIT_ARGS...: the numbers in each shard, as [[1,6],[2]]
+    "$PY" -I "$T" audit out "$@" >/dev/null
+    jq -sc 'map(map(.number))' out/shards/*.json
+  }
+  # Only the issues with a finding that needs judgment; o/api#4 belongs to a bot.
+  [ "$(shards)" = "[[2,3,5,8,7]]" ]
+  # The day itself counts: o/api#6 is from 2026-01-06. Its epic, from 01-01, stays out.
+  [ "$(shards --since 2026-01-06)" = "[[6,2,3,5,8,7]]" ]
+  [ "$(shards --since 2026-01-07)" = "[[2,3,5,8,7]]" ]
+  # All: an epic's issue beside the epic, before the lower numbers; o/web after o/api. Never the bot's.
+  [ "$(shards --all)" = "[[1,6,2,3,5,8,7]]" ]
+  [ "$(shards --all --shard-size 3)" = "[[1,6,2],[3,5,8],[7]]" ]
+  [ "$(cd out/shards && echo *)" = "01.json 02.json 03.json" ]
+  [ "$(shards --all --shard-size 7)" = "[[1,6,2,3,5,8,7]]" ]   # the shards of the run before are gone
+  # A grandchild goes with the top of its tree, and by number, not by digits.
+  jq '.issues["o/api#8"].parent = "o/api#6" | .issues["o/api#10"] = (.issues["o/api#2"] | .ref = "o/api#10" | .number = 10)' \
+    out/snapshot.json >x && mv x out/snapshot.json
+  [ "$(shards --all --shard-size 4)" = "[[1,6,8,2],[3,5,10,7]]" ]
+  for bad in "--since 2026-1-6" "--since yesterday" "--shard-size 0" "--shard-size -1" "--shard-size x"; do
+    # shellcheck disable=SC2086 # an option and its value
+    run "$PY" -I "$T" audit out $bad
+    [ "$status" -eq 2 ] || { echo "accepted: $bad"; false; }
+  done
+  [ ! -s "$GH_LOG" ]
+}
+
+@test "settings: bot_labels with a wildcard, skip_labels and repos overrides reach audit and apply (#827)" {
+  jq '. + [{name: "hive-mac", description: null}, {name: "hive", description: null}, {name: "dependencies", description: null}]' \
+    fix/labels.json >x && mv x fix/labels.json
+  with() { # SETTINGS
+    printf '%s\n' "$1" >s.json
+    "$PY" -I "$T" snapshot out o/api o/web --settings s.json >/dev/null
+    "$PY" -I "$T" audit out --all >/dev/null
+  }
+  plan() { # REF FIELD LABEL
+    jq -n --arg r "$1" --arg f "$2" --arg l "$3" '{issues: [{ref: $r, why: "w", ($f): [$l]}]}' >plan.json
+    run check
+  }
+  bots() { plan "$@"; [ "$status" -eq 3 ] && [[ "$output" == *"$1: label '$3' belongs to a bot"* ]] || { echo "not refused: $*"; echo "$output"; return 1; }; }
+  ours() { plan "$@"; [ "$status" -eq 0 ] || { echo "refused: $*"; echo "$output"; return 1; }; }
+
+  with '{"bot_labels":["hive-*"]}'
+  bots o/api#2 add_labels hive-mac
+  bots o/api#2 remove_labels hive-mac
+  ours o/api#2 add_labels hive
+  ours o/api#2 add_labels dependencies   # a default: the setting replaces the list
+  echo '{"labels":[{"repos":["o/api"],"name":"hive-linux","color":"aabbcc","description":"d"}]}' >plan.json
+  run check
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"label hive-linux belongs to a bot"* ]]
+
+  # skip_labels: o/api#3 (blocked) is the bot's now, and o/api#4 (main-red) isn't any more.
+  with '{"skip_labels":["blocked"]}'
+  [[ "$(cat out/audit.md)" == *"1 belong to a bot"* ]]
+  jq -se 'add | map(.ref) | (index("o/api#3") == null) and (index("o/api#4") != null)' out/shards/*.json
+  plan o/api#3 add_labels enhancement
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"o/api#3: a bot opens and closes this issue"* ]]
+  ours o/api#4 add_labels enhancement
+
+  # repos: only for that repository, however it is spelled; a key it doesn't have comes from the rest.
+  with '{"types":["bug"],"bot_labels":["hive-*"],"repos":{"O/API":{"types":["enhancement"]},"o/web":{"bot_labels":["dependencies"]}}}'
+  none=$(sed -n '/^## no type /,/^## /p' out/audit.md)
+  [[ "$none" == *"- o/api#2 "* && "$none" != *"o/web#"* ]]
+  bots o/api#2 add_labels hive-mac
+  ours o/web#7 add_labels hive-mac
+  bots o/web#7 add_labels dependencies
+  ours o/api#2 add_labels dependencies
+  sed 's#o/web#O/Web#g' out/snapshot.json >x
+  jq '.settings.repos |= with_entries(.key |= ascii_downcase)' x >out/snapshot.json   # GitHub's spelling has capitals
+  bots O/Web#7 add_labels dependencies
+}
+
+@test "settings: a file that isn't JSON or isn't there is refused before any GitHub call (#827)" {
+  echo '{"types": [' >s.json
+  run "$PY" -I "$T" snapshot out o/api --settings s.json
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"doesn't have the form it should"* && "$output" != *Traceback* ]]
+  run "$PY" -I "$T" snapshot out o/api --settings missing.json
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"missing.json"* && "$output" != *Traceback* ]]
+  [ ! -s "$GH_LOG" ]
+  [ ! -e out ]
+}
+
+# rate REMAINING: what GitHub says is left of the hour, for the pacer.
+rate() {
+  jq -n --argjson n "$1" --argjson r "$((ORCHESTRATE_NOW + 1000))" \
+    '{limit: 5000, remaining: $n, reset: $r} | {resources: {core: ., graphql: ., search: .}}' >"$FIX/rate.json"
+}
+
+@test "pacer: every gh call goes through gh-shim, and out of budget is exit 75 with nothing written (#827)" {
+  "$PY" -I "$T" snapshot plain o/api o/web >/dev/null
+  # On, with the pacer's fake clock: waits are logged, not slept.
+  unset TRIAGE_PACER GH_BUDGET_PRIORITY GH_BUDGET_MAX_WAIT GH_BUDGET_TTL
+  export ORCHESTRATE_NOW=1790510400 GH_BUDGET_FAKE_SLEEP=1
+  budget="$ORCHESTRATE_STATE_DIR/gh-budget/rate_limit.json"
+  [ ! -e "$budget" ]
+  rate 5000
+  : >"$GH_LOG"
+  "$PY" -I "$T" snapshot out o/api o/web >/dev/null
+  jq -e --slurpfile p plain/snapshot.json 'del(.taken) == ($p[0] | del(.taken))' out/snapshot.json
+  [ "$(grep -c '^api rate_limit' "$GH_LOG")" -eq 1 ]
+  # Each call was counted: two GraphQL reads, and the labels and milestones of two repositories.
+  jq -e '.resources | .graphql.remaining == 4998 and .core.remaining == 4996' "$budget"
+
+  # Below the floor of its priority: no call goes out, for a read or for a write.
+  spent() { rm -rf "$ORCHESTRATE_STATE_DIR/gh-budget"; rate "$1"; : >"$GH_LOG"; }
+  spent 900
+  run "$PY" -I "$T" snapshot late o/api
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"rate limit: gh-budget: out-of-budget priority=normal resource=graphql remaining=900"* ]]
+  [ ! -e late ]
+  # The snapshot is from the real clock, so apply takes it.
+  echo '{"issues":[{"ref":"o/api#2","add_labels":["blocked"],"comment":"Hello.","why":"w"}]}' >plan.json
+  plan_id=$(id)
+  spent 900
+  run check --yes "$plan_id"
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"Rate limit, stopped: gh-budget: out-of-budget"*"Run the same command later"* ]]
+  [ "$(grep -vc '^api rate_limit' "$GH_LOG" || true)" -eq 0 ]
+  # With budget again, the same command writes both, through the pacer.
+  spent 5000
+  run check --yes "$plan_id"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- '-X POST' "$GH_LOG")" -eq 2 ]
+  jq -e --argjson n "$(grep -vc '^api rate_limit' "$GH_LOG")" '.resources.core.remaining == 5000 - $n' "$budget"
+}
+
 @test "merge: the first fragment wins and a disagreement exits 3" {
   echo '{"issues":[{"ref":"o/api#2","add_labels":["bug"],"milestone":"M1","why":"a"}]}' >a.json
   echo '{"issues":[{"ref":"o/api#2","add_labels":["blocked"],"milestone":"M2","why":"b"}]}' >b.json
@@ -301,6 +485,138 @@ newer() {
   run check
   [ "$status" -eq 3 ]
   [[ "$output" == *"its parent is 'o/api#1'"* ]]
+}
+
+@test "merge: a reason that several fragments give is written once, whatever stands between (#827)" {
+  for n in 1 2 3; do echo "{\"issues\":[{\"ref\":\"o/api#2\",\"why\":\"w$((n % 2))\"}]}" >"$n.json"; done
+  "$PY" -I "$T" merge plan.json 1.json 2.json 3.json
+  jq -e '.issues == [{"ref":"o/api#2","why":"w1; w0"}]' plan.json
+}
+
+# The model: fragments drawn from a few names, so that they often meet, merged in several orders.
+# Every plan is what the model below says for its order, and between two orders only the winner of a
+# disagreement, the order of rows and the order of the reasons may differ.
+@test "property: merge keeps the first fragment's word, and the order of fragments changes nothing else (#827)" {
+  local seed=${MERGE_SEED:-$RANDOM}
+  echo "seed $seed (MERGE_SEED=$seed to repeat)"
+  "$PY" -I - "$T" "$seed" <<'PY'
+import argparse, contextlib, importlib.util, io, json, random, sys
+
+spec = importlib.util.spec_from_file_location("triage", sys.argv[1])
+sys.dont_write_bytecode = True
+triage = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(triage)
+rnd = random.Random(int(sys.argv[2]))
+LISTS = {"add_labels": "abc", "remove_labels": "cde", "blocked_by": ["#1", "#2"], "blocks": ["#3", "#4"],
+         "move": ["milestone", "parent"]}
+WORDS = {"milestone": ["M1", "M2"], "parent": ["#8", "#9"], "comment": ["Hi.", "Ho."],
+         "close": [{"as": "fixed", "pr": 3}, {"as": "completed"}]}
+
+
+def some(chance):
+    return rnd.random() < chance
+
+
+def fragment():
+    f = {"issues": [], "labels": [], "milestones": [], "new_issues": []}
+    for _ in range(rnd.randrange(4)):
+        x = {"ref": rnd.choice(["o/api#1", "O/API#1", "o/api#2", "o/web#1"])}
+        x.update({k: rnd.sample(list(v), rnd.randrange(len(v) + 1)) for k, v in LISTS.items() if some(.3)})
+        x.update({k: rnd.choice(v) for k, v in WORDS.items() if some(.25)})
+        if some(.8):
+            x["why"] = rnd.choice(["w1", "w2", "w3"])
+        f["issues"].append(x)
+    for _ in range(rnd.randrange(2)):
+        f["labels"].append({"repos": rnd.sample(["o/api", "o/web"], rnd.randrange(1, 3)), "name": rnd.choice("xy"),
+                            "color": "aabbcc", "description": rnd.choice(["d1", "d1", "d2"])})
+    for _ in range(rnd.randrange(2)):
+        f["milestones"].append({"repo": "o/api", "title": rnd.choice(["M1", "M2"]), "description": rnd.choice(["d1", "d1", "d2"])})
+    for _ in range(rnd.randrange(2)):
+        f["new_issues"].append({"key": rnd.choice("kl"), "title": "t", "body": rnd.choice(["b1", "b1", "b2"])})
+    return {k: v for k, v in f.items() if v or some(.5)}
+
+
+def firsts(rows, key):
+    """The first row of each key, in the order they came, and whether a later one differs."""
+    out, differ = {}, False
+    for x in rows:
+        differ |= out.setdefault(key(x), x) != x
+    return list(out.values()), differ
+
+
+def model(fragments):
+    def rows(kind):
+        return [x for f in fragments for x in f.get(kind, [])]
+
+    labels, c1 = firsts([{**x, "repos": [r]} for x in rows("labels") for r in x["repos"]], lambda x: (x["repos"][0], x["name"]))
+    milestones, c2 = firsts(rows("milestones"), lambda x: (x["repo"], x["title"]))
+    new, c3 = firsts(rows("new_issues"), lambda x: x["key"])
+    conflict, issues = c1 or c2 or c3, []
+    for name in sorted({x["ref"].lower() for x in rows("issues")}):
+        mine = [x for x in rows("issues") if x["ref"].lower() == name]
+        out = {"ref": mine[0]["ref"], "why": "; ".join(dict.fromkeys(x["why"] for x in mine if "why" in x))}
+        for k in LISTS:
+            union = {e for x in mine for e in x.get(k, [])}
+            if union:
+                out[k] = sorted(union)
+        for k in WORDS:
+            said = [x[k] for x in mine if k in x]
+            if said:
+                out[k] = said[0]
+                conflict |= any(v != said[0] for v in said)
+        conflict |= bool(set(out.get("add_labels", [])) & set(out.get("remove_labels", [])))
+        issues.append(out)
+    return {"labels": labels, "milestones": milestones, "issues": issues, "new_issues": new}, conflict
+
+
+def merge(fragments):
+    names = []
+    for n, f in enumerate(fragments):
+        names.append(f"f{n}.json")
+        with open(names[-1], "w") as out:
+            json.dump(f, out)
+    said, code = io.StringIO(), None
+    with contextlib.redirect_stdout(said):
+        try:
+            triage.merge(argparse.Namespace(plan="merged.json", fragments=names))
+        except SystemExit as e:
+            code = e.code
+    with open("merged.json") as f:
+        plan = json.load(f)
+    assert (code == 3) == ("CONFLICT" in said.getvalue()) and code in (0, 3), (code, said.getvalue())
+    return plan, code == 3
+
+
+def unordered(plan, conflict):
+    """What no order may change: the rows, and without a conflict all that is in them."""
+    key = {"labels": lambda x: (x["repos"][0], x["name"]), "milestones": lambda x: x["title"],
+           "issues": lambda x: x["ref"].lower(), "new_issues": lambda x: x["key"]}
+    out = {}
+    for kind, rows in plan.items():
+        for x in rows:
+            y = {k: v for k, v in x.items() if k not in ("ref", "why")}
+            if conflict:  # a disagreement has another winner: which fields there are, and the lists
+                y = {k: v if k in LISTS else None for k, v in y.items()}
+            out[(kind, key[kind](x))] = (y, sorted(x.get("why", "").split("; ")))
+    return out
+
+
+agreed = clashed = 0
+for case in range(400):
+    fragments = [fragment() for _ in range(rnd.randrange(1, 5))]
+    first = None
+    for turn in range(4):
+        got, want = merge(fragments), model(fragments)
+        assert got == want, f"case {case}.{turn}\nfragments {json.dumps(fragments)}\ngot  {got}\nwant {want}"
+        rest = (unordered(*got), got[1])
+        first = first or rest
+        assert rest == first, f"case {case}.{turn}: the order changed more\n{json.dumps(fragments)}\n{rest}\n{first}"
+        rnd.shuffle(fragments)
+    clashed += first[1]
+    agreed += not first[1]
+print(f"{agreed} cases agreed, {clashed} disagreed")
+assert agreed > 40 and clashed > 40, "the generator makes only one kind of case"
+PY
 }
 
 @test "apply: a plan a cloud pass pushed with its snapshot applies locally on the same id; a changed snapshot is refused (#824)" {

@@ -8,7 +8,7 @@ name: Test
 # The self-test is CPU-bound: its suites add up to 2,107 CPU-seconds (dev/test-timings.tsv, #112), which on one
 # 4-vCPU runner is the 450 to 620 s the single job took, whatever the order. Shards are the only way
 # to a short run; the suites' own work is the hook and scripts under test, which they must start.
-# The timings that balance the shards are the suite<TAB>cpu-seconds rows of the last run on main (the
+# The timings that balance the shards are the suite<TAB>cpu-seconds rows of the last runs on main, averaged (the
 # `scripts` job saves them in the Actions cache), else dev/test-timings.tsv: a suite that grows moves
 # to a lighter shard on the next run, with no list to edit. One plan job deals the suites once and
 # hands each shard its list, so no suite can be dealt twice or not at all, and the `scripts` job
@@ -283,10 +283,21 @@ jobs:
           echo "${#rows[@]} timings file(s) for $SHARDS shard(s)"
           if [ "${#rows[@]}" != "$SHARDS" ]; then echo "::error::a shard wrote no timings"; exit 1; fi
           if ! dev/shard.sh missing "${rows[@]}"; then echo "::error::the suites above have no passing row"; exit 1; fi
+      # The seconds main saved last: the new ones are averaged with them, so that one slow runner
+      # doesn't move the next split (#796).
+      - name: Restore the last run's timings
+        if: ${{ needs.plan.outputs.scripts != 'false' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/timings.tsv
+          key: test-timings-none
+          restore-keys: test-timings-
       - name: Merge the timings
         if: ${{ needs.plan.outputs.scripts != 'false' }}
         run: |
-          dev/shard.sh merge dev/test-timings.tsv timings/*/*.tsv >"$RUNNER_TEMP/timings.tsv"
+          last=()
+          if [ -f "$RUNNER_TEMP/timings.tsv" ]; then mv "$RUNNER_TEMP/timings.tsv" "$RUNNER_TEMP/last.tsv"; last=(--last "$RUNNER_TEMP/last.tsv"); fi
+          dev/shard.sh merge "${last[@]}" dev/test-timings.tsv timings/*/*.tsv >"$RUNNER_TEMP/timings.tsv"
           {
             echo '### Self-test CPU-seconds by shard'
             echo

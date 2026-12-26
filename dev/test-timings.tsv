@@ -3,7 +3,7 @@
 # several. The plan job deals the suites over shards by these when no run on main has saved fresher ones
 # in the Actions cache (dev/shard.sh plan). Measured by the 12 shards of Test run 50642279193 on
 # 2026-12-20 (this change's pull request): 2,107 s in all, the slowest shard's 245 s taking 65 s of
-# wall. A suite with no row weighs its @test count. Refresh: the `scripts` job keeps the last run's rows
+# wall. A suite with no row weighs the mean row. Refresh: the `scripts` job averages the last runs' rows
 # (dev/shard.sh merge); to commit them, merge that file over this one.
 # strangers-prs and whose-threads: measured on a Mac 2026-12-24 (22 and 108 s), times 0.65, the ratio of six suites with rows here.
 app-broker.bats	3

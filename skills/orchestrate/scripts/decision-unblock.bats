@@ -7,7 +7,7 @@
 # repository's name and "."): labels-N, title-N, body-N, parent-N ("OWNER/REPO/issues/M"), deps-N (database ids
 # that block it), closed-N, pr-N, comments-N. An issue's database id is N + 1000 (N + 5000 in another repository).
 # unreadable-N and broken-N fail its read (404, 502), no-label-N every label it is given, no-comment-N every comment, and a file fail-WRITE (sub, dep, undep,
-# close) fails that write. $FX/private makes o/r private. Every write is a line of $FX/writes. Run: bats scripts/decision-unblock.bats
+# close) fails that write, with its text for the error (default: a 502). $FX/private makes o/r private. Every write is a line of $FX/writes. Run: bats scripts/decision-unblock.bats
 
 setup() {
   load test_helper
@@ -24,7 +24,7 @@ setup() {
 #!/usr/bin/env bash
 echo "$*" >>"$FX/calls"
 fail() { echo "gh: $1" >&2; exit 1; }
-failing() { [ ! -e "$FX/fail-$1" ] || fail "Validation Failed (HTTP 422)"; }
+failing() { [ ! -e "$FX/fail-$1" ] || fail "$(grep . "$FX/fail-$1" || echo "Server Error (HTTP 502)")"; }
 labels() { if [ -f "$FX/labels-$1" ]; then cat "$FX/labels-$1"; else echo '[]'; fi; }
 text() { if [ -f "$FX/$1" ]; then cat "$FX/$1"; else echo "${2:-}"; fi; }
 # issue KEY: one issue as REST gives it. KEY is N, or REPO.N outside o/r.
@@ -255,6 +255,110 @@ issue edit 35 --repo o/r --add-label from-decision" ]
   [[ "$output" == *"could not be marked blocked by #12; run this again"* ]]
 }
 
+# partial: r1 on #14, which #32 waits for, answered for staging only.
+partial() {
+  name_it
+  echo '[{"name":"blocked"}]' >"$FX/labels-32"
+  echo '[{"name":"needs-decision"}]' >"$FX/labels-14"
+  d send --issue 14 --question "which host?" --option "a: x" --option "b: y" --blocks "#32" --meanwhile m >/dev/null
+  run ans r1 "a, for now" staging --open production
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'- #32: sub-issue of #14; blocked by #14; still waits for an answer on #14'* ]]
+}
+ans() { d answer --id "$1" --from "Owner questions" --said "$2" --covers "$3" "${@:4}"; }
+# held N: issue N is still blocked, by its label and by a link.
+held() { grep -q '"blocked"' "$FX/labels-$1" && [ -s "$FX/deps-$1" ]; }
+
+@test "an open part of an answer holds the work back when the same answer is recorded again without --open (#848)" {
+  partial
+  before=$(writes)
+  run ans r1 "a, for now" staging
+  [ "$status" -eq 0 ]
+  [[ "$output" == $'already recorded: r1\nstill open: production. '*"still waits for an answer on #14"* ]]
+  held 32
+  [ "$(writes)" = "$before" ]
+  run ans r1 "a, for now" staging --open "something else"
+  [[ "$output" == *"--open changes nothing: r1 is recorded with production open"* ]]
+}
+
+@test "an open part of an answer holds the work back when another question on the issue is answered (#848)" {
+  partial
+  d send --issue 14 --question "which log level?" --option "info: x" --option "debug: y" --blocks "#32" --meanwhile m >/dev/null
+  run ans r2 info all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"still waits for an answer on #14"* ]]
+  held 32
+  grep -q needs-decision "$FX/labels-14"
+  # So does a decision recorded for another question, or for none; without saying which it is refused.
+  echo "- [ ] #14 which colour? — red / blue — recommend: red — blocks #32 — meanwhile: red" >>"$ST/decisions.md"
+  run d record --issue 14 --text red
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"#14 has 2 open questions"*"which host?"*"(answered in part)"* ]]
+  d record --issue 14 --question "which colour?" --text red >/dev/null
+  d record --issue 14 --none --text "nothing to do with it" --blocks "#32" >/dev/null
+  held 32
+  grep -q needs-decision "$FX/labels-14"
+}
+
+@test "the rest of an answer comes under the same id, and unblocks (#848)" {
+  partial
+  run ans r1 "b" production
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'earlier part of r1: 2026-11-08 "a, for now"; covers: staging; open then: production (if they disagree, show the owner both)'* ]]
+  [[ "$output" == *'- #32: sub-issue of #14; no longer blocked by #14; `blocked` removed'* ]]
+  [ "$(jq '[.[] | select(.body | startswith("Owner decision"))] | length' "$FX/comments-14")" -eq 2 ]
+  [ "$(cat "$FX/labels-14" | jq length)" -eq 0 ]
+  before=$(writes)
+  run ans r1 "b" production
+  [[ "$output" == "already recorded: r1"* && "$output" != *"still"* ]]
+  [ "$(writes)" = "$before" ]
+  # Nothing is open any more, so another answer goes back to the owner.
+  run ans r1 "c" production
+  [ "$status" -eq 3 ]
+}
+
+@test "the rest of an answer that stopped after its comment is finished by a rerun (#848)" {
+  partial
+  # The run died right after it logged the comment: its line has no second "answered" and the label is on.
+  cp "$ST/decisions.md" "$BATS_TEST_TMPDIR/md"; cp "$FX/labels-14" "$BATS_TEST_TMPDIR/l14"
+  ans r1 "b" production >/dev/null
+  cp "$BATS_TEST_TMPDIR/md" "$ST/decisions.md"; cp "$BATS_TEST_TMPDIR/l14" "$FX/labels-14"
+  n=$(jq length "$FX/comments-14")
+  run ans r1 "b" production
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"recorded relayed decision r1 on 14"* ]]
+  [ "$(jq length "$FX/comments-14")" -eq "$n" ]
+  [ "$(jq length "$FX/labels-14")" -eq 0 ]
+  run ans r1 "b" production
+  [[ "$output" == "already recorded: r1"* ]]
+}
+
+@test "record settles the open part of an answer, and a rerun changes nothing (#848)" {
+  partial
+  run d record --issue 14 --id r1 --text "b for production"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'- #32: sub-issue of #14; no longer blocked by #14; `blocked` removed'* ]]
+  [ "$(jq length "$FX/labels-14")" -eq 0 ]
+  before=$(writes)
+  run d record --issue 14 --id r1 --text "b for production"
+  [ "$status" -eq 0 ]
+  [ "$(writes)" = "$before" ]
+  [ "$(grep -c $'\tsettled\t' "$ST/decisions.log")" -eq 1 ]
+}
+
+@test "a link that GitHub refuses for good is named with its reason, not with a rerun (#848)" {
+  line "#31"
+  echo "Parent cannot have more than 100 sub-issues (HTTP 422)" >"$FX/fail-sub"
+  rec
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"- #31: could not be made a sub-issue of #12; GitHub refused it, and will again until that changes: Parent cannot have more than 100 sub-issues (HTTP 422)"* ]]
+  [[ "$output" != *"run this again"* ]]
+  # A rate limit passes, though it is a 403.
+  echo "You have exceeded a secondary rate limit (HTTP 403)" >"$FX/fail-sub"
+  rec
+  [[ "$output" == *"- #31: could not be made a sub-issue of #12; run this again"* ]]
+}
+
 @test "--new-issue: a decision without an issue gets one, closed as decided, once (#848)" {
   d default --question "pause merging?" --default "keep merging" >/dev/null
   run d record --new-issue --question "Pause merging" --text "never pause" --blocks "#31 #32" --dry-run
@@ -298,11 +402,14 @@ Decision line on #32: #90" ]
   rm "$FX/fail-list"; touch "$FX/fail-close"
   new "use one crate"
   [ "$status" -eq 5 ]
-  [ "$output" = "decision recorded on 90 but closing the issue failed; rerun to finish" ]
+  again="#90 was made for a decision with this same text, so it is used again; if this is another decision, record it in other words"
+  [ "$output" = "$again
+decision recorded on 90 but closing the issue failed; rerun to finish" ]
   rm "$FX/fail-close"
   new "use one crate"
   [ "$status" -eq 0 ]
-  [ "$output" = "recorded decision on 90" ]
+  [ "$output" = "$again
+recorded decision on 90" ]
   [ "$(grep -c '^create ' "$FX/writes")" -eq 1 ]
   [ "$(jq length "$FX/comments-90")" -eq 1 ]
   [ -e "$FX/closed-90" ]

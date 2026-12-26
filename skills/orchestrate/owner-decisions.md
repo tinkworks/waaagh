@@ -75,18 +75,21 @@ other repositories too (#848), and print what holds now for each:
 - It becomes a sub-issue of the decision's issue. One that has a parent keeps it; it is then linked by
   `blocked_by` if the decision's issue is closed, because a link to an open one would hold the work back.
 - It is marked blocked by the decision's issue while another open question there names it, or while
-  part of the answer is open (`--open`).
+  part of an answer there is open (`--open`). That part stays open, and `needs-decision` with it, until the
+  rest is recorded under the same id: `answer --id rN` with the new words, or `record --id rN`.
 - Otherwise the answer unblocks it. `blocked` comes off when no open question names it and
   `open-blockers.sh` finds nothing else. A `blocked_by` link to the decision's issue comes off when that
   issue is only the decision (titled "decision: …", or labelled `decided`) or the script made the link.
   A link to an issue with work of its own stays, and `blocked` with it: the line says so, for you to judge.
 
-Run the same command again when a line says so: it changes only what is missing.
+Run the same command again when a line says so: it changes only what is missing. A link that GitHub refused
+for good (a decision's issue holds at most 100 sub-issues) is named with the reason instead.
 
 A decision without an issue (a default taken with no `--issue`, or one the owner gave in chat) gets one:
 `record --new-issue --text "<decision>" [--question "<question>"] [--blocks "<issues>"]`. It is titled
 "decision: …", labelled `decided` and closed, because it records an answer and holds no work. It is as
-public as its repository.
+public as its repository. Without `--question` only the text tells two decisions apart: the same words use the
+first one's issue again, and `record` says so.
 
 They also label each open one `from-decision`, and say which they could not label (the repository may
 lack the label: issue-triage makes it, `../issue-triage/taxonomy.md`, which also has the mapping for a
@@ -221,7 +224,7 @@ people, sessions and private repositories.
   says that an id is on more than one line of `decisions.md`, nobody can tell which question was
   answered: ask the owner here, then `record --question`.
 - **Contradictions go back to the owner.** `answer` refuses a second, different answer and prints
-  both. It also lists earlier decisions on the same issue: if the new one conflicts with any of
+  both. (After an answer with `--open` it takes the next one as the rest and prints the earlier part.) It also lists earlier decisions on the same issue: if the new one conflicts with any of
   them, apply neither and show the owner both.
 - **The session can be gone.** When `relay.sh check` reports a question without an `ACK`, look
   whether the session still exists. If it is busy, wait; don't send again. If it is gone, run

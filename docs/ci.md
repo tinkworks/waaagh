@@ -85,6 +85,7 @@ then fix forward on a branch. A red main deploys nothing.
 ## Caches
 
 `rust-cache` and the toolchain are saved only from pushes to main, never from a failed run.
+So is what Bazel fetches, about 700 MB, by `bazel.yml` ([bazel.md](bazel.md)).
 
 ## A broken target dir
 

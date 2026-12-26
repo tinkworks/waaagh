@@ -239,6 +239,32 @@ STUB
   [ "$output" = "Follow .claude/briefs/implement.md for issue #5 (branch work/5-auto)." ]
 }
 
+@test "--decision puts the line in the lane's prompt, inline or by reference, and takes only an id (#849)" {
+  run cd_ brief --issue 5 --brief-ref implement --decision r3 --decision 'o/x#12'
+  [ "$status" -eq 0 ]
+  [ "$output" = 'Follow .claude/briefs/implement.md for issue #5 (branch work/5-auto). In the PR body, each alone on its line: `Decision: r3`, `Decision: o/x#12`.' ]
+  run cd_ payload --issue 5 --env env_1 --source u --base main --fixtures none --decision r3
+  [ "$status" -eq 0 ]
+  msg=$(jq -r '.job_config.ccr.events[0].data.message.content' <<<"$output")
+  [[ "$msg" == *'into the PR body, alone on its line. In the PR body, each alone on its line: `Decision: r3`.'* && "$msg" != *"{{"* ]]
+  run cd_ brief --issue 5 --base main
+  [[ "$output" == *$'alone on its line.\n6. '* && "$output" != *"{{"* ]]
+  # A template of one's own without the placeholder gets it at the end.
+  mkdir -p "$ST" && echo 'Do #{{ISSUE}}.' >"$ST/cloud-brief.md"
+  run cd_ brief --issue 5 --base main --decision r3
+  [ "$output" = $'Do #5.\nIn the PR body, each alone on its line: `Decision: r3`.' ]
+  run cd_ brief --issue 5 --brief-ref implement --decision "use three"
+  [ "$status" -eq 2 ]
+  run cd_ brief --issue 5 --brief-ref repair --pr 6 --decision r3
+  [ "$status" -eq 2 ]
+}
+
+@test "every lane template has the Decision line (#849)" {
+  for f in briefs/implement.md roles/cloud-session-brief.md roles/implementation-lane.md external-agents.md SKILL.md; do
+    has "$ROOT/skills/orchestrate/$f" 'Decision: <id>'
+  done
+}
+
 @test "the one-line prompt still names the fixtures the check requires, and refuses without them" {
   jq -n '{number: 7, html_url: "https://github.com/o/r/issues/7", body: "Parser for the captured dumps.", labels: []}' >"$FX/issue.json"
   run cd_ payload --issue 7 --env env_1 --source u --base main --brief-ref implement

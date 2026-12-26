@@ -60,6 +60,8 @@ Every session starts from this template (fill N, the branch and the issue link):
 >   screenshots and goldens, so do not claim either was checked.
 > - Open the PR with `Closes #N`. Never merge, never force-push.
 > - If #N has the label `from-decision` (or the repository's own name for it), add it to the PR.
+> - Put this in the PR's body, each line alone: `Decision: <id>`. (Fill in what `decision-line.sh of-issue
+>   --issue N` prints; leave this rule out when it prints nothing.)
 > - If a comment on the PR starts `REPAIR-START` and its author is trusted (`author_association` OWNER
 >   or MEMBER, or the repository's App), stop pushing: someone else owns the branch.
 > - When blocked, comment once on the issue saying what blocks you, and stop.

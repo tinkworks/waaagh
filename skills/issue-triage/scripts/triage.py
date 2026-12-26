@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Triage the open issues of one or more GitHub repositories: snapshot, audit, merge, apply.
+"""Triage the open issues of one or more GitHub repositories: snapshot, audit, merge, apply; and
+between two passes, diff and ready.
 
 Usage: triage.py snapshot OUT REPO... [--checkout OWNER/REPO=DIR]... [--settings FILE]
        triage.py audit OUT [--since YYYY-MM-DD] [--all] [--shard-size N]
        triage.py merge PLAN FRAGMENT...
        triage.py apply PLAN --snapshot OUT [--only PARTS] [--yes PLAN_ID]
+       triage.py diff OLD NEW
+       triage.py ready SNAPSHOT [--sent FILE [--record SESSION]]
 
   snapshot  read every open issue, label and milestone of each REPO (OWNER/NAME, or OWNER/* for all
             its repositories that aren't archived) into OUT/snapshot.json. --checkout names a local
@@ -22,6 +25,17 @@ Usage: triage.py snapshot OUT REPO... [--checkout OWNER/REPO=DIR]... [--settings
             erk (ORCHESTRATE_ERK, default erk on PATH) scans the text of every action first (#759): a
             plan with a finding is refused. Without a working erk, or when it takes longer than
             ORCHESTRATE_ERK_TIMEOUT seconds (default 20), the check says so and --yes refuses.
+  diff      what changed between two snapshots (OLD and NEW are OUT folders); offline. One line each,
+            tab-separated: KIND, issue, title, detail. KIND: new (open now, not in OLD: opened or
+            reopened), closed (not open any more: closed, moved or deleted), changed (its title, body or
+            comments; only the count and the last three comments are in a snapshot), unblocked (what
+            held it in OLD, below, is gone). A repository that only one of them has isn't compared.
+  ready     the issues of SNAPSHOT that can start; offline. One line each, tab-separated: issue,
+            labels, title. Held, so left out: an open blocker, or a label needs-decision,
+            needs-evidence, needs-human or blocked. Epics and skip_labels issues are left out too.
+            --sent FILE also leaves out each issue that FILE has and whose title, body and comments are
+            the same since (a label or link alone is no change). --record SESSION adds the issues it
+            prints to FILE as sent to SESSION, under a lock: run it after they were delivered.
 
 Finished writes go to PLAN.applied.jsonl, so a rerun doesn't repeat them; only one run at a time can
 hold that file. What can be found on GitHub (a comment, a new issue, a link) is looked for before it is
@@ -690,6 +704,115 @@ def shared_labels(s):
         if repos:
             declare.append({**x, "repos": repos})
     return declare, lacks
+
+
+# ---- diff and ready: what a recurring pass reports
+
+HOLD = {"blocked", "needs-decision", "needs-evidence", "needs-human"}
+
+
+def by_number(i):
+    return i["repo"], i["number"]
+
+
+def line(*fields):
+    print(*(" ".join(str(f).split()) for f in fields), sep="\t")
+
+
+def waits_for(i):
+    """The open blockers of an issue, and its labels that hold it."""
+    return sorted(b for b, state in i["blocked_by"].items() if state == "OPEN"), sorted(HOLD & set(i["labels"]))
+
+
+def said(i):
+    """The comments a snapshot has, without what GraphQL and REST spell differently (an App's login)."""
+    return [i["comments"], [[c["created"], c["body"]] for c in i["last_comments"]]]
+
+
+def fingerprint(i):
+    return hashlib.sha256(json.dumps([i["title"], i["body"], said(i)]).encode()).hexdigest()[:16]
+
+
+def diff(a):
+    old, new = Snap(a.old), Snap(a.new)
+    if old.taken > new.taken:
+        stop(2, f"{a.old} was taken after {a.new}; the older snapshot goes first")
+    both = set(old.repos) & set(new.repos)
+    for repo in sorted(set(old.repos) ^ set(new.repos)):
+        print(f"{repo}: only in {a.old if repo in old.repos else a.new}, not compared", file=sys.stderr)
+    rows = collections.defaultdict(list)
+    for ref, i in new.issues.items():
+        if i["repo"] not in both:
+            continue
+        was = old.issues.get(ref)
+        if not was:
+            rows["new"].append((i, f"opened {i['created'][:10]}"))
+            continue
+        what = [k for k in ("title", "body") if was[k] != i[k]]
+        more = i["comments"] - was["comments"]
+        if more:
+            what.append(f"{abs(more)} comment(s) {'more' if more > 0 else 'fewer'}")
+        elif said(was) != said(i):
+            what.append("comments")
+        if what:
+            rows["changed"].append((i, ", ".join(what)))
+        (waited, held), (waits, holds) = waits_for(was), waits_for(i)
+        # Also when only the last blocker closed: a `blocked` label that stayed is stale, and shown.
+        if (waited or held) and not waits and (waited or not holds):
+            rows["unblocked"].append((i, f"was: {' '.join(waited + held)}" + (f"; still labelled {' '.join(holds)}" if holds else "")))
+    rows["closed"] = [(i, "") for ref, i in old.issues.items() if i["repo"] in both and ref not in new.issues]
+    for kind in ("new", "closed", "changed", "unblocked"):
+        for i, text in sorted(rows[kind], key=lambda x: by_number(x[0])):
+            line(kind, i["ref"], i["title"], text)
+    sys.stdout.flush()
+    print(", ".join(f"{len(rows[k])} {k}" for k in ("new", "closed", "changed", "unblocked")), file=sys.stderr)
+
+
+def read_sent(f, name):
+    """The fingerprint each issue was last reported with. A line that can't be read stops the pass: to
+    skip it would report its issue again."""
+    text, out = f.read(), {}
+    if text and not text.endswith("\n"):
+        stop(3, f"{name}: the last line is cut off; complete or remove it")
+    for n, row in enumerate(text.split("\n")[:-1], 1):
+        x = row.split("\t")
+        if len(x) != 4 or not REF.match(x[1]) or not re.fullmatch("[0-9a-f]{16}", x[2]):
+            stop(3, f"{name}:{n}: not DATE, ISSUE, FINGERPRINT and SESSION, tab-separated")
+        out[x[1]] = x[2]
+    return out
+
+
+def ready(a):
+    if a.record is not None and not a.sent:
+        stop(2, "--record needs --sent FILE")
+    if a.record is not None and (not a.record.strip() or len(a.record.splitlines()) != 1 or "\t" in a.record):
+        stop(2, "--record takes a session's name, on one line and without tabs")
+    s = Snap(a.snapshot)
+    can = [i for i in sorted(s.issues.values(), key=by_number) if not any(waits_for(i))
+           and not set(i["labels"]) & {*s.setting(i["repo"], "epic_labels"), *s.setting(i["repo"], "skip_labels")}]
+
+    def report(sent):
+        rows = [i for i in can if sent.get(i["ref"]) != fingerprint(i)]
+        for i in rows:
+            line(i["ref"], ",".join(i["labels"]) or "-", i["title"])
+        sys.stdout.flush()  # the list before its count, and before it is recorded
+        print(f"{len(rows)} ready" + (f", {len(can) - len(rows)} more already sent" if a.sent else ""), file=sys.stderr)
+        return rows
+
+    path = pathlib.Path(a.sent) if a.sent else None
+    if a.record is None and not (path and path.exists()):
+        report({})
+        return
+    if a.record is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    # newline="": a CR stays what it is, so that a line that isn't ours is refused.
+    with open(path, "r" if a.record is None else "a+", encoding="utf-8", newline="") as f:
+        fcntl.flock(f, fcntl.LOCK_SH if a.record is None else fcntl.LOCK_EX)
+        f.seek(0)
+        rows = report(read_sent(f, path))
+        if a.record is not None:
+            at = now().isoformat(timespec="seconds")
+            f.write("".join(f"{at}\t{i['ref']}\t{fingerprint(i)}\t{a.record}\n" for i in rows))
 
 
 # ---- merge
@@ -1441,7 +1564,7 @@ def main():
     if sys.argv[1:] in (["-h"], ["--help"]):
         print(__doc__.strip())
         return
-    p = argparse.ArgumentParser(prog="triage.py", usage="triage.py snapshot|audit|merge|apply ... (--help)", add_help=False)
+    p = argparse.ArgumentParser(prog="triage.py", usage="triage.py snapshot|audit|merge|apply|diff|ready ... (--help)", add_help=False)
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("snapshot", add_help=False)
     c.add_argument("out")
@@ -1461,6 +1584,13 @@ def main():
     c.add_argument("--snapshot", required=True)
     c.add_argument("--only", default=",".join(PARTS))
     c.add_argument("--yes")
+    c = sub.add_parser("diff", add_help=False)
+    c.add_argument("old")
+    c.add_argument("new")
+    c = sub.add_parser("ready", add_help=False)
+    c.add_argument("snapshot")
+    c.add_argument("--sent")
+    c.add_argument("--record")
     a = p.parse_args()
     if a.cmd == "audit" and a.shard_size < 1:
         stop(2, "--shard-size takes a number above 0")
@@ -1468,7 +1598,8 @@ def main():
     if (ORCHESTRATE / "gh-shim").is_dir() and os.environ.get("TRIAGE_PACER") != "off":
         os.environ["PATH"] = f"{ORCHESTRATE / 'gh-shim'}:{os.environ['PATH']}"
     try:
-        {"snapshot": snapshot, "audit": audit, "merge": merge, "apply": apply}[a.cmd](a)
+        {"snapshot": snapshot, "audit": audit, "merge": merge, "apply": apply,
+         "diff": diff, "ready": ready}[a.cmd](a)
     except Limited as e:
         stop(75, f"rate limit: {e}")
     except Failed as e:

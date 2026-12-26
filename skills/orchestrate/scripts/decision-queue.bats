@@ -187,6 +187,19 @@ items() { grep -c '^- \[' "$Q"; }
   [ ! -e "$FX/calls" ]
 }
 
+@test "a question asked here and withdrawn no longer blocks the same question on another issue" {
+  qadd "Which port?" "#4" >/dev/null
+  dq ask --here >/dev/null
+  run "$SCRIPTS/decision.sh" withdraw --repo o/r --issue 4 --question "which port" --why "settled in the code"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"decision-queue.sh mark --id qN --dropped"* ]]
+  dq mark --id q1 --dropped --why "settled in the code" >/dev/null
+  run "$SCRIPTS/decision.sh" send --here --repo o/r --issue 5 --question "which port?" --option "a: x" --option "b: y" --blocks "#5" --meanwhile "m"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^- \[ \] #5 which port? ' "$ST/decisions.md")" -eq 1 ]
+  [ ! -e "$FX/calls" ]
+}
+
 @test "the other order: one the queue asked is not sent again for another issue" {
   name_it
   qadd "Which port?" "#4" >/dev/null
@@ -299,7 +312,7 @@ items() { grep -c '^- \[' "$Q"; }
 # same (ask --here prints each field as it was given) and leaves a queue every command still
 # reads; whatever it refuses leaves the file as it was.
 @test "property: anything add accepts is read back unchanged, through ask and mark" {
-  local seed=${DQ_SEED:-$RANDOM} step parts=("a" "b" "c d" "e" "x y" " " "—" "|" ":" ": " "?" " — " " | " "\"\$(x)") f=() i j accepted=0
+  local seed=${DQ_SEED:-$RANDOM} step edge parts=("a" "b" "c d" "e" "x y" " " "—" "|" ":" ": " "?" " — " " | " "\"\$(x)") f=() i j accepted=0
   RANDOM=$seed
   echo "seed $seed (DQ_SEED=$seed to repeat)"
   for step in $(seq 30); do
@@ -312,11 +325,29 @@ items() { grep -c '^- \[' "$Q"; }
     # Most options keep the NAME: COST shape, so that some get through.
     if ((RANDOM % 4)); then f[1]="n$step: ${f[1]}"; fi
     if ((RANDOM % 4)); then f[2]="m$step: ${f[2]}"; fi
+    f[0]="q$step ${f[0]}"
+    # Every other step breaks one rule of field_ok on purpose, each rule in turn: random words
+    # seldom put a dash at the edge of a field, and never a tab or a line end in one. The other
+    # fields are plain then, so that nothing else gets the decision refused.
+    if ((step % 2)); then
+      f=("q$step a" "n$step: b" "m$step: c d" "e")
+      i=$((RANDOM % 4))
+      edge=$((step / 2 % 7))
+      case "$edge" in
+        0) f[i]="— ${f[i]}" ;;
+        1) f[i]+=" —" ;;
+        2) i=$((RANDOM % 2 * 3)) f[i]="—" ;; # an option is never a dash alone: it has a ": "
+        3) f[i]+=" — b" ;;
+        4) f[i]+=$'\tb' ;;
+        5) f[i]+=$'\nb' ;;
+        6) f[3]+=$'\r' ;; # the end of the line, where the parser drops it
+      esac
+    fi
     Q="$BATS_TEST_TMPDIR/p$step/o__r/decisions-queue.md"
     export ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/p$step/state"
     qadd "first?" "#1" >/dev/null
     cp "$Q" "$BATS_TEST_TMPDIR/before"
-    run dq add --repo o/r --question "q$step ${f[0]}" --option "${f[1]}" --option "${f[2]}" --meanwhile "${f[3]}" --blocks "#2 #3"
+    run dq add --repo o/r --question "${f[0]}" --option "${f[1]}" --option "${f[2]}" --meanwhile "${f[3]}" --blocks "#2 #3"
     if ((status != 0)); then
       [ "$status" -eq 2 ] || { echo "step $step: exit $status: ${f[*]}"; false; }
       cmp -s "$Q" "$BATS_TEST_TMPDIR/before"
@@ -325,7 +356,7 @@ items() { grep -c '^- \[' "$Q"; }
     accepted=$((accepted + 1))
     run dq ask --here
     [ "$status" -eq 0 ] || { echo "step $step: ask: $output"; false; }
-    [[ "$output" == *$'\nQuestion: q'"$step ${f[0]}"$'\n\nOptions:\n1. '"${f[1]%%: *} (recommended): ${f[1]#*: }"$'\n2. '"${f[2]}"$'\n\nBlocks: #2 #3\nMeanwhile: '"${f[3]}" ]] ||
+    [[ "$output" == *$'\nQuestion: '"${f[0]}"$'\n\nOptions:\n1. '"${f[1]%%: *} (recommended): ${f[1]#*: }"$'\n2. '"${f[2]}"$'\n\nBlocks: #2 #3\nMeanwhile: '"${f[3]}" ]] ||
       { echo "step $step: fields [${f[0]}] [${f[1]}] [${f[2]}] [${f[3]}]"; echo "$output"; false; }
     dq mark --id q2 --dropped --why "not needed" >/dev/null || { echo "step $step: mark"; false; }
     [ "$(dq list | cut -f1,2 | tr '\t\n' '  ')" = "q1 pending q2 dropped " ] || { echo "step $step: list"; false; }

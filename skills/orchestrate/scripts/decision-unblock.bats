@@ -60,7 +60,7 @@ if [ "$1 ${2:-}" = "api -X" ]; then
       echo "o/r/issues/$k" >"$FX/parent-$c" ;;
     "POST "*/blocked_by) failing dep; echo "$k blocked by ${2#issue_id=}" >>"$FX/writes"; echo "${2#issue_id=}" >>"$FX/deps-$k" ;;
     "DELETE "*/blocked_by/*) failing undep; echo "$k not blocked by ${p##*/}" >>"$FX/writes"
-      grep -vx "${p##*/}" "$FX/deps-$k" >"$FX/d2"; mv "$FX/d2" "$FX/deps-$k" ;;
+      { grep -vx "${p##*/}" "$FX/deps-$k" || true; } >"$FX/d2"; mv "$FX/d2" "$FX/deps-$k" ;;
     "PATCH "*) failing close; echo "close $k $*" >>"$FX/writes"; touch "$FX/closed-$k" ;;
     *) echo "unexpected gh write: $m $p" >&2; exit 9 ;;
   esac

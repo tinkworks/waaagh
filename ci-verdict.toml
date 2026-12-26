@@ -65,7 +65,8 @@ paths = [
 ]
 
 # The job `scripts` of test.yml: the plugin's bats suites, ShellCheck, the manifests and the spectra
-# contract. Besides the plugin's own files, the suites read README.md, two docs, the settings,
+# contract. Besides the plugin's own files, the suites read README.md, two docs, the specs under docs/
+# (models.bats checks that models/README.md lists each), the settings,
 # .mcp.json, the plugin manifests, .gitattributes and every workflow (lint-workflow.bats checks the
 # pins of each); its first step runs the planner.
 [check.scripts]
@@ -81,6 +82,7 @@ paths = [
     "ci/tools.sha256",
     "ci/tools.txt",
     "dev/**",
+    "docs/**/*.tla",
     "docs/formal-verification-prior-art.md",
     "docs/formal-verification.md",
     "hooks/**",

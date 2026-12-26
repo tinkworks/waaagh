@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - 'models/**'
+      - 'docs/**/*.tla'
       - 'skills/orchestrate/scripts/main-sync.sh'
       - 'skills/orchestrate/scripts/approval-refresh.sh'
       - 'skills/orchestrate/scripts/device-lock.sh'
@@ -52,6 +53,20 @@ jobs:
       TLA2TOOLS_SHA256: 28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # tlala (tinkworks/tlala) from its pinned release (checksum checked). To move to a new one, bump both
+      # values and the table in models/README.md (models.bats holds the versions together).
+      - name: Parse the specs with tlala
+        env:
+          TLALA_VERSION: v0.1.4
+          TLALA_SHA256: 6e519211880a3243245968205e67cee6ad3e2282cf5f15c175898f7988e2f484
+        run: |
+          d="$RUNNER_TEMP/tlala" && mkdir -p "$d"
+          tgz="tlala-x86_64-unknown-linux-musl-$TLALA_VERSION.tar.gz"
+          curl -fsSL -o "$d/$tgz" "https://github.com/tinkworks/tlala/releases/download/$TLALA_VERSION/$tgz"
+          echo "$TLALA_SHA256  $d/$tgz" | sha256sum -c -
+          tar -xzf "$d/$tgz" -C "$d" tlala
+          "$d/tlala" --version
+          TLALA="$d/tlala" models/parse-all.sh
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin

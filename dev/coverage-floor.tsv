@@ -46,6 +46,7 @@ skills/orchestrate/scripts/gh-rest-pr.sh	96
 skills/orchestrate/scripts/gh-shim/gh	99
 skills/orchestrate/scripts/gh-snapshot.sh	99
 skills/orchestrate/scripts/gh-status.sh	99
+skills/orchestrate/scripts/git-net.sh	90
 skills/orchestrate/scripts/heavy-build-slot.sh	96
 skills/orchestrate/scripts/hive-brain.sh	85
 skills/orchestrate/scripts/hive-launch.sh	85

@@ -107,8 +107,8 @@ an ssh passphrase, a host-key question, or an ssh agent asking for an approval (
   `orch_git_net: timed-out after Ns: an ssh agent or credential helper may be waiting for an approval`.
   A push that runs a pre-push hook gets `ORCHESTRATE_GIT_NET_HOOK_TIMEOUT` instead (default 1800 s, 0 = none) unless that variable is set.
 
-Before an SSH fetch, push, pull or ls-remote, and before a commit with an SSH signature,
-`orch_git_net` also asks the SSH agent that ssh or the signer would use whether it answers
+Before an SSH fetch, push, pull or ls-remote, and before a commit, merge or rebase that makes an SSH
+signature, `orch_git_net` also asks the SSH agent that ssh or the signer would use whether it answers
 (`ssh-add -l`, `ORCHESTRATE_SSH_AGENT_TIMEOUT` seconds, default 10, 0 = no check). A remote that is
 not SSH and a commit that is not signed skip it. Report the named line, not "a hang" (#809):
 - `orch_git_net: agent-not-answering: ...`: the agent's app is stuck or not running. Stop and tell the
@@ -125,9 +125,15 @@ words what `ssh-add -l` prints then. Any answer, "no identities" and a refusal i
 
 Signed commits have the same time limit (the hook limit when a commit hook will run). One that landed
 before its post-commit hook was stopped says `orch_git_net: commit-landed: ...` and exits 0: do not
-commit again. A plain
-`git commit` does not, so where signing is on, commit through the helper:
-`bash -c 'source <scripts>/_lib.sh; orch_git_net "$@"' _ -C <worktree> commit -m <message>`.
+commit again. Plain git has neither the check nor the limit, so by hand:
+- commit and fetch with `git-net.sh -C <worktree> commit -m <message>` (or `fetch`, `ls-remote`), and
+  push with `push-verify.sh --repo-dir <worktree> --branch <branch>`;
+- a plain git command that hangs, or an `ssh-add -l` that does, is this fault: report "SSH agent not
+  answering (1Password?): unlock or restart it" at once, not "a hang".
+
+A script whose commit fails takes its own work back and says so: `regen-merge.sh` and
+`registry-merge.sh` abort the merge (exit 7), `approval-refresh.sh` prints `failed`, and
+`travel-store.sh` exits 3 with no lease taken.
 
 Approve or unlock the agent, fix the credential, or point the repo at HTTPS in
 `<state dir>/git-net.env`. That file is data, never sourced: `KEY=value` lines (blank lines and `#`

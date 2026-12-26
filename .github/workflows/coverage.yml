@@ -122,10 +122,20 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
       # What each suite took under bashcov, for the next plan: only main saves, and only a run that passed.
+      # They are averaged with what main saved last: a suite's seconds vary between runners (#796).
+      - name: Restore the last run's timings
+        if: ${{ github.event_name == 'push' && needs.shard.result == 'success' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/timings.tsv
+          key: coverage-timings-none
+          restore-keys: coverage-timings-
       - name: Refresh the timings
         if: ${{ github.event_name == 'push' && needs.shard.result == 'success' }}
         run: |
-          dev/shard.sh merge dev/coverage-weights.tsv shards/*/timings.tsv >"$RUNNER_TEMP/timings.tsv"
+          last=()
+          if [ -f "$RUNNER_TEMP/timings.tsv" ]; then mv "$RUNNER_TEMP/timings.tsv" "$RUNNER_TEMP/last.tsv"; last=(--last "$RUNNER_TEMP/last.tsv"); fi
+          dev/shard.sh merge "${last[@]}" dev/coverage-weights.tsv shards/*/timings.tsv >"$RUNNER_TEMP/timings.tsv"
           dev/shard.sh missing "$RUNNER_TEMP/timings.tsv" || echo "(the suites above have no timing row yet)"
       - name: Save the timings for the next run
         if: ${{ github.event_name == 'push' && needs.shard.result == 'success' }}

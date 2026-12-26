@@ -4,7 +4,7 @@
 #
 # Usage: dev/shard.sh deal N [--timings FILE]... [SUITE.bats...]
 #        dev/shard.sh plan TARGET [--max N] [--timings FILE]... [SUITE.bats...]
-#        dev/shard.sh merge BASE.tsv [NEW.tsv...]
+#        dev/shard.sh merge [--last FILE] BASE.tsv [NEW.tsv...]
 #        dev/shard.sh missing TIMINGS.tsv...
 #   deal   one line per suite, "K<TAB>seconds<TAB>suite" (suite repo-relative), dealt heaviest
 #          first to the lightest of N shards (ties: by name, then the lower shard), as dev/coverage.sh
@@ -16,12 +16,16 @@
 #          that changed between their starts could skip or repeat a suite.
 #   merge  BASE.tsv with the rows of each NEW.tsv laid over it (a later file wins), for the suites
 #          that still exist, sorted by name: how a run refreshes the timings it saves for the next.
+#          --last FILE: what the run before saved. Its rows win over BASE's, and a suite in both FILE
+#          and a NEW.tsv gets the mean of the two. Run after run that is a moving average, as steady as
+#          the mean of the last three: one run's seconds vary by about 25% between runners (#796).
 #   missing  the suites with no row in any of the files, one per line; exit 1 when there is one. A
 #          run's last step: a shard that did not run, or whose suite failed, leaves its suites without a
 #          row, so a skipped suite is never counted as run.
 #   SUITE  the suites to deal (a path, or a name in skills/orchestrate/scripts/); default: all of them.
 #   --timings FILE  suite<TAB>seconds rows (# comments and blank lines allowed); the first file with
-#          a row for a suite wins. A suite with no row weighs its @test count.
+#          a row for a suite wins. A suite with no row weighs the mean of the rows of the suites
+#          that exist (its @test count when there are none): a count is not seconds (#796).
 # Exit: 0 | 2 usage, or a missing file
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -47,16 +51,24 @@ suites_of() {
 
 # weighed TIMINGS... < suites: "seconds<TAB>suite" per suite.
 weighed() {
-  local s b w t=()
-  for s in "$@"; do t+=("$s"); done
-  while IFS= read -r s; do
-    b=${s##*/} w=""
-    if ((${#t[@]})); then
-      w=$(awk -F'\t' -v b="$b" '$1 == b && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { print $2; exit }' "${t[@]}")
-    fi
-    [[ -n "$w" ]] || w=$(grep -c '^@test ' "$root/$s" || true)
-    printf '%s\t%s\n' "$w" "$s"
-  done
+  local s rows=""
+  # The first row of each suite that still exists.
+  (($# == 0)) || rows=$(exist=$(suites_of | sed 's|.*/||') awk -F'\t' '
+    BEGIN { n = split(ENVIRON["exist"], e, "\n"); for (i = 1; i <= n; i++) keep[e[i]] = 1 }
+    /^[[:space:]]*(#|$)/ { next }
+    ($1 in keep) && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { print $1 "\t" $2; delete keep[$1] }' "$@")
+  if [[ -z "$rows" ]]; then
+    while IFS= read -r s; do printf '%s\t%s\n' "$(grep -c '^@test ' "$root/$s" || true)" "$s"; done
+    return 0
+  fi
+  # In the environment: macOS's awk refuses a newline in a -v value (#882).
+  rows=$rows LC_ALL=C awk '
+    BEGIN {
+      n = split(ENVIRON["rows"], r, "\n")
+      for (i = 1; i <= n; i++) { split(r[i], f, "\t"); w[f[1]] = f[2]; sum += f[2] }
+      mean = sprintf("%.1f", sum / n)
+    }
+    { b = $0; sub(/.*\//, "", b); print ((b in w) ? w[b] : mean) "\t" $0 }'
 }
 
 # deal N: "K<TAB>seconds<TAB>suite" from "seconds<TAB>suite" on stdin.
@@ -71,15 +83,28 @@ case "$mode" in
   deal | plan) shift ;;
   merge)
     shift
+    last=""
+    if [[ "${1:-}" == --last ]]; then
+      last=${2:-}
+      [[ -f "$last" ]] || die "--last needs an existing file"
+      shift 2
+    fi
     (($# >= 1)) || die "merge needs BASE.tsv"
     for f in "$@"; do [[ -f "$f" ]] || die "no such file: $f"; done
+    base=$1; shift
     exist=$(suites_of | sed 's|.*/||')
-    # In the environment: macOS's awk refuses a newline in a -v value (#882).
-    exist=$exist awk -F'\t' '
+    # In the environment: macOS's awk refuses a newline in a -v value (#882). kind=... before a file
+    # sets it for that file.
+    exist=$exist LC_ALL=C awk -F'\t' '
       BEGIN { n = split(ENVIRON["exist"], e, "\n"); for (i = 1; i <= n; i++) keep[e[i]] = 1 }
       /^[[:space:]]*(#|$)/ { next }
-      $2 ~ /^[0-9]+(\.[0-9]+)?$/ { w[$1] = $2 }
-      END { for (s in w) if (s in keep) print s "\t" w[s] }' "$@" | sort
+      $2 ~ /^[0-9]+(\.[0-9]+)?$/ { w[$1] = $2; if (kind == "last") old[$1] = $2; if (kind == "new") new[$1] = $2 }
+      END {
+        for (s in w) if (s in keep) {
+          if ((s in old) && (s in new)) { m = sprintf("%.1f", (old[s] + new[s]) / 2); sub(/\.0$/, "", m); w[s] = m }
+          print s "\t" w[s]
+        }
+      }' kind=base "$base" ${last:+kind=last "$last"} kind=new "$@" | sort
     exit 0 ;;
   missing)
     shift

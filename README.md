@@ -278,7 +278,7 @@ claude --plugin-dir .
 
 Every suite isolates its state under `$BATS_TEST_TMPDIR`, so suites can run in parallel; CI runs
 `dev/test.sh -j "$(nproc)" --bashcov-shellopts` on each of a dozen shards (#112): the plan job of
-`test.yml` deals the suites by the seconds each took in the last run on main (saved in the Actions
+`test.yml` deals the suites by the seconds each took in the last runs on main, averaged (saved in the Actions
 cache; `dev/test-timings.tsv` until there is one), so the split stays even as suites grow, and the
 `scripts` check fails when a suite has no passing row. `coverage.yml` splits the same way by bashcov
 seconds, and on a pull request that only changes covered scripts runs just the suites that reach

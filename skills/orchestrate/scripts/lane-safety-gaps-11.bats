@@ -199,6 +199,20 @@ each() {
   done_
 }
 
+@test "a glob in arithmetic names no command, and only true arithmetic is spared (#768)" {
+  each allow "" 'used=9 total=10; (( used*100/total >= 90 )) && echo high' 'if (( a[i]/2 + 1 > 3 )); then echo x; fi' \
+    'n=$(cat f); t=$(cat g); echo $((n*100/t + 1))' 'if (( used*100/total >= 90 )); then echo x; fi' 'x="$((n*100/t + 1))%"' \
+    'while ! (( (n*2/t + 1) > 3 )); do ls; done' 'for ((i = a[0]/2 + 1; i*2/3 < n; i++)); do echo x; done' '(( ${#x}*100/t > 3 ))' \
+    '(( $(grep -c "(" f)*100/t > 3 ))' $'echo $((n*100/t +\n 1))' 'echo $((n*4/t << 2))' "bash -c '(( n*100/t > 3 )) && ls'" "zsh -c '(( n*100/t > 3 ))'" \
+    "sh -c 'echo \$((n*100/t + 1))'" "eval 'echo \$((n*100/t + 1))'" "eval '(( n*100/t > 3 ))'"
+  each deny "[ls-cmd-expansion]" '((/bin/r? -rf ~) )' '( (/bin/r? -rf ~))' '((/bin/r? -rf ~); ls)' '(((/bin/r? -rf ~)) )' 'echo $((/bin/r? -rf ~) )' 'echo $( (/bin/r? -rf ~))' \
+    'echo $((/bin/r? -rf ~); (ls))' '(( n*100/t > 3 )); /bin/r? -rf ~' '(( n*100/t > 3 )) && (/bin/r? -rf ~)' '(( $(/bin/r? -rf ~)*2/t > 3 ))' \
+    'echo $(( $(/bin/r? -rf ~) + 1 ))' 'echo $((n*100/t + 1)); /bin/r? -rf ~' "((/bin/r? -rf ~ ')) ' ) )" '((/bin/r? -rf ~ \)) )' \
+    "sh -c '((/bin/r? -rf ~))'" "dash -c '((/bin/r? -rf ~))'" "bash -c \"sh -c '((/bin/r? -rf ~))'\"" "fish -c 'echo \$((/bin/r? -rf ~))'" "sh -c 'eval \"((/bin/r? -rf ~))\"'"
+  expect deny $'(( 1 #))\n/bin/r? -rf ~' "$LANE"
+  done_
+}
+
 @test "silencing a group, a shell or the rest of the line silences the rm in it (#768)" {
   local c
   for c in '{ rm -rf ~/y; } 2>/dev/null' '(rm -rf ~/y) 2>/dev/null' 'bash -c "rm -rf ~/y" >/dev/null' 'exec 2>/dev/null; rm -rf ~/y' 'eval rm -rf ~/y 2>/dev/null' \

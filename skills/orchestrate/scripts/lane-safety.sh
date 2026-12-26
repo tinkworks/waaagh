@@ -2459,7 +2459,8 @@ git_env_note() {
 # word holds an expansion the hook cannot spell out (an unquoted or double-quoted $NAME, ${...},
 # $N, $@, $(...), a backquote; not $HOME, $PWD, $TMPDIR or $#, $?, $$, $!, $-), else 0 (#594): a
 # shell that reads such a word as code runs what the hook cannot see. A "paren\036(\036\036" or
-# "paren\036)\036\036" line marks a ( or ) (subshell, function, array, case pattern); an
+# "paren\036)\036\036" line marks a ( or ) (subshell, function, array, case pattern), its last field
+# a or e at the ( that opens the arithmetic of a (( )) or $(( )) (amatch); an
 # "op\036<operator>\036\036" line, an operator that ends no command (after a `)`); a
 # "bad\036<why>\036\036" line, an ANSI-C string the hook cannot decode as the shells do; a
 # "baddq\036<why>\036\036" line, a $"..." string; a "badhd\036<why>\036\036" line, a heredoc the
@@ -2860,6 +2861,8 @@ tokenize() {
     if (index(b, "<<")) G = 1
     # Plain arithmetic (PL) runs no command.
     addsub(PL && closer == ")" && substr(b, 1, 1) == "(" ? ":" : b, 0, 0)
+    # $(( )): the ( at the start of the body closes at its end.
+    if (closer == ")" && !hd && substr(b, 1, 1) == "(" && e <= length(s)) sar[nsubs] = amatch(b, 2) == length(b)
     # Read with the quoting taken off as well.
     if (closer == "`" && index(b, "\\")) {
       b0 = unbq(b, "`\\$"); if (b0 != b) addsub(b0, 0, 0)
@@ -2870,6 +2873,31 @@ tokenize() {
       addsub(b1, 0, 0); addsub((dq ? ": \"" : "") substr(s, e0 + 1), RT, BS + e0 - (dq ? 3 : 0))
     }
     return e
+  }
+  # amatch(s, i): the index of the ) that closes the ( before i, 0 when the shells or scan might not
+  # all find the same one: (( and $(( are arithmetic only when the next character is a ) too, else
+  # subshells (#768). A quoted string or ${ } holding a parenthesis, a backslash, a backquote and a
+  # word that starts with # give 0.
+  function amatch(s, i,   st, d, c, k, t) {
+    st = i; d = 0
+    for (; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (c == "\\" || c == "`") return 0
+      if (c == "#" && substr(s, i - 1, 1) !~ /[A-Za-z0-9_$]/) return 0
+      if (c == "$" && substr(s, i + 1, 1) == "(") {
+        k = gscan(s, i + 2, ")", substr(s, i + 2, 1) != "(" && index(substr(s, i + 2), "<<"), 1)
+        if (GHD || GBAD != "") return 0
+        i = k; continue
+      }
+      if (c == "\047" || c == "\"" || (c == "$" && substr(s, i + 1, 1) == "{")) {
+        k = index(substr(s, i + 1), c == "$" ? "}" : c); if (!k) return 0
+        t = substr(s, i + 1, k); if (t ~ /[()\\`]/ || (c == "$" && t ~ /[\047"]/)) return 0
+        i += k; continue
+      }
+      if (c == "(") d++
+      else if (c == ")" && d-- == 0) { t = substr(s, st, i - st); return index(t, "\n") && (nhd || index(t, "<<")) ? 0 : i }
+    }
+    return 0
   }
   # unbq(b, set): b without the backslash before each character in set.
   function unbq(b, set,   k, o) { o = ""; for (k = 1; k <= length(b); k++) { if (substr(b, k, 1) == "\\" && k < length(b) && index(set, substr(b, k + 1, 1))) k++; o = o substr(b, k, 1) } return o }
@@ -2990,7 +3018,7 @@ tokenize() {
   # scan(s): the commands of s. Where << is a shift or a pattern, not a heredoc (#644 review): in an
   # arithmetic command (( )) (pa: the paren depth pd it opened at), $[ ] (sb) or ${ } (sbr); a <<
   # there (sh) followed by a line end before it closes is refused, as a heredoc might start there.
-  function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip, hq, hb, rb, r, p, e, nx, pd, pa, sb, sh, bq, bs, p0) {
+  function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip, hq, hb, rb, r, p, e, nx, pd, pa, sb, sh, bq, bs, p0, am) {
     sq = 0; dq = 0; word = ""; have = 0; toks = ""; ntok = 0; nhd = 0; wantdelim = 0; cmdsubs = ""; xf = ""; wx = 0; qf = ""; wq = 0; nout = 0
     pd = 0; pa = 0; sb = 0; sbr = 0; sh = 0; wb = 0
     for (i = 1; i <= length(s); i++) {
@@ -3088,11 +3116,13 @@ tokenize() {
           if (have && word !~ /^[A-Za-z_][A-Za-z0-9_]*\+?=$/) word = word "("
           else if (!have && substr(last, 1, 1) != OP && last !~ /^(in|time|!|if|then|else|elif|do|while|until|\{|function|coproc)$/) { word = "("; have = 1 }
         }
-        # `((` where a command starts: arithmetic until its parens close.
-        if (c == "(" && n == "(" && !pa && !have && (ntok == 0 || last ~ /^(if|then|else|elif|do|while|until|!|\{|time|for)$/)) pa = pd + 1
+        # `((` where a command starts: arithmetic until its parens close (am: surely so, amatch).
+        am = ""
+        if (c == "(" && n == "(" && !pa && !have && (ntok == 0 || last ~ /^(if|then|else|elif|do|while|until|!|\{|time|for)$/)) { pa = pd + 1; k = amatch(s, i + 2); if (k && substr(s, k + 1, 1) == ")") am = "a" }
+        if (c == "(" && i == 1 && SAR) am = "e"
         if (c == "(") pd++; else if (pd) pd--
         if (pa && pd < pa) { pa = 0; if (!sb && !sbr) sh = 0 }
-        emit("sub"); put("paren\036" c "\036\036"); continue
+        emit("sub"); put("paren\036" c "\036\036" am); continue
       }
       if (c == "$" && n == "(") { i = grab(s, i + 2, ")", 0); word = word "$(...)"; have = 1; wx = 1; continue }
       if (c == "`") { i = grab(s, i + 1, "`", 0); word = word "$(...)"; have = 1; wx = 1; continue }
@@ -3144,7 +3174,7 @@ tokenize() {
     if (CT) PL = plain(buf)
     MK2 = index(buf, "<<") && index(buf, "$(")
     nsubs = 0; nhid = 0; top = 1; cts = buf; RT = "t"; BS = 0; scan(buf); top = 0; PLT = PL; PL = 0
-    for (q = 1; q <= nsubs; q++) { if (!CT) print "subid\036" q "\036\036"; RT = srt[q]; BS = sbs[q]; scan(subs[q]) }
+    for (q = 1; q <= nsubs; q++) { if (!CT) print "subid\036" q "\036\036"; RT = srt[q]; BS = sbs[q]; SAR = sar[q]; scan(subs[q]) }
     if (!CT) exit
     if (buf ~ /\$_([^A-Za-z0-9_]|$)/ || buf ~ /\$\{[#!]?_[^A-Za-z0-9_]/) G = 1
     # A command word $NAME[/...]: NAME assigned once, a literal path.
@@ -3207,8 +3237,13 @@ analyze() {
   # sin_up: the stdin the commands here start with (analyze_simple's sin forms, or pipe); line_sil: yes
   # after `exec 2>/dev/null`; grp: what rd_sh and dest held when each open group started; grp_rd,
   # grp_ds: that of the group just closed (group_end); arr_at: the subshell level of an open array
-  # `NAME=(`, whose words are no commands; last_words: the last command's (#768).
-  local sin_up=${sin_up:-} line_sil=${line_sil:-no} grp=() grp_rd=0 grp_ds=0 arr_at=-1 last_words=""
+  # `NAME=(`, whose words are no commands; ari_at: that of an open (( )) or $(( )), whose words are
+  # none either; last_words: the last command's (#768).
+  local sin_up=${sin_up:-} line_sil=${line_sil:-no} grp=() grp_rd=0 grp_ds=0 arr_at=-1 ari_at=-1 last_words=""
+  # ari_sh: what the shell that runs this text reads as arithmetic: yes, (( )) and $(( )); exp,
+  # $(( )) alone, as sh may be dash, which runs (( )) as subshells; no, neither (fish). The caller of
+  # a nested script says so in ari_next.
+  local ari_sh=${ari_next:-yes} ari_next='exp'
   if ((depth > 0)); then
     if [[ ${via_xargs:-no} == yes ]]; then sin_up='file'
     elif [[ -n "${sin:-}" ]]; then sin_up=$sin
@@ -3320,7 +3355,7 @@ analyze() {
       continue
     fi
     if [[ "$term" == subid ]]; then
-      cursub=0 pipe_at=-1
+      cursub=0 pipe_at=-1 ari_at=-1
       loop_end; lo_at=-1
       while ((next < ${#at[@]})) && [[ -z "${todo[next]:-}" ]]; do next=$((next + 1)); done
       [[ -z "${todo[next]:-}" ]] || cursub=$next
@@ -3348,9 +3383,11 @@ analyze() {
         # A `<(...)` starts before the redirections after it: they are not its own.
         if [[ "$last_words" =~ ${OP}[0-9]*[\<\>]$US?$ ]]; then grp+=("999999:999999"); else grp+=("${#rd_sh[@]}:${#dest[@]}"); fi
         if ((arr_at < 0)) && [[ "$last_words" =~ (^|$US)[A-Za-z_][A-Za-z0-9_]*\+?=$ ]]; then arr_at=${#sv_cur[@]}; fi
+        case "$ari_sh:$tok_x" in yes:[ae] | exp:e) ((ari_at >= 0)) || ari_at=${#sv_cur[@]} ;; esac
         last_words=""
       else
         if ((arr_at == ${#sv_cur[@]})); then arr_at=-1; fi
+        if ((ari_at == ${#sv_cur[@]})); then ari_at=-1; fi
         grp_pop
         # `name()`: a function definition, whose body runs only when it is called.
         [[ "$prev_paren" != "(" ]] || func_seen=yes
@@ -6024,9 +6061,9 @@ analyze_simple() {
     fi
   fi
   # A brace expansion or a glob makes the command word (`{rm,-rf,~}`, `/bin/r? -rf ~`; #768), but in an
-  # array or a case pattern (a word with no operand). The brace's words are judged as the command; a
+  # array, arithmetic (`(( a*100/b > 90 ))`) or a case pattern (a word with no operand). The brace's words are judged as the command; a
   # glob is refused when it names a path, or matches a file here.
-  if ((arr_at < 0)); then
+  if ((arr_at < 0 && ari_at < 0)); then
     if [[ "${args[i]}" == *'{'*[,.]*'}'* ]]; then
       local prc=0
       pre_words "${args[i]}" "$base" "$um" || prc=$?
@@ -6859,7 +6896,8 @@ analyze_simple() {
       if [[ -n "$lane" ]] && ((n > 0)) && xin_git "${a[@]}"; then lane_deny ls-xargs-git "$xg_how git $xg_sub: it runs in the work tree read from its input (-C, --work-tree, --git-dir, GIT_WORK_TREE or a cd), which the hook cannot see; name literal paths"; fi ;;
     bash | sh | zsh | dash | ksh | fish)
       # The scripts after the shell's options, `--` included (sh_cidx, #515; fish_cidx, #594).
-      local scs=() scx=() k
+      local scs=() scx=() k ari_next='exp'
+      case "$c" in bash | zsh) ari_next=yes ;; fish) ari_next=no ;; esac
       shmiss=no
       if [[ $c == fish ]]; then fish_cidx ${a[@]+"${a[@]}"}; scs=(${fsc[@]+"${fsc[@]}"}) scx=(${fsx[@]+"${fsx[@]}"})
       else sh_cidx ${a[@]+"${a[@]}"}; ((shc < 0 || shc >= n)) || { scs=("${a[shc]}") scx=("${ax[shc]:-0}"); }; fi
@@ -6882,7 +6920,7 @@ analyze_simple() {
     python | python[0-9]* | node | nodejs | ruby | php) interp_stdin "$c" ${a[@]+"${a[@]}"} ;;
     eval)
       # eval runs in this shell: a cd in it moves the cwd the rest of the command sees (#385).
-      local cds=$cd_count
+      local cds=$cd_count ari_next=$ari_sh
       # Words holding an expansion the hook cannot see are code it cannot judge (#594), but for one
       # common form: eval "$(CMD ...)" of a known environment setup (eval_sub), whose one word is
       # judged there, not as a command named by an expansion (#609).

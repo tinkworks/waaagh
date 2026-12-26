@@ -895,8 +895,12 @@ xargs -I{} cp {} build/	lane	allow	xargs-write	spec:159
 xargs -I{} /bin/{} -rf x	lane	deny	xargs-code	spec:160
 xargs -I{} /bin/{} -rf x	main	ask	xargs-code	spec:160
 xargs sudo	lane	deny	xargs-code	spec:160
+xargs -I{} python3 -c "open('{}').read()"	lane	allow	xargs-code	spec:161
+xargs -I{} python3 -c "open('{}', 'w')"	lane	deny	xargs-code	spec:161
+xargs -I{} python3 -c "open('{}', 'w')"	main	ask	xargs-code	spec:161
 while read d; do git -C "$d" reset --hard; done	lane	deny	xargs-git	spec:162
 xargs -I{} git -C {} reset --soft	lane	allow	xargs-git	spec:162
+while read d; do git -C "$d" stash list; done	lane	allow	xargs-git	spec:163
 git config core.worktree ../x; git clean -fdx	lane	deny	git-clean-tree	spec:165
 git config core.worktree ../x; git clean -fdx	main	ask	git-clean-tree	spec:165
 git config alias.x '!rm -rf ~'; git x	lane	deny	git-alias	spec:167

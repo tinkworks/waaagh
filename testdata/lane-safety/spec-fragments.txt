@@ -185,3 +185,8 @@ curl -o
 sort -o
 unzip -d
 git -C DIR reset --hard
+stash list
+worktree list
+submodule status
+clean -n
+apply --check

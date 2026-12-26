@@ -297,3 +297,41 @@ each() {
   [[ "$out" == *'"deny"'* ]]
   ((SECONDS - s < 30))
 }
+
+@test "interpreter code that only reads xargs's input passes, by the mode of its open (#768)" {
+  local x='ls *.json | xargs -I{}'
+  each allow "" "$x python3 -c \"import json; json.load(open('{}'))\"" "$x python3 -c \"import ast; ast.parse(open('{}').read())\"" \
+    "$x ruby -e \"puts File.open('{}').read\"" "$x python3 -c \"import sys; sys.stdout.write('{}')\"" "$x node -e \"process.stderr.write('{}')\"" \
+    "$x python3 -c \"open('{}', 'rb')\"" "$x python3 -c \"open('{}', encoding='utf-8', mode='r')\"" "$x python3 -c 'import io; io.open(\"{}\", \"rt\")'" \
+    "$x python3 -c \"import ast; ast.literal_eval(open('{}').read())\"" "$x python3 -c \"from pathlib import Path; Path('{}').open().read()\"" \
+    "$x python3 -c \"import tarfile; tarfile.open('{}', 'r:gz')\"" "$x ruby -e \"File.open('{}', 'r') { |f| puts f.read }\"" \
+    "$x perl -e \"open(F, '<', '{}'); print <F>\"" "$x php -r \"echo fgets(fopen('{}', 'r'));\""
+  each deny "[ls-xargs-code]" "$x python3 -c \"open('{}', 'w')\"" "$x python3 -c \"open('{}', 'a')\"" "$x python3 -c \"open('{}', 'x')\"" \
+    "$x python3 -c \"open('{}', 'r+')\"" "$x python3 -c \"open('{}', mode='w')\"" "$x python3 -c \"open('{}', mode = 'wb')\"" "$x python3 -c \"open ('{}', 'w')\"" \
+    "$x python3 -c \"m='w'; open('{}', m)\"" "$x python3 -c \"open('{}', '\\x77')\"" "$x python3 -c \"open(*('{}', 'w'))\"" "$x python3 -c \"open('{}', **k)\"" \
+    "$x python3 -c \"open('{}'); open('{}', 'w')\"" "$x python3 -c \"open(str('{}'), 'w')\"" "$x python3 -c \"print('{}', open('a,b(', 'w'))\"" \
+    "$x python3 -c \"from pathlib import Path; Path('{}').open('w')\"" "$x python3 -c \"from pathlib import Path; Path('{}').open(m)\"" \
+    "$x python3 -c \"import os; os.open('{}', os.O_TRUNC)\"" "$x python3 -c \"import sys; open('{}', 'r').write('x')\"" \
+    "$x python3 -c \"import sys; sys.stdout.write('x'); f.write('{}')\"" "$x ruby -e \"File.open('{}', 'w')\"" "$x ruby -e \"File.open('{}', mode: 'w')\"" \
+    "$x ruby -e \"open('{}')\"" "$x perl -e \"open(F, '{}')\"" "$x perl -e \"open(F, '>', '{}')\"" "$x perl -e \"open(F, '+<', '{}')\"" \
+    "$x php -r \"fopen('{}', 'w');\"" "$x php -r \"proc_open('{}', [], \\\$p);\"" "$x node -e \"fs.open('{}', 'w', f)\""
+  expect ask "$x python3 -c \"open('{}', 'w')\"" "$MAIN" "[ls-xargs-code]"
+  done_
+}
+
+@test "git that changes nothing passes in the tree xargs or a loop names (#768)" {
+  local l='while read -r d; do git -C "$d"'
+  each allow "" "$l stash list; done < l" "$l worktree list; done < l" "$l submodule status; done < l" "$l clean -n; done < l" \
+    'for d in $(cat l); do git -C "$d" stash list; done' 'while read -r d; do (cd "$d" && git stash list); done < l' \
+    "$l stash show -p stash@{0}; done < l" "$l submodule status --recursive; done < l" "$l sparse-checkout list; done < l" "$l clean -ndx; done < l" \
+    "$l clean --dry-run -d -e keep; done < l" "$l apply --check ../x.patch; done < l" "$l apply --stat -p1 ../x.patch; done < l" "$l rm -rn --cached a; done < l" \
+    "$l mv -n a b; done < l" "$l worktree list --porcelain; done < l" 'cat l | xargs -I{} git -C {} stash list' "cat l | xargs -I{} sh -c 'cd {} && git clean -n'"
+  each deny "[ls-xargs-git]" "$l stash; done < l" "$l stash pop; done < l" "$l stash drop; done < l" "$l stash push list; done < l" "$l stash -q list; done < l" \
+    "$l stash list --output=x; done < l" "$l stash show -p --outp=x; done < l" "$l worktree remove list; done < l" "$l worktree prune; done < l" \
+    "$l submodule update; done < l" "$l submodule foreach status; done < l" "$l sparse-checkout set list; done < l" "$l apply x.patch; done < l" \
+    "$l apply --check --apply x.patch; done < l" "$l apply --check --no-check x.patch; done < l" "$l apply -- --check; done < l" "$l rm -r a; done < l" \
+    "$l mv a -- -n; done < l" 'while read -r d o; do git -C "$d" apply --check "$o"; done < l' "$l reset --hard; done < l"
+  # A clean whose tree the hook cannot see may be refused for another reason first.
+  each deny "" "$l clean -f; done < l" "$l clean -fd -e -n; done < l" "$l clean -f -- -n; done < l" "$l clean -nf --no-dry-run; done < l" "$l clean -f -e n; done < l"
+  done_
+}

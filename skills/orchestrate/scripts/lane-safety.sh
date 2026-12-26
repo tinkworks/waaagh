@@ -2094,13 +2094,52 @@ xin_tar() {
   done
   return 1
 }
+# git_reads SUB ARG...: a form of a subcommand on xin_git's list that changes nothing: a listing, or a
+# dry run (#768). A word the input starts could be an option that undoes that (--no-dry-run, --apply),
+# but after a `--`; so could what xargs appends. Any option not known to be harmless is not read-only.
+git_reads() {
+  local sub=$1 t o ch dry=no; shift
+  [[ $via_xargs == no || -n "$xrepl" ]] || return 1
+  case "$sub:${1:-}" in
+    worktree:list | submodule:status | sparse-checkout:list) return 0 ;;
+    # They take git log's and git diff's options: --output=F writes F, and any start of the name will do.
+    stash:list | stash:show) dry=yes; shift ;;
+    clean:* | rm:* | mv:* | apply:*) ;;
+    *) return 1 ;;
+  esac
+  while (($#)); do
+    t=$1; shift
+    [[ "$t" != -- ]] || break
+    if xin_leads "$t" || { [[ "$t" == '$'* ]] && from_read "$t"; }; then return 1; fi
+    [[ "$t" == -?* ]] || continue
+    case "$sub:$t" in
+      stash:--o*) return 1 ;;
+      stash:*) ;;
+      apply:--check | apply:--stat | apply:--numstat | apply:--summary | clean:--dry-run | rm:--dry-run | mv:--dry-run) dry=yes ;;
+      apply:--index | apply:--cached | apply:--reverse | apply:--verbose | apply:-[Rv3] | apply:--3way | apply:-p[0-9]*) ;;
+      clean:--exclude) (($# == 0)) || shift ;;
+      clean:--exclude=* | clean:--force | clean:--quiet | rm:--force | rm:--quiet | rm:--cached | rm:--ignore-unmatch | mv:--force | mv:--verbose) ;;
+      apply:* | *:--*) return 1 ;;
+      *)
+        o=${t#-}
+        while [[ -n "$o" ]]; do
+          ch=${o:0:1} o=${o:1}
+          case "$sub$ch" in
+            *n) dry=yes ;;
+            cleane) [[ -n "$o" ]] || { (($# == 0)) || shift; }; o="" ;;
+          esac
+        done ;;
+    esac
+  done
+  [[ $dry == yes ]]
+}
 # xin_git WORD...: git's -C, --work-tree, --git-dir or -c core.worktree (or GIT_WORK_TREE / GIT_DIR
 # for the command: gwt, gdir) comes from xargs's input (xin_holds, or an option left last under
 # xargs) and its subcommand rewrites a tree or the index (xg_sub; xin_mayw's list) (#609).
 # So does the directory it runs in, after a `cd` to the input (`xargs sh -c 'cd "$0" && git reset
 # --hard'`), and a name a loop reads from its input (`while read d; do git -C "$d" reset --hard`; xg_how);
 # an absolute -C after it leads elsewhere, but for a work tree or git dir from the input (fwt, apart from
-# the directory's fdir), which no -C overrides. reset --soft moves the branch only (#768).
+# the directory's fdir), which no -C overrides. reset --soft moves the branch only, and git_reads's forms change nothing (#768).
 xg_sub="" xg_how=""
 xin_git() {
   local t v fdir="" fwt=""
@@ -2129,6 +2168,7 @@ xin_git() {
   xg_how=${fwt:-$fdir}
   [[ -n "$xg_how" ]] || return 1
   if [[ "$xg_sub" == reset && " $* " == *" --soft "* ]]; then return 1; fi
+  if git_reads "$xg_sub" "$@"; then return 1; fi
   case "$xg_sub" in clean | reset | checkout | restore | stash | switch | rm | mv | apply | am | rebase | merge | pull | read-tree | checkout-index | update-index | cherry-pick | revert | submodule | sparse-checkout | worktree) return 0 ;; esac
   return 1
 }
@@ -5926,8 +5966,89 @@ interp_rest() {
     [[ "${l%%$'\036'*}" == sub && "${lines[k]:-}" == $'paren\036('* ]] || return 0
   done
 }
-# re_codew: code of an interpreter that may write, delete or run something (#768).
-re_codew='rmtree|unlink|remove|rmdir|rename|truncate|system|popen|spawn|exec|eval|subprocess|shutil|open *\(|[Ww]rite|chmod|chown|symlink|copy|move|rmSync|rm\(|FileUtils|`'
+# re_codew: code of an interpreter that may write, delete or run something (#768). An `open(` is
+# judged by its mode instead (code_opens).
+re_codew='rmtree|unlink|remove|rmdir|rename|truncate|system|popen|spawn|exec|eval|subprocess|shutil|[Ww]rite|chmod|chown|symlink|copy|move|rmSync|rm\(|FileUtils|`'
+# re_stdw: a write to stdout or stderr, which changes no file: sys.stdout.write(, process.stderr.write(.
+re_stdw='(^|[^A-Za-z0-9_])((sys\.|process\.|\$)?(stdout|stderr)|STDOUT|STDERR)(\.buffer)?\.write *\('
+re_open='open[^A-Za-z0-9_]*\('
+# code_writes INTERPRETER CODE: CODE may write, delete or run something (re_codew, code_opens).
+code_writes() {
+  local s=$2
+  while [[ "$s" =~ $re_stdw ]]; do s=${s/"${BASH_REMATCH[0]}"/ (}; done
+  # Python's ast.literal_eval reads a literal and runs nothing.
+  [[ "$1" != python* ]] || s=${s//literal_eval/}
+  [[ ! "$s" =~ $re_codew ]] || return 0
+  [[ "$2" =~ $re_open ]] || return 1
+  code_opens "$1" "$2"
+}
+# code_opens INTERPRETER CODE: an `open(` in CODE that may write or run something: its mode writes or is
+# no literal, or it is an open this does not know. Known to read, with no mode or a literal one that reads:
+#   python: open, urlopen, and open of io, codecs, gzip, bz2, lzma, tarfile and Image, whose mode comes
+#     second or as mode=; any other X.open(...), as Path(p).open('r'), whose mode comes first
+#   ruby: File.open; not a bare open, which runs a path that starts with |
+#   node: open of fs, fsp and promises; php: fopen and gzopen, with a mode
+#   perl: open(F, '<', path) and open(F, '<path'); any other two-argument form takes the mode from the path
+# It fails closed: only awk's exit 3 says that every open reads.
+code_opens() {
+  local rc=0
+  LC_ALL=C awk -v lang="$1" 'BEGIN { RS = "\001"; q = "\047"; sq = "^[rRbBuU]?" q "[^" q "]*" q "$"; dq = "^[rRbBuU]?\"[^\"]*\"$" }
+    function trim(x) { gsub(/^[ \t\r\n\035]+|[ \t\r\n\035]+$/, "", x); return x }
+    # lit(X): X is one string literal; its text in lt.
+    function lit(x) {
+      if (x !~ sq && x !~ dq) return 0
+      sub(/^[rRbBuU]/, "", x); lt = substr(x, 2, length(x) - 2); return 1 }
+    function rmode(x) { return lit(x) && lt ~ /^(r[btU]*|[btU]+r[btU]*)([:|].*)?$/ }
+    # args(P): the arguments from P, after the parenthesis, split at the commas of this call: a[1..na].
+    function args(p,   ch, d, s, cur) {
+      na = 0; d = 0; s = ""; cur = ""
+      for (; p <= n; p++) { ch = substr(code, p, 1)
+        if (s != "") { cur = cur ch
+          if (ch == "\\") { p++; cur = cur substr(code, p, 1) } else if (ch == s) s = ""
+          continue }
+        if (ch == "\"" || ch == q) { s = ch; cur = cur ch; continue }
+        if (ch ~ /[[({]/) d++
+        if (ch ~ /[])}]/) { if (d == 0) { cur = trim(cur); if (cur != "") a[++na] = cur; return 1 } d-- }
+        if (ch == "," && d == 0) { a[++na] = trim(cur); cur = ""; continue }
+        cur = cur ch }
+      return 0 }
+    # reads(NAME, RECV): the call NAME(a[1..na]), RECV its receiver ("" for none, "?" for an expression).
+    function reads(name, recv,   i, k, np, v, at) {
+      if (lang ~ /^perl/) {
+        if (name != "open" || recv != "" || na < 2 || !lit(a[2])) return 0
+        return na == 2 ? lt ~ /^[ ]*<[^&]/ : lt ~ /^<(:[A-Za-z0-9_():-]+)?$/ }
+      if (lang == "php") return recv == "" && (name == "fopen" || name == "gzopen") && na >= 2 && rmode(a[2])
+      at = 2
+      if (lang ~ /^python/) {
+        if (name == "urlopen") return na == 1 && a[1] !~ /^\*/
+        if (name != "open") return 0
+        if (recv != "" && recv !~ /^(io|codecs|gzip|bz2|lzma|tarfile|Image|builtins)$/) at = 1
+      } else if (lang == "ruby") { if (name != "open" || recv != "File") return 0 }
+      else if (name != "open" || recv !~ /^(fs|fsp|promises)$/) return 0
+      np = 0
+      for (i = 1; i <= na; i++) { v = a[i]
+        if (v ~ /^[*&]/) return 0
+        if (v ~ /^[A-Za-z_]+[ ]*=[^=~]/ || (lang == "ruby" && v ~ /^[a-z_]+:[^:]/)) {
+          k = v; sub(/[ ]*[=:].*/, "", k); sub(/^[A-Za-z_]+[ ]*[=:]/, "", v); v = trim(v)
+          if (k == "mode") { if (!rmode(v)) return 0 }
+          else if (k !~ /^(file|name|filename|encoding|external_encoding|errors|newline|buffering|closefd)$/) return 0
+          continue }
+        if (++np == at && !rmode(v)) return 0 }
+      return 1 }
+    { code = $0; sub(/\n$/, "", code); n = length(code); p = 1
+      while (match(substr(code, p), /open[ \t\r\n\035]*\(/)) {
+        b = p + RSTART - 1; p = b + RLENGTH
+        # The whole name, then the receiver before its dot.
+        i = b; while (i > 1 && substr(code, i - 1, 1) ~ /[A-Za-z0-9_$]/) i--
+        name = substr(code, i, b - i) "open"; recv = ""
+        while (i > 1 && substr(code, i - 1, 1) ~ /[ \t\r\n\035]/) i--
+        if (i > 1 && substr(code, i - 1, 1) ~ /[.:>]/ && (substr(code, i - 1, 1) == "." || lang ~ /^(ruby|perl|php)/)) {
+          j = i - 1; while (j > 1 && substr(code, j - 1, 1) ~ /[A-Za-z0-9_$]/) j--
+          recv = substr(code, j, i - 1 - j); if (recv == "") recv = "?" }
+        if (!args(p) || !reads(name, recv)) { bad = 1; exit } } }
+    END { exit bad ? 0 : 3 }' <<<"$2" || rc=$?
+  ((rc != 3))
+}
 # interp_stdin INTERPRETER WORD...: a program that comes from another's output (#890), refused as a
 # shell's script is (stdin_script). A heredoc, a here-string or a file is text on the line or a
 # script file, as for `python3 x.py`: not judged, as before.
@@ -5942,7 +6063,7 @@ interp_stdin() {
     if [[ $via_xargs == yes && -n "$xrepl" ]]; then unmark "$xrepl"; [[ "$icodew" != "$um"* ]] || icode=missing; fi
     if [[ "$icodew" == "$xin"* ]]; then icode=missing; fi
     # The input spliced into code that writes, deletes or runs something (#768).
-    if [[ $icode != missing ]] && xin_holds "$icodew" && [[ "$icodew" =~ $re_codew ]]; then icode=missing; fi
+    if [[ $icode != missing ]] && xin_holds "$icodew" && code_writes "$1" "$icodew"; then icode=missing; fi
   fi
   if [[ $via_xargs == yes || $icode == missing && -n "$icodew" ]]; then
     [[ $icode != missing ]] || xin_refuse "xargs $1" "it runs the code read from its input"

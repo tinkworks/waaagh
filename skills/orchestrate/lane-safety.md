@@ -158,9 +158,9 @@ lane, `chmod/chown -R`, `tar -C {}` and `git -C {} reset --hard` are refused.
 the input is refused: `xargs -I{} curl -o {} URL`, `xargs sort -o`, `xargs -I{} unzip a.zip -d {}`,
 `xargs -I{} cp -R src {}`; `xargs -I{} cp {} build/` stays allowed, as does a literal directory before
 the input. The input as the command, whole or in its name (`xargs -I{} /bin/{} -rf x`, `xargs sudo`),
-or inside `-c` code that writes or deletes is refused. git is judged after a `cd` to the input or to a
+or inside `-c` code that writes or deletes is refused; code that only reads it is allowed, an `open` by its mode: `xargs -I{} python3 -c "open('{}').read()"` is allowed, `xargs -I{} python3 -c "open('{}', 'w')"` is refused, as is a mode that is no literal, ruby's bare `open` and an `open` the hook does not know. git is judged after a `cd` to the input or to a
 name `read` filled (`while read d; do git -C "$d" reset --hard; done`); `xargs -I{} git -C {} reset --soft`
-is allowed. In a lane, git reset --hard, checkout, restore, switch and stash whose git dir sends them to a
+is allowed, and so are listings and dry runs (`stash list`, `worktree list`, `submodule status`, `clean -n`, `apply --check`): `while read d; do git -C "$d" stash list; done`. In a lane, git reset --hard, checkout, restore, switch and stash whose git dir sends them to a
 work tree outside it are denied (a `core.worktree` git ignores, as in a linked worktree of a submodule, is not judged). A git clean or one of those after a `.git` or a `core.worktree` written
 on the same line is refused: `git config core.worktree ../x; git clean -fdx`.
 A git alias is looked up in the line's earlier `git config` and in the saved config, and followed through

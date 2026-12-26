@@ -52,9 +52,9 @@
 #            live lock is held by WHO (or token T) and lists ID as its device (ID's own lock, else
 #            the host lock); with --avd,
 #            `spectra devices` (--start-adb: it starts adb's server when none runs) must list ID
-#            among adb's devices, with an AVD name that ends with SUFFIX; with --simulator,
-#            `spectra devices --all-simulators` must list ID, booted or not. Both need spectra (#369)
-#            and ask neither adb nor simctl themselves (#787); a list spectra could not get is "not owned".
+#            among adb's devices, and the name the emulator itself gives (`adb -s ID emu avd name`)
+#            must end with SUFFIX; with --simulator, `spectra devices --all-simulators` must list ID,
+#            booted or not. Both need spectra (#369, #787); a list spectra could not get is "not owned".
 #            Otherwise prints "not owned: <reason>", exit 4
 # Exit codes: 0 ok, 2 usage, 3 held by another agent (claim) or guard busy, 4 not the holder or
 # not owned (record, check).
@@ -938,8 +938,11 @@ case "$cmd" in
       [[ "$st" == ok ]] || { echo "not owned: spectra could not list the Android devices (${st:-no answer})"; exit 4; }
       jq -e --arg d "$dev" 'any(.android.devices[]?; .serial == $d)' <<<"$djson" >/dev/null 2>&1 ||
         { echo "not owned: spectra lists no Android device $dev"; exit 4; }
-      got=$(jq -r --arg d "$dev" 'first(.android.devices[]? | select(.serial == $d)) | .avd // ""' <<<"$djson" 2>/dev/null || true)
-      [[ -n "$got" ]] || { echo "not owned: spectra could not read the AVD name of $dev"; exit 4; }
+      # The name comes from the emulator, not from spectra's .avd: spectra takes that from any process
+      # whose command line has -avd and -port, such as this lane's boot still waiting for a slot,
+      # while another lane's emulator answers on the port.
+      got=$(adb -s "$dev" emu avd name 2>/dev/null | sed -n '1{s/\r$//;p;}' || true)
+      [[ -n "$got" ]] || { echo "not owned: adb could not read the AVD name of $dev"; exit 4; }
       [[ "$got" == *"$avd" ]] || { echo "not owned: $dev runs AVD $got, not *$avd"; exit 4; }
     fi
     if ((sim)); then

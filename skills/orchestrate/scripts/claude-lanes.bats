@@ -83,3 +83,23 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   has "$D/roles/review.md" "is byte-identical at the head and on the base branch"
   has "$D/roles/review.md" "the bound used is at least the minimum"
 }
+
+@test "#784: the property file is on the base first, its asserts are matched word for word, a mutation check is opt-in" {
+  local FV="$D/roles/formal-verification.md" RV="$D/roles/review.md"
+  # A file written only in the lane worktree gives every such PR a false blocker.
+  has "$FV" "Not on the base branch: STOP"
+  has "$FV" "cat-file -e origin/{{BASE}}:<property file>"
+  has "$FV" "lands it on \`{{BASE}}\` before the lane starts"
+  has "$RV" "cat-file -e <base>:<property file>"
+  has "$RV" "match the property file word for word"
+  has "$FV" "match the property file word for word"
+  # The reviewer runs nothing unless its prompt says so, in both files.
+  has "$FV" "Only where the reviewer's prompt gives one, the mutation check"
+  has "$RV" "Only where your prompt gives one, the mutation check"
+  run grep -nF "where it is cheap" "$FV"
+  [ "$status" -eq 1 ]
+  # What implementation-lane.md already asks of a lane.
+  has "$FV" "Search the open PRs for the issue number"
+  has "$FV" "Verify the premise against the code"
+  has "$FV" "--runner formal-verification"
+}

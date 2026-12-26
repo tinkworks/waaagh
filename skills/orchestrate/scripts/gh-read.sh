@@ -10,7 +10,7 @@
 #   --tries    attempts at most (default 4)
 #   --json     the output must parse as JSON; malformed output is retried, then reported
 # Reads allowed: `api` (GET; `api graphql` with a query, never a mutation), `pr list|view|checks|
-# diff`, `issue list|view`, `run list|view`, `repo view`, `label list`, `release list|view`,
+# diff`, `issue list|view`, `run list|view`, `repo list|view`, `label list`, `release list|view`,
 # `search ...`. Anything else exits 2 without running.
 # Output: the command's stdout on success. On failure, one line on stderr:
 #   gh-read: <class> status=<http|-> request-id=<id|-> retry-at=<iso|-> msg=<sanitized message>
@@ -42,7 +42,7 @@ done
 not_read() { echo "gh-read: refused: not a read: gh $*" >&2; exit 2; }
 case "$1 ${2:-}" in
   "pr list" | "pr view" | "pr checks" | "pr diff" | "issue list" | "issue view" | "run list" | \
-    "run view" | "repo view" | "label list" | "release list" | "release view" | "search "*) ;;
+    "run view" | "repo view" | "repo list" | "label list" | "release list" | "release view" | "search "*) ;;
   "api "*)
     # gh api sends POST when fields are given without -X; only GET (and GraphQL queries) read.
     method="" fields=no graphql=no
@@ -174,7 +174,10 @@ while :; do
   [[ -n "$status" ]] || status=$({ grep -oE '(HTTP|status code:) [0-9]{3}' "$work/err" || true; } | tail -1 | grep -oE '[0-9]{3}$' || true)
   # awk reads to the end, so nothing upstream is cut off: where SIGPIPE is ignored (some CI
   # runners), an early-closed pipe makes cat print "Broken pipe" to stderr instead of dying quietly.
-  msg=$(cat "$work/err" "$body" 2>/dev/null | awk 'NF && n < 3 { print; n++ }' || true)
+  # From gh's own error on, when stderr has one: other output before it (a shell trace) would push it
+  # past the lines kept here, or lend the message a word such as GraphQL (orch_gh_refused, #836).
+  msg=$({ awk '/^(gh: |GraphQL: |HTTP [0-9][0-9][0-9]|non-200 )/ { on = 1 } { all = all $0 "\n"; if (on) own = own $0 "\n" }
+    END { printf "%s", on ? own : all }' "$work/err"; cat "$body"; } 2>/dev/null | awk 'NF && n < 3 { print; n++ }' || true)
 
   if ((rc == 0)); then class=malformed   # the success path above already returned
   elif ((rc == 142)); then class=timeout

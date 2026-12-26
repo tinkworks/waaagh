@@ -9,7 +9,7 @@ setup() {
   T="$BATS_TEST_DIRNAME/../../issue-triage/scripts/triage.py"
   cd "$BATS_TEST_TMPDIR" || return
   mkdir bin fix
-  export GH_LOG="$BATS_TEST_TMPDIR/gh.log" FIX="$BATS_TEST_TMPDIR/fix"
+  export GH_LOG="$BATS_TEST_TMPDIR/gh.log" FIX="$BATS_TEST_TMPDIR/fix" REAL403="$BATS_TEST_DIRNAME/testdata/graphql403"
   export TRIAGE_PACER=off TRIAGE_PAUSE=0 FAIL_ON=- LIMIT_ON=- CLOSED=- MOVED=- PARENT=1 PATH="$BATS_TEST_TMPDIR/bin:$PATH"
   export LABELS="[{\"name\":\"bug\"}]"
   : >"$GH_LOG"
@@ -30,8 +30,12 @@ if [[ -n "${NOISE:-}" && "$all" == *graphql* ]]; then
   echo "+++ trace: curl said HTTP 403 for an image" >&2
 fi
 # A Claude Code cloud session: every GraphQL call (gh repo list too) is an HTTP 403 that names GraphQL.
+# The answers are a real session's (testdata/graphql403); REFUSE=lines has the name and the 403 on two lines.
 if [[ -n "${REFUSE:-}" && ( "$all" == *graphql* || "$all" == "repo list "* ) ]]; then
-  echo "gh: GitHub GraphQL is not available in this session (HTTP 403)" >&2; exit 1
+  if [[ "$REFUSE" == lines ]]; then printf 'gh: GitHub GraphQL is not available;\nuse the REST API (HTTP 403)\n' >&2
+  elif [[ "$all" == "repo list "* ]]; then cat "$REAL403/repo-list.err" >&2
+  else cat "$REAL403/api-graphql.out"; cat "$REAL403/api-graphql.err" >&2; fi
+  exit 1
 fi
 # An HTTP 403 that is not a GraphQL refusal.
 if [[ -n "${SAML:-}" && "$all" == *graphql* ]]; then
@@ -46,6 +50,7 @@ case "$all" in
   *"repos/o/api/issues/1/sub_issues?"*) echo '[{"id":1006,"number":6,"state":"open","repository_url":"https://api.github.com/repos/o/api"}]' ;;
   *"repos/o/api/issues/3/dependencies/blocked_by?"*) echo '[{"id":1009,"number":9,"state":"closed","repository_url":"https://api.github.com/repos/o/api"}]' ;;
   *"repos/o/api/issues/5/dependencies/blocked_by?"*) echo '[{"id":1002,"number":2,"state":"open","repository_url":"https://api.github.com/repos/o/api"}]' ;;
+  *"/issues/comments?"*) p=${all##*&page=}; cat "$FIX/all-comments-${p% }.json" ;;
   "repo list "*) echo '[{"nameWithOwner":"o/api"},{"nameWithOwner":"o/web"}]' ;;
   *graphql*name=api*) cat "$FIX/api.json" ;;
   *graphql*name=web*) cat "$FIX/web.json" ;;
@@ -101,7 +106,7 @@ PY
 snap() { "$PY" -I "$T" snapshot out o/api o/web >/dev/null && : >"$GH_LOG"; }
 # rest_fixtures: fix/*-rest.json, the GraphQL fixtures as GET /repos/R/issues answers them (one pull
 # request among them), with the summaries that say which issues have sub-issues and blockers.
-# o/api#6 has no parent_issue_url, so its parent is read from /parent; o/api#3's only blocker is
+# As on GitHub, only an issue with a parent (o/api#6) has a parent_issue_url. o/api#3's only blocker is
 # closed (the summary's open count is 0); o/api#5 has no summary.
 rest_fixtures() {
   "$PY" -I - "$FIX" <<'PY'
@@ -120,10 +125,8 @@ for name in ("api", "web"):
                  "total_blocked_by": n["blockedBy"]["totalCount"]}}
         if n["number"] == 5:
             del x["issue_dependencies_summary"]  # no summary: the list is read
-        if n["number"] != 6:
-            p = n["parent"]
-            x["parent_issue_url"] = (f"https://api.github.com/repos/{p['repository']['nameWithOwner']}/issues/{p['number']}"
-                                     if p else None)
+        if p := n["parent"]:
+            x["parent_issue_url"] = f"https://api.github.com/repos/{p['repository']['nameWithOwner']}/issues/{p['number']}"
         out.append(x)
     json.dump(out, open(f"{sys.argv[1]}/{name}-rest.json", "w"))
 PY
@@ -224,8 +227,7 @@ newer() {
   [[ "$output" == *"o/api: 7 open issues, no checkout, over REST (no merged_prs)"* ]]
   [[ "$output" == *"8 open issues in 2 repositories"* ]]
   grep -q "orgs/o/repos?" "$GH_LOG"
-  grep -q "repos/o/api/issues/6/parent" "$GH_LOG"
-  [ "$(grep -c "repos/o/api/issues/2/parent" "$GH_LOG" || true)" -eq 0 ]   # its parent_issue_url said: none
+  [ "$(grep -c "/parent " "$GH_LOG" || true)" -eq 0 ]   # o/api#6 has a parent_issue_url: without one, no parent
   [ "$(grep -c "issues/2/sub_issues" "$GH_LOG" || true)" -eq 0 ]
   [ "$(grep -c "issues/2/dependencies" "$GH_LOG" || true)" -eq 0 ]
   grep -q "repos/o/api/issues/3/dependencies/blocked_by" "$GH_LOG"   # its one blocker is closed
@@ -249,13 +251,56 @@ newer() {
   [[ "$output" == *"GraphQL is not available"* ]]
 }
 
-@test "snapshot: the refusal is found past other stderr output, and only on its own line (#824)" {
+@test "snapshot: a server that sends no parent_issue_url is asked for each issue's parent (#836)" {
+  rest_fixtures
+  jq 'map(del(.parent_issue_url))' "$FIX/api-rest.json" >r.new && mv r.new "$FIX/api-rest.json"
+  ORCHESTRATE_GH_API=rest "$PY" -I "$T" snapshot out o/api >/dev/null
+  [ "$(grep -c "/parent " "$GH_LOG")" -eq 7 ]
+  jq -e '.issues["o/api#6"].parent == "o/api#1"' out/snapshot.json
+}
+
+@test "snapshot: over REST the last comments of all issues come together, while a page saves calls (#836)" {
+  rest_fixtures
+  # o/api#1 has 4 comments, #2 and #4 one, #3 two; #5 has 3, older than the pages that are worth reading.
+  jq 'map(.comments = ({"1": 4, "2": 1, "4": 1, "3": 2, "5": 3}[.number | tostring] // 0))' "$FIX/api-rest.json" >r.new && mv r.new "$FIX/api-rest.json"
+  "$PY" -I - "$FIX" <<'PY'
+import json, sys
+def c(i, n): return {"id": i, "issue_url": f"https://api.github.com/repos/o/api/issues/{n}", "body": f"c{i}",
+                     "user": {"login": "a", "type": "User"}, "author_association": "OWNER",
+                     "created_at": f"2026-01-01T00:{i // 60:02}:{i % 60:02}Z", "updated_at": "2026-01-02T00:00:00Z"}
+def page(p, ids): json.dump(ids, open(f"{sys.argv[1]}/all-comments-{p}.json", "w"))
+other = [c(i, 99) for i in range(1000, 800, -1)]  # on a pull request, or a closed issue
+page(1, [c(791, 4), c(790, 1), c(789, 2), c(788, 3), c(787, 1)] + other[:95])
+# A comment written meanwhile moved #1's c787 to the second page too: it counts once.
+page(2, [c(787, 1), c(786, 3), c(785, 1), c(784, 1)] + other[95:191])
+page(3, other[:100])
+json.dump([c(i, 5) for i in (10, 11, 12)], open(f"{sys.argv[1]}/comments.json", "w"))
+PY
+  ORCHESTRATE_GH_API=rest "$PY" -I "$T" snapshot out o/api >/dev/null
+  jq -e '[.issues[] | select(.comments > 0) | {(.ref): [.last_comments[].body]}] | add
+    == {"o/api#1": ["c785", "c787", "c790"], "o/api#2": ["c789"], "o/api#3": ["c786", "c788"], "o/api#4": ["c791"], "o/api#5": ["c10", "c11", "c12"]}' out/snapshot.json
+  # Two pages, then #5 on its own: one issue left is one call.
+  [ "$(grep -c "/issues/comments?" "$GH_LOG")" -eq 2 ]
+  [ "$(grep -c "/issues/[0-9]*/comments?" "$GH_LOG")" -eq 1 ]
+  # Pages that finish no issue: one is read, then each issue.
+  cp "$FIX/all-comments-3.json" "$FIX/all-comments-1.json"
+  : >"$GH_LOG"
+  ORCHESTRATE_GH_API=rest "$PY" -I "$T" snapshot out o/api >/dev/null
+  [ "$(grep -c "/issues/comments?" "$GH_LOG")" -eq 1 ]
+  [ "$(grep -c "/issues/[0-9]*/comments?" "$GH_LOG")" -eq 5 ]
+}
+
+@test "snapshot: the refusal is found past other stderr output, on one line or two, and only in gh's own message (#824, #836)" {
   rest_fixtures
   REFUSE=1 NOISE=1 run "$PY" -I "$T" snapshot out o/api
   [ "$status" -eq 0 ]
   [[ "$output" == *"GitHub refused GraphQL; reading over REST"* ]]
   [[ "$output" == *"o/api: 7 open issues, no checkout, over REST"* ]]
-  # A 403 and a line naming GraphQL, but no line that is both: a failure, and no memory of a refusal.
+  rm "$ORCHESTRATE_STATE_DIR/gh-no-graphql"
+  REFUSE=lines NOISE=1 run "$PY" -I "$T" snapshot out o/api
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"GitHub refused GraphQL; reading over REST"* ]]
+  # A 403, and GraphQL named only by the output before it: a failure, and no memory of a refusal.
   rm "$ORCHESTRATE_STATE_DIR/gh-no-graphql"
   SAML=1 NOISE=1 run "$PY" -I "$T" snapshot out o/api
   [ "$status" -eq 4 ]

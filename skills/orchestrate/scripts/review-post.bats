@@ -75,6 +75,30 @@ rl() { "$SCRIPTS/review-ledger.sh" record --repo o/r --pr 5 "$@"; }
   [ "$(cut -f3 <<<"$output")" = fix-first ]
 }
 
+@test "comment: findings with a key are not posted, the verdict is; without erk only a REST session posts, and says so (#759)" {
+  local key; key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+  cp "$F" "$F.clean"
+  echo "- blocking: a.sh logs $key" >>"$F"
+  export ORCHESTRATE_REVIEW_POST=comment
+  run rl --verdict fix-first --head abc --findings "$F"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"review text for PR 5"*"line 5 column 23 "*"warning: review not posted on PR 5"* && "$output" != *"$key"* ]]
+  run "$SCRIPTS/review-ledger.sh" latest --repo o/r --pr 5
+  [ "$(cut -f3 <<<"$output")" = fix-first ]
+  # An erk that is missing on the host, or fails anywhere, posts nothing either.
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run rl --verdict fix-first --head abc --findings "$F.clean"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"erk not found"*"warning: review not posted on PR 5"* ]]
+  ERK_STUB_FAIL=1 ORCHESTRATE_GH_API=rest run rl --verdict fix-first --head abc --findings "$F.clean"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"warning: review not posted on PR 5"* ]]
+  [ "$(grep -c '^pr review' "$CALLS")" -eq 0 ]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" ORCHESTRATE_GH_API=rest run rl --verdict fix-first --head abc --findings "$F.clean"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"review text for PR 5 was not scanned"*"posted: review comment on PR 5"* ]]
+  grep -qF 'off by one' "$POSTED"
+}
+
 @test "comment: an incomplete ship is still posted and still exits 6" {
   printf 'No findings.\n' >"$F"
   ORCHESTRATE_REVIEW_POST=comment run rl --verdict ship --head abc --findings "$F"

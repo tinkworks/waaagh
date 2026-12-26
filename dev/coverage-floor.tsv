@@ -72,6 +72,7 @@ skills/orchestrate/scripts/merge-queue.sh	93
 skills/orchestrate/scripts/merge-sensitive.sh	95
 skills/orchestrate/scripts/open-blockers.sh	99
 skills/orchestrate/scripts/orphan-sweep.sh	85
+skills/orchestrate/scripts/outgoing-hook.sh	83
 skills/orchestrate/scripts/outgoing.sh	89
 skills/orchestrate/scripts/permission-log.sh	96
 skills/orchestrate/scripts/pr-claim.sh	97

@@ -62,7 +62,9 @@ user's account. A yes covers the plan you showed and nothing added later.
 issue, replaces a milestone or parent that `move` doesn't name, makes a cycle, gives a parent more than
 100 sub-issues, repeats a title, leaves `cloud-ready` on an issue that can't start, closes an epic or an
 issue that waits for the owner, or writes the name of a private repository of the snapshot (`owner/name`
-or `name#N`) into a public one. It writes nothing from a snapshot older than 24 hours, and only one run
+or `name#N`) into a public one. It also refuses a plan in whose texts erk finds what looks like a
+secret (#759), and says where: tell the user, take it out and check again. Without a working `erk` the
+check only notes it, and `--yes` writes nothing. It writes nothing from a snapshot older than 24 hours, and only one run
 of a plan goes at a time. It does only the actions that the check printed. It reads each issue again
 first, and skips what a person has changed since the snapshot.
 

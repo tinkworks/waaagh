@@ -20,7 +20,8 @@ change it mid-campaign. It lives in the campaign ledger, not in memory or a brie
 | `verified` | the owner said yes, **or** a merged PR covers it and there is device evidence for every platform the change touches |
 
 Every completed close goes through `issue-close.sh --as completed`, which reads the policy and
-refuses what it does not allow:
+refuses what it does not allow. erk scans the evidence first (#759): exit 11 (it found what looks like
+a secret: tell the owner, then close again without it) and 12 (not scanned) post and close nothing.
 
 ```bash
 # owner-only, or any policy once the owner has decided:

@@ -32,6 +32,15 @@ STUB
 }
 
 h() { "$SCRIPTS/hold.sh" "$1" --repo o/r "${@:2}"; }
+# h_wait: h with a sleep that only records its argument, for a run that must wait out the lock's 5 s
+# and give up (#796). waited: it asked for all of them, 50 times 0.1 s.
+h_wait() {
+  mkdir -p "$BATS_TEST_TMPDIR/shim"; : >"$BATS_TEST_TMPDIR/sleeps"
+  printf '#!/bin/sh\necho "$1" >>"%s"\n' "$BATS_TEST_TMPDIR/sleeps" >"$BATS_TEST_TMPDIR/shim/sleep"
+  chmod +x "$BATS_TEST_TMPDIR/shim/sleep"
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" h "$@"
+}
+waited() { [ "$(sort "$BATS_TEST_TMPDIR/sleeps" | uniq -c | awk '{ print $1 "x" $2 }')" = 50x0.1 ]; }
 
 @test "add writes '<pr> until:<event> since:<iso> <reason>' and logs it; list, prs read old lines too" {
   printf '# holds\n\n17403 waiting on the device recheck\n#55\n' >"$ST/holds"
@@ -95,8 +104,9 @@ h() { "$SCRIPTS/hold.sh" "$1" --repo o/r "${@:2}"; }
 @test "release waits out another writer's lock and gives up with exit 4" {
   printf '12 until:owner since:2026-09-27T11:00:00Z x\n' >"$ST/holds"
   mkdir "$ST/holds.lock"
-  run h release --pr 12
+  run h_wait release --pr 12
   [ "$status" -eq 4 ]
+  waited
   [[ "$output" == *"locked by another writer"* ]]
   grep -q '^12 ' "$ST/holds"
   [ ! -f "$ST/holds.log" ]
@@ -166,8 +176,9 @@ h() { "$SCRIPTS/hold.sh" "$1" --repo o/r "${@:2}"; }
   mkdir "$ST/holds.lock"
   echo "$$" >"$ST/holds.lock/pid"
   ps -o lstart= -p "$$" | sed 's/^ *//; s/ *$//; s/  */ /g' >"$ST/holds.lock/start"
-  run h add --pr 15 --until owner
+  run h_wait add --pr 15 --until owner
   [ "$status" -eq 4 ]
+  waited
   [[ "$output" == *"locked by another writer"* ]]
   [ -f "$ST/holds.lock/pid" ]
   [ "$(grep -c '^15 ' "$ST/holds" || true)" -eq 0 ]
@@ -226,8 +237,9 @@ paused() {
   a=$!
   paused
   # It holds the flock while it buries: the next run waits (exit 4) and sweeps nothing.
-  run h add --pr 13 --until owner
+  run h_wait add --pr 13 --until owner
   [ "$status" -eq 4 ]
+  waited
   [ "$(tombs)" -eq 1 ]
   touch "$BATS_TEST_TMPDIR/p/go"
   wait "$a"
@@ -239,8 +251,9 @@ paused() {
   mkdir "$ST/holds.lock"
   echo "$dead" >"$ST/holds.lock/pid"
   touch "$ST/holds.lock/other"
-  run h add --pr 14 --until owner
+  run h_wait add --pr 14 --until owner
   [ "$status" -eq 4 ]
+  waited
   [ -f "$ST/holds.lock/other" ]
   [ "$(grep -c '^1[34] ' "$ST/holds" || true)" -eq 0 ]
 }

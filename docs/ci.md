@@ -26,7 +26,7 @@ to `ci-verdict.toml`, runs every check. If the plan can't be made (no download, 
 
 `scripts` is required, so the job always starts, waits for `plan`, `selftest` and `checks`, and passes
 when they were skipped because the plan said so. The self-test is split over shards, one job each
-(`selftest N`): `plan` deals the suites by the seconds each took in the last run on main (saved in
+(`selftest N`): `plan` deals the suites by the seconds each took in the last runs on main, averaged (saved in
 the Actions cache by `scripts`, else `dev/test-timings.tsv`), so the split stays even as suites grow,
 and `scripts` fails when a suite has no passing row in any shard's timings. `coverage.yml` splits the
 same way (`dev/coverage-plan.sh`, `dev/shard.sh`). Besides

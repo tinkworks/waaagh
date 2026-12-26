@@ -61,7 +61,8 @@ b]" ]
 @test "a command that exits non-zero when its child is killed first is still reported as 124 (#585)" {
   # Like git when ssh dies before git's own SIGTERM lands: it ignores TERM and exits 128 on the
   # child's death, so only the watchdog knows the deadline passed.
-  run bash -c 'source "$1/_lib.sh"; orch_timeout 1 bash -c "trap \"\" TERM; sleep 20 & wait; exit 128"' _ "$SCRIPTS"
+  # The sleep inherits the ignored TERM, so it runs to its end: 5 s, well past the deadline.
+  run bash -c 'source "$1/_lib.sh"; orch_timeout 1 bash -c "trap \"\" TERM; sleep 5 & wait; exit 128"' _ "$SCRIPTS"
   [ "$status" -eq 124 ]
   ! alive $(cat "$BATS_TEST_TMPDIR/sleep.pids")
 }

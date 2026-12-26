@@ -291,7 +291,9 @@ secret_hdr_re='(([Pp][Rr][Oo][Xx][Yy]-)?[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]
 # unquoted), the password of -u/--user USER:PASS, the -p value after login, sshpass or mysql/mariadb,
 # and the values of secret-named assignments (NAME=x) and options (--name x, --name=x) redacted.
 scrub_cmd() {
-  tr '\t\n\r' '   ' | sed -E \
+  # The first lines join the command's lines and turn tabs and returns into spaces: one process, not
+  # a tr before it (every call pays for the log, #796).
+  sed -E -e ':a' -e '$!{' -e 'N' -e 'ba' -e '}' -e 'y/\n/ /' -e $'y/\t\r/  /' \
     -e 's/(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|sk-|AKIA)[A-Za-z0-9_-]+/[REDACTED]/g' \
     -e 's/(^|[^-A-Za-z0-9_])('"$secret_hdr_re"' *: *)[^"'"'"']+/\1\2[REDACTED]/g' \
     -e 's/((^|[ ;&|(])(-u *|--user[ =] *)["'"'"']?[^ :;&|)"'"'"']*:)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)"'"'"']+)/\1[REDACTED]/g' \
@@ -499,6 +501,16 @@ norm() {
     esac
   done
   printf '%s\n' "${out:-/}"
+}
+# normal ABS: norm would print ABS as it is, so the caller needs no $(norm ...), a process each: the
+# protected roots alone are 25, asked for every deletion (#796).
+normal() {
+  case "$1" in
+    /) return 0 ;;
+    *//* | */ | */. | */.. | */./* | */../* | *$'\n') return 1 ;;
+    /*) return 0 ;;
+  esac
+  return 1
 }
 # resolve ABS: ABS normalised the way the OS walks it, left to right (#380): a `..` after a
 # directory that is or runs through a symlink climbs from that directory's physical path (with
@@ -1015,7 +1027,7 @@ enter_worktree() {
   # `mkdir -p WT/scratch; cd WT/scratch`: the directory may not exist yet, so ask its nearest parent.
   while [[ ! -d "$d" && "$d" == /*/* ]]; do d=${d%/*}; done
   o=$(git -C "$d" rev-parse --path-format=absolute --git-dir --git-common-dir --show-toplevel 2>/dev/null) || return 0
-  t1=$(sed -n 1p <<<"$o") t2=$(sed -n 2p <<<"$o") top=$(sed -n 3p <<<"$o")
+  { IFS= read -r t1; IFS= read -r t2; IFS= read -r top; } <<<"$o" || true
   [[ -n "$top" && "$t1" != "$t2" && "$t2" == "$g2" ]] || return 0
   allowed+=("$(norm "$top")")
   # git prints the physical path; the command goes on to spell the one it cd'd through.
@@ -1699,17 +1711,18 @@ phys_roots() {
   [[ $phys_roots == no ]] || return 0
   phys_roots=yes
   for r in "${exacts[@]}"; do exacts_p+=("$r"); r=$(phys "$r"); exacts_p+=("$r"); done
-  for r in "${trees[@]}"; do r=$(norm "$r"); trees_p+=("$r"); r=$(phys "$r"); trees_p+=("$r"); done
+  for r in "${trees[@]}"; do normal "$r" || r=$(norm "$r"); trees_p+=("$r"); r=$(phys "$r"); trees_p+=("$r"); done
 }
 protected() {
-  local t=$1 glob=$2 prefix=$3 r ex tr
+  local t=$1 glob=$2 prefix=$3 r n ex tr
   # Run in a command substitution only, so the folding (#467) ends with it.
   fold_on
   if [[ "${4:-}" == phys ]]; then ex=("${exacts_p[@]}") tr=("${trees_p[@]}")
   else ex=("${exacts[@]}") tr=("${trees[@]}"); fi
   if [[ $glob == self ]]; then
     for r in "${ex[@]}" "${tr[@]}"; do
-      [[ "$(norm "$r")" != "$t" ]] || { printf '%s\n' "$r"; return 0; }
+      n=$r; normal "$n" || n=$(norm "$n")
+      [[ "$n" != "$t" ]] || { printf '%s\n' "$r"; return 0; }
     done
     return 1
   fi
@@ -1719,7 +1732,7 @@ protected() {
     elif reaches "$t" "$r" "$glob" "$prefix"; then printf '%s\n' "$r"; return 0; fi
   done
   for r in "${tr[@]}"; do
-    r=$(norm "$r")
+    normal "$r" || r=$(norm "$r")
     if inside "$t" "$r" || reaches "$t" "$r" "$glob" "$prefix"; then printf '%s\n' "$r"; return 0; fi
   done
   return 1

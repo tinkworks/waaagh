@@ -5,7 +5,7 @@
 # ERK_STUB_FAIL=1 fails every call; ERK_STUB_HANG=1 makes each take a minute.
 set -euo pipefail
 if [[ "${ERK_STUB_FAIL:-0}" == 1 ]]; then echo "erk: error" >&2; exit 2; fi
-if [[ "${ERK_STUB_HANG:-0}" == 1 ]]; then sleep 60; fi
+if [[ "${ERK_STUB_HANG:-0}" == 1 ]]; then exec sleep 60; fi
 text=$(cat)
 case "${1:-} ${2:-}" in
   "scan -") awk '{ at = 0; rest = $0

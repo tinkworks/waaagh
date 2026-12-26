@@ -7,8 +7,8 @@
 # Usage: outgoing-hook.sh < payload.json      (payload: {"tool_name","tool_input"})
 # Judges a tool named ...__hive_NAME, whatever its MCP server is called. Passed without a scan: tools
 #   that only read (get, list, read, find, search, follow, wait_for, workers, standup, api_info), and
-#   the addresses in any call (to, session, after, idempotencyKey, names ending in Id or Ids): erk
-#   0.1.0 takes some session IDs for secrets. Every other text in the call is scanned, a parameter
+#   the addresses in any call (to, session, after, idempotencyKey, plain words ending in Id or Ids):
+#   erk 0.1.0 takes some session IDs for secrets. Every other text in the call is scanned, a parameter
 #   this hook has never heard of too, and so are parameter names that are not plain words (a map's
 #   keys can be free text). A call with none of these needs no erk.
 # A finding, or an erk that is missing or fails, denies the call. The reason names the parameter,
@@ -46,9 +46,12 @@ case "$tool" in
   *) exit 0 ;;
 esac
 
-# One path (a JSON array) per text to scan. An item of a list goes by the name of the list.
-fields=$(jq -c '.tool_input // {} | paths(type == "string")
-  | select(map(strings) | last // "" | test("\\A(to|session|after|idempotencyKey)\\z|Ids?\\z") | not)' <<<"$payload")
+# A plain word, which may be printed as it is and is not scanned. In jq, ^ also matches after a line break.
+plain='\A[A-Za-z][A-Za-z_]{0,29}\z'
+# One path (a JSON array) per text to scan. An item of a list goes by the name of the list. Only a plain
+# word can be the name of an address: "Which project Id" is a question, and its answer is free text.
+fields=$(jq -c --arg plain "$plain" '.tool_input // {} | paths(type == "string")
+  | select(map(strings) | last // "" | test($plain) and test("\\A(to|session|after|idempotencyKey)\\z|Ids?\\z") | not)' <<<"$payload")
 denied="" note="" limit=${ORCHESTRATE_ERK_TIMEOUT:-20}
 # scan WHAT TEXT: adds to denied or note. Returns 1 when no other text need be tried: without erk, or
 # past a time limit, every text gets the same answer.
@@ -62,8 +65,6 @@ scan() {
   ((rc != OUTGOING_UNSCANNED))
 }
 
-# A plain word, which may be printed as it is and is not scanned. In jq, ^ also matches after a line break.
-plain='\A[A-Za-z][A-Za-z_]{0,29}\z'
 names=$(jq -r --arg plain "$plain" '[.tool_input // {} | .. | objects | keys[] | select(test($plain) | not)] | unique[]' <<<"$payload")
 if [[ -n "$names" ]] && ! scan "parameter names" "$names"; then fields=""; fi
 while IFS= read -r field; do

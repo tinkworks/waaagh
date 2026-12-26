@@ -20,7 +20,8 @@ Usage: triage.py snapshot OUT REPO... [--checkout OWNER/REPO=DIR]... [--settings
             With --yes PLAN_ID it writes those actions to GitHub, and no others. The id covers the
             plan, the snapshot and --only. PARTS: labels,milestones,new,issues,comments,closes.
             erk (ORCHESTRATE_ERK, default erk on PATH) scans the text of every action first (#759): a
-            plan with a finding is refused. Without a working erk the check says so and --yes refuses.
+            plan with a finding is refused. Without a working erk, or when it takes longer than
+            ORCHESTRATE_ERK_TIMEOUT seconds (default 20), the check says so and --yes refuses.
 
 Finished writes go to PLAN.applied.jsonl, so a rerun doesn't repeat them; only one run at a time can
 hold that file. Each issue is read again before it is changed. Exit: 0 ok | 1 a write failed | 2 usage | 3 the plan has problems, or merge
@@ -1129,8 +1130,12 @@ def scan(texts):
             at.append((op, max(0, n - op.count("\n"))))  # 0: in the name, which can have line breaks
     if not lines:
         return [], None
+    limit = os.environ.get("ORCHESTRATE_ERK_TIMEOUT", "")
+    limit = int(limit) if re.fullmatch("[0-9]+", limit) else 20
     try:
-        r = subprocess.run([ERK, "scan", "-"], capture_output=True, input=("\n".join(lines) + "\n").encode())
+        r = subprocess.run([ERK, "scan", "-"], capture_output=True, input=("\n".join(lines) + "\n").encode(), timeout=limit)
+    except subprocess.TimeoutExpired:
+        return [], f"erk scan did not finish in {limit} s"
     except OSError:
         return [], f"erk not found ({ERK}); install erk 0.1.0 or newer (https://github.com/tinkworks/erk), or set ORCHESTRATE_ERK to its path"
     if r.returncode == 0:

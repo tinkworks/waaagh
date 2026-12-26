@@ -590,6 +590,12 @@ J
   ORCHESTRATE_ERK="$PWD/none" run check --yes "$yes"
   [ "$status" -eq 3 ]
   [[ "$output" == *"erk not found"* ]]
+  # An erk that hangs is stopped at the time limit.
+  ERK_STUB_HANG=1 ORCHESTRATE_ERK_TIMEOUT=1 run check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"so --yes will refuse: erk scan did not finish in 1 s"* ]]
+  ERK_STUB_HANG=1 ORCHESTRATE_ERK_TIMEOUT=1 run check --yes "$yes"
+  [ "$status" -eq 3 ]
   [ ! -s "$GH_LOG" ]
 }
 

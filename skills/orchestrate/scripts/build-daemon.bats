@@ -199,6 +199,8 @@ falls_back() {
   [ "$(grep -c '^cargo jobs=4 build$' <<<"$output")" -eq 1 ] || { echo "$1: $output"; return 1; }
   [[ "$output" == *"$2; using the slots"* ]] || { echo "$1: $output"; return 1; }
   [ "$(calls)" -eq 1 ] || { echo "$1: asked $(calls) times"; return 1; }
+  # bash's report of a stopped client, with the client's whole text, stays off the build's stderr (#820).
+  [[ "$output" != *Terminated* && "$output" != *Killed* && "$output" != *'my ($claim'* ]] || { echo "$1: $output"; return 1; }
   [ "$(held)" -eq 0 ]
 }
 
@@ -207,6 +209,7 @@ falls_back() {
   falls_back down "the build daemon is unavailable"
   falls_back nothing "ended with 0 without running the command"
   falls_back garbage "ended with 2 without running the command"
+  [[ "$output" == *'"what":"noise"'* ]] # what the client itself says on stderr still shows
   falls_back crash "ended with 137 without running the command"
   printf 'not a program\n' >"$T/bin/noise"
   chmod +x "$T/bin/noise"

@@ -103,6 +103,8 @@ if [[ $alone == yes && "${ORCHESTRATE_BUILD_DAEMON:-}" == 1 ]]; then
   build_daemon_run "$wait_s" --alone -- "$@"
 fi
 name() { if (($1 == 1)); then echo "$lock"; else echo "$lock.$1"; fi; }
+# Closed first: where the caller left one open, bash 3.2's `exec 11>>FILE` keeps the caller's file on it (#820).
+exec 11>&- 12>&- 13>&- 14>&- 15>&- 16>&- 17>&- 18>&-
 # shellcheck disable=SC2034 # f is read by the eval below
 for ((n = 1; n <= slots; n++)); do f=$(name "$n"); eval "exec $((10 + n))>>\"\$f\""; done
 if [[ $alone == yes ]]; then

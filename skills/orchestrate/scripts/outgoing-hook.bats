@@ -54,6 +54,26 @@ denied() {
   [[ "$reason" == *"the name of hive_schedule_task:"*"the message of hive_schedule_task:"*"the unnamed parameter of hive_schedule_task:"* ]]
 }
 
+@test "a parameter name that is not a plain word is scanned too, and never printed" {
+  run --separate-stderr H mcp__hive__hive_answer_question "{\"questionId\":\"q1\",\"answers\":{\"use $KEY?\":\"yes\"}}"
+  denied
+  [[ "$reason" == *"the parameter names of hive_answer_question:"*"line 1 column 5 github-pat"* ]]
+  # A line break in the name does not hide the key, from the scan or in the reason.
+  run --separate-stderr H mcp__hive__hive_brand_new "$(jq -cn --arg k "$KEY" '{("note\n" + $k): $k, ($k + "\nId"): "s1"}')"
+  denied
+  [[ "$reason" == *"the parameter names of hive_brand_new:"*"the unnamed parameter of hive_brand_new:"* ]]
+  run H mcp__hive__hive_answer_question '{"questionId":"q1","answers":{"Which branch?":"main"}}'
+  allowed
+}
+
+@test "an erk that hangs is stopped at the time limit, and the call is denied" {
+  ERK_STUB_HANG=1 ORCHESTRATE_ERK_TIMEOUT=1 run --separate-stderr launch "clean"
+  denied
+  [[ "$reason" == *"erk scan did not finish in 1 s"* ]]
+  # One text's time limit ends the scan of the whole call.
+  [ "$(grep -c 'did not finish' <<<"$reason")" -eq 1 ]
+}
+
 @test "without erk, or when it fails, nothing goes to Hive" {
   ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run --separate-stderr launch "clean"
   denied

@@ -48,6 +48,8 @@ An issue a Hive worker or local lane holds is not dispatched: check `lane-claim.
       Exit 11: erk found what looks like a secret in the brief, so it is held (#759): show the owner the
       report, then `outgoing.sh release --id hN` and run `payload` again with `--released hN`. Exit
       12: it was not scanned (no erk); dispatch nothing until `erk` runs.
+      For an issue that follows from an owner decision, add `--decision ID` for each line `Decision: ID`
+      that `decision-line.sh of-issue --issue N` prints (`../owner-decisions.md`).
       It first runs the **fixtures check** (`../device-cloud-handoff.md`): an issue that mentions
       captured fixtures must carry them (a `<details>` comment or a linked fixtures PR), and the
       brief then says "commit the fixtures from <url> verbatim". Exit 5: they are missing — `queue

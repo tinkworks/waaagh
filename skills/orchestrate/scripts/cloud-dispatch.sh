@@ -14,10 +14,11 @@
 #        cloud-dispatch.sh fixtures --issue N [--require] [--repo OWNER/REPO]
 #        cloud-dispatch.sh brief --issue N [--base B] [--gates TEXT] [--fixtures REFS] [--repo R]
 #                          [--brief-ref implement|repair|review [--pr P]] [--branch B] [--note TEXT]
+#                          [--decision ID]...
 #        cloud-dispatch.sh payload --issue N --env ENV_ID --source URL [--model M] [--at EPOCH]
 #                          [--base B] [--gates TEXT] [--fixtures REFS|none] [--lead S]
 #                          [--stagger S] [--brief-ref implement|repair|review [--pr P]] [--no-blocker-check]
-#                          [--branch B] [--note TEXT] [--released ID] [--repo R]
+#                          [--branch B] [--note TEXT] [--decision ID]... [--released ID] [--repo R]
 #        cloud-dispatch.sh briefs install [--dir D] [--kind K] [--base B] [--gates TEXT] [--force]
 #        cloud-dispatch.sh briefs check [--dir D | --remote] [--kind K] [--base B] [--repo R]
 #        cloud-dispatch.sh created [--issue N [--kind repair --pr P]] [--response FILE]
@@ -60,7 +61,9 @@
 #               " Fixtures: REFS (commit verbatim)." when REFS name any.
 #               --branch B names another branch than work/N-auto (a redispatch after a stalled
 #               run, #260); --note TEXT appends "Note from an earlier run: TEXT" (what that run
-#               learned) to the brief or the one-line prompt.
+#               learned) to the brief or the one-line prompt. --decision ID (repeatable) names an owner
+#               decision the issue follows from, whose line "Decision: ID" (_decision_line.sh) goes in
+#               the PR body: decision-line.sh of-issue --issue N prints them. For an implement brief only.
 #               brief and payload scan the text with erk before they print it (#759): on a finding
 #               the text is held, not printed, and stderr has the report for the owner (exit 11).
 #               --released ID then takes the redacted text of issue N's brief, once released
@@ -170,6 +173,8 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 # shellcheck source=_outgoing.sh
 source "$here/_outgoing.sh"
+# shellcheck source=_decision_line.sh
+source "$here/_decision_line.sh"
 if declare -F orch_gh_priority >/dev/null; then orch_gh_priority normal; fi
 
 usage() { orch_usage >&2; exit 2; }
@@ -183,7 +188,7 @@ per_minute=5 seconds="" message="" trigger="" run_at="" blocker_check=yes
 hours=${ORCHESTRATE_DISPATCH_STALE_HOURS:-6} cap=${ORCHESTRATE_DISPATCH_CAP:-3}
 minutes=${ORCHESTRATE_RUN_STALL_MINUTES:-45} nopush_minutes=${ORCHESTRATE_RUN_NOPUSH_MINUTES:-30} no_push=0 unfired=${ORCHESTRATE_RUN_UNFIRED_MINUTES:-15}
 runs_file="" branch="" note="" released=""
-nums=()
+nums=() decisions=()
 while (($#)); do
   case "$1" in
     --repo) repo=$2; shift 2 ;;
@@ -220,6 +225,7 @@ while (($#)); do
     --nopush-minutes) nopush_minutes=$2; shift 2 ;;
     --branch) branch=$2; shift 2 ;;
     --note) note=$2; shift 2 ;;
+    --decision) decision_lines "$2" >/dev/null || exit 2; decisions+=("$2"); shift 2 ;;
     --released) released=$2; shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
     [0-9]*) nums+=("${1#\#}"); shift ;;
@@ -242,7 +248,7 @@ for v in "$count" "$lead" "$stagger" "$per_minute" "$hours" "$cap" "$minutes" "$
 [[ -z "$at" ]] || is_num "$at" || usage
 [[ -z "$seconds" ]] || is_num "$seconds" || usage
 [[ -z "$pr" ]] || is_num "$pr" || usage
-case "$brief_ref" in "" | implement) ;; repair | review) [[ -n "$pr" ]] || usage ;; *) usage ;; esac
+case "$brief_ref" in "" | implement) ;; repair | review) [[ -n "$pr" ]] && ((${#decisions[@]} == 0)) || usage ;; *) usage ;; esac
 if [[ "$cmd" == briefs ]]; then
   case "${kind:=all}" in all) kinds="implement repair review" ;; implement | repair | review) kinds=$kind ;; *) usage ;; esac
 else
@@ -422,6 +428,9 @@ check_blockers() {
   esac
 }
 
+# decision_list: the Decision lines on one line, each as code: "`Decision: r3`, `Decision: #12`".
+decision_list() { decision_lines "${decisions[@]}" | awk '{ printf "%s`%s`", (NR > 1 ? ", " : ""), $0 }'; }
+
 # prompt_line: the one-line prompt for a brief kept in the repository (--brief-ref).
 prompt_line() {
   local line b=${branch:-work/$issue-auto}
@@ -433,6 +442,7 @@ prompt_line() {
     line="Follow .claude/briefs/implement.md for issue #$issue (branch $b)."
   fi
   if [[ -n "$fixtures" && "$fixtures" != none ]]; then line="$line Fixtures: $fixtures (commit verbatim)."; fi
+  if ((${#decisions[@]})); then line="$line In the PR body, each alone on its line: $(decision_list)."; fi
   if [[ -n "$note" ]]; then line="$line Note from an earlier run: $note"; fi
   printf '%s\n' "$line"
 }
@@ -479,18 +489,20 @@ render_brief() {
   [[ -s "$tpl" ]] || { echo "cloud-dispatch.sh: brief template missing: $tpl" >&2; exit 4; }
   resolve_base
   [[ -n "$gates" ]] || gates="the repository's own test, lint and build commands (README, CI config)"
-  local fix="" app="" bot=""
+  local fix="" app="" bot="" dec=""
   orch_app_login_into app "$repo"; orch_review_bot_into bot
   if [[ -n "$fixtures" && "$fixtures" != none ]]; then
     fix=" Commit the captured fixtures from $fixtures verbatim; never hand-write, trim or regenerate them."
   fi
-  jq -Rrs --arg repo "$repo" --arg n "$issue" --arg base "$base" --arg gates "$gates" --arg fix "$fix" \
+  ((${#decisions[@]} == 0)) || dec=" In the PR body, each alone on its line: $(decision_list)."
+  jq -Rrs --arg repo "$repo" --arg n "$issue" --arg base "$base" --arg gates "$gates" --arg fix "$fix" --arg dec "$dec" \
     --arg branch "$branch" --arg note "$note" --arg app "$app" --arg bot "$bot" '
     (if $fix != "" and (test("\\{\\{FIXTURES\\}\\}") | not) then sub("\n*$"; "\n" + ($fix | ltrimstr(" ")) + "\n") else . end)
+    | (if $dec != "" and (test("\\{\\{DECISIONS\\}\\}") | not) then sub("\n*$"; "\n" + ($dec | ltrimstr(" ")) + "\n") else . end)
     | gsub("\\{\\{REPO\\}\\}"; $repo) | gsub("\\{\\{ISSUE\\}\\}"; $n)
     | gsub("\\{\\{BASE\\}\\}"; $base) | gsub("\\{\\{GATES\\}\\}"; $gates)
     | gsub("\\{\\{APP\\}\\}"; $app) | gsub("\\{\\{REVIEW_BOT\\}\\}"; $bot)
-    | gsub("\\{\\{FIXTURES\\}\\}"; $fix)
+    | gsub("\\{\\{FIXTURES\\}\\}"; $fix) | gsub("\\{\\{DECISIONS\\}\\}"; $dec)
     | (if $branch != "" then split("work/" + $n + "-auto") | join($branch) else . end)
     | (if $note != "" then sub("\n*$"; "\nNote from an earlier run: " + $note + "\n") else . end)' "$tpl"
 }

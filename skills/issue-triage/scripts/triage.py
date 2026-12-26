@@ -659,6 +659,7 @@ def audit(a):
 
 def merge(a):
     labels, milestones, issues, new, conflicts = {}, {}, {}, {}, []
+    whys = collections.defaultdict(dict)  # {issue: its reasons, in order, each once}
 
     def keep(store, key, item, what, name):
         if key in store and store[key] != item:
@@ -686,8 +687,10 @@ def merge(a):
                 if k in cur and cur[k] != x[k]:
                     conflicts.append(f"{x['ref']} {k}: kept {cur[k]!r}, dropped {x[k]!r} ({name})")
                 cur.setdefault(k, x[k])
-            cur["why"] = "; ".join(dict.fromkeys(w for w in (cur.get("why"), x.get("why")) if w))
-    for x in issues.values():
+            if x.get("why"):
+                whys[x["ref"].lower()][x["why"]] = None
+    for key, x in issues.items():
+        x["why"] = "; ".join(whys[key])
         both = set(x.get("add_labels", [])) & set(x.get("remove_labels", []))
         if both:
             conflicts.append(f"{x['ref']} adds and removes {', '.join(sorted(both))}")

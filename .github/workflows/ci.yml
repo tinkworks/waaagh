@@ -36,10 +36,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The code alone: the caches wait until the plan says that this change needs them.
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
-          persist-credentials: false
           fetch-depth: 2
+          skip: toolchain deps
       # A pull request runs only the steps its files can affect; main runs them all.
       - id: changes
         run: scripts/ci/changes.sh
@@ -47,21 +48,19 @@ jobs:
           EVENT: ${{ github.event_name }}
       # In the background: pulled and ready by the time the tests are built.
       - if: steps.changes.outputs.rust == 'true'
-        run: scripts/ci/services.sh start 17
+        run: ci-setup services start 17
+      # The pinned toolchain and the dependencies, restored at the same time. The last step saves them.
       - if: steps.changes.outputs.rust == 'true'
-        uses: ./.github/actions/toolchain
+        uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
-          save: "true"
+          fetch-depth: 2
       - if: steps.changes.outputs.rust == 'true'
         run: cargo fmt --all --check
-      - if: steps.changes.outputs.rust == 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: check
-          save-if: ${{ github.event_name == 'push' }}
       - id: tools
         if: steps.changes.outputs.rust == 'true'
-        run: echo "list=$(scripts/ci/tools.sh install-action cargo-nextest)" >> "$GITHUB_OUTPUT"
+        run: |
+          list=$(ci-setup tools install-action cargo-nextest)
+          echo "list=$list" >> "$GITHUB_OUTPUT"
       - if: steps.changes.outputs.rust == 'true'
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
@@ -90,31 +89,39 @@ jobs:
       - name: Data layer on real Postgres and Valkey
         if: steps.changes.outputs.rust == 'true'
         run: |
-          scripts/ci/services.sh wait
+          ci-setup services wait
           cargo nextest run --locked --workspace --features waaagh/full --cargo-profile ci --profile ci \
             -E 'binary(e2e) & test(/postgres|valkey|on_test_backend/)'
         env:
-          WAAAGH_TEST_DATABASE_URL: postgres://waaagh:waaagh@localhost:5417/waaagh?sslmode=disable
+          WAAAGH_TEST_DATABASE_URL: postgres://rb:rb@localhost:5417/rb?sslmode=disable
           WAAAGH_TEST_VALKEY_URL: redis://localhost:6379/0
       - name: loom
         if: steps.changes.outputs.rust == 'true' && steps.changes.outputs.loom == 'true'
         run: scripts/verify.sh --require loom
+      # A push to main only (docs/ci.md, "Caches"). `trim` leaves the workspace's own crates out.
+      - if: steps.changes.outputs.rust == 'true'
+        uses: tinkworks/ci-setup/save@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
+        with:
+          trim: "true"
 
   # Nothing here compiles this repository.
   policy:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
-          persist-credentials: false
           fetch-depth: 2
+          skip: toolchain deps
+          tools: lock-rules repo-rules
       - id: changes
         run: scripts/ci/changes.sh
         env:
           EVENT: ${{ github.event_name }}
       - id: tools
-        run: echo "list=$(scripts/ci/tools.sh install-missing shellcheck typos zizmor cargo-deny cargo-shear)" >> "$GITHUB_OUTPUT"
+        run: |
+          list=$(ci-setup tools install-missing shellcheck typos zizmor cargo-deny cargo-shear)
+          echo "list=$list" >> "$GITHUB_OUTPUT"
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: ${{ steps.tools.outputs.list }}
@@ -126,15 +133,21 @@ jobs:
       # Workflows, shell scripts, spelling, workflow security, links, and the scripts' own tests.
       - run: scripts/lint.sh --require
       - run: scripts/check-unsafe.sh
-      - run: scripts/ci/repo-rules.sh
+      # repo-rules.toml. A ratchet compares with the commit before this one.
+      - run: |
+          base=$(ci-setup base)
+          repo-rules check --base "$base"
       # One version per crate, licenses, sources and RustSec advisories. These two only read the
       # manifests, so GitHub's preinstalled Rust does.
       - run: cargo deny --locked check
         env:
           RUSTUP_TOOLCHAIN: stable
       # Cargo.lock's change: a checksum that moved under the same version. Needs the base commit.
+      # A new duplicate or source only warns: cargo-deny judges those (deny.toml).
       - if: github.event_name == 'pull_request'
-        run: scripts/ci/lock-rules.sh
+        run: |
+          base=$(ci-setup base)
+          lock-rules --base "$base" --warn duplicate --warn source --github
       - run: cargo shear
         env:
           RUSTUP_TOOLCHAIN: stable

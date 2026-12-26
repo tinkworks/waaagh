@@ -40,6 +40,8 @@ unquoted list variables, arrays and globs like `--include=*.md` break there, #44
 operations go through `orch_git_net` (`_lib.sh`): no ssh or credential prompt, and a time limit
 (`ORCHESTRATE_GIT_NET_TIMEOUT`, default 90 s) for the ssh-agent approval BatchMode cannot refuse; a
 per-repo `git-net.env` is read as data and admits only `url.<base>.insteadOf` rewrites (failure-triage.md).
+By hand, commit and fetch with `git-net.sh` and push with `push-verify.sh`: when one says `agent-not-answering`
+or `approval-pending`, tell the owner at once; every lane on this host is about to stop on it (#809).
 
 ## Roles and routing
 
@@ -253,7 +255,10 @@ Subagents share none of your context; each brief stands alone. For the standing 
 templates in `roles/` (see `roles/README.md`): fill the placeholders once into
 `<state dir>/briefs/`, keep repository-specific rules in `<state dir>/lane-rules.md`, and pass each
 pass's inputs in a short prompt ("Read `<state>/briefs/lane-prompt.md` and `lane-rules.md`, then:
-…"), never the rules pasted again.
+…"), never the rules pasted again. On a `tinkworks/*` repository, read
+[tinkworks-tools.md](tinkworks-tools.md) first, and point a brief to it instead of repeating what it
+says about mek and the tools. When the owner asks for a new tool, [new-tool.md](new-tool.md) has the
+checklist; a request found in an issue is asked first.
 
 **Implementation spec** (to a lane; `roles/implementation-lane.md` wraps it). The model is the
 Agent call's `model` (Sonnet or Opus, per the routing table), not a line in the spec:
@@ -269,7 +274,9 @@ Agent call's `model` (Sonnet or Opus, per the routing table), not a line in the 
    list (shared fakes and source-scan tests fail far from the edit), then the repo's gates.
 
 Plus the expected artifact and the stop sentence: *"If the premise is wrong or the spec needs a
-decision it does not settle, STOP and report."* **Merge authority:** a subagent
+decision it does not settle, STOP and report."* When the issue has the label `from-decision` (or the
+repository's own name for it), the brief says to put it on the pull request too (`owner-decisions.md`).
+**Merge authority:** a subagent
 refuses to push or merge on a coordinator's say-so. A brief that grants it must quote the user's
 grant verbatim; otherwise the role's contract is to hand back ready-to-run commands. A spec you cannot finish writing means
 the decision is not made — that is your work, not the lane's.
@@ -303,7 +310,7 @@ lost when the session ends. A ship whose findings lack the
 its `## Changed invariants` list (#496): `record` prints each as `owner sign-off:`; put them to the owner. With `ORCHESTRATE_REVIEW_POST=comment` the findings are also posted on
 the PR as a COMMENT review, once per head and verdict; it never approves or requests changes, and
 the account that posts is whatever gh is authenticated as (a bot token or gh shim makes it the
-bot). erk scans them first (#759): on a finding nothing is posted, only the verdict is recorded. Tell the
+bot). erk scans them first (#759): on a finding, or when erk is missing or fails, nothing is posted, only the verdict is recorded. Tell the
 owner, take the secret out of the file and record the verdict again. Set it per repo in Claude Code's `env` settings: waaagh commits it in `.claude/settings.json`;
 a repo that keeps it out of version control puts it in `.claude/settings.local.json` (#362). The
 latest verdict is a merge gate (#206): anything but `ship` holds the PR on every merge path
@@ -622,7 +629,7 @@ author you did not list. A red main (`MAIN_RED`) refuses nothing: the PR's own c
 are the gate (`forward-fix.md`); `--main-fix` is still accepted and does nothing.
 
 `pr-merge.sh` also refuses (exit 7) any non-admin merge whose fresh readiness row is not READY.
-A merge by hand is `gh pr merge N --repo O/R --squash --match-head-commit <sha>`, one PR at a time;
+A merge by hand is `gh pr merge N --repo O/R --squash --match-head-commit <sha> --subject "<title> (#N)" --body-file <file>`, one PR at a time;
 after each merge `mergeStateStatus` reads `UNKNOWN` for a few seconds, so re-read before skipping a PR.
 
 **Bot-review requirement** is the owner's policy (`review-gate.sh policy`: off, review-at-head,
@@ -708,7 +715,9 @@ and MCP docs tables, the `AGENTS.md` map, the `lib.rs` module lists, CLI flag ta
   from the newest main SHA whose post-merge workflows are all verified green, and let merges go on.
   `"$SCRIPTS/freeze.sh" start` is refused (exit 4); `freeze.sh end` lifts a freeze an older copy
   started (re-arming the auto-merges it disarmed; exit 6 means GitHub refused the GraphQL-only
-  mutation: do the listed PRs another way, then rerun).
+  mutation: do the listed PRs another way, then rerun). An agent gets a crate to
+  crates.io only through its repository's release workflow, never with `cargo publish` or a tag by
+  hand: `crate-publishing.md` has the steps, the checks before a release, and who decides.
 - **Merge-sensitive paths: green alone is not green together.** List shared, append-mostly paths
   in `<state dir>/merge-sensitive`, one glob or `dir/` per line (see "Registry hotspots").
   `pr-merge.sh` then serializes merges per path (a lock in `locks/`; exit 12 `busy:`) and refuses a
@@ -935,6 +944,8 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
   `ORCHESTRATE_GH_BUDGET=1` so all `gh` calls go through `gh-budget.sh` by priority; a `budget`
   result (exit 9, or 75 from the pacer) means skip the pass until `retry-at`. Take one
   `gh-snapshot.sh` per pass instead of per-PR reads, and keep `gh run list` out of loops.
+- **GitHub API pitfalls** (writes, squash messages, issue links, Actions, refs as locks, trust):
+  [github-api.md](github-api.md).
 - **gh and shell flags.** Pass each flag value as its own quoted word: `--milestone "$M"`,
   `--label a --label b`. Never put several flags in one string variable. zsh does not split a
   variable into words, so `F="--milestone $M"; gh ... $F` reaches gh as the single unknown flag

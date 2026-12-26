@@ -70,7 +70,8 @@
 # Exit: 0 ok | 2 usage | 3 refused (unknown id, backward move, done without evidence, a reply
 #       naming an id sent to another peer, a queue to an idle worker, a second resend, a guard)
 #       | 4 check found overdue messages | 5 reply had no ACK/DONE line for an open message of
-#       that peer | 6 hive-ack found a cursor jump | 7 another run holds the lock (nothing written)
+#       that peer | 6 hive-ack found a cursor jump | 7 no lock, nothing written (another run
+#       holds it, or the state folder can't be written)
 #       | 11 held: erk found a secret | 12 not scanned (no erk, or it failed), so not sent
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).

@@ -64,7 +64,8 @@
 #   dry-run         with --dry-run
 # It does not commit or push. After refreshed, stale-removed or a new base merge it prints the
 # commands for the orchestrator on a second line, `next: git -C <worktree> add -- <approvals paths> && ... push ...`
-# (never `add -A`; just `push` when only the base merge is to be pushed).
+# (never `add -A`; just the push when only the base merge is to be pushed). They commit with git-net.sh
+# and push with push-verify.sh, which name an SSH agent that does not answer (#809).
 # Exit: 0 refreshed | unchanged | stale-removed | dry-run | 1 failed | 2 usage | 129 HUP | 130 INT
 #       | 143 TERM (each after the rollback; no result line)
 # Env: ORCHESTRATE_SCRIPTS_DIR (tests stub wt-root.sh), ORCHESTRATE_GIT_DIR, WAAAGH_WORKTREE_HOME,
@@ -335,12 +336,17 @@ reset_to=$before
 # The base tip, read once: the SHA merged and the one reset_to is judged by. origin/<base> is a ref
 # every worktree shares and another script may fetch at any moment (#491).
 base_tip=$(exec 9>&-; git -C "$wt" rev-parse --verify "origin/$base^{commit}") || fail "cannot read origin/$base"
-if ! out=$(exec 9>&-; git -C "$wt" merge --no-edit -m "Merge remote-tracking branch 'origin/$base' into $head" "$base_tip" 2>&1); then
+if ! out=$(exec 9>&-; orch_git_net -C "$wt" merge --no-edit -m "Merge remote-tracking branch 'origin/$base' into $head" "$base_tip" 2>&1); then
   # Only a merge that stopped on a conflict (MERGE_HEAD) is aborted. One git refused changed nothing,
   # and `reset --merge` there would throw away a lane's staged edit (#491).
   line=$(exec 9>&-; head -n 1 <<<"$out" | cut -c1-160)
+  # What the owner has to do about the signature (#809), whole: it says how to get past it.
+  owner=$(exec 9>&-; sed -nE 's/^orch_git_net: ((agent-not-answering|approval-pending): .*)/\1/p' <<<"$out")
+  line=${owner:-$line}
+  clash=$(exec 9>&-; git -C "$wt" ls-files -u) || clash=unknown
   wg rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 || fail "merge of origin/$base refused, nothing changed: $line"
   aerr=$(exec 9>&-; git -C "$wt" merge --abort 2>&1) || fail "merge of origin/$base conflicts ($line) and merge --abort refused ($(exec 9>&-; head -n 1 <<<"$aerr" | cut -c1-120))"
+  [[ -n "$clash" ]] || fail "merge of origin/$base has no conflict but could not be committed (merge aborted, tree clean): $line"
   fail "merge of origin/$base conflicts (merge aborted, tree clean): $line"
 fi
 merge_sha=$(exec 9>&-; git -C "$wt" rev-parse HEAD)
@@ -405,12 +411,15 @@ changed=$(exec 9>&-; jq -r 'select(.status != "unchanged") | 1' <<<"$entries" | 
 
 # What `next:` stages: the approvals paths only, never everything.
 make_next() {
-  local msg=$1 q="" pth
+  local msg=$1 q="" pth qhere push
+  # Through the helpers, so a stalled SSH agent is named, not waited on (#809).
+  qhere=$(exec 9>&-; printf '%q' "$here")
+  push="$qhere/push-verify.sh --repo-dir $wt --branch $head"
   for pth in "${paths[@]}"; do q+=" $(exec 9>&-; printf '%q' "$pth")"; done
   if [[ -n "$(exec 9>&-; git -C "$wt" status --porcelain -- "${lpaths[@]}")" ]]; then
-    next="git --literal-pathspecs -C $wt add --$q && git --literal-pathspecs -C $wt commit -m '$msg' --$q && git -C $wt push origin HEAD:$head"
+    next="git --literal-pathspecs -C $wt add --$q && $qhere/git-net.sh -C $wt --literal-pathspecs commit -m '$msg' --$q && $push"
   elif [[ "$merged" == yes ]]; then
-    next="git -C $wt push origin HEAD:$head"
+    next=$push
   fi
 }
 next=""

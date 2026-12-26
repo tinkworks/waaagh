@@ -8,7 +8,7 @@ load approval-refresh-common
   ar --cmd "cat $T/out.json; echo x >>approvals/list.json"
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "refreshed truncated #7: 1 of 2 entries rewritten" ]
-  [[ "${lines[1]}" == "next: git --literal-pathspecs -C $WT add -- approvals/list.json && git --literal-pathspecs -C $WT commit -m "* ]]
+  [[ "${lines[1]}" == "next: git --literal-pathspecs -C $WT add -- approvals/list.json && $SCRIPTS/git-net.sh -C $WT --literal-pathspecs commit -m "* ]]
   [ -f "$WT/approvals/list.json" ]
 }
 
@@ -32,7 +32,7 @@ load approval-refresh-common
   ar
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "stale-removed #7: all 2 entries unchanged: removed approvals/list.json" ]
-  [[ "${lines[1]}" == "next: git --literal-pathspecs -C $WT add -- approvals/list.json && git --literal-pathspecs -C $WT commit -m 'Remove stale approvals"* ]]
+  [[ "${lines[1]}" == "next: git --literal-pathspecs -C $WT add -- approvals/list.json && $SCRIPTS/git-net.sh -C $WT --literal-pathspecs commit -m 'Remove stale approvals"* ]]
   [ ! -e "$WT/approvals/list.json" ]
   [ -f "$WT/b.txt" ]
 }
@@ -67,7 +67,7 @@ load approval-refresh-common
   printf '[{"name":"a","status":"approved"}]\n' >"$T/out.json"
   ar
   [ "$status" -eq 0 ]
-  [ "${lines[1]}" = "next: git -C $T/mine/feat-tree push origin HEAD:feat" ]
+  [ "${lines[1]}" = "next: $SCRIPTS/push-verify.sh --repo-dir $T/mine/feat-tree --branch feat" ]
   [ ! -e "$WT" ]
   [ -f "$T/mine/feat-tree/b.txt" ]
   [ "$(git -C "$T/clone" worktree list --porcelain | grep -c 'branch refs/heads/feat$')" -eq 1 ]

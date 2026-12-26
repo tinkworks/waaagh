@@ -19,6 +19,9 @@
 #   forbidden                     403 from GitHub; the token cannot read it (exit 13)
 #   transient                     5xx, network or signed-URL failure after one retry (exit 14)
 #   unresolved <why>              no such job, check or run (exit 15)
+# gh 2.108 and later refuse a response that holds terminal escape sequences, as most build logs do: the
+# fetch is then repeated with --allow-escape-sequences (only then: an older gh has no such flag). The
+# sequences are stripped before the log is saved or printed (#800).
 # Error details go to <out>/<run>/<attempt>/<job>.diag, never into the .log; an error or empty
 # response is never saved as a log. Live output of a running job is not available over REST: open
 # the job's URL in an authenticated browser.
@@ -91,7 +94,18 @@ fi
 # --- fetch the log (gh follows the short-lived redirect itself; the signed URL is never kept) --
 age_min=$(jq -r --argjson now "$(orch_now)" '((.completed_at // "") | fromdateiso8601? // null) as $t
   | if $t == null then 0 else (($now - $t) / 60 | floor) end' <<<"$meta")
-fetch() { gh api "repos/$repo/actions/jobs/$job/logs" >"$log.tmp" 2>"$diag.tmp"; }
+raw=()
+fetch() {
+  ! gh api "repos/$repo/actions/jobs/$job/logs" ${raw[@]+"${raw[@]}"} >"$log.tmp" 2>"$diag.tmp" || return 0
+  ((${#raw[@]} == 0)) && grep -qiE 'escape[ -]sequence' "$diag.tmp" || return 1
+  raw=(--allow-escape-sequences)
+  gh api "repos/$repo/actions/jobs/$job/logs" "${raw[@]}" >"$log.tmp" 2>"$diag.tmp"
+}
+# strip_escapes IN OUT: OUT is IN without terminal escape sequences: OSC (titles, links) and the other
+# string sequences, CSI (colours, cursor moves), two-character ones, then any lone ESC.
+strip_escapes() {
+  LC_ALL=C perl -pe 's/\e[\]PX^_][^\a\e]*(?:\a|\e\\)//g; s/\e\[[0-?]*[ -\/]*[@-~]//g; s/\e[ -\/]*[0-~]//g; s/\e//g' "$1" >"$2"
+}
 classify() { # -> available | not-yet-available | expired | forbidden | transient
   local code
   code=$(grep -oE 'HTTP [0-9]{3}' "$diag.tmp" | tail -1 | cut -c6-)
@@ -125,6 +139,8 @@ if [[ "$verdict" != available ]]; then
   case "$verdict" in not-yet-available) exit 11 ;; expired) exit 12 ;; forbidden) exit 13 ;; *) exit 14 ;; esac
 fi
 rm -f "$diag.tmp"
-mv "$log.tmp" "$log"
+strip_escapes "$log.tmp" "$log.plain.tmp"
+mv "$log.plain.tmp" "$log"
+rm -f "$log.tmp"
 echo "available $log $(wc -c <"$log" | tr -d ' ')"
 "$here/excerpt.sh" "$log" "$context" "$max"

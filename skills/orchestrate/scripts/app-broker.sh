@@ -14,13 +14,15 @@
 #        app-broker.sh dispatch --workflow FILE --ref BRANCH [--repo OWNER/REPO]
 #        app-broker.sh result --workflow FILE --ref BRANCH [--repo OWNER/REPO]
 #        app-broker.sh check  --sha SHA [--repo OWNER/REPO]
-#        app-broker.sh workflow [--ref REF | --sha SHA] [--repo OWNER/REPO]
+#        app-broker.sh workflow [--ref REF | --sha SHA] [--repo OWNER/REPO] [--agents FILE]
 #        app-broker.sh doctor [--repo OWNER/REPO]
 #   status  dispatch op=status: the App posts orchestrate/review=STATE (default success) on SHA,
 #           which must still be the PR's head when the run starts. The run refuses without proof of a
 #           review of SHA (#675): a comment on PR N by a broker caller with a line of its own
 #           `<!-- waaagh:review SHA VERDICT -->`, whose newest VERDICT matches STATE (success: ship;
-#           failure: fix-first or rethink)
+#           failure: fix-first or rethink). TEXT is public on the commit, so erk scans it first (#759);
+#           a cloud session (CLAUDE_CODE_REMOTE=true, or ORCHESTRATE_GH_API=rest) without erk sends
+#           it unscanned, with a note on stderr
 #   merge   dispatch op=merge: the run merges PR N at SHA only if the newest orchestrate/review on
 #           SHA is success and was posted by the App itself
 #   rerun   dispatch op=rerun: the App re-runs the failed jobs of workflow run ID (--full: every
@@ -44,7 +46,9 @@
 #           `@<sha> # vX.Y.Z` and the repository's Dependabot (github-actions) bumps it; main until
 #           the first release. WAAAGH_REPO overrides tinkworks/waaagh (a fork). With --repo, the
 #           target, it then checks APP_BROKER_ACTORS there and says on stderr which logins it needs
-#           and the `gh variable set` command that sets it; it never sets it (#810)
+#           and the `gh variable set` command that sets it; it never sets it (#810). --agents FILE, the
+#           AGENTS.md of the target's checkout, gets the line that names the app-broker skill (#811),
+#           once: a FILE that already names it is left alone, a missing one is created
 #   doctor  read-only report on the broker of one repository (#810), one `key: value` line each:
 #           repo (owner type), workflow (installed or absent), pin (the action's commit and the
 #           release tag it matches), callers (APP_BROKER_ACTORS, or what unset means there), app (its
@@ -66,11 +70,13 @@
 # the run does: confirm with `check` (status), a read of the PR (merge) or of the run's
 # run_attempt (rerun), or `result` (dispatch: a run whose head is BRANCH's head, created after the
 # dispatch) on the next pass.
+# How an agent uses it, with each refusal and its fix: ../../app-broker/SKILL.md (#811).
 # Logins: APP_BROKER_ACTORS needs the login that dispatches, the gh user running this (the owner),
 #   which is also the account cloud routines and Hive workers reach GitHub as.
 # Exit: 0 dispatched, or check/result printed, or doctor found nothing that would refuse an op | 1 doctor: something
 #   would refuse an op (the fixes are printed) | 3 the dispatch was refused, or check/result/doctor
 #   could not read | 4 check: no orchestrate/review on SHA; result: no workflow_dispatch run | 2 usage
+#   | 11 erk found a secret in --description | 12 it could not be scanned; nothing was dispatched
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -78,11 +84,13 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 # shellcheck source=_broker_env.sh
 source "$here/_broker_env.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority high
 
 op=${1:-}
 case "$op" in status | merge | rerun | dispatch | result | check | workflow | doctor) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
-repo="" pr="" sha="" state=success description="" method=squash ref="" run="" full=false workflow=""
+repo="" pr="" sha="" state=success description="" method=squash ref="" run="" full=false workflow="" agents=""
 while (($#)); do
   case "$1" in
     --repo) repo=${2:-}; shift 2 ;;
@@ -95,12 +103,15 @@ while (($#)); do
     --run) run=${2:-}; shift 2 ;;
     --full) full=true; shift ;;
     --workflow) workflow=${2:-}; shift 2 ;;
+    --agents) agents=${2:-}; [[ -n "$agents" ]] || { echo "app-broker.sh: --agents needs a file" >&2; exit 2; }; shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "app-broker.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 bad() { echo "app-broker.sh: $1" >&2; exit 2; }
 [[ -z "$repo" || "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || bad "--repo must be OWNER/REPO"
+[[ -z "$agents" || "$op" == workflow ]] || bad "--agents goes with workflow only"
+[[ -z "$agents" || ( ! -d "$agents" && -d "$(dirname -- "$agents")" ) ]] || bad "--agents: no such directory, or not a file: $agents"
 rd() { "$here/gh-read.sh" -- "$@" 2>/dev/null; }
 
 # actors_read REPO: reads into owner, owner_type, actors (the value, the repository's or else the
@@ -144,6 +155,7 @@ actors_read() {
       actors_fix="gh variable set APP_BROKER_ACTORS --repo $r --body \"$want\"" ;;
   esac
 }
+AGENTS_LINE='App broker: to post `orchestrate/review`, merge, re-run a flaky run or start a listed workflow as the GitHub App, read waaagh'"'"'s [app-broker skill](https://github.com/tinkworks/waaagh/blob/main/skills/app-broker/SKILL.md).'
 if [[ "$op" == workflow ]]; then
   src=${WAAAGH_REPO:-tinkworks/waaagh}
   [[ "$src" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || bad "WAAAGH_REPO must be OWNER/REPO"
@@ -165,6 +177,17 @@ if [[ "$op" == workflow ]]; then
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || bad "--sha needs a full 40-character commit SHA"
   sed -e "s|tinkworks/waaagh/actions/app-broker@__WAAAGH_SHA__ # __WAAAGH_REF__|$src/actions/app-broker@$sha # ${ref:-pinned}|" \
     "$here/../templates/app-broker.yml"
+  if [[ -n "$agents" ]]; then
+    # The line that tells every agent in the repository the broker exists (#811).
+    if [[ -f "$agents" ]] && grep -qF skills/app-broker/SKILL.md "$agents"; then
+      echo "app-broker.sh: $agents already names the app-broker skill" >&2
+    else
+      lead=""
+      if [[ -s "$agents" ]]; then lead=$'\n'; [[ -z "$(tail -c 1 "$agents")" ]] || lead=$'\n\n'; fi
+      printf '%s%s\n' "$lead" "$AGENTS_LINE" >>"$agents"
+      echo "app-broker.sh: added the app-broker line to $agents" >&2
+    fi
+  fi
   # Check the callers where it goes (#810), on stderr: stdout is the file. Setting is the owner's step.
   if [[ -n "$repo" ]]; then
     actors_read "$repo"
@@ -394,6 +417,11 @@ if [[ "$op" == rerun ]]; then
 elif [[ "$op" == dispatch ]]; then
   body=$(jq -cn --arg w "$workflow" --arg ref "$ref" '{event_type: "app-broker", client_payload: {op: "dispatch", workflow: $w, ref: $ref}}')
 else
+  if [[ "$op" == status && -n "$description" ]]; then
+    # The review routine sets no ORCHESTRATE_GH_API, and without its status nothing merges.
+    if [[ "${CLAUDE_CODE_REMOTE:-}" == true ]]; then ORCHESTRATE_GH_API=${ORCHESTRATE_GH_API:-rest}; fi
+    outgoing_refuse_cloud "status description" "$description" "give the description again without the secret" || exit $?
+  fi
   body=$(jq -cn --arg op "$op" --arg pr "$pr" --arg sha "$sha" --arg state "$state" --arg d "$description" --arg m "$method" '
     {event_type: "app-broker", client_payload: ({op: $op, pr: $pr, sha: $sha}
       + (if $op == "status" then {state: $state, description: $d} else {method: $m} end))}')

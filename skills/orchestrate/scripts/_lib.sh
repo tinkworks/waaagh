@@ -469,7 +469,8 @@ _orch_repo_id_dup_warn() {
 }
 
 # orch_git_net GIT-ARGS...: `git GIT-ARGS` for a network operation (fetch, push, pull, ls-remote)
-# or a commit, that must never wait for a person without saying so (#442, #809).
+# or one that makes commits (commit, merge, rebase), that must never wait for a person without saying
+# so (#442, #809). Below, "a commit" is any of those three; a merge that only fast-forwards is none.
 # - GIT_TERMINAL_PROMPT=0 always. When neither GIT_SSH_COMMAND nor GIT_SSH is set, GIT_SSH_COMMAND
 #   becomes core.sshCommand (else `ssh`) plus ` -o BatchMode=yes`; a set one is used exactly as given.
 # - A time limit: ORCHESTRATE_GIT_NET_TIMEOUT seconds (default 90; 0 = none), through orch_timeout,
@@ -530,9 +531,15 @@ orch_git_net() {
       export GIT_SSH_COMMAND="$sshc -o BatchMode=yes"
     fi
     _orch_git_split "$@"   # gopts, sub, subargs
-    if [[ "$sub" == commit ]]; then
+    makes=no
+    case "$sub" in
+      commit) makes=yes hooks=(pre-commit prepare-commit-msg commit-msg post-commit) ;;
+      merge) makes=yes hooks=(pre-merge-commit prepare-commit-msg commit-msg post-merge) ;;
+      rebase) makes=yes hooks=(pre-rebase pre-commit prepare-commit-msg commit-msg post-commit post-rewrite) ;;
+    esac
+    if [[ "$makes" == yes ]]; then
       if _orch_commit_signs; then
-        if [[ -z "${ORCHESTRATE_GIT_NET_TIMEOUT:-}" ]] && _orch_git_has_hook pre-commit prepare-commit-msg commit-msg post-commit; then
+        if [[ -z "${ORCHESTRATE_GIT_NET_TIMEOUT:-}" ]] && _orch_git_has_hook "${hooks[@]}"; then
           secs=${ORCHESTRATE_GIT_NET_HOOK_TIMEOUT:-1800}
         fi
       else
@@ -555,7 +562,7 @@ orch_git_net() {
     exec 3>"$err" 4<"$err" 5>&1
     rm -f "$err"
     before="" tip=""
-    if [[ "$sub" == commit ]] && ((secs > 0)); then
+    if [[ "$makes" == yes ]] && ((secs > 0)); then
       # `commit -F -` reads the caller's stdin; a closed one becomes /dev/null.
       { : <&0; } 2>/dev/null || exec </dev/null
       _orch_timeout_stdin=1
@@ -567,8 +574,8 @@ orch_git_net() {
     } 2>&1 1>&5 5>&- 3>&- 4>&- | if [[ -n "${_orch_git_quiet:-}" ]]; then cat >&3; else tee /dev/fd/3 >&2; fi
     rc=${PIPESTATUS[0]}
     _orch_timeout_stdin=""
-    if [[ "$sub" == commit ]] && ((rc == 124 && secs > 0)) && _orch_commit_landed; then
-      echo "orch_git_net: commit-landed: ${tip:0:12} was made; what git ran after it (a post-commit hook) was stopped after ${secs}s. Do not commit again" >&2
+    if [[ "$sub" == commit || "$sub" == merge ]] && ((rc == 124 && secs > 0)) && _orch_commit_landed; then
+      echo "orch_git_net: commit-landed: ${tip:0:12} was made; what git ran after it (a post-$sub hook) was stopped after ${secs}s. Do not commit again" >&2
       exit 0
     fi
     if ((rc == 124 && secs > 0)); then
@@ -629,9 +636,12 @@ _orch_commit_landed() {
   up=$(git "${gopts[@]}" rev-parse -q --verify "$tip^" 2>/dev/null)
   [[ "$up" == "$before" ]] || [[ -n "$before" && "$up" == "$(git "${gopts[@]}" rev-parse -q --verify "$before^" 2>/dev/null)" ]]
 }
-# _orch_commit_signs: whether this `git commit` signs: the last -S/--gpg-sign/--no-gpg-sign, else commit.gpgSign.
+# _orch_commit_signs: whether this commit, merge or rebase signs: the last -S/--gpg-sign/--no-gpg-sign,
+# else commit.gpgSign. One that will make no commit (--abort, a fast-forward) does not.
 _orch_commit_signs() {
-  local a skip="" on
+  local a skip="" on ff="" valued=mFcCt
+  local -a heads=()
+  case "$sub" in merge) valued=mFsX ;; rebase) valued=sXxC ;; esac
   on=$(git "${gopts[@]}" config --type=bool --get commit.gpgsign 2>/dev/null)
   for a in "${subargs[@]}"; do
     if [[ -n "$skip" ]]; then skip=""; continue; fi
@@ -639,12 +649,23 @@ _orch_commit_signs() {
       --) break ;;
       --gpg-sign | --gpg-sign=*) on=true ;;
       --no-gpg-sign) on=false ;;
-      --message | --file | --author | --date | --template | --reuse-message | --reedit-message | --fixup | --squash | --trailer | --cleanup | --pathspec-from-file) skip=1 ;;
+      --abort | --quit | --edit-todo | --show-current-patch) [[ "$sub" == commit ]] || return 1 ;;
+      --ff-only | --no-commit) [[ "$sub" != merge ]] || return 1 ;;
+      --squash) if [[ "$sub" == merge ]]; then return 1; fi; skip=1 ;;
+      --no-ff) ff=false ;;
+      --message | --file | --author | --date | --template | --reuse-message | --reedit-message | --fixup | --trailer | --cleanup | --pathspec-from-file | \
+        --strategy | --strategy-option | --into-name | --onto | --exec) skip=1 ;;
       --*) ;;
-      -*) if [[ "$a" =~ ^-[aeinopqsvz]*S ]]; then on=true; elif [[ "$a" =~ ^-[aeinopqsvz]*[mFcCt]$ ]]; then skip=1; fi ;;
+      -*) if [[ "$a" =~ ^-[aeinopqsvz]*S ]]; then on=true; elif [[ "$a" =~ ^-[aeinopqsvz]*[$valued]$ ]]; then skip=1; fi ;;
+      *) heads+=("$a") ;;
     esac
   done
-  [[ "$on" == true ]]
+  [[ "$on" == true ]] || return 1
+  if [[ "$sub" == merge ]] && ((${#heads[@]} == 1)); then
+    ! git "${gopts[@]}" merge-base --is-ancestor "${heads[0]}" HEAD 2>/dev/null || return 1
+    [[ -n "$ff" ]] || ff=$(git "${gopts[@]}" config --get merge.ff 2>/dev/null)
+    [[ "$ff" == false ]] || ! git "${gopts[@]}" merge-base --is-ancestor HEAD "${heads[0]}" 2>/dev/null || return 1
+  fi
 }
 # _orch_git_agent_sock: sock=the socket of the SSH agent this git command will talk to, or "" when it
 # uses none or we cannot tell (another transport, no signature, an unknown ssh or signing program).
@@ -652,7 +673,7 @@ _orch_git_agent_sock() {
   local a skip="" remote="" url="" host port="" prog f re
   sock=""
   command -v ssh-add >/dev/null 2>&1 || return 0
-  if [[ "$sub" == commit ]]; then
+  if [[ "$makes" == yes ]]; then
     _orch_commit_signs || return 0
     [[ "$(git "${gopts[@]}" config --get gpg.format 2>/dev/null)" == ssh ]] || return 0
     prog=$(git "${gopts[@]}" config --get gpg.ssh.program 2>/dev/null) || prog=ssh-keygen
@@ -1053,6 +1074,16 @@ orch_iso_into() {
 orch_journal() {
   [[ "$1" != */* || -d "${1%/*}" ]] || mkdir -p "${1%/*}"
   printf '%s\n' "$2" >"$1.tmp.$$" && mv "$1.tmp.$$" "$1"
+}
+
+# orch_gh_answer FILE: the output of a gh command without the hint, tip and "new release" lines gh can
+# print around its answer (#800), so the last line is the answer. Prefer `--json`, or match the URL;
+# this is for output with neither (a merge).
+orch_gh_answer() {
+  awk '{ l = tolower($0) }
+    l ~ /^[ \t]*(hint|tip)[ \t]*:/ || l ~ /^a new release of gh is available/ || l ~ /^to upgrade, run:/ ||
+      l ~ /^https:\/\/github\.com\/cli\/cli\/releases\// { next }
+    { print }' "$1"
 }
 
 # orch_read_retry N CMD...: a bounded read. A `gh ...` read goes through gh-read.sh (typed errors,

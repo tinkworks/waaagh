@@ -178,3 +178,25 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
     [[ "$text" == *"\`git checkout -- <path>\` is allowed inside the lane's own worktree, to undo your own uncommitted change"* ]] || { echo "not said in $f"; return 1; }
   done
 }
+
+@test "the GitHub API lessons are written down and linked (#800)" {
+  A="$ROOT/skills/orchestrate/github-api.md"
+  has "$SKILL" "[github-api.md](github-api.md)"
+  for t in 'never in quotes on the command line' 'sub_issue_id' 'at most 100 sub-issues' '`GITHUB_TOKEN`' \
+    'older than 30 days' '`beforeOid`' '`performed_via_github_app`' 'no proof of a decision'; do has "$A" "$t"; done
+  has "$ROOT/skills/orchestrate/gh-budget.md" "belongs to the account"
+  has "$ROOT/skills/orchestrate/gh-budget.md" "do not count against it"
+}
+
+@test "crate publishing: one page with the checks before a release and who decides, linked (#802)" {
+  P="$ROOT/skills/orchestrate/crate-publishing.md"
+  has "$P" "Merging never publishes."
+  has "$P" "An approval covers one version of one crate."
+  has "$P" "**CI is green on the commit.**"
+  has "$P" "**The review is done.**"
+  has "$P" "**The last release's bump pull request is merged.**"
+  has "$P" "**No lock is waiting for something.**"
+  has "$P" "gh run rerun <id> --failed"
+  has "$SKILL" "\`crate-publishing.md\`"
+  has "$ROOT/skills/orchestrate/release-freeze.md" "\`crate-publishing.md\`"
+}

@@ -35,9 +35,10 @@ jobs:
       matrix: ${{ steps.shards.outputs.matrix }}
       shards: ${{ steps.shards.outputs.shards }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           fetch-depth: 2
+          skip: toolchain deps
       # `scripts` is required, so its job always starts: a pull request whose files the suites can't
       # see (ci-verdict.toml, check `scripts`) skips the jobs below and still reports success. Fails
       # safe: if the plan can't be made, changes.sh says scripts=true, and if the step itself fails,
@@ -87,9 +88,10 @@ jobs:
     env:
       BASH32_SHA256: 3fa9daf85ebf35068f090ce51283ddeeb3c75eb5bc70b1a4a7cb05868bfe06a4
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           fetch-depth: 2
+          skip: toolchain deps
       # bats from its pinned release (commit checked), instead of apt-get update + install.
       - name: Install bats
         run: |
@@ -179,9 +181,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           fetch-depth: 2
+          skip: toolchain deps
       # spectra (#329) from its pinned release (checksum checked). It stays off PATH: the suites stub
       # it and never read the real host. This proves the release meets orch_spectra_require for
       # every capability the scripts use, minimum version included.
@@ -231,6 +234,10 @@ jobs:
           [[ "$text" == 'Push with [ERK:'*'] now.' ]]
           test "$(out check --what brief <<<"$text")" = "$text"
           if grep -rqF -- "$key" "$ORCHESTRATE_STATE_DIR"; then echo "the key was kept" >&2; exit 1; fi
+          # The hook on Hive's tools: an ordinary launch passes, one with the key is denied.
+          hook() { jq -cn --arg g "$1" '{tool_name: "mcp__hive__hive_launch_session", tool_input: {goal: $g, name: "o/r#7: fix", repoUrl: "https://github.com/o/r", branch: "work/7-fix", idempotencyKey: "waaagh-o-r-7-1", workerOptions: {delivery: "pull-request"}}}' | skills/orchestrate/scripts/outgoing-hook.sh; }
+          test -z "$(hook 'Fix the docs.')"
+          test "$(hook "Push with $key now." | jq -r .hookSpecificOutput.permissionDecision)" = deny
       # Every spectra JSON field the scripts read (skills/orchestrate/spectra-contract.tsv, #370), run
       # against the release above: a field spectra renames or drops fails here. Read-only commands
       # under a scratch directory in the checkout (one idle process and a JVM, stopped on exit).
@@ -249,9 +256,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           fetch-depth: 2
+          skip: toolchain deps
       - name: Every job passed
         env:
           PLAN: ${{ needs.plan.result }}

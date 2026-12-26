@@ -40,5 +40,5 @@ own GitHub access is not (it can push and open PRs), so this pass stays read-onl
 its steps write nothing to GitHub: keep it so, and add no step that does. The writes
 `apply --yes` makes (labels, comments, closes, new issues) have no broker op (`status`, `merge`,
 `rerun`, `dispatch`), so they are not a cloud step. A cloud apply would have to go through the
-broker: see the `app-broker` skill, tinkworks/waaagh#811 (not on main yet).
+broker: see the `app-broker` skill (`skills/app-broker/SKILL.md`, tinkworks/waaagh#811).
 Never ask for or handle a token or key, never add attribution lines.

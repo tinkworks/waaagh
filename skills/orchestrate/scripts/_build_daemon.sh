@@ -94,9 +94,11 @@ build_daemon_run() {
   fi
   build_dirs_apply "$@"
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/build-daemon.XXXXXX") || { echo "${0##*/}: cannot make a temporary folder; using the slots" >&2; build_daemon_down=1; return 0; }
+  # When the client is stopped, bash reports it on its own stderr with the whole command line, so that is
+  # /dev/null here (#820). The client and its command write to the caller's stderr, kept on fd 7.
   # shellcheck disable=SC2154  # here: the sourcing script's directory
-  ORCHESTRATE_GRANT_CLAIM="$tmp/claim" perl -e "$build_daemon_client" "$tmp/claim" "$check" $((limit + 15)) \
-    "$bin" build run --unavailable-file "$tmp/down" --wait "${limit}s" --launcher "$here/_build_grant.sh" ${opts[@]+"${opts[@]}"} -- "${BUILD_ARGV[@]}" || rc=$?
+  { ORCHESTRATE_GRANT_CLAIM="$tmp/claim" perl -e "$build_daemon_client" "$tmp/claim" "$check" $((limit + 15)) \
+    "$bin" build run --unavailable-file "$tmp/down" --wait "${limit}s" --launcher "$here/_build_grant.sh" ${opts[@]+"${opts[@]}"} -- "${BUILD_ARGV[@]}" 2>&7 7>&-; } 7>&2 2>/dev/null || rc=$?
   by=$(readlink "$tmp/claim" 2>/dev/null || true)
   if [[ -z "$by" ]] && ! ln -s script "$tmp/claim" 2>/dev/null; then
     by=$(readlink "$tmp/claim" 2>/dev/null || true) # a launcher whose client died just now

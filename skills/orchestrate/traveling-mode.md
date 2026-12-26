@@ -425,7 +425,8 @@ App) on any other target repository; the store does not need it. The scripts kno
   `"$SCRIPTS/app-broker.sh" dispatch --repo R --workflow FILE --ref BRANCH`, which sends that
   event. It confirms the result on its next pass (`app-broker.sh check --sha S`, a read of the PR,
   the run's `run_attempt`, or `app-broker.sh result --workflow FILE --ref BRANCH`: a run whose
-  head is BRANCH's head) and never assumes success from the dispatch.
+  head is BRANCH's head) and never assumes success from the dispatch. What an agent needs to know to
+  call it, each refusal and its fix included, is the `app-broker` skill (`../app-broker/SKILL.md`, #811).
 
 **Verified 2026-11-21.** waaagh-bot has Commit statuses write. The broker is on the default branch
 of waaagh, spectra and krit, and in an open auto-mobile PR. A cloud session ran

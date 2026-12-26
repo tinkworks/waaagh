@@ -6,6 +6,7 @@ skills/orchestrate/scripts/_broker_env.sh	93
 skills/orchestrate/scripts/_build_daemon.sh	99
 skills/orchestrate/scripts/_build_dirs.sh	94
 skills/orchestrate/scripts/_build_grant.sh	90
+skills/orchestrate/scripts/_decision_line.sh	99
 skills/orchestrate/scripts/_disk.sh	90
 skills/orchestrate/scripts/_ledger_lock.sh	99
 skills/orchestrate/scripts/_lib.sh	94
@@ -27,6 +28,7 @@ skills/orchestrate/scripts/ci-backlog.sh	85
 skills/orchestrate/scripts/claim-check.sh	95
 skills/orchestrate/scripts/cloud-dispatch.sh	96
 skills/orchestrate/scripts/counters.sh	91
+skills/orchestrate/scripts/decision-line.sh	95
 skills/orchestrate/scripts/decision-queue.sh	96
 skills/orchestrate/scripts/decision.sh	95
 skills/orchestrate/scripts/delete-avd.sh	90

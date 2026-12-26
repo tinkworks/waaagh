@@ -93,6 +93,30 @@ lack the label: issue-triage makes it, `../issue-triage/taxonomy.md`, which also
 repository with its own label file). `decided` is another label: it marks the decision's own issue,
 kept open as the record until its work is done (closed at once when `--new-issue` made it). `from-decision` marks the work, and a lane carries it
 from the issue to its pull request.
+
+### The line that names the decision
+
+The label says that work follows from a decision; this line says from which one:
+
+```text
+Decision: r3
+```
+
+It is alone on its line and holds an id only, never the owner's words. The id is the question's `rN`,
+or the issue the decision is recorded on (`#N`, `OWNER/REPO#N` from another repository). Several
+decisions are several lines. The exact form is in `scripts/_decision_line.sh`, and
+`decision-line.sh parse` reads it. `record` and `answer` end their comment with it and write it, alone, in a
+comment on each open issue that waited. An issue of another repository gets it only when this one is
+public, because the line would name it. A lane copies it into its pull request's body:
+
+```bash
+"$SCRIPTS/decision-line.sh" of-issue --issue N          # the lines for issue N's pull request
+"$SCRIPTS/cloud-dispatch.sh" payload ... --decision r3  # names them in a cloud lane's prompt
+"$SCRIPTS/decision-line.sh" backfill --since DATE       # proposes them for merged pull requests
+```
+
+`backfill` writes nothing: show the owner its list, and after their yes run the command it ends with.
+
 Only a comment whose `author_association` is OWNER or MEMBER counts as a decision, for the scripts
 (`issue-close.sh`, `decision.sh steps`) and for a worker (the briefs say how to read the field over
 REST): on a public repository anyone can write the same words. One exception: until 2026-12-13 the

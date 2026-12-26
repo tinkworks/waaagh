@@ -224,7 +224,7 @@ comments() { jq length "$FX/comments"; }
   ans --id r1 --chose three --covers "the API client" >/dev/null
   run ans --id r1 --chose three --covers "the API client"
   [ "$status" -eq 0 ]
-  [ "$output" = $'already recorded: r1\nwaited on this decision:\n- #31: sub-issue of #12\nlabelled `from-decision`: #31' ]
+  [ "$output" = $'already recorded: r1\nwaited on this decision:\n- #31: sub-issue of #12\nlabelled `from-decision`: #31\nDecision line on #31: r1' ]
   [ "$(grep -cE '^(api -X|issue edit .*--add-label)' "$FX/calls" || true)" -eq 0 ]
   run ans --id r1 --chose five --covers "the API client"
   [ "$status" -eq 3 ]

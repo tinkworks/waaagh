@@ -1,13 +1,13 @@
 #!/usr/bin/env bats
 # What decision.sh record and answer do for the issues that wait on a decision: the native link to the
-# decision's issue and the `blocked` label (#848), and the label from-decision (#847); the issue record
+# decision's issue and the `blocked` label (#848), the label from-decision (#847) and the line "Decision: <id>" (#849); the issue record
 # --new-issue makes for a decision without one; and the whole path of a found decision:
 # decision-queue.sh add, ask through the decision session, decision.sh answer --said, mark.
 # The fake gh keeps its state in $FX, per issue N of o/r (other repositories: N prefixed with the
 # repository's name and "."): labels-N, title-N, body-N, parent-N ("OWNER/REPO/issues/M"), deps-N (database ids
-# that block it), closed-N, pr-N. An issue's database id is N + 1000 (N + 5000 in another repository).
-# unreadable-N and broken-N fail its read (404, 502), no-label-N every label it is given, and a file fail-WRITE (sub, dep, undep,
-# close) fails that write. Every write is a line of $FX/writes. Run: bats scripts/decision-unblock.bats
+# that block it), closed-N, pr-N, comments-N. An issue's database id is N + 1000 (N + 5000 in another repository).
+# unreadable-N and broken-N fail its read (404, 502), no-label-N every label it is given, no-comment-N every comment, and a file fail-WRITE (sub, dep, undep,
+# close) fails that write. $FX/private makes o/r private. Every write is a line of $FX/writes. Run: bats scripts/decision-unblock.bats
 
 setup() {
   load test_helper
@@ -20,7 +20,6 @@ setup() {
   export FX="$BATS_TEST_TMPDIR/fx"
   mkdir -p "$BATS_TEST_TMPDIR/bin" "$FX"
   export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
-  echo '[]' >"$FX/comments"
   cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"$FX/calls"
@@ -67,6 +66,9 @@ if [ "$1 ${2:-}" = "api -X" ]; then
   exit 0
 fi
 n=${3:-0}
+k=$n; [ "${5:-o/r}" = o/r ] || k=${5#*/}.$n
+c="$FX/comments-$k"
+[ -e "$c" ] || [ "$1" != issue ] || echo '[]' >"$c"
 case "$*" in
   "api repos/o/r/issues?state=all&labels="*)
     [ ! -e "$FX/fail-list" ] || fail "Not Found (HTTP 404)"
@@ -77,13 +79,14 @@ case "$*" in
   "api repos/"*/issues/*) k=$(key "$2"); [ ! -e "$FX/unreadable-$k" ] || fail "Not Found (HTTP 404)"
     [ ! -e "$FX/broken-$k" ] || fail "Server Error (HTTP 502)"; issue "$k" ;;
   "issue view"*)
-    jq -n --slurpfile c "$FX/comments" --argjson l "$(labels "$n")" '{labels: $l, comments: $c[0]}' ;;
+    jq -n --slurpfile c "$c" --argjson l "$(labels "$k")" '{labels: $l, comments: $c[0]}' ;;
   "issue comment"*)
+    [ ! -e "$FX/no-comment-$k" ] || { echo "HTTP 403" >&2; exit 1; }
     while [ $# -gt 0 ]; do [ "$1" != --body ] || b=$2; shift; done
-    echo comment >>"$FX/writes"
-    jq --arg b "$b" '. + [{body: $b}]' "$FX/comments" >"$FX/c2" && mv "$FX/c2" "$FX/comments" ;;
+    [[ "$b" == "Decision: "* ]] || echo comment >>"$FX/writes"
+    jq --arg b "$b" '. + [{body: $b, viewerDidAuthor: true}]' "$c" >"$FX/c2" && mv "$FX/c2" "$c" ;;
+  "api repos/o/r" | "api repos/o/r "*) if [ -e "$FX/private" ]; then echo '{"private": true}'; else echo '{"private": false}'; fi ;;
   "issue edit"*) echo "$*" >>"$FX/edits"; echo "$*" >>"$FX/writes"
-    k=$n; [ "$5" = o/r ] || k=${5#*/}.$n
     [[ "$*" != *--add-label* || ! -e "$FX/no-label-$k" ]] || { echo "'${*: -1}' not found" >&2; exit 1; }
     f='. + [{name: $l}]'; [ "$6" = --add-label ] || f='map(select(.name != $l))'
     labels "$k" | jq --arg l "$7" "$f" >"$FX/l2"; mv "$FX/l2" "$FX/labels-$k" ;;
@@ -120,7 +123,11 @@ waited on this decision:
 labelled \`from-decision\`: #31
 labelled \`from-decision\`: #32
 labelled \`from-decision\`: o/x#36
-labelled \`from-decision\`: #35" ]
+labelled \`from-decision\`: #35
+Decision line on #31: #12
+Decision line on #32: #12
+Decision line on o/x#36: o/r#12
+Decision line on #35: #12" ]
   [ "$(writes)" = "comment
 issue edit 12 --repo o/r --remove-label needs-decision
 sub-issue 1031 of 12
@@ -263,11 +270,13 @@ waited on this decision:
 - #31: sub-issue of #90; \`blocked\` removed
 - #32: keeps its parent o/r#7, so it is no sub-issue of #90; blocked by #90, which is closed
 labelled \`from-decision\`: #31
-labelled \`from-decision\`: #32" ]
+labelled \`from-decision\`: #32
+Decision line on #31: #90
+Decision line on #32: #90" ]
   [ "$(cat "$FX/title-90")" = "decision: pause merging?" ]
   [ "$(jq -r '.[].name' "$FX/labels-90")" = decided ]
   grep -qx 'close 90 -f state=closed -f state_reason=completed' "$FX/writes"
-  [[ "$(jq -r '.[0].body' "$FX/comments")" == "Owner decision (2026-11-08): never pause"* ]]
+  [[ "$(jq -r '.[0].body' "$FX/comments-90")" == "Owner decision (2026-11-08): never pause"* ]]
   grep -q '^- \[x\] #90 pause merging? — default taken' "$ST/decisions.md"
   before=$(writes)
   new
@@ -295,7 +304,7 @@ labelled \`from-decision\`: #32" ]
   [ "$status" -eq 0 ]
   [ "$output" = "recorded decision on 90" ]
   [ "$(grep -c '^create ' "$FX/writes")" -eq 1 ]
-  [ "$(jq length "$FX/comments")" -eq 1 ]
+  [ "$(jq length "$FX/comments-90")" -eq 1 ]
   [ -e "$FX/closed-90" ]
 }
 
@@ -327,7 +336,7 @@ labelled \`from-decision\`: #32" ]
   [ "$status" -eq 0 ]
   [ "$(grep -- --add-label "$FX/edits")" = "issue edit 33 --repo o/x --add-label kind/decision work
 issue edit 36 --repo o/y --add-label from-decision" ]
-  [[ "$output" == *$'\nlabelled `from-decision`: #31\nlabelled `kind/decision work`: o/x#33\nlabelled `from-decision`: o/y#36' ]]
+  [[ "$output" == *$'\nlabelled `from-decision`: #31\nlabelled `kind/decision work`: o/x#33\nlabelled `from-decision`: o/y#36\n'* ]]
   # Naming a repository in "blocks" makes no state dir for it.
   [ ! -e "$ORCHESTRATE_STATE_DIR/o__y" ]
 }
@@ -337,7 +346,7 @@ issue edit 36 --repo o/y --add-label from-decision" ]
   echo "- [ ] #12 which retry cap? — three / five — recommend: three — blocks #31, #32 — meanwhile: three" >"$ST/decisions.md"
   run d record --issue 12 --text "three"
   [ "$status" -eq 0 ]
-  [[ "$output" == *$'\nlabelled `from-decision`: #32\nnot labelled `from-decision`: #31 (does o/r have the label?'*"gh issue edit 31 --repo o/r --add-label 'from-decision')" ]]
+  [[ "$output" == *$'\nlabelled `from-decision`: #32\nnot labelled `from-decision`: #31 (does o/r have the label?'*"gh issue edit 31 --repo o/r --add-label 'from-decision')"* ]]
   grep -q '^- \[x\] #12 ' "$ST/decisions.md"
 }
 
@@ -358,9 +367,9 @@ issue edit 36 --repo o/y --add-label from-decision" ]
   [ "$status" -eq 0 ]
   [[ "$output" == *"recorded relayed decision r1 on 31"* ]]
   [[ "$output" == *$'waited on this decision:\n- #31: the decision is on it; `blocked` removed\n- #32: sub-issue of #31\n'* ]]
-  [[ "$output" == *$'\nlabelled `from-decision`: #31\nlabelled `from-decision`: #32' ]]
+  [[ "$output" == *$'\nlabelled `from-decision`: #31\nlabelled `from-decision`: #32\nDecision line on #32: r1' ]]
   # The comment quotes the owner exactly.
-  [[ "$(jq -r '.[0].body' "$FX/comments")" == 'Owner decision (2026-11-08), relayed: "Three, and revisit in March"'* ]]
+  [[ "$(jq -r '.[0].body' "$FX/comments-31")" == 'Owner decision (2026-11-08), relayed: "Three, and revisit in March"'* ]]
   [ "$(cat "$FX/edits")" = "issue edit 31 --repo o/r --remove-label blocked
 issue edit 31 --repo o/r --add-label from-decision
 issue edit 32 --repo o/r --add-label from-decision" ]
@@ -387,7 +396,7 @@ issue edit 32 --repo o/r --add-label from-decision" ]
   run eval "\"\$SCRIPTS/decision.sh\" ${cmd#decision.sh } 'Three, for now'"
   [ "$status" -eq 0 ]
   [[ "$output" == "recorded decision on 31"$'\n'*"- #31: the decision is on it"*"- #32: sub-issue of #31"* ]]
-  [[ "$(jq -r '.[0].body' "$FX/comments")" == "Owner decision (2026-11-08): Three, for now"* ]]
+  [[ "$(jq -r '.[0].body' "$FX/comments-31")" == "Owner decision (2026-11-08): Three, for now"* ]]
   # Its own line is ticked, the other one stays open, and so does needs-decision.
   [ "$(grep -c '^- \[x\] #31 retry "three" or $(echo five)? — three / five — ' "$ST/decisions.md")" -eq 1 ]
   [ "$(grep -c '^- \[ \] #31 which log level?' "$ST/decisions.md")" -eq 1 ]
@@ -395,4 +404,75 @@ issue edit 32 --repo o/r --add-label from-decision" ]
 issue edit 32 --repo o/r --add-label from-decision" ]
   dq mark --id q1 --answered >/dev/null
   [ "$(dq list | cut -f2)" = answered ]
+}
+
+# body N I: the body of comment I of issue N.
+body() { jq -r --argjson i "$2" '.[$i].body' "$FX/comments-$1"; }
+
+@test "Decision line: the decision's comment ends with it, and a waiting issue gets it alone, once (#849)" {
+  name_it
+  dq add --repo o/r --question "which retry cap?" --option "three: slower recovery" --option "five: more load" --blocks "#31 #32" >/dev/null
+  dq ask >/dev/null
+  # Somebody else's line and a member's prose do not count as ours; a member's line for r1 on #33 does.
+  echo '[{"body":"Decision: r1","authorAssociation":"NONE"},{"body":"see Decision: r1","authorAssociation":"MEMBER"}]' >"$FX/comments-32"
+  run d answer --id r1 --from "Owner questions" --said $'Three\nDecision: r9' --covers "the API client"
+  [ "$status" -eq 0 ]
+  # The owner's words, quoted, are no line of their own.
+  [ "$(body 31 0 | "$SCRIPTS/decision-line.sh" parse)" = r1 ]
+  [[ "$(body 31 0)" == *$'-->\n\nDecision: r1' ]]
+  [ "$(jq length "$FX/comments-31")" -eq 1 ]
+  [ "$(body 32 2)" = "Decision: r1" ]
+  echo '[{"body":"Decision: #12\r\n","authorAssociation":"OWNER"}]' >"$FX/comments-33"
+  run d record --issue 12 --text "three" --blocks "#33"
+  [[ "$output" == *"Decision line on #33: #12" ]]
+  [ "$(jq length "$FX/comments-33")" -eq 1 ]
+}
+
+@test "Decision line: several decisions give several lines, and a rerun posts nothing again (#849)" {
+  mkdir -p "$ST"
+  printf '%s\n' "- [ ] #12 cap? — a / b — recommend: a — blocks #31 — meanwhile: a — not delivered (2026-11-01, r1) — sent (2026-11-02, r4)" \
+    "- [ ] #12 level? — a / b — recommend: a — blocks #31 — meanwhile: a" "- [ ] #12 name? — a / b — recommend: a — blocks #31 — meanwhile: a" >"$ST/decisions.md"
+  run d record --issue 12 --text "a for all" --all
+  [ "$status" -eq 0 ]
+  [[ "$(body 12 0)" == *$'-->\n\nDecision: r4\nDecision: #12' ]]
+  [ "$(body 31 0)" = $'Decision: r4\nDecision: #12' ]
+  # Every question is answered now, so the rerun has other ids; it still finds its comment, on a later day too.
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 86400)) run d record --issue 12 --text "a for all" --all --blocks "#31"
+  [ "$status" -eq 0 ]
+  [ "$(jq length "$FX/comments-12")" -eq 1 ]
+  [ "$(jq length "$FX/comments-31")" -eq 1 ]
+}
+
+@test "Decision line: another repository gets the reference, and none when this one is private (#849)" {
+  mkdir -p "$ST"
+  echo "- [ ] #12 cap? — a / b — recommend: a — blocks o/x#33, o/y#36 — meanwhile: a — sent (2026-11-02, r4)" >"$ST/decisions.md"
+  run d record --issue 12 --id r4 --text "a"
+  [ "$status" -eq 0 ]
+  [ "$(body x.33 0)" = "Decision: o/r#12" ]
+  [[ "$output" == *$'\nDecision line on o/x#33: o/r#12\nDecision line on o/y#36: o/r#12' ]]
+  [ "$(grep -c '^api repos/o/r ' "$FX/calls")" -eq 1 ]
+  touch "$FX/private"
+  run d record --issue 13 --text "b" --blocks "o/x#37 o/y#38 #39"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no Decision line on o/x#37: o/r is not known to be public"*"no Decision line on o/y#38"* ]]
+  [ "$(jq length "$FX/comments-x.37")" -eq 0 ]
+  [ "$(body 39 0)" = "Decision: #13" ]
+}
+
+@test "Decision line: a comment that fails is named, and the decision is still recorded (#849)" {
+  touch "$FX/no-comment-31"
+  run d record --issue 12 --text "three" --blocks "#31 #32"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\nDecision line on #32: #12\nno Decision line on #31: the comment failed; if it is not there, comment on o/r#31: Decision: #12' ]]
+}
+
+@test "Decision line: a rerun of record names the id its comment has, though the question is ticked by then (#849)" {
+  mkdir -p "$ST"
+  echo "- [ ] #12 cap? — a / b — recommend: a — blocks #32 — meanwhile: a — sent (2026-11-02, r4)" >"$ST/decisions.md"
+  run d record --issue 12 --id r4 --text "a"
+  [[ "$output" == *"Decision line on #32: r4" ]]
+  run d record --issue 12 --text "a"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Decision line on #32: r4" ]]
+  [ "$(jq length "$FX/comments-32")" -eq 1 ]
 }

@@ -17,6 +17,9 @@ files, which the plugin never ships.
 | Workers standing instructions (every new worker's prompt, 4000-character limit) | Settings → Workers → Custom instructions → Workers | `$HIVE/worker-instructions.txt` |
 | **spectra** MCP server (a command Hive runs in each VM) | Settings → Skills & MCP | `spectra/hive-mcp-arg.txt` here (the `sh -c` argument) |
 
+The waaagh operations Brain opens with where to find the `issue-triage` and `app-broker` skills: that
+text is `render`'s own, so a change to it makes `status` say `stale=yes` like a changed learning.
+
 `hive-brain.sh`'s self-test is `bats "$SCRIPTS/hive-brain.bats"`. The `hive-cloud-agent` skill
 passes the waaagh operations Brain plus every id in `brains.tsv` as `brainIds` on launch.
 

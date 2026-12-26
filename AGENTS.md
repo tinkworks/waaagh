@@ -77,6 +77,8 @@ Three jobs: `check`, `policy` and the required `ci`. Add a step, not a job: each
 the workspace again. What was cut is in docs/ci.md. When CI passes on main, `deploy.yml` deploys that
 commit to Fly.
 
+App broker: to post `orchestrate/review`, merge, re-run a flaky run or start a listed workflow as the GitHub App, read waaagh's [app-broker skill](https://github.com/tinkworks/waaagh/blob/main/skills/app-broker/SKILL.md).
+
 ## Build & validate
 
 ```bash

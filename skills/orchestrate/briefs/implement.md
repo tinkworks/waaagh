@@ -10,7 +10,7 @@ Your prompt names the issue (#N), your branch (BRANCH, `work/N-auto`) and any fi
 5. Small VM disks: no incremental output or debug info.
 6. Reviews keep finding: unredacted user text or secrets; a size budget met by raising the baseline; a state file rewritten without a lock; deadlines counted in polls.
 7. Shared tables and registries: add your row after the related row; rewrap nothing.
-8. Gates, all passing before you push: {{GATES}}. Cheap checks first; budget the local tests 10 minutes, then push anyway and name the unfinished gates in the PR body.
+8. Gates, all passing before you push: {{GATES}}. Cheap checks first; local tests get a budget of 10 minutes, then push anyway and name the unfinished gates in the PR body.
 9. Open a PR to `{{BASE}}`, ready for review, not as a draft. Body starts `Closes #N` only if everything it asks is verified here; else (a device, simulator or Xcode is needed) `Part of #N` and what is left. Copy a `from-decision` label (or local name) from #N to the PR.
 10. Get CI green, then one review round. Reread, then answer each thread that counts: agreed, only the pushed fix's commit SHA; only if cosmetic, "Follow-up #M" (filed); else "Disagree: why". All but a SHA or follow-up end with the line <!-- waaagh:answer -->. Resolve nothing; never end with an agreed but unfixed thread.
 11. Do not merge. No attribution lines (no Co-Authored-By, no "Generated with").

@@ -396,13 +396,15 @@ PY
 @test "audit and apply: from-decision is made in each repository that lacks it, but not where its own label file has a name for it (#847)" {
   export ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state"
   snap
-  "$PY" -I "$T" audit out | grep -qF "Shared label 'from-decision' to make in: o/api, o/web."
+  "$PY" -I "$T" audit out >said
+  grep -qF "Shared label 'from-decision' to make in: o/api, o/web." said
   jq -e '.labels == [{name: "from-decision", color: "0e8a16", description: "Implements a recorded owner decision",
     repos: ["o/api", "o/web"]}]' out/mechanical.json
   # o/web keeps its own label file: triage makes nothing there and says what the file lacks.
   mkdir -p state/o__web
   printf 'from-decision\tdecision-work\n' >state/o__web/labels.tsv
-  "$PY" -I "$T" audit out | grep -qF "o/web lacks the label 'decision-work', its own name for 'from-decision'"
+  "$PY" -I "$T" audit out >said
+  grep -qF "o/web lacks the label 'decision-work', its own name for 'from-decision'" said
   jq -e '.labels | map(.repos) == [["o/api"]]' out/mechanical.json
   "$PY" -I "$T" merge plan.json out/mechanical.json
   run check --yes "$(id)"

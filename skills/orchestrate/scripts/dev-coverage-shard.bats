@@ -14,7 +14,7 @@ setup() {
   mkdir -p "$R/dev" "$R/skills/orchestrate/scripts" "$BATS_TEST_TMPDIR/bin"
   cp "$ROOT/dev/coverage.sh" "$COV"
   cp "$ROOT/dev/shard.sh" "$R/dev/shard.sh"
-  # Weights: four suites with a row, and e.bats with none, so it weighs its 3 @test lines.
+  # Weights: four suites with a row, and e.bats with none, so it weighs their mean, 6.5.
   for s in a b c d; do printf '@test "x" { :; }\n' >"$R/skills/orchestrate/scripts/$s.bats"; done
   printf '@test "1" { :; }\n@test "2" { :; }\n@test "3" { :; }\n' >"$R/skills/orchestrate/scripts/e.bats"
   printf '# suite\tseconds\na.bats\t10\nb.bats\t7\nc.bats\t5\nd.bats\t4\ngone.bats\t99\n' >"$R/dev/coverage-weights.tsv"
@@ -35,17 +35,17 @@ STUB
 # appends its argv: a --shard run starts one bashcov per suite (#684).
 ran() { awk '/\.bats$/ { sub(".*/", ""); print }' argv; }
 
-@test "--shard deals the suites heaviest first to the lightest shard, by weights row or @test count" {
-  # a10 b7 c5 d4 e3 into 2: a->1 (10), b->2 (7), c->2 (12), d->1 (14), e->2 (15).
+@test "--shard deals the suites heaviest first to the lightest shard, by weights row or the mean row" {
+  # a10 b7 e6.5 c5 d4 into 2: a->1 (10), b->2 (7), e->2 (13.5), c->1 (15), d->2 (17.5).
   run "$COV" --shard 1/2
   [ "$status" -eq 0 ] || { echo "$output"; false; }
-  [ "$(ran | sort | tr '\n' ' ')" = "a.bats d.bats " ]
+  [ "$(ran | sort | tr '\n' ' ')" = "a.bats c.bats " ]
   [[ "$output" == *"--shard 1/2: 2 suite(s)"* ]]
-  [ "$(sort "$R/coverage/subset.txt" | tr '\n' ' ')" = "skills/orchestrate/scripts/a.bats skills/orchestrate/scripts/d.bats " ]
+  [ "$(sort "$R/coverage/subset.txt" | tr '\n' ' ')" = "skills/orchestrate/scripts/a.bats skills/orchestrate/scripts/c.bats " ]
   rm argv
   run "$COV" --shard 2/2 -j 1
   [ "$status" -eq 0 ]
-  [ "$(ran | sort | tr '\n' ' ')" = "b.bats c.bats e.bats " ]
+  [ "$(ran | sort | tr '\n' ' ')" = "b.bats d.bats e.bats " ]
 }
 
 @test "--shard runs each suite under a bashcov of its own and adds up their resultsets (#684)" {
@@ -53,7 +53,7 @@ ran() { awk '/\.bats$/ { sub(".*/", ""); print }' argv; }
   export TMPDIR="$BATS_TEST_TMPDIR/tmp"
   run "$COV" --shard 2/2
   [ "$status" -eq 0 ] || { echo "$output"; false; }
-  # Three suites (b, c, e), three bashcov runs, each given one suite.
+  # Three suites (b, d, e), three bashcov runs, each given one suite.
   [ "$(grep -c '^dev/test.sh$' argv)" -eq 3 ]
   [ "$(awk '$0 == "dev/test.sh" { n++ } /\.bats$/ { b[n]++ } END { for (i = 1; i <= n; i++) if (b[i] != 1) bad = 1; print bad + 0 }' argv)" = 0 ]
   # Each run wrote a.sh line 1 once: the merged resultset counts it three times.
@@ -66,7 +66,7 @@ ran() { awk '/\.bats$/ { sub(".*/", ""); print }' argv; }
 #!/usr/bin/env bash
 printf '%s\n' "\$@" >>"$BATS_TEST_TMPDIR/argv"
 mkdir -p coverage && cp "$BATS_TEST_TMPDIR/fixture.json" coverage/.resultset.json
-[[ "\${*: -1}" != */c.bats ]]
+[[ "\${*: -1}" != */d.bats ]]
 STUB
   rm argv
   run "$COV" --shard 2/2

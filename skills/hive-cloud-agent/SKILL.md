@@ -75,6 +75,13 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
   minutes and starts with `export HOME=/root PATH=/root/.cargo/bin:$PATH;` (use this VM's real
   toolchain paths). With a pipe, wrap it in `bash -o pipefail -c '...'`, or a failure is recorded as
   a pass. Never attach a probe or the full suite."
+- **The brief names the App broker.** On a repository with `.github/workflows/app-broker.yml`, every
+  brief says: "This repository has an App broker. To re-run a flaky failed run, or to run a listed
+  post-merge workflow on your `work/*` branch, when your own token gets a 403, read
+  https://github.com/tinkworks/waaagh/blob/main/skills/app-broker/SKILL.md and follow it. Never use
+  it to merge or to post `orchestrate/review` on your own PR." A worker launched as an independent
+  reviewer may post that status; the skill (`../app-broker/SKILL.md`) says how, and which login
+  `APP_BROKER_ACTORS` needs for Hive.
 - **New issues go to GitHub.** Every brief says: "File new issues and follow-ups with
   `gh issue create` on the GitHub repository." The same holds for anything you file yourself.
 - **Answers come from the owner.** Answer a worker's question with `hive_answer_question` only from
@@ -128,6 +135,7 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
    ```
    Exit 11 held it: erk found what looks like a secret. Show the owner the report, and once they
    agree launch with the text `outgoing.sh release --id hN` prints. Exit 12: it was not scanned; don't launch.
+   The plugin's `outgoing-hook.sh` scans each launch, message and answer again and denies the call on a finding.
 
    Then launch with `hive_launch_session`:
    - `goal`: the scanned brief, with the context pack. `repoUrl`: `https://github.com/OWNER/REPO`.

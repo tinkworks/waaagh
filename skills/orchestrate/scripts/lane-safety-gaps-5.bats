@@ -34,7 +34,7 @@ load lane-safety-gaps-common
   expect allow 'ls | xargs sh'
   expect allow 'echo x | sh -c'
   expect allow 'echo hi | sh -c "cat"'
-  expect allow 'ls | head && bash'
+  expect allow 'ls | tail && bash'
   expect allow '(cat x | true); sh'
   expect allow 'bash'
   done_
@@ -78,7 +78,7 @@ load lane-safety-gaps-common
     "ls | xargs bash -c 'a=(\"\$@\"); echo \"\${#a[@]}\"' _" "ls | xargs bash -c 'a+=( \$@ ); echo' _" \
     "ls | xargs sh -c 'case x in a) echo a ;; \"\$0\") echo b ;; y | \"\$1\") echo c ;; esac'" \
     'parallel {} ::: ./a.sh ./b.sh' 'parallel ::: ./a.sh' "ls | xargs -I{} python3 -c 'print(1)' {}" \
-    "gh api x | xargs -I{} sh -c 'echo {}'" "gh api x | xargs -n1 sh -c 'echo \"\$0\"'" 'bash x.sh < <(gh api x)' 'ls | head && python3'; do
+    "gh api x | xargs -I{} sh -c 'echo {}'" "gh api x | xargs -n1 sh -c 'echo \"\$0\"'" 'bash x.sh < <(gh api x)' 'ls | tail && python3'; do
     expect allow "$c"
   done
   done_

@@ -118,7 +118,7 @@ Run these in order, signed in to `gh` and `fly`. None of them prints a secret.
 
 On GitHub, also require the `ci` check on main, and under Settings, Actions, General choose
 "Require approval for all external contributors": CI runs a pull request's own code. If Actions are
-limited to chosen ones, allow `superfly/flyctl-actions`, `Swatinem/rust-cache` and
+limited to chosen ones, allow `superfly/flyctl-actions`, `tinkworks/ci-setup` and
 `taiki-e/install-action`.
 
 ## Deploys

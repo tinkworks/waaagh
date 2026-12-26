@@ -15,8 +15,21 @@ Your prompt gives: the lane worktree (already at current `origin/{{BASE}}`), the
 path, the **frozen property file** path or paths, the checker command, and the files you may edit.
 No frozen property file: STOP and report that, and do not write one yourself.
 
+## Before you start
+- The property file is on the base branch: `git -C <worktree> cat-file -e origin/{{BASE}}:<property file>`
+  exits 0, for each path. Not on the base branch: STOP and report that it must land there first.
+  A copy that is only in the worktree or on the lane's branch is not frozen, and never add it to
+  your diff: the reviewer compares it with the base.
+- Search the open PRs for the issue number (`gh pr list --repo {{REPO}} --search "<n>" --state open`).
+  One already covers it: STOP and report that PR.
+- Verify the premise against the code at the worktree's head: the function or protocol the property
+  file names still exists and behaves as the file describes, and the proof is not already there.
+  Otherwise STOP and report with `file:line` evidence; a property that no longer fits the code is a
+  question for its owner.
+
 ## The frozen property file
-The orchestrator or the owner writes it before the lane starts. It states:
+The orchestrator or the owner writes it and lands it on `{{BASE}}` before the lane starts, in a
+change of its own. It states:
 - the property itself: Kani `assert!`s and the reference oracle they compare against, TLA+
   invariants and temporal properties, or a Lean theorem statement, verbatim;
 - the allowed assumptions (`kani::assume`, TLA+ constants and `ASSUME`s, Lean hypotheses), and
@@ -25,6 +38,9 @@ The orchestrator or the owner writes it before the lane starts. It states:
   constants, Lean has none) and a **time budget** beside it, in seconds, for one checker run at
   that bound;
 - who owns it: the only person who may revise a bound, an assumption or a budget.
+
+Copy its asserts, invariants and theorem statements into the proof code verbatim: they must
+match the property file word for word, and the reviewer compares them.
 
 Record its blob id at the start (`git -C <worktree> rev-parse HEAD:<property file>`). It must be
 the same at the end.
@@ -67,6 +83,9 @@ the same at the end.
   allows. An empty diff is `complete` only when every harness already passes.
 - `git -C <worktree> diff` contains no new `kani::assume`, `#[kani::stub]`, `#[ignore]`,
   `sorry`, `admit` or `axiom`, unless the property file lists it.
+- Your own checker run is a claim, not evidence: record it with `{{SCRIPTS}}/validate.sh run --dir
+  <worktree> --cmd "<checker command>" --runner formal-verification` (no `--independent`; the
+  orchestrator's validator writes the independent receipt), through `gate-slot.sh` as in rule 6.
 
 ## Report (under 350 words)
 - The property file, its blob id at the start and at the end (must match), and its owner.
@@ -76,19 +95,22 @@ the same at the end.
   reproduces it.
 - Each `TIMEOUT` or bound question as an owner question: "harness X passes at N=a in b s; the
   minimum is N=c with a budget of d s; revise the bound, the budget, or the harness?".
+- The checker command and its receipt path.
 - Files changed, and confirmation that nothing in the property file changed and no check was
   disabled.
 
 ## For the reviewer
 The review of a formal verification lane (`review.md`, "Frozen property review") checks, before
 anything else:
-1. The property file is byte-identical at the reviewed head and on `{{BASE}}`:
+1. The property file is on `{{BASE}}` and byte-identical at the reviewed head:
    `git -C <worktree> diff --quiet origin/{{BASE}} <head> -- <property file>` exits 0. Any change
    is a blocker.
 2. Every harness, model or theorem states its bound, and the bound used is at least the minimum
    the property file gives.
 3. The diff adds no assumption, stub of the function under proof, disabled check, `sorry`,
    `admit` or `axiom` that the property file does not list.
-4. A mutation check, where it is cheap: plant one bug in the function under proof (in a scratch
-   worktree, never in the lane's) and see the proof fail. A proof that still passes with the bug
-   proves nothing.
+4. The asserts, invariants and theorem statements in the proof code match the property file word for word.
+5. Only where the reviewer's prompt gives one, the mutation check: plant the named bug in the
+   function under proof (in a scratch worktree, never in the lane's) and see the proof fail. A
+   proof that still passes with the bug proves nothing. Without one in the prompt the reviewer
+   runs nothing; the orchestrator decides whether a check is cheap enough to ask for.

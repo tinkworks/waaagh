@@ -236,7 +236,7 @@ load approval-refresh-common
   ar --cmd 'echo "[{\"name\":\"a\",\"status\":\"unchanged\"}]"'
   [ "$status" -eq 0 ]
   [[ "${lines[0]}" == "unchanged #7: all 1 entries unchanged (only APPROVALS_DIR is set"* ]]
-  [ "${lines[1]}" = "next: git -C $WT push origin HEAD:feat" ]
+  [ "${lines[1]}" = "next: $SCRIPTS/push-verify.sh --repo-dir $WT --branch feat" ]
 }
 
 @test "APPROVALS_DIR of ., an absolute path, .. or a link to the worktree root is refused; changed names are listed" {
@@ -512,4 +512,23 @@ load approval-refresh-common
   [ "$(git -C "$T/clone" rev-parse origin/main)" = "$moved" ]
   [[ "${lines[0]}" == "failed #7: approve command exit 3"*"[worktree restored to the PR head $(cut -c1-9 "$T/sha");"* ]]
   [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+}
+
+@test "a base merge that cannot be signed is not called a conflict, and names a hung agent whole (#809)" {
+  printf '[]\n' >"$T/out.json"
+  git -C "$T/clone" config commit.gpgsign true
+  git -C "$T/clone" config gpg.program false
+  ar
+  [ "$status" -eq 1 ]
+  [[ "$output" == "failed #7: merge of origin/main has no conflict but could not be committed (merge aborted, tree clean): "* ]]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
+  # An agent that takes the question and never answers: ssh-add is a stub that waits.
+  printf '#!/bin/sh\nexec sleep 30\n' >"$T/bin/ssh-add"; chmod +x "$T/bin/ssh-add"
+  git -C "$T/clone" config gpg.format ssh
+  ORCHESTRATE_SSH_AGENT_TIMEOUT=1 SSH_AUTH_SOCK="$T/agent.sock" ar
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"failed #7: merge of origin/main refused, nothing changed: agent-not-answering: "*"git merge was not run. Owner: "*"(see failure-triage.md)"* ]]
+  [ "$(git -C "$WT" rev-parse HEAD)" = "$(cat "$T/sha")" ]
+  [ -z "$(git -C "$WT" status --porcelain)" ]
 }

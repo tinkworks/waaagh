@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Scan a text with erk before it leaves the host, and hold it when erk finds a secret (#759).
 # relay.sh send and cloud-dispatch.sh brief and payload do this themselves; use check for a text you
-# send with a tool of your own, such as a Hive worker's brief (hive_launch_session's goal).
+# send with a tool of your own, such as a Hive worker's brief (hive_launch_session's goal; the hook
+# outgoing-hook.sh denies that call when erk finds something, but holds no redacted text).
 #
 # Usage: outgoing.sh <command> [--repo OWNER/REPO] [options]
 #   check --what LABEL [--file FILE]

@@ -173,6 +173,14 @@ outcome_of() {
 file_of() { [[ -f "$1" ]] && printf '%s\n' "$(<"$1")" 2>/dev/null || true; }
 set_outcome() { printf '%s\n%s\n' "$2" "${3:-}" >"$qdir/$1.outcome"; echo "$1: $2${3:+ ($3)}"; }
 
+# see_log -> "see $log", after the line the owner has to act on when a stalled SSH agent is why the
+# step that just wrote to $log failed (orch_git_net, #809): the outcome is shown, the log is not.
+see_log() {
+  local owner
+  owner=$(tail -n 5 "$log" 2>/dev/null | sed -nE 's/^.*orch_git_net: ((agent-not-answering|approval-pending): .*)$/\1/p' | tail -n 1) || owner=""
+  echo "${owner:+$owner; }see $log"
+}
+
 # review_detail ID PR HEAD -> the outcome detail for a PR waiting on a bot review. Asks
 # review-gate.sh once per head (a throttled ask only drains its bot's queue on later passes) and
 # records "head<TAB>bot<TAB>state" in <id>.review (state: requested|throttled|waiting|quota|failed).
@@ -374,7 +382,7 @@ case "$cmd" in
         # The head this queue last pushed stands for the PR's head here (#210).
         if park_if_held "$qid" "$known" "$(file_of "$qdir/$qid.pushed" 2>/dev/null)"; then continue; fi
       fi
-      orch_git_net -C "$qwt" fetch -q origin >>"$log" 2>&1 || { set_outcome "$qid" error "fetch failed, see $log"; continue; }
+      orch_git_net -C "$qwt" fetch -q origin >>"$log" 2>&1 || { set_outcome "$qid" error "fetch failed, $(see_log)"; continue; }
       # Resuming a waiting item: the base merge, check and push are already done when the pushed
       # head is unchanged and either still contains the current base, or the base moved only
       # outside the protected paths (merge-sensitive.sh drift, #204): re-validating the front on
@@ -443,13 +451,13 @@ case "$cmd" in
             if ((src == 10)); then set_outcome "$qid" superseded "route to an evidence session, see $log"; continue; fi
             set_outcome "$qid" conflict "${rwhy}see $log"; continue ;;
           5) set_outcome "$qid" conflict "generated files did not regenerate cleanly, see $log"; continue ;;
-          *) set_outcome "$qid" error "base merge failed, see $log"; continue ;;
+          *) set_outcome "$qid" error "base merge failed, $(see_log)"; continue ;;
         esac
         if [[ -n "${MERGE_QUEUE_CHECK_CMD:-}" ]] &&
           ! (cd "$qwt" && bash -c "$MERGE_QUEUE_CHECK_CMD") >>"$log" 2>&1; then
           set_outcome "$qid" checkfail "see $log"; continue
         fi
-        orch_git_net -C "$qwt" push -q origin "$qbranch" >>"$log" 2>&1 || { set_outcome "$qid" error "push rejected, see $log"; continue; }
+        orch_git_net -C "$qwt" push -q origin "$qbranch" >>"$log" 2>&1 || { set_outcome "$qid" error "push rejected, $(see_log)"; continue; }
         local_head=$(git -C "$qwt" rev-parse HEAD)
         printf '%s\n' "$local_head" >"$qdir/$qid.pushed"
         rm -f "$qdir/$qid.refresh"

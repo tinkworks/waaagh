@@ -35,11 +35,12 @@ done
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export PATH="$CARGO_HOME/bin:$HOME/.local/bin:$PATH"
 bin="$CARGO_HOME/bin"
-version() { scripts/ci/tools.sh version "$1"; }
+version() { awk -v t="$1" '$1 == t { print $2 }' ci/tools.txt; }
 toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
 # Every tool in ci/tools.txt that `cargo binstall` installs (a crate name, not "-"), but binstall
-# itself, which comes first from its own tarball.
+# itself, which comes first from its own tarball; `specs` are the same as `crate@version`.
 mapfile -t crates < <(awk '!/^#/ && NF >= 2 && $3 != "-" && $1 != "cargo-binstall" { print $1 }' ci/tools.txt)
+mapfile -t specs < <(awk '!/^#/ && NF >= 2 && $3 != "-" && $1 != "cargo-binstall" { print (NF > 2 ? $3 : $1) "@" $2 }' ci/tools.txt)
 
 if $plan; then
   echo "rust $toolchain"
@@ -116,8 +117,7 @@ binstall() {
 }
 
 cargo_tools() {
-  # shellcheck disable=SC2046 # one argument per tool@version
-  cargo binstall -y --locked --disable-telemetry --log-level warn $(scripts/ci/tools.sh binstall "${crates[@]}")
+  cargo binstall -y --locked --disable-telemetry --log-level warn "${specs[@]}"
 }
 
 shellcheck_bin() {

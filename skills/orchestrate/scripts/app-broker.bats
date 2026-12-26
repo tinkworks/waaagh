@@ -49,6 +49,30 @@ review_by() {
     '[{id: 1, user: {login: $l}, created_at: "2026-12-01T00:00:00Z", body: $b}]' >>"$FX/comments.json"
 }
 
+@test "a status description with a secret is not dispatched (#759)" {
+  key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+  unset ORCHESTRATE_GH_API CLAUDE_CODE_REMOTE
+  run ab status --pr 5 --sha "$SHA" --description "ship $key"
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"what looks like a secret in the status description"* && "$output" != *"$key"* ]]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ab status --pr 5 --sha "$SHA" --description "ship"
+  [ "$status" -eq 12 ]
+  [ ! -e "$FX/calls" ]
+  # A cloud session without erk goes on and says so, also the review routine's, which sets no
+  # ORCHESTRATE_GH_API; an erk that is there still stops the text.
+  for cloud in ORCHESTRATE_GH_API=rest CLAUDE_CODE_REMOTE=true; do
+    run env "$cloud" ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" "$SCRIPTS/app-broker.sh" status --pr 5 --sha "$SHA" --description "ship" --repo o/r
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"the status description was not scanned for secrets"* ]]
+    run env "$cloud" "$SCRIPTS/app-broker.sh" status --pr 5 --sha "$SHA" --description "ship $key" --repo o/r
+    [ "$status" -eq 11 ]
+  done
+  [ "$(grep -c dispatches "$FX/calls")" -eq 2 ]
+  # A status with no description needs no erk.
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ab status --pr 5 --sha "$SHA"
+  [ "$status" -eq 0 ]
+}
+
 @test "status and merge send a repository_dispatch with the request as its payload" {
   run ab status --pr 5 --sha "$SHA" --description "ship at head"
   [ "$status" -eq 0 ]
@@ -730,4 +754,123 @@ move: a workflow on any branch can still read the key: delete the organization s
   doctor
   [ "$status" -eq 0 ]
   [[ "$output" == *"move: (the owner's step) environment app-broker has a custom protection rule (gate)"* && "$output" != *"problem:"* ]]
+}
+
+# --- the app-broker skill (#811) ----------------------------------------------------------------
+
+@test "the app-broker skill lists exactly the ops app-broker.sh takes, each with an example (#811)" {
+  local skill="$ROOT/skills/app-broker/SKILL.md" ops listed op
+  # From the usage lines of the header, and from the case that accepts them: all three agree.
+  ops=$(sed -n '/^# Usage:/,/^#   status /p' "$SCRIPTS/app-broker.sh" | grep -oE 'app-broker\.sh +[a-z]+' | awk '{print $2}' | sort -u)
+  [ "$(wc -l <<<"$ops")" -ge 8 ]
+  [ "$ops" = "$(sed -nE 's/^case "\$op" in ([a-z |]+)\) shift.*/\1/p' "$SCRIPTS/app-broker.sh" | tr -d ' ' | tr '|' '\n' | sort)" ]
+  listed=$(awk '/^## /{on = ($0 == "## The ops")} on' "$skill" | sed -nE 's/^\| `([a-z]+)` \|.*/\1/p' | sort)
+  [ "$listed" = "$ops" ] || { diff <(echo "$listed") <(echo "$ops"); false; }
+  for op in $ops; do
+    grep -qF "| \`$op\` | \`\"\$SCRIPTS/app-broker.sh\" $op --repo \"\$R\"" "$skill" || { echo "no example: $op"; false; }
+  done
+}
+
+@test "the skill's setup fetches waaagh at the commit the repository's broker pins (#811)" {
+  export GIT_CONFIG_GLOBAL="$BATS_TEST_TMPDIR/gitconfig" GIT_CONFIG_NOSYSTEM=1 TMPDIR="$BATS_TEST_TMPDIR"
+  git config --global user.name t; git config --global user.email t@example.invalid
+  git config --global init.defaultBranch main
+  local up="$BATS_TEST_TMPDIR/up" s=skills/orchestrate/scripts pin
+  git init -q "$up"; mkdir -p "$up/$s"
+  git -C "$up" config uploadpack.allowAnySHA1InWant true
+  echo pinned >"$up/$s/app-broker.sh"; git -C "$up" add .; git -C "$up" commit -qm pinned
+  pin=$(git -C "$up" rev-parse HEAD)
+  echo main >"$up/$s/app-broker.sh"; git -C "$up" commit -qam main
+  git config --global "url.file://$up.insteadOf" https://github.com/tinkworks/waaagh
+  awk '/app-broker.bats runs this block/{on = 1; next} on && /^```bash/{p = 1; next} p && /^```/{exit} p' \
+    "$ROOT/skills/app-broker/SKILL.md" >"$BATS_TEST_TMPDIR/setup.sh"
+  [ -s "$BATS_TEST_TMPDIR/setup.sh" ]
+  # gh answers with the contents API's shape, run through the block's own --jq filter.
+  cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+[ "$1 $3" = "api --jq" ] && [[ "$2" == repos/*/contents/.github/workflows/app-broker.yml ]] || exit 9
+[ -f "$FX/wf" ] || { echo "HTTP 404" >&2; exit 1; }
+jq -Rs '{content: (@base64 | gsub("(?<l>.{60})"; "\(.l)\n"))}' "$FX/wf" | jq -r "$4"
+STUB
+  "$SCRIPTS/app-broker.sh" workflow --sha "$pin" >"$FX/wf"
+  run env R=tinkworks/r bash "$BATS_TEST_TMPDIR/setup.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == SCRIPTS=/*"/$s" ]]
+  [ "$(cat "${output#SCRIPTS=}/app-broker.sh")" = pinned ]
+  # waaagh runs its own copy of the action, which has no pin: main.
+  cp "$ROOT/.github/workflows/app-broker.yml" "$FX/wf"
+  run env R=tinkworks/waaagh bash "$BATS_TEST_TMPDIR/setup.sh"
+  [ "$status" -eq 0 ]
+  [ "$(cat "${output#SCRIPTS=}/app-broker.sh")" = main ]
+  # Elsewhere a missing pin, or no broker at all, gives no SCRIPTS: never main instead.
+  run env R=tinkworks/r bash "$BATS_TEST_TMPDIR/setup.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" != *SCRIPTS=* ]]
+  rm "$FX/wf"
+  run env R=tinkworks/r bash "$BATS_TEST_TMPDIR/setup.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" != *SCRIPTS=* ]]
+}
+
+@test "the skill names the broker's own refusals, as the action words them (#811)" {
+  local skill="$ROOT/skills/app-broker/SKILL.md" src t
+  src=$(cat "$ROOT/actions/app-broker/action.yml" "$ROOT/actions/app-broker/review-check.sh" "$ROOT/actions/app-broker/dispatch-check.sh")
+  for t in "may not use the broker" "APP_BROKER_ACTORS is unset" "is not open" "comes from a fork" "no review of" \
+    "the newest review of" "is not success" "was posted by" "is on attempt" "not completed" "dispatch refused:" \
+    "op must be status, merge, rerun or dispatch"; do
+    [[ "$src" == *"$t"* ]] || { echo "the action no longer says: $t"; false; }
+    grep -qF -- "$t" "$skill" || { echo "the skill does not name: $t"; false; }
+  done
+}
+
+@test "workflow --agents adds the line that names the skill once, and touches nothing when it can't (#811)" {
+  local f="$BATS_TEST_TMPDIR/co/AGENTS.md" link=https://github.com/tinkworks/waaagh/blob/main/skills/app-broker/SKILL.md
+  mkdir "$BATS_TEST_TMPDIR/co"
+  printf '# r\n\nlast line, no newline' >"$f"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --agents "$f"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"actions/app-broker@$SHA # pinned"* && "$output" != *"$link"* ]]
+  [[ "$stderr" == *"added the app-broker line to $f"* ]]
+  [ "$(sed -n 3p "$f")" = "last line, no newline" ]
+  [ -z "$(sed -n 4p "$f")" ]
+  [[ "$(sed -n 5p "$f")" == "App broker: "*"($link)." ]]
+  [ "$(wc -l <"$f")" -eq 5 ]
+  cp "$f" "$BATS_TEST_TMPDIR/before"
+  run --separate-stderr "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --agents "$f"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"already names"* ]]
+  cmp "$f" "$BATS_TEST_TMPDIR/before"
+  # A missing file is created with the line alone.
+  rm "$f"
+  run "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --agents "$f"
+  [ "$(wc -l <"$f")" -eq 1 ]
+  # waaagh's own AGENTS.md has the same line.
+  grep -qxF -- "$(cat "$f")" "$ROOT/AGENTS.md"
+  # A commit that does not resolve writes nothing.
+  rm "$f"
+  run "$SCRIPTS/app-broker.sh" workflow --ref nope --agents "$f"
+  [ "$status" -eq 3 ]
+  [ ! -e "$f" ]
+  run "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --agents "$BATS_TEST_TMPDIR/none/AGENTS.md"
+  [ "$status" -eq 2 ]
+  run "$SCRIPTS/app-broker.sh" workflow --sha "$SHA" --agents ""
+  [ "$status" -eq 2 ]
+  run "$SCRIPTS/app-broker.sh" check --sha "$SHA" --agents "$f"
+  [ "$status" -eq 2 ]
+  [ ! -e "$f" ]
+}
+
+@test "the routine prompts that call the broker, the Hive skills and the Brain point to the skill (#811)" {
+  local f
+  for f in implement repair review triage; do
+    grep -qF '"$SCRIPTS/../../app-broker/SKILL.md"' "$ROOT/skills/orchestrate/templates/routines/$f.txt" || { echo "$f"; false; }
+  done
+  [ -f "$SCRIPTS/../../app-broker/SKILL.md" ]
+  for f in skills/hive-cloud-agent/SKILL.md skills/hive-learnings/SKILL.md skills/travel-routines-create/SKILL.md README.md; do
+    grep -qF 'app-broker' "$ROOT/$f" || { echo "$f"; false; }
+  done
+  grep -qF 'https://github.com/tinkworks/waaagh/blob/main/skills/app-broker/SKILL.md' "$ROOT/skills/hive-cloud-agent/SKILL.md"
+  ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state" ORCHESTRATE_ERK=true run "$SCRIPTS/hive-brain.sh" render
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"https://github.com/tinkworks/waaagh/blob/main/skills/app-broker/SKILL.md"* ]]
 }

@@ -59,6 +59,15 @@ job() { awk -v j="  $1:" '$0 == j { f = 1; next } f && /^  [a-z]/ { exit } f' "$
   [ "$(grep -c "actions/cache/save" "$WF")" -eq 1 ]
 }
 
+@test "both workflows average the new timings with the last ones main saved (#796)" {
+  for w in "test:scripts:dev/test-timings.tsv" "coverage:coverage:dev/coverage-weights.tsv"; do
+    IFS=: read -r y j base <<<"$w"
+    WF="$ROOT/.github/workflows/$y.yml"
+    b=$(job "$j")
+    [[ "$b" == *"restore-keys: $y-timings-"*'last=(--last "$RUNNER_TEMP/last.tsv")'*'dev/shard.sh merge "${last[@]}" '"$base"*"key: $y-timings-\${{ github.run_id }}"* ]] || { echo "$y.yml"; false; }
+  done
+}
+
 @test "every shard job has a timeout, and no job but the plan decides the split" {
   [ "$(grep -c 'timeout-minutes:' "$WF")" -ge 4 ]
   [ "$(grep -c 'dev/shard.sh plan' "$WF")" -eq 1 ]

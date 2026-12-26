@@ -36,7 +36,7 @@
 #                judged, as --changed itself did (#255).
 #   --resultset  the resultset --check reads (default coverage/.resultset.json)
 #   --shard K/N  run only shard K of N (#295): every suite is weighed, in seconds, by its row in
-#                dev/coverage-weights.tsv (suite<TAB>seconds) or, with no row, by its @test count,
+#                dev/coverage-weights.tsv (suite<TAB>seconds) or, with no row, by the mean row,
 #                and dealt heaviest first to the lightest shard (ties: by name, then the lower
 #                shard), so a new suite lands in some shard with no hand-kept list. Each suite runs
 #                under a bashcov of its own and their resultsets are added up (#684: one bashcov

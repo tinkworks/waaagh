@@ -30,7 +30,7 @@
 # again on the new history, up to ORCHESTRATE_STORE_TRIES times (default 8): the command is redone
 # from the start, so a lease another holder took meanwhile is exit 4, never overwritten. --store defaults to $ORCHESTRATE_STATE_DIR; the remote is
 # origin, the branch the checkout's current one. Times: ORCHESTRATE_NOW (tests), else the clock.
-# Exit: 0 | 3 the store could not be synced, the push failed or kept losing the race, or scan found a secret |
+# Exit: 0 | 3 the store could not be synced, the commit or push failed, the push kept losing the race, or scan found a secret |
 #   4 the lease is held by another holder (take) or not by this one (renew, release) | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -108,8 +108,12 @@ sync() {
           || ! orch_git_net -C "$store" fetch -q --unshallow origin "$branch" 2>/dev/null \
           || ! g merge -q --ff-only "origin/$branch" 2>/dev/null; then
           commit "state for $repo"
-          if ! g rebase -q "origin/$branch" >/dev/null 2>&1; then
+          if ! orch_git_net_quiet -C "$store" rebase -q "origin/$branch" >/dev/null; then
+            clash=$(g diff --name-only --diff-filter=U 2>/dev/null || true)
             g rebase --abort >/dev/null 2>&1 || true
+            if [[ -z "$clash" ]]; then
+              echo "travel-store.sh: the store's unpushed commits could not be put on top of origin/$branch, though nothing conflicts (are commits signed here?); they are kept, run this again" >&2; exit 3
+            fi
             echo "travel-store.sh: the store checkout cannot fast-forward to origin/$branch, and its unpushed commits conflict; fix it by hand" >&2; exit 3
           fi
         fi
@@ -118,8 +122,25 @@ sync() {
   fi
   mkdir -p "$dir"
 }
-# commit MSG: commit the repository's folder if it changed.
-commit() { [[ -d "$dir" ]] || return 0; g add -A -- "$ns"; g diff --cached --quiet || g commit -q -m "$1" -- "$ns"; }
+# commit MSG: commit the repository's folder if it changed. When git cannot commit (a signature nobody
+# gave: orch_git_net has said why), exit 3. With $undo set, the folder first goes back to that commit:
+# a LEASE left in it would be committed by the next command, as a lease nobody was told of.
+undo=""
+commit() {
+  [[ -d "$dir" ]] || return 0
+  g add -A -- "$ns"
+  ! g diff --cached --quiet || return 0
+  ! orch_git_net -C "$store" commit -q -m "$1" -- "$ns" || return 0
+  if [[ -n "$undo" ]]; then
+    g reset -q "$undo" -- "$ns"
+    ! g cat-file -e "$undo:$ns" 2>/dev/null || g checkout -q "$undo" -- "$ns"
+    g clean -fdq -- "$ns"
+    echo "travel-store.sh: the commit failed; nothing was changed" >&2
+  else
+    echo "travel-store.sh: the commit failed; the changes under $ns stay for the next command to commit" >&2
+  fi
+  exit 3
+}
 # publish: push without force. 0 landed | 1 another writer pushed first | 2 any other failure
 # (push_err says which). Nothing is undone here.
 publish() {
@@ -222,7 +243,9 @@ store_write() {
   commit "state for $repo"
   while :; do
     base=$(g rev-parse HEAD)
+    undo=$base
     apply
+    undo=""
     rc=0; publish || rc=$?
     ((rc != 0)) || return 0
     g reset -q --keep "$base" || { echo "travel-store.sh: cannot undo the unpushed commit in $store; fix it by hand" >&2; exit 3; }

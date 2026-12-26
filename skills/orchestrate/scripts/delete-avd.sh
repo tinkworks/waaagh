@@ -22,7 +22,7 @@
 # AVD directory: $ANDROID_AVD_HOME; else $ANDROID_USER_HOME/avd; else .android/avd in
 # $ANDROID_PREFS_ROOT, $ANDROID_SDK_HOME or $HOME.
 # Exit: 0 recorded, or deleted | 1 the deletion failed, the record stays | 2 usage | 4 refused, nothing
-#   changed | 7 another run holds the lock, nothing changed
+#   changed | 7 another run holds the lock, or the records can't be written: nothing changed
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac

@@ -158,6 +158,18 @@ model-unaffected: test" skills/orchestrate/scripts/lock.sh
   [[ "$output" == *"models: none affected"* && "$output" == *"shellcheck: no shell file changed"* ]]
 }
 
+@test "a push touching only triage.py runs the issue-triage suite (#805)" {
+  mkdir -p "$R/skills/issue-triage/scripts"
+  printf '# v1\n' >"$R/skills/issue-triage/scripts/triage.py"
+  printf '@test "triage suite" {\n  true\n}\n' >"$S/issue-triage.bats"
+  git -C "$R" add -A && git -C "$R" commit -q -m "triage"
+  BASE=$(git -C "$R" rev-parse HEAD)
+  commit "triage: tweak" skills/issue-triage/scripts/triage.py
+  prepush
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"bats (issue-triage.bats): ok"* ]]
+}
+
 @test "over the cap the push passes and lists what was deferred to CI" {
   printf '@test "slow" {\n  sleep 30\n}\n' >"$S/lock-gaps.bats"
   commit $'lock\n\nmodel-unaffected: x' skills/orchestrate/scripts/lock.sh

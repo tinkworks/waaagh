@@ -71,6 +71,11 @@
 # The merge itself is bound to the full head SHA read here (gh pr merge --match-head-commit), so a
 # push that lands between this check and the merge makes GitHub refuse it; that refusal is
 # re-read and reported as a moved head, never retried without the guard.
+# A squash merge names its own commit message (#800): `<title> (#N)` and the pull request's
+# description, over GraphQL (--subject, --body-file) and REST (commit_title, commit_message). Left to
+# itself GitHub builds one from the branch's commits, co-author lines of agents included. Such lines
+# are dropped from the description too, and a skip-CI phrase in either loses its brackets: it would
+# stop the default branch's own run. The message is kept in <state dir>/ops/.
 # Every attempt is journaled before the mutation (<state dir>/ops/merge-pr<N>.json: repo, PR, full
 # head, attempt id, state) and reconciled after it with bounded reads, keeping the merge command's
 # exit code and full output in <state dir>/ops/. A rerun first reconciles an unfinished journal
@@ -313,7 +318,7 @@ if [[ "$admin" == yes ]]; then
   fi
 fi
 
-pr_view state,isDraft,isCrossRepository,headRefOid,baseRefName,author,mergeable,labels ||
+pr_view state,isDraft,isCrossRepository,headRefOid,baseRefName,author,mergeable,labels,title,body ||
   { echo "unverified: PR $pr could not be read; nothing was attempted"; exit 9; }
 info=$got
 # A duplicate open PR (supersede-label.sh, #556) is never merged, in any mode, like a hold.
@@ -702,6 +707,26 @@ args=("--$method" --match-head-commit "$full")
 via=""
 [[ "$api" != rest ]] || via=" api=rest"
 attempt="$(orch_now)-$$"
+# The squash commit's message, from the pull request as it was read above.
+rargs=()
+if [[ "$method" == squash ]]; then
+  msgfile="$state/ops/merge-pr$pr-$attempt.msg"
+  mkdir -p "$state/ops"
+  # First line the subject, the rest the body; never empty, so GitHub never falls back to its own.
+  jq -r --arg n "$pr" '
+    def defuse: gsub("\\[(?<p>skip ci|ci skip|no ci|skip actions|actions skip)\\]"; .p; "i")
+      | gsub("(?<k>skip-checks):"; .k; "i");
+    def agent: test("^\\s*co-authored-by:.*(@(anthropic|openai|cursor)\\.com|\\[bot\\]|copilot|codex)"; "i");
+    ((.title // "") | gsub("\\s+"; " ") | sub(" $"; "") | defuse) as $t
+    | ((.body // "") | gsub("\r"; "") | split("\n") | map(select(agent | not)) | join("\n")
+        | sub("^\\s+"; "") | sub("\\s+$"; "") | defuse) as $b
+    | (if $t == "" then "Pull request #\($n)" elif ($t | endswith("(#\($n))")) then $t else "\($t) (#\($n))" end),
+      (if $b == "" then "Pull request #\($n)." else $b end)' <<<"$info" >"$msgfile"
+  IFS= read -r subject <"$msgfile"
+  awk 'NR > 1' "$msgfile" >"$msgfile.body"
+  args+=(--subject "$subject" --body-file "$msgfile.body")
+  rargs=(-f commit_title="$subject" -F commit_message=@"$msgfile.body")
+fi
 orch_journal "$journal" "$(jq -cn --arg repo "$repo" --argjson pr "$pr" --arg head "$full" --arg attempt "$attempt" \
   --arg at "$(orch_iso "$(orch_now)")" --arg method "$method" --arg admin "$admin" --arg api "$api" \
   '{op: "merge", repo: $repo, pr: $pr, head: $head, attempt: $attempt, method: $method, admin: $admin,
@@ -716,7 +741,7 @@ pending_kind() {
   fi
   return 0
 }
-tries=${ORCHESTRATE_MERGE_TRIES:-3} backoff=${ORCHESTRATE_MERGE_BACKOFF:-60} round=1 send=yes rc=0 out=""
+tries=${ORCHESTRATE_MERGE_TRIES:-3} backoff=${ORCHESTRATE_MERGE_BACKOFF:-60} round=1 send=yes rc=0 out="" answer=""
 ((backoff >= 60)) || backoff=60
 while :; do
   if [[ "$send" == yes ]]; then
@@ -724,11 +749,13 @@ while :; do
     rc=0
     if [[ "$api" == rest ]]; then
       # REST: sha binds the merge to the judged head (409 when it moved; 405 not mergeable).
-      gh api -X PUT "repos/$repo/pulls/$pr/merge" -f merge_method="$method" -f sha="$full" >"$diag" 2>&1 || rc=$?
+      gh api -X PUT "repos/$repo/pulls/$pr/merge" -f merge_method="$method" -f sha="$full" \
+        ${rargs[@]+"${rargs[@]}"} >"$diag" 2>&1 || rc=$?
     else
       gh pr merge "$pr" --repo "$repo" "${args[@]}" >"$diag" 2>&1 || rc=$?
     fi
-    out=$(tail -1 "$diag")
+    answer=$(orch_gh_answer "$diag") # a hint gh prints after its answer is not the answer (#800)
+    out=${answer##*$'\n'}
   fi
   # Reconcile: bounded reads of the PR; its state decides, never the merge's exit code.
   if ! pr_view state,mergeCommit,headRefOid,autoMergeRequest; then
@@ -780,7 +807,7 @@ elif [[ "$after_head" != "$full" ]]; then
   echo "head moved during merge: judged ${full:0:9}, now ${now:0:9}; re-judge it"
   exit 3
 elif [[ "$final" == OPEN* ]] && { [[ "$after_queued" == true ]] ||
-  { ((rc == 0)) && grep -qiE 'queue|auto-?merge|will be (automatically )?merged' "$diag"; }; }; then
+  { ((rc == 0)) && grep -qiE 'queue|auto-?merge|will be (automatically )?merged' <<<"$answer"; }; }; then
   jset queued "$out"
   log "queued on GitHub: $out"
   echo "queued: GitHub accepted the merge of PR $pr but has not merged it yet ($out); do not merge again"

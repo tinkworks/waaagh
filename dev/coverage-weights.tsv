@@ -1,5 +1,5 @@
 # suite<TAB>seconds under bashcov at -j 1 (dev/coverage.sh --per-suite writes them), whole seconds with
-# bashcov's own start and merge; a suite with no row weighs its @test count. Measured by the shards of
+# bashcov's own start and merge; a suite with no row weighs the mean row. Measured by the shards of
 # Coverage run 50642279253 on 2026-12-20 (this change's pull request, 16 shards): the seconds each suite
 # took under bashcov, plus 2 s for bashcov's own start and merge (about 1.9 s a suite, from the shards'
 # step times). coverage.yml's plan job reads the last whole run on main from the Actions cache first, and

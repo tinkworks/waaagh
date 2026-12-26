@@ -9,6 +9,7 @@ language (#485); the Quint twin of the lock model is kept for the #479 compariso
 |---|---|
 | `expected.tsv` | one row per `.cfg` under `models/`: path from the repo root, `pass` or `violation`, tier `ci` or `slow`, the invariant or property a `violation` row must violate (`-` for `pass`), the seconds one check took when measured (a whole number), a note. `pass` is a design that must hold; `violation` is an old design (or a documented residual) whose counterexample is the evidence |
 | `check-all.sh` | `check-all.sh [--tier ci\|all] [--timeout SECONDS] [--dir D] [--max-seconds N]`: `--dir` keeps one model directory, `--max-seconds` skips the rows measured over N seconds (a `skip` line each; `dev/pre-push.sh` uses `--max-seconds 30` and leaves the rest to CI, #642); runs `mkdir-lock/check.sh` on each row of the tier, compares its exit code (0 for `pass`, 1 for `violation`; 2, a timeout or any other mismatch fails) and, for `violation`, the `Invariant X is violated` line against the row's invariant (a different one, TypeOK included, fails), prints one line per configuration and a summary. A `.cfg` with no row or a row with no `.cfg` fails before anything runs. `MODELS_CHECK_CMD` replaces the checker (the bats suite stubs it); the default timeout is 600 s a configuration |
+| `parse-all.sh` | parses every `.tla` under `models/` and `docs/` with `tlala` (see below) |
 | `coverage.tsv` | model directory to the scripts it models |
 | `stale-guard.sh` | `stale-guard.sh --base REF --head REF [--body-file FILE]`: fails (exit 1) when a script in `coverage.tsv` changed in `base...head` while nothing under its model directory did, or when the body says `invariant-changed: yes` and a model file it lists did not change (#496) |
 
@@ -27,6 +28,33 @@ start with a `- ` or `* ` bullet; the key is case-sensitive. An empty reason, or
 `skills/orchestrate/regression-gates.md`, section 5. It does not excuse a body that says
 `invariant-changed: yes` (#496): that one lists each changed invariant under `## Changed invariants`
 as ``- `models/<dir>/<file>` `<Invariant>`: <what it says>``, and each listed file must have changed.
+
+## Parsing the specs with tlala (#840)
+
+[tlala](https://github.com/tinkworks/tlala) is a TLA+ parser and checker in Rust, planned to take TLC's
+place (tinkworks/tlala#14). The Models job runs `parse-all.sh`, which is `tlala parse` on each spec, from a
+pinned release. Exit 0 is a spec it reads; exit 4, valid TLA+ it doesn't read yet, is reported and
+doesn't fail the job; any other exit fails it. A new spec needs a row here, and an exit 4 a
+tinkworks/tlala issue in its row.
+
+Exit codes with tlala v0.1.4, run 2026-12-26 on x86-64 Linux with `TLALA=<path> models/parse-all.sh`:
+
+| Spec | Exit code | tlala issue |
+|---|---|---|
+| `docs/spec-review/blind-main-sync/MainSyncLock.tla` | 0 | - |
+| `docs/verification/JobLease.tla` | 0 | - |
+| `models/approval-refresh-lock/ApprovalRefreshFlock.tla` | 0 | - |
+| `models/approval-refresh-lock/ApprovalRefreshLock.tla` | 0 | - |
+| `models/approval-refresh-rollback/ApprovalRollback.tla` | 0 | - |
+| `models/device-lock/DeviceClaims.tla` | 0 | - |
+| `models/device-lock/DeviceLock.tla` | 0 | - |
+| `models/hold-lock/HoldLock.tla` | 0 | - |
+| `models/lane-claim-lock/LaneClaimLock.tla` | 0 | - |
+| `models/merge-sensitive-lock/MergeSensitiveLock.tla` | 0 | - |
+| `models/mkdir-lock/FlockLock.tla` | 0 | - |
+| `models/mkdir-lock/MkdirLock.tla` | 0 | - |
+| `models/shared-build-lock/SharedBuildLock.tla` | 0 | - |
+| `models/slots-lock/SlotsLock.tla` | 0 | - |
 
 ## Lock-taking scripts and their models (#507)
 

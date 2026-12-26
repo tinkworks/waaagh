@@ -304,6 +304,19 @@ scrub_cmd() {
     -e 's/((^|[ ;&|(])-?-?[A-Za-z0-9_]*'"$secret_re"'[-A-Za-z0-9_]*=)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g' \
     -e 's/((^|[ ;&|(])--?[-A-Za-z0-9_]*'"$secret_re"'[-A-Za-z0-9_]* +)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ;&|)]+)/\1[REDACTED]/g'
 }
+# plain_cmd CMD: CMD holds nothing scrub_cmd could redact, so its log line needs no sed (#796). Wider
+# than the expressions above, never narrower: every one of them needs a colon or one of these words, so
+# a new expression needs its word here. Patterns, not a regex: a regex may fail on bytes that are no
+# text in the locale, and that must not read as plain. A long command is sed's: replacing in it is slow
+# in bash 3.2.
+plain_cmd() {
+  ((${#1} <= 2000)) || return 1
+  case "$1" in
+    *:* | *gh[pousr]_* | *github_pat_* | *glpat-* | *xox[abprs]-* | *sk-* | *AKIA*) return 1 ;;
+    *[Bb]earer* | *[Bb]asic* | *login* | *sshpass* | *mysql* | *mariadb*) return 1 ;;
+    *[Tt][Oo][Kk][Ee][Nn]* | *[Ss][Ee][Cc][Rr][Ee][Tt]* | *[Pp][Aa][Ss][Ss]* | *[Kk][Ee][Yy]*) return 1 ;;
+  esac
+}
 log_decision() {
   [[ -n "$log_file" ]] || return 0
   (
@@ -312,13 +325,14 @@ log_decision() {
     [[ -n "$dir" ]] || dir=/
     [[ -d "$dir" ]] || mkdir -p "$dir"
     if [[ -f "$log_file" ]]; then
-      sz=$(wc -c <"$log_file")
+      sz=$(exec wc -c <"$log_file")
       if ((sz >= log_max)); then mv -f "$log_file" "$log_file.1"; fi
     fi
     if command -v sha256sum >/dev/null; then sha=$(printf '%s' "$cmd" | sha256sum)
     else sha=$(printf '%s' "$cmd" | shasum -a 256); fi
     sha=${sha%% *}
-    line=$(printf '%s' "$cmd" | scrub_cmd)
+    if plain_cmd "$cmd"; then line=${cmd//[$'\t\r\n']/ }
+    else line=$(printf '%s' "$cmd" | scrub_cmd); fi
     line=${line:0:500}
     # printf's %(...)T needs bash 4.2; macOS /bin/bash is 3.2.
     if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2))); then

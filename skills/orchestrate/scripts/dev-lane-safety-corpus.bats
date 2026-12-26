@@ -87,7 +87,8 @@ replay() { run "$CORPUS" --corpus "$T/c.tsv" --hook "$T/hook" -j 2; echo "$outpu
   replay
   [ "$status" -eq 0 ]
   [ -f "$T/env" ]
-  [ ! -s "$T/env" ] || { cat "$T/env"; return 1; }
+  # Only the sandbox's own: no log at all.
+  [ "$(cat "$T/env")" = WAAAGH_LANE_SAFETY_LOG=off ] || { cat "$T/env"; return 1; }
 }
 
 @test "a hook that crashes is a finding, not an allow" {

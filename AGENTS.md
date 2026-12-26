@@ -15,7 +15,7 @@ In this order, each its own pull request:
 1. Sign-in with GitHub, for the owner's account only.
 2. The method table, the CLI's `call`, and MCP over stdio, from the template.
 3. The Rune web app, compiled to WASM, with one page: the service's health.
-4. `waaagh-github`: webhook types and signatures, App tokens, posting checks. mek depends on it.
+4. `waaagh-github`, on the crate shared with mek for webhooks, App tokens and checks (docs/hosted-service.md, "mek").
 
 ## Working rules
 

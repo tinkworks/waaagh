@@ -510,7 +510,8 @@ rate() {
   spent 900
   run paced snapshot late o/api
   [ "$status" -eq 75 ]
-  [[ "$output" == *"rate limit: gh-budget: out-of-budget priority=normal resource=graphql remaining=900"* ]]
+  # A GraphQL read goes through gh-read.sh, whose line carries the pacer's (#836).
+  [[ "$output" == *"rate limit: gh-read: budget "*" msg=gh-budget: out-of-budget priority=normal resource=graphql remaining=900"* ]]
   [ ! -e late ]
   # The snapshot is from the real clock, so apply takes it.
   echo '{"issues":[{"ref":"o/api#2","add_labels":["blocked"],"comment":"Hello.","why":"w"}]}' >plan.json

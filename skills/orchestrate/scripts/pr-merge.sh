@@ -507,7 +507,8 @@ if [[ "$admin" == yes || "${ORCHESTRATE_DIRECT_MERGE:-0}" != 1 ]]; then
   for a in "${authors[@]}"; do flags+=(--author "$a"); done
   for c in ${ignores[@]+"${ignores[@]}"}; do flags+=(--ignore-check "$c"); done
   rerr=$(mktemp "${TMPDIR:-/tmp}/pr-merge-ready.XXXXXX")
-  row=$(orch_run pr-ready.sh "${flags[@]}" 2>"$rerr" | awk 'NR == 1') || row=""
+  row=$(orch_run pr-ready.sh "${flags[@]}" 2>"$rerr") || row=""
+  row=${row%%$'\n'*}
   orch_thread_lines "$rerr" >&2   # the review threads this merge goes past
   rm -f "$rerr"
   IFS=$'\t' read -r _ verdict rhead _ _ detail <<<"$row"
@@ -765,7 +766,7 @@ while :; do
   if [[ "$kind" == 5xx ]]; then send=yes; else send=no; fi
 done
 if [[ "$final" == MERGED* ]]; then
-  rm -f "$state/GITHUB_OUTAGE"
+  [[ ! -e "$state/GITHUB_OUTAGE" ]] || rm -f "$state/GITHUB_OUTAGE"
   jset merged "${final#MERGED }"
   log "merged ${final#MERGED } method=$method admin=$admin${evidence:+ evidence=$evidence}${review:+ review=$review}$via"
   if [[ "$review" == "ok unreviewed"* ]]; then

@@ -82,13 +82,16 @@ load worktree-create-common
 @test "a -N fallback and a create of that literal -N name at once both succeed, apart (#614)" {
   # Path `a` is taken, so create a falls back to a-2, the path a create of the name a-2 wants.
   # Unlocked, one add fails on the other's index.lock, and the failed add removes the other's tree.
+  # Whichever makes its branch first is held until the other waits for its lock, or (unlocked) is
+  # there too.
   mkdir -p "$R/a"; echo stray >"$R/a/file"
-  slow_branch 2
+  hold_branch "[[ -e '$T/waiting' ]] || arrived 2"
   PATH=$T/xp:$PATH create a >"$T/outa" 2>"$T/erra" & local pa=$!
   PATH=$T/xp:$PATH create a-2 >"$T/outb" 2>"$T/errb" & local pb=$!
   local ra=0 rb=0
   wait "$pa" || ra=$?
   wait "$pb" || rb=$?
+  [ ! -e "$T/gave-up" ]
   [ "$ra" -eq 0 ]
   [ "$rb" -eq 0 ]
   [ -n "$(cat "$T/outa")" ]
@@ -102,14 +105,17 @@ load worktree-create-common
 
 @test "a -N fallback never deadlocks against a create of its own -N name, and leaves no lock (#614)" {
   mkdir -p "$R/a"; echo stray >"$R/a/file"
-  slow_branch 2
+  # a-2 holds its lock, in its `git branch`, until a waits for that lock.
+  hold_branch "[[ -e '$T/waiting' ]] || arrived 2"
   PATH=$T/xp:$PATH create a-2 >"$T/outb" 2>/dev/null & local pb=$!
-  sleep 0.5
+  until_true reached
   SECONDS=0
   PATH=$T/xp:$PATH create a >"$T/outa" 2>/dev/null & local pa=$!
   local ra=0 rb=0
   wait "$pa" || ra=$?
   wait "$pb" || rb=$?
+  [ -e "$T/waiting" ]
+  [ ! -e "$T/gave-up" ]
   [ "$ra" -eq 0 ]
   [ "$rb" -eq 0 ]
   [ "$SECONDS" -lt 30 ]
@@ -144,10 +150,13 @@ load worktree-create-common
   local name ra=0
   name=$(printf 'x%.0s' $(seq 1 160))
   mkdir -p "$R/$name"; echo stray >"$R/$name/file"
-  slow_branch 3
+  hold_branch "[[ -e '$T/go' ]]"
   PATH=$T/xp:$PATH create "$name" >"$T/outa" 2>/dev/null & local pa=$!
-  sleep 1.5
-  [ "$(find "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)" -maxdepth 1 -name 'waaagh-worktree-create.*' | wc -l | tr -d ' ')" = 2 ]
+  until_true reached
+  local locks
+  locks=$(find "$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)" -maxdepth 1 -name 'waaagh-worktree-create.*' | wc -l | tr -d ' ')
+  : >"$T/go"
+  [ "$locks" = 2 ]
   wait "$pa" || ra=$?
   [ "$ra" -eq 0 ]
   [ "$(cat "$T/outa")" = "$R/$name-2" ]
@@ -220,18 +229,14 @@ load worktree-create-common
 }
 
 @test "creates of different names do not wait on each other" {
-  # Each create's `git branch` (the hook's own, via PATH) is slowed to 3 s; three in turn take 9 s.
-  local real k
-  real=$(git --exec-path)
-  mkdir -p "$T/xp"
-  printf '#!/bin/bash\nexport GIT_EXEC_PATH=%q\nif [[ "$1" == branch || "$3" == branch ]]; then sleep 3; fi\nexec "$GIT_EXEC_PATH/git" "$@"\n' "$real" >"$T/xp/git"
-  chmod +x "$T/xp/git"
-  SECONDS=0
+  # Each create is held in its `git branch` until all three are there: in turn, the first gives up.
+  local k
+  hold_branch "arrived 3"
   for k in 1 2 3; do PATH=$T/xp:$PATH create "par$k" >"$T/out$k" 2>/dev/null & done
   wait
-  local took=$SECONDS
+  [ ! -e "$T/gave-up" ]
+  [ ! -e "$T/waiting" ]
   for k in 1 2 3; do [ "$(cat "$T/out$k")" = "$R/par$k" ]; done
-  if [[ ":${SHELLOPTS:-}:" != *:xtrace:* ]]; then [ "$took" -lt 8 ]; fi
 }
 
 @test "remove takes the trees create put in .claude/worktrees for bare, submodule and separate-git-dir layouts" {

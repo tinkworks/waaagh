@@ -114,7 +114,16 @@ done
 is_api=no
 [[ "$1" == api ]] && is_api=yes
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap '[[ ! -d "$work" ]] || rm -rf "$work"' EXIT
+# print_split FROM: print $work/out, from the byte after its header block when FROM is yes, then
+# remove $work: one perl for what a split, a cat and an rm did (#796). A write that fails is exit 1
+# (or SIGPIPE), as cat's was, and leaves $work to the trap.
+print_split() {
+  perl -e 'my ($d, $h) = @ARGV; open(I, "<", "$d/out") or die "$!\n"; binmode $_ for *I, *STDOUT;
+    if ($h eq "yes") { while (<I>) { last if /^\r?$/ } }
+    local $/ = \65536; while (<I>) { print or exit 1 } close(STDOUT) or exit 1;
+    unlink "$d/out", "$d/err"; rmdir $d' "$work" "$1"
+}
 
 attempt=0 backoff=1
 while :; do
@@ -133,15 +142,16 @@ while :; do
   # body byte for byte, as the other reads pass it: awk would end it with a newline it lacks (#186).
   first="" headers=no body="$work/out"
   IFS= read -r first <"$work/out" || true
-  if [[ "$is_api" == yes && "$first" =~ ^HTTP/[0-9.]+\ [0-9]{3} ]]; then
-    headers=yes body="$work/body"
+  [[ "$is_api" == no || ! "$first" =~ ^HTTP/[0-9.]+\ [0-9]{3} ]] || headers=yes
+  if ((rc == 0)) && [[ "$want_json" == no ]]; then
+    print_split "$headers" || exit $?
+    exit 0
+  fi
+  if [[ "$headers" == yes ]]; then
+    body="$work/body"
     perl -e 'open(I, "<", $ARGV[0]) && open(H, ">", $ARGV[1]) && open(B, ">", $ARGV[2]) or die "$!\n";
       binmode $_ for *I, *H, *B; <I>; while (<I>) { last if /^\r?$/; tr/\r//d; print H } print B while <I>;
       close(H) && close(B) or die "$!\n"' "$work/out" "$work/headers" "$body"
-  fi
-  if ((rc == 0)) && [[ "$want_json" == no ]]; then
-    cat "$body"
-    exit 0
   fi
   if ((rc == 0)); then
     # --json: one jq both checks and prints the body (#177). It accepts what `jq -e .` accepts (one

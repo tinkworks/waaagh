@@ -199,8 +199,11 @@ rm -rf $W/scratch/batch'; allowed
 @test "#569 rm PATH 2>/dev/null below a temp, state, lane or listed root is not asked" {
   decide 'rm -rf /tmp/x/1 /tmp/x/2 2>/dev/null' "$MAIN"; allowed
   decide 'rm -f /private/tmp/x/1 2>/dev/null' "$MAIN"; allowed
-  decide 'rm -rf /var/folders/zz/x/build-* 2>/dev/null' "$MAIN"; allowed
+  decide 'rm -rf /var/folders/zz/x/T/y/build-* 2>/dev/null' "$MAIN"; allowed
   decide 'rm -rf /tmp/x/1 2>/dev/null && echo ok' "$MAIN"; allowed
+  # A registered lane's worktree (#768).
+  register_lane "$HOME/worktrees.noindex/r/lane"
+  register_lane "$HOME/worktrees/r/lane"
   decide "rm -rf $HOME/worktrees.noindex/r/lane/target/sub 2>/dev/null" "$MAIN"; allowed
   decide "rm -rf $HOME/worktrees/r/lane/target/debug/build/foo-* 2>/dev/null" "$MAIN"; allowed
   # The issue's own spelling: a leading ~/ is as literal as $HOME; ~user is not.

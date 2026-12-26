@@ -51,10 +51,10 @@
 #   check    run before every adb or simctl command: exit 0 ("owned <ID> by <who>") only when a
 #            live lock is held by WHO (or token T) and lists ID as its device (ID's own lock, else
 #            the host lock); with --avd,
-#            `spectra devices` must list ID among adb's devices (when its adb status is not ok, adb
-#            is asked instead) and `adb -s ID emu avd name` must also end with SUFFIX; with
-#            --simulator, `spectra devices` must list ID as booted, else `xcrun simctl list devices`
-#            must list it (a simulator not yet booted). --avd and --simulator need spectra (#369).
+#            `spectra devices` (--start-adb: it starts adb's server when none runs) must list ID
+#            among adb's devices, with an AVD name that ends with SUFFIX; with --simulator,
+#            `spectra devices --all-simulators` must list ID, booted or not. Both need spectra (#369)
+#            and ask neither adb nor simctl themselves (#787); a list spectra could not get is "not owned".
 #            Otherwise prints "not owned: <reason>", exit 4
 # Exit codes: 0 ok, 2 usage, 3 held by another agent (claim) or guard busy, 4 not the holder or
 # not owned (record, check).
@@ -922,30 +922,32 @@ case "$cmd" in
       echo "not owned: $dev is not a device of $h_name (recorded: ${h_devs:-none})"; exit 4
     fi
     if [[ -n "$avd" ]] || ((sim)); then
-      # Which devices the host has comes from spectra (#369); its error names what is missing.
+      # Which devices the host has comes from spectra alone (#369, #787); its error names what is missing.
       orch_spectra_require devices || { echo "not owned: spectra cannot list the host's devices"; exit 4; }
+      # --start-adb: check runs just before an adb command, which would start the server anyway.
+      dflags=()
+      [[ -z "$avd" ]] || dflags+=(--start-adb)
+      ((!sim)) || dflags+=(--all-simulators)
       # spectra exits non-zero with a verdict; its JSON is the answer.
-      djson=$(orch_spectra devices --json 2>/dev/null || true)
-      # dev_status SECTION: spectra's status for that probe (ok, not_found, server_not_running, ...).
+      djson=$(orch_spectra devices --json "${dflags[@]}" 2>/dev/null || true)
+      # dev_status SECTION: spectra's status for that probe (ok, not_found, error, ...).
       dev_status() { jq -r --arg s "$1" '.[$s].status // "" | strings' <<<"$djson" 2>/dev/null || true; }
     fi
     if [[ -n "$avd" ]]; then
-      # With its adb status not ok (server_not_running: spectra does not start one), adb below decides.
-      if [[ "$(dev_status android)" == ok ]] &&
-        ! jq -e --arg d "$dev" 'any(.android.devices[]?; .serial == $d)' <<<"$djson" >/dev/null 2>&1; then
-        echo "not owned: spectra lists no Android device $dev"; exit 4
-      fi
-      # The AVD name comes from adb until spectra reports it (kaeawc/spectra#704).
-      got=$(adb -s "$dev" emu avd name 2>/dev/null | sed -n '1{s/\r$//;p;}' || true)
-      [[ -n "$got" ]] || { echo "not owned: adb could not read the AVD name of $dev"; exit 4; }
+      st=$(dev_status android)
+      [[ "$st" == ok ]] || { echo "not owned: spectra could not list the Android devices (${st:-no answer})"; exit 4; }
+      jq -e --arg d "$dev" 'any(.android.devices[]?; .serial == $d)' <<<"$djson" >/dev/null 2>&1 ||
+        { echo "not owned: spectra lists no Android device $dev"; exit 4; }
+      got=$(jq -r --arg d "$dev" 'first(.android.devices[]? | select(.serial == $d)) | .avd // ""' <<<"$djson" 2>/dev/null || true)
+      [[ -n "$got" ]] || { echo "not owned: spectra could not read the AVD name of $dev"; exit 4; }
       [[ "$got" == *"$avd" ]] || { echo "not owned: $dev runs AVD $got, not *$avd"; exit 4; }
     fi
-    if ((sim)) && ! { [[ "$(dev_status ios_simulators)" == ok ]] &&
-      jq -e --arg d "$dev" 'any(.ios_simulators.booted[]?; .udid == $d)' <<<"$djson" >/dev/null 2>&1; }; then
-      # spectra lists only booted simulators (kaeawc/spectra#704), and check also runs before
-      # `simctl boot`: a simulator it does not list as booted is looked up with simctl.
-      list=$(xcrun simctl list devices 2>/dev/null || true)
-      [[ "$list" == *"$dev"* ]] || { echo "not owned: simctl lists no simulator $dev"; exit 4; }
+    if ((sim)); then
+      # Every simulator, in any state: check also runs before `simctl boot`.
+      st=$(dev_status ios_simulators)
+      [[ "$st" == ok ]] || { echo "not owned: spectra could not list the simulators (${st:-no answer})"; exit 4; }
+      jq -e --arg d "$dev" 'any(.ios_simulators.all[]?; .udid == $d)' <<<"$djson" >/dev/null 2>&1 ||
+        { echo "not owned: spectra lists no simulator $dev"; exit 4; }
     fi
     # Device activity, as idle reads it: the lock file's mtime. -c: never a new file, should the
     # claim have been released since it was read.

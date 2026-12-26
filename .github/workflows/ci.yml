@@ -103,6 +103,33 @@ jobs:
         uses: tinkworks/ci-setup/save@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           trim: "true"
+          on: always # temporary: this pull request's own cache, for `measure`
+
+  # Temporary (#841): `check`'s set-up with full caches, three times. Removed before the merge.
+  measure:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        run: [1, 2, 3]
+    steps:
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
+        with:
+          fetch-depth: 2
+          skip: toolchain deps
+      - run: scripts/ci/changes.sh
+        env:
+          EVENT: ${{ github.event_name }}
+      - run: ci-setup services start 17
+      - id: setup
+        uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
+        with:
+          fetch-depth: 2
+          deps-prefix: deps-${{ runner.os }}-${{ runner.arch }}-check-
+      - run: test "$FOUND" = "hit hit" && cargo --version
+        env:
+          FOUND: ${{ steps.setup.outputs.toolchain }} ${{ steps.setup.outputs.deps }}
 
   # Nothing here compiles this repository.
   policy:
@@ -159,7 +186,7 @@ jobs:
   # job red). On main it also lists the merges this run covers.
   ci:
     if: always()
-    needs: [check, policy]
+    needs: [check, measure, policy]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -10,7 +10,7 @@ setup() {
   ROOT="$(cd "$SCRIPTS/../../.." && pwd)"
   FX="$BATS_TEST_TMPDIR/fx"; mkdir -p "$FX" "$BATS_TEST_TMPDIR/bin"
   export FX PATH="$BATS_TEST_TMPDIR/bin:$PATH" GH_READ_JITTER=0 GH_READ_FAKE_SLEEP=1
-  unset WAAAGH_APP_ID
+  unset WAAAGH_APP_ID ORCHESTRATE_APP_LOGIN
   cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 gh_args=("$@")
@@ -170,10 +170,9 @@ review_by() {
 @test "travel-guard creates the ruleset requiring the App's status, then switches it off and on" {
   run tg status
   [ "$output" = absent ]
-  run tg on
+  run tg on --app-id x
   [ "$status" -eq 2 ]
-  [[ "$output" == *"needs --app-id"* ]]
-  WAAAGH_APP_ID=5846220 run tg on
+  run tg on
   [ "$status" -eq 0 ]
   [ "$output" = "on id=77 (created)" ]
   jq -e '.name == "waaagh travel guard" and .enforcement == "active" and .conditions.ref_name.include == ["~DEFAULT_BRANCH"]
@@ -187,13 +186,28 @@ review_by() {
   echo '{"id": 77, "enforcement": "disabled"}' >"$FX/ruleset.json"
   run tg status
   [ "$output" = "off id=77" ]
-  run tg on --app-id 5846220
+  # An existing ruleset may name another App (made before #771): on sets the App too.
+  run tg on --app-id 42
   [ "$output" = "on id=77" ]
-  [ "$(jq -rs 'last | .enforcement' "$FX/bodies")" = active ]
+  [ "$(jq -rs 'last | "\(.enforcement) \(.rules[0].parameters.required_status_checks[0].integration_id)"' "$FX/bodies")" = "active 42" ]
   rm "$FX/rulesets.json"; run tg off
   [ "$output" = "absent (nothing to turn off)" ]
   touch "$FX/rulesets-fail"; run tg status
   [ "$status" -eq 3 ]
+}
+
+@test "travel-guard: the App ID follows the login; another App needs its ID given (#771)" {
+  ORCHESTRATE_APP_LOGIN='TinkWorks-Bot[bot]' WAAAGH_APP_ID=5846220 run tg on
+  [ "$status" -eq 0 ]
+  [ "$(jq -rs 'last | .rules[0].parameters.required_status_checks[0].integration_id' "$FX/bodies")" = 6221913 ]
+  : >"$FX/calls"
+  ORCHESTRATE_APP_LOGIN='other[bot]' run tg on
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"the ID of other[bot] is not known: on needs --app-id"* ]]
+  [ ! -s "$FX/calls" ]
+  ORCHESTRATE_APP_LOGIN='other[bot]' WAAAGH_APP_ID=42 run tg on
+  [ "$status" -eq 0 ]
+  [ "$(jq -rs 'last | .rules[0].parameters.required_status_checks[0].integration_id' "$FX/bodies")" = 42 ]
 }
 
 @test "workflow pins the broker action; waaagh's own copy differs only in running it locally" {

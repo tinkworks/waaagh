@@ -83,6 +83,6 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
    - that the routines are disabled;
    - how many implement workers may be in flight (3; the store's `<owner>__<repo>/workers` file) and the
      dry pass's `workers:` line, which says how many the first passes could start;
-   - the commands to start traveling: `travel.sh enter --repo R... --store <checkout> --app-id N
+   - the commands to start traveling: `travel.sh enter --repo R... --store <checkout>
      [--runner-var NAME] --apply`, then `RemoteTrigger update {"enabled": true}` for each routine;
    - and to come back: disable the routines, then run `travel.sh exit ... --apply`.

@@ -12,6 +12,7 @@ setup() {
   git clone -q "$T/store.git" "$T/store" 2>/dev/null
   git -C "$T/store" commit -q --allow-empty -m init && git -C "$T/store" push -q origin HEAD:main
   export FX ORCHESTRATE_SCRIPTS_DIR="$S" PATH="$T/bin:$PATH" ORCHESTRATE_STATE_DIR="$T/host" ORCHESTRATE_NOW=1795200000
+  unset WAAAGH_APP_ID ORCHESTRATE_APP_LOGIN
   SD="$T/host/o__r"; mkdir -p "$SD/learnings"
   printf 'x\t5\tship\tabc\t-\n' >"$SD/reviews.tsv"; echo "keep calm" >"$SD/decisions.md"; echo l1 >"$SD/learnings/a.md"
   echo "noise" >"$SD/not-a-ledger.log"
@@ -55,6 +56,27 @@ store_file() { git -C "$T/store" show "origin/main:o__r/$1" 2>/dev/null; }
   run tr_ enter --app-id 5846220 --apply
   [ "$status" -eq 3 ]
   [[ "$output" == *"already says MODE=traveling"* ]]
+}
+
+@test "enter guards each repository with its own App's ID, whatever WAAAGH_APP_ID says (#771)" {
+  WAAAGH_APP_ID=5846220 run tr_ enter --repo tinkworks/x --apply
+  [ "$status" -eq 0 ]
+  grep -qx 'travel-guard.sh on --repo tinkworks/x --app-id 6221913' "$FX/calls"
+  grep -qx 'travel-guard.sh on --repo o/r --app-id 5846220' "$FX/calls"
+}
+
+@test "enter refuses, before any change, one --app-id for two Apps and an App whose ID is not known (#771)" {
+  run tr_ enter --repo tinkworks/x --app-id 6221913 --apply
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"use two Apps (tinkworks-bot[bot], waaagh-bot[bot])"* ]]
+  ORCHESTRATE_APP_LOGIN='other[bot]' run tr_ enter --apply
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"the ID of other[bot] is not known: enter needs --app-id"* ]]
+  [ ! -e "$FX/calls" ]
+  [ -z "$(store_file MODE)" ]
+  ORCHESTRATE_APP_LOGIN='other[bot]' WAAAGH_APP_ID=42 run tr_ enter --apply
+  [ "$status" -eq 0 ]
+  grep -qx 'travel-guard.sh on --repo o/r --app-id 42' "$FX/calls"
 }
 
 @test "the ci-judge setting travels, and one the owner took off the host does not come back from the store (#755)" {
@@ -160,9 +182,8 @@ store_file() { git -C "$T/store" show "origin/main:o__r/$1" 2>/dev/null; }
   [[ "$output" == *"o/r: store MODE=local holder=none"* ]]
   [[ "$output" == *"o/r: POOLS=false"* ]]
   [[ "$output" == *"o/r: travel guard ok"* ]]
-  run "$SCRIPTS/travel.sh" enter --repo o/r --store "$T/store"
+  run tr_ enter --app-id x
   [ "$status" -eq 2 ]
-  [[ "$output" == *"needs --app-id"* ]]
   run "$SCRIPTS/travel.sh" status --store "$T/store"
   [ "$status" -eq 2 ]
   run tr_ status --runner-var 'bad-name'

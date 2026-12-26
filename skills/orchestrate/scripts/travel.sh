@@ -10,8 +10,8 @@
 #           state dir into the store; refuse if anything there resembles a credential; set
 #           MODE=traveling with a free lease and push; set the --runner-var repository variable to
 #           false (its old value is kept in the store, runner-var); turn the travel guard on
-#           (travel-guard.sh on, needs --app-id or WAAAGH_APP_ID); write the host's TRAVELING
-#           marker. Then the owner enables the routines.
+#           (travel-guard.sh on, with the ID of each repository's own App); write the host's
+#           TRAVELING marker. Then the owner enables the routines.
 #   exit    the owner disables the routines first. Then for each repository: refuse while a cloud
 #           run holds an unexpired lease; take the lease as the host, set MODE=local and push; back
 #           up the host's ledgers to travel-backup-<time>/ and copy the store's back; turn the
@@ -20,6 +20,8 @@
 #   status  the marker, the merge loop's heartbeat age, the device lock, the store's MODE and
 #           LEASE, the runner variable and the travel guard, one line each per repository
 #   --store  a checkout of the state store (kaeawc/orchestrate-state)
+#   --app-id  another App's ID for the travel guard, on every --repo (refused when they use two Apps).
+#            Default: per repository, as travel-guard.sh chooses it
 #   --files  space-separated names in the state dir that travel (default: the ledgers waaagh's
 #            scripts read: reviews.tsv holds holds.log decisions.md campaign.json
 #            cloud-sessions.tsv check-domains failure-signatures.tsv learnings workers
@@ -39,7 +41,7 @@ export WAAAGH_GH_SHIM=off
 
 op=${1:-}
 case "$op" in enter | exit | status) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
-repos=() store="" app=${WAAAGH_APP_ID:-} runner_var="" apply=no
+repos=() store="" app="" runner_var="" apply=no
 files="reviews.tsv holds holds.log decisions.md campaign.json cloud-sessions.tsv check-domains failure-signatures.tsv learnings workers refill-target ci-judge"
 while (($#)); do
   case "$1" in
@@ -56,7 +58,17 @@ done
 ((${#repos[@]})) || { echo "travel.sh: at least one --repo" >&2; exit 2; }
 for r in "${repos[@]}"; do [[ "$r" == */* ]] || { echo "travel.sh: --repo OWNER/REPO: $r" >&2; exit 2; }; done
 [[ -n "$store" && -d "$store/.git" ]] || { echo "travel.sh: --store must be a checkout of the state store" >&2; exit 2; }
-[[ "$op" != enter || "$app" =~ ^[1-9][0-9]*$ ]] || { echo "travel.sh: enter needs --app-id (or WAAAGH_APP_ID) for the travel guard" >&2; exit 2; }
+# Every repository's App ID, before any of them is changed (#771).
+if [[ "$op" == enter ]]; then
+  [[ -z "$app" || "$app" =~ ^[1-9][0-9]*$ ]] || { echo "travel.sh: --app-id needs a number" >&2; exit 2; }
+  first="" login=""
+  for r in "${repos[@]}"; do
+    orch_app_login_into login "$r"
+    first=${first:-$login}
+    [[ -z "$app" || "$login" == "$first" ]] || { echo "travel.sh: these repositories use two Apps ($first, $login), and --app-id names one: leave it out" >&2; exit 2; }
+    [[ -n "$app" ]] || orch_app_id_into guard_app "$r" || { echo "travel.sh: the ID of $login is not known: enter needs --app-id (or WAAAGH_APP_ID) for the travel guard" >&2; exit 2; }
+  done
+fi
 [[ -z "$runner_var" || "$runner_var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "travel.sh: bad --runner-var" >&2; exit 2; }
 
 root=$(orch_state_root)
@@ -124,8 +136,10 @@ for r in "${repos[@]}"; do
           gh variable set "$runner_var" --body false --repo "$r" >/dev/null || refuse "could not set $runner_var"
         fi
       fi
-      step "turn the travel guard on"
-      [[ "$apply" == no ]] || orch_run travel-guard.sh on --repo "$r" --app-id "$app" || refuse "travel-guard.sh on failed"
+      guard_app=$app
+      [[ -n "$guard_app" ]] || orch_app_id_into guard_app "$r"
+      step "turn the travel guard on (App ID $guard_app)"
+      [[ "$apply" == no ]] || orch_run travel-guard.sh on --repo "$r" --app-id "$guard_app" || refuse "travel-guard.sh on failed"
       step "write the TRAVELING marker"
       [[ "$apply" == no ]] || { mkdir -p "$sd"; orch_iso "$now" >"$sd/TRAVELING"; } ;;
     exit)

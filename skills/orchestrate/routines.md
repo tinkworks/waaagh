@@ -154,8 +154,8 @@ git -C /tmp/drystore add -A && git -C /tmp/drystore commit -qm mode
 scripts/travel-cycle.sh run --repo R --store /tmp/drystore --holder dry-run --dry-run
 ```
 
-To go traveling, run `travel.sh enter --repo R... --store <store checkout> --app-id N
-[--runner-var NAME] --apply`. Then send `RemoteTrigger update {"enabled": true}` to each recorded
+To go traveling, run `travel.sh enter --repo R... --store <store checkout>
+[--runner-var NAME] --apply` (the travel guard takes each repository's own App ID). Then send `RemoteTrigger update {"enabled": true}` to each recorded
 routine.
 
 ## Refine

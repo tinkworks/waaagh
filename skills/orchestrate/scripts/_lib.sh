@@ -162,6 +162,21 @@ orch_app_login_into() {
   elif [[ "$_orch_o" == [Tt][Ii][Nn][Kk][Ww][Oo][Rr][Kk][Ss] ]]; then printf -v "$1" '%s' 'tinkworks-bot[bot]'
   else printf -v "$1" '%s' 'waaagh-bot[bot]'; fi
 }
+# orch_app_id_into VAR OWNER/REPO: VAR = the App ID of the App orch_app_login_into names, which the
+# travel guard requires the orchestrate/review status from (#771). WAAAGH_APP_ID counts only for an
+# ORCHESTRATE_APP_LOGIN that is neither known App: one ID can't fit both owners. Exit 1, VAR empty:
+# no ID is known.
+orch_app_id_into() {
+  local _orch_l _orch_i=""
+  orch_app_login_into _orch_l "${2:-}"
+  case "$(tr '[:upper:]' '[:lower:]' <<<"$_orch_l")" in
+    'tinkworks-bot[bot]') _orch_i=6221913 ;;
+    'waaagh-bot[bot]') _orch_i=5846220 ;;
+    *) [[ ! "${WAAAGH_APP_ID:-}" =~ ^[1-9][0-9]*$ ]] || _orch_i=$WAAAGH_APP_ID ;;
+  esac
+  printf -v "$1" '%s' "$_orch_i"
+  [[ -n "$_orch_i" ]]
+}
 
 # jq: keeps a comment only when the repository's owner or a member of its organization wrote it; on a
 # public repository anyone else can write the same words. `gh ... --json comments` spells the field

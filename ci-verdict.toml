@@ -87,7 +87,6 @@ paths = [
     "models/**",
     "scripts/ci/changes.sh",
     "scripts/ci/pinned-binary.sh",
-    "scripts/ci/tools.sh",
     "scripts/ci/verdict.sh",
     "skills/**",
     "testdata/**",

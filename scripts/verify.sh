@@ -36,7 +36,8 @@ missing() {
 tla_jar() {
   local v jar want got
   [[ -n "${TLA2TOOLS:-}" ]] && { echo "$TLA2TOOLS"; return; }
-  v=$(scripts/ci/tools.sh version tla2tools) || return 1
+  v=$(awk '$1 == "tla2tools" { print $2 }' ci/tools.txt)
+  [[ -n "$v" ]] || { echo "tla2tools is not in ci/tools.txt" >&2; return 1; }
   jar="target/tools/tla2tools-$v.jar"
   if [[ ! -f "$jar" ]]; then
     want=$(awk -v n="tla2tools-$v.jar" '$2 == n { print $1 }' ci/tools.sha256)

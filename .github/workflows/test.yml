@@ -35,9 +35,10 @@ jobs:
       matrix: ${{ steps.shards.outputs.matrix }}
       shards: ${{ steps.shards.outputs.shards }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           fetch-depth: 2
+          skip: toolchain deps
       # `scripts` is required, so its job always starts: a pull request whose files the suites can't
       # see (ci-verdict.toml, check `scripts`) skips the jobs below and still reports success. Fails
       # safe: if the plan can't be made, changes.sh says scripts=true, and if the step itself fails,
@@ -87,9 +88,10 @@ jobs:
     env:
       BASH32_SHA256: 3fa9daf85ebf35068f090ce51283ddeeb3c75eb5bc70b1a4a7cb05868bfe06a4
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           fetch-depth: 2
+          skip: toolchain deps
       # bats from its pinned release (commit checked), instead of apt-get update + install.
       - name: Install bats
         run: |
@@ -179,9 +181,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           fetch-depth: 2
+          skip: toolchain deps
       # spectra (#329) from its pinned release (checksum checked). It stays off PATH: the suites stub
       # it and never read the real host. This proves the release meets orch_spectra_require for
       # every capability the scripts use, minimum version included.
@@ -253,9 +256,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           fetch-depth: 2
+          skip: toolchain deps
       - name: Every job passed
         env:
           PLAN: ${{ needs.plan.result }}

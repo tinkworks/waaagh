@@ -81,7 +81,7 @@ check kani= docs/ci.md
 repo=$(mktemp -d)
 trap 'rm -rf "$repo"' EXIT
 mkdir -p "$repo/scripts/ci" "$repo/ci" "$repo/.fake/bin"
-cp "$here/changes.sh" "$here/verdict.sh" "$here/pinned-binary.sh" "$here/tools.sh" "$repo/scripts/ci/"
+cp "$here/changes.sh" "$here/verdict.sh" "$here/pinned-binary.sh" "$repo/scripts/ci/"
 cat >"$repo/.fake/ci-verdict" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >>"$CALLS"

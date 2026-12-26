@@ -7,7 +7,8 @@ set -euo pipefail
 
 dir=${1:-$HOME/.local/bin}
 cd "$(dirname "$0")/../.."
-version=$(scripts/ci/tools.sh version actionlint)
+version=$(awk '$1 == "actionlint" { print $2 }' ci/tools.txt)
+[[ -n "$version" ]] || { echo "actionlint.sh: actionlint is not in ci/tools.txt" >&2; exit 1; }
 if [[ "$("$dir/actionlint" -version 2>/dev/null | head -1)" == "$version" ]]; then
   echo "actionlint $version"
   exit 0

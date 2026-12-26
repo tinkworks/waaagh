@@ -10,7 +10,7 @@ setup() {
   SH="$R/dev/shard.sh"
   mkdir -p "$R/dev" "$R/skills/orchestrate/scripts"
   cp "$ROOT/dev/shard.sh" "$SH"
-  # a10 b7 c5 d4 have a row; e has none and weighs its 3 @test lines.
+  # a10 b7 c5 d4 have a row; e has none and weighs their mean, 6.5 (gone's row counts for nothing).
   for s in a b c d; do printf '@test "x" { :; }\n' >"$R/skills/orchestrate/scripts/$s.bats"; done
   printf '@test "1" { :; }\n@test "2" { :; }\n@test "3" { :; }\n' >"$R/skills/orchestrate/scripts/e.bats"
   printf '# suite\tseconds\na.bats\t10\nb.bats\t7\nc.bats\t5\nd.bats\t4\ngone.bats\t99\n' >"$BATS_TEST_TMPDIR/t.tsv"
@@ -21,12 +21,12 @@ setup() {
 of() { awk -F'\t' -v k="$1" '$1 == k { sub(".*/", "", $3); print $3 }' <<<"$output" | sort | tr '\n' ' '; }
 
 @test "deal gives the heaviest suite to the lightest shard, as dev/coverage.sh --shard always has" {
-  # a->1 (10), b->2 (7), c->2 (12), d->1 (14), e->2 (15).
+  # a->1 (10), b->2 (7), e->2 (13.5), c->1 (15), d->2 (17.5).
   run "$SH" deal 2 --timings t.tsv
   [ "$status" -eq 0 ]
-  [ "$(of 1)" = "a.bats d.bats " ]
-  [ "$(of 2)" = "b.bats c.bats e.bats " ]
-  [ "$(awk -F'\t' '$1 == 1 { s += $2 } END { print s }' <<<"$output")" = 14 ]
+  [ "$(of 1)" = "a.bats c.bats " ]
+  [ "$(of 2)" = "b.bats d.bats e.bats " ]
+  [ "$(awk -F'\t' '$1 == 1 { s += $2 } END { print s }' <<<"$output")" = 15 ]
 }
 
 @test "deal: every suite lands in exactly one shard, the same way each time, for any shard count" {
@@ -41,12 +41,18 @@ of() { awk -F'\t' -v k="$1" '$1 == k { sub(".*/", "", $3); print $3 }' <<<"$outp
   done
 }
 
-@test "deal: the first timings file with a row wins; a suite with none weighs its @test count" {
+@test "deal: the first timings file with a row wins; a suite with none weighs the mean row (#796)" {
   printf 'a.bats\t1\n' >fresh.tsv
   run "$SH" deal 1 --timings fresh.tsv --timings t.tsv
   [ "$status" -eq 0 ]
   [ "$(awk -F'\t' '$3 ~ /a.bats/ { print $2 }' <<<"$output")" = 1 ]
   [ "$(awk -F'\t' '$3 ~ /b.bats/ { print $2 }' <<<"$output")" = 7 ]
+  [ "$(awk -F'\t' '$3 ~ /e.bats/ { print $2 }' <<<"$output")" = 4.2 ]   # (1 + 7 + 5 + 4) / 4
+  # Also when only some suites are dealt: the mean is of every row. No row at all: the @test count.
+  run "$SH" deal 1 --timings t.tsv e.bats
+  [ "$(cut -f2 <<<"$output")" = 6.5 ]
+  printf '# none\n' >empty.tsv
+  run "$SH" deal 1 --timings empty.tsv
   [ "$(awk -F'\t' '$3 ~ /e.bats/ { print $2 }' <<<"$output")" = 3 ]
   run "$SH" deal 1
   [ "$(awk -F'\t' '$3 ~ /a.bats/ { print $2 }' <<<"$output")" = 1 ]
@@ -62,8 +68,8 @@ of() { awk -F'\t' -v k="$1" '$1 == k { sub(".*/", "", $3); print $3 }' <<<"$outp
 }
 
 @test "plan: a matrix of as many shards as the seconds need for the target, each with its suites" {
-  # 26 s and e's 3: 29 s at 10 s each is 3 shards.
-  run "$SH" plan 10 --timings t.tsv
+  # 26 s and e's 6.5: 32.5 s at 11 s each is 3 shards.
+  run "$SH" plan 11 --timings t.tsv
   [ "$status" -eq 0 ]
   matrix=$(grep '^{' <<<"$output")
   [[ "$output" == *"shards=3"* ]]
@@ -79,7 +85,7 @@ of() { awk -F'\t' -v k="$1" '$1 == k { sub(".*/", "", $3); print $3 }' <<<"$outp
 }
 
 @test "plan hands each shard the same suites deal gives it" {
-  run "$SH" plan 10 --timings t.tsv
+  run "$SH" plan 11 --timings t.tsv
   matrix=$(grep '^{' <<<"$output")
   run "$SH" deal 3 --timings t.tsv
   for k in 1 2 3; do
@@ -94,6 +100,22 @@ of() { awk -F'\t' -v k="$1" '$1 == k { sub(".*/", "", $3); print $3 }' <<<"$outp
   [ "$output" = "$(printf 'a.bats\t10\nb.bats\t70\nc.bats\t5\nd.bats\t4')" ]
   run "$SH" merge nope.tsv
   [ "$status" -eq 2 ]
+}
+
+@test "merge --last averages a suite's new seconds with the last run's (#796)" {
+  printf 'a.bats\t20\nb.bats\t8\ngone.bats\t9\n' >last.tsv
+  printf 'b.bats\t13\n' >new1.tsv
+  printf 'c.bats\t6\nd.bats\t4\n' >new2.tsv
+  printf 'a.bats\t10\nb.bats\t7\nc.bats\t5\ne.bats\t2\n' >base.tsv
+  # a: only the last run's. b: the mean of 8 and 13. c, d: new, with no last row. e: only the base's.
+  run "$SH" merge --last last.tsv base.tsv new1.tsv new2.tsv
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'a.bats\t20\nb.bats\t10.5\nc.bats\t6\nd.bats\t4\ne.bats\t2')" ]
+  # A saved mean is read back, and a suite whose cost really changed gets there in a few runs.
+  printf 'b.bats\t10.5\n' >last.tsv
+  printf 'b.bats\t40\n' >new1.tsv
+  for _ in 1 2 3 4 5; do "$SH" merge --last last.tsv base.tsv new1.tsv >next.tsv; mv next.tsv last.tsv; done
+  awk -F'\t' '$1 == "b.bats" { exit !($2 > 38 && $2 < 40) }' last.tsv
 }
 
 @test "missing names the suites with no row and fails; none missing is quiet and passes" {
@@ -111,7 +133,7 @@ of() { awk -F'\t' -v k="$1" '$1 == k { sub(".*/", "", $3); print $3 }' <<<"$outp
 }
 
 @test "usage errors exit 2" {
-  for bad in "" nope "deal" "deal 0" "deal x" "plan" "deal 2 --timings" "deal 2 --timings nope.tsv" "deal 2 --bogus" "plan 5 --max 0"; do
+  for bad in "" nope "deal" "deal 0" "deal x" "plan" "deal 2 --timings" "deal 2 --timings nope.tsv" "deal 2 --bogus" "plan 5 --max 0" "merge" "merge --last" "merge --last nope.tsv t.tsv" "merge --last t.tsv"; do
     # shellcheck disable=SC2086 # the words are the point
     run "$SH" $bad
     [ "$status" -eq 2 ] || { echo "accepted: '$bad' ($status)"; false; }

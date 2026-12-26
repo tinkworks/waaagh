@@ -77,7 +77,8 @@ first, both sides of a link included, and skips what a person has changed since 
 
 - **Labels.** Choose from the body, not the title. `taxonomy.md` has the rules; a repository's own
   (`.github/labels.tsv`, `docs/triage.md`, `CONTRIBUTING.md`) win. Don't bring in a new set of labels
-  unless the user asks for one.
+  unless the user asks for one. `mechanical.json` declares `from-decision` where it is missing; a
+  repository with its own label file needs the mapping in `taxonomy.md` first.
 - **Milestone.** A child usually takes its epic's. `Backlog` means "read, and not planned", not "unsure".
 - **Links.** `parent` when the issue is a step of an epic. `blocked_by` when it can't start, or can't be
   checked, until the other one lands. "Related" and "follow-up to" are neither. Two issues for the same
@@ -160,8 +161,8 @@ since it was queued. If it is the same decision, drop it from the queue (`mark -
 Then `"$D/decision-queue.sh" mark --file "$STATE/decisions-queue.md" --id qN --answered`, or
 `--dropped --why TEXT` for one nobody needs answered. `record` and `answer` list the issues that wait
 on the decision, each with the unblock to propose: remove `blocked` once nothing else blocks it, or
-add the `blocked_by` link the answer implies. They change none of them: put those in the next plan,
-and apply it only with a yes.
+add the `blocked_by` link the answer implies. They only add `from-decision` to them: put the
+unblocks in the next plan, and apply it only with a yes.
 
 ## Rules
 

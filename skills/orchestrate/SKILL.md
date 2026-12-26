@@ -274,7 +274,9 @@ Agent call's `model` (Sonnet or Opus, per the routing table), not a line in the 
    list (shared fakes and source-scan tests fail far from the edit), then the repo's gates.
 
 Plus the expected artifact and the stop sentence: *"If the premise is wrong or the spec needs a
-decision it does not settle, STOP and report."* **Merge authority:** a subagent
+decision it does not settle, STOP and report."* When the issue has the label `from-decision` (or the
+repository's own name for it), the brief says to put it on the pull request too (`owner-decisions.md`).
+**Merge authority:** a subagent
 refuses to push or merge on a coordinator's say-so. A brief that grants it must quote the user's
 grant verbatim; otherwise the role's contract is to hand back ready-to-run commands. A spec you cannot finish writing means
 the decision is not made — that is your work, not the lane's.

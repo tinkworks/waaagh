@@ -93,7 +93,11 @@
 #   unblock (after record and answer, #823): every #N or OWNER/REPO#N in the "blocks" field of the
 #           lines it ticked, read once each, as "- #N: PROPOSAL": remove `blocked` (once nothing else
 #           blocks it), or add the blocked_by link the answer implies; closed, or could not be read.
-#           It changes nothing on them: the owner's yes applies it (issue-triage's plan).
+#           It changes no link and no `blocked`: the owner's yes applies it (issue-triage's plan).
+#           It does add one label to each open one, `from-decision` (#847): its work implements a
+#           recorded decision. A repository's own name for it is the line "from-decision<TAB>NAME" of
+#           labels.tsv in that repository's state dir. "labelled" and "not labelled" lines say which;
+#           a label that can't be added (the repository lacks it) is no failure of the decision.
 #   withdraw  closes a question nobody needs answered and prints the message that says so. One asked
 #           here has no id: name it by --issue and --question. Until it is answered or withdrawn,
 #           send refuses the same question on every issue. Refused (exit 3): no such open question
@@ -546,11 +550,21 @@ answer_question() {
   blocks="" unblock_proposal "$q_line"
 }
 
+# from_decision_label OWNER/REPO: what that repository calls `from-decision`. It reads the mapping in
+# place: orch_state_dir would make a state dir for a repository that only an issue reference names.
+from_decision_label() {
+  local root name="" f
+  orch_state_root_into root
+  f="$root/${1//\//__}/labels.tsv"
+  [[ ! -f "$f" ]] || name=$(awk -F'\t' '$1 == "from-decision" && $2 != "" { sub(/\r$/, "", $2); print $2; exit }' "$f")
+  echo "${name:-from-decision}"
+}
+
 # unblock_proposal LINES: the issues that wait on the decision just recorded, from the "blocks"
 # field of LINES (decisions.md lines) and --blocks, each with the unblock to propose. Reads each one
-# once; writes nothing. Nothing is printed when nothing waits.
+# once; its only write is the from-decision label on the open ones. Nothing is printed when nothing waits.
 unblock_proposal() {
-  local refs="" r rp n info out=""
+  local refs="" r rp n info out="" l done_="" failed=""
   for r in $( (printf '%s\n' "$1" | awk '{ n = split($0, f, " — "); for (i = 2; i <= n; i++) if (f[i] ~ /^blocks /) print substr(f[i], 8) }'
     printf '%s\n' "$blocks") | grep -oE '([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+' || true); do
     [[ "$r" != "$repo#"* ]] || r=${r#"$repo"}
@@ -562,15 +576,24 @@ unblock_proposal() {
     [[ -n "$rp" ]] || rp=$repo
     if ! info=$(exec 8>&-; orch_read_retry 3 gh issue view "$n" --repo "$rp" --json state,labels 2>/dev/null); then
       out+=$'\n'"- $r: could not be read; check it by hand"
+      continue
     elif [[ "$(jq -r '.state // "OPEN"' <<<"$info")" == CLOSED ]]; then
       out+=$'\n'"- $r: closed; nothing to unblock"
+      continue
     elif jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null; then
       out+=$'\n'"- $r: remove \`blocked\` if nothing else blocks it (open-blockers.sh --repo $rp $n)"
     else
       out+=$'\n'"- $r: no \`blocked\` label; add the blocked_by link the answer implies, if it makes $r wait on other work"
     fi
+    l=$(from_decision_label "$rp")
+    if jq -e --arg l "$l" '[.labels[]?.name] | index($l)' <<<"$info" >/dev/null ||
+      gh issue edit "$n" --repo "$rp" --add-label "$l" >/dev/null 2>&1 8>&-; then
+      done_+=$'\n'"labelled \`$l\`: $r"
+    else
+      failed+=$'\n'"not labelled \`$l\`: $r (does $rp have the label? issue-triage's plan makes it; then: gh issue edit $n --repo $rp --add-label '$l')"
+    fi
   done
-  printf 'waiting on this decision (propose; apply only with the owner'"'"'s yes):%s\n' "$out"
+  printf 'waiting on this decision (propose; apply only with the owner'"'"'s yes):%s\n' "$out$done_$failed"
 }
 
 # withdraw_here: withdraws the question asked in this chat, which has no relay id.

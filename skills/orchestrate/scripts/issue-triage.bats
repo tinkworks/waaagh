@@ -393,6 +393,32 @@ PY
   done
 }
 
+@test "audit and apply: from-decision is made in each repository that lacks it, but not where its own label file has a name for it (#847)" {
+  export ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state"
+  snap
+  "$PY" -I "$T" audit out >said
+  grep -qF "Shared label 'from-decision' to make in: o/api, o/web." said
+  jq -e '.labels == [{name: "from-decision", color: "0e8a16", description: "Implements a recorded owner decision",
+    repos: ["o/api", "o/web"]}]' out/mechanical.json
+  # o/web keeps its own label file: triage makes nothing there and says what the file lacks.
+  mkdir -p state/o__web
+  printf 'from-decision\tdecision-work\n' >state/o__web/labels.tsv
+  "$PY" -I "$T" audit out >said
+  grep -qF "o/web lacks the label 'decision-work', its own name for 'from-decision'" said
+  jq -e '.labels | map(.repos) == [["o/api"]]' out/mechanical.json
+  "$PY" -I "$T" merge plan.json out/mechanical.json
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  [ "$(grep -cE 'POST repos/[^/ ]+/[^/ ]+/labels ' "$GH_LOG")" -eq 1 ]
+  grep -q 'POST repos/o/api/labels .*from-decision' "$GH_LOG"
+  # Both have it now, in another case or under the repository's own name: nothing to declare.
+  jq '. + [{name: "From-Decision", description: null}, {name: "decision-work", description: null}]' fix/labels.json >l && mv l fix/labels.json
+  snap
+  "$PY" -I "$T" audit out >said
+  run ! grep -qi "from-decision" said
+  jq -e '.labels == []' out/mechanical.json
+}
+
 @test "audit: --since and --all choose what is judged, --shard-size and the epics how it is dealt (#827)" {
   snap
   shards() { # AUDIT_ARGS...: the numbers in each shard, as [[1,6],[2]]

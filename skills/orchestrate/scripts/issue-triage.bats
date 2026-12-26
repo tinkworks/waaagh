@@ -309,6 +309,15 @@ PY
   [ ! -e "$ORCHESTRATE_STATE_DIR/gh-no-graphql" ]
 }
 
+@test "snapshot: a repository with mutation in its name is read over GraphQL (#836)" {
+  sed 's#o/api#o/mutation-lab#g' "$FIX/api.json" >x && mv x "$FIX/api.json"
+  sed 's/name=api/name=mutation-lab/' bin/gh >x && cat x >bin/gh
+  run "$PY" -I "$T" snapshot out o/mutation-lab
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"o/mutation-lab: 7 open issues, no checkout"* ]]
+  [[ "$output" != *"over REST"* ]]
+}
+
 @test "snapshot: a partial read is an error, not a small tracker" {
   jq '.data.repository.issues.totalCount = 60' fix/api.json >fix/x && mv fix/x fix/api.json
   run "$PY" -I "$T" snapshot out o/api

@@ -48,15 +48,22 @@ case "$1 ${2:-}" in
     method="" fields=no graphql=no
     [[ "${2:-}" == graphql ]] && graphql=yes
     for ((i = 2; i <= $#; i++)); do
-      a=${!i} j=$((i + 1))
+      a=${!i} j=$((i + 1)) field=""
       case "$a" in
         -X | --method) method=${!j:-} ;;
         -X?*) method=${a#-X} ;;
         --method=*) method=${a#--method=} ;;
-        -f | -F | --field | --raw-field | --input)
-          fields=yes
-          [[ "$graphql" == no || "${!j:-}" != *mutation* ]] || not_read "$@" ;;
+        -f | -F | --field | --raw-field) fields=yes field=${!j:-} ;;
+        -f?* | -F?*) fields=yes field=${a#-?} ;;
+        --field=* | --raw-field=*) fields=yes field=${a#*=} ;;
+        --input | --input=*) fields=yes; [[ "$graphql" == no ]] || not_read "$@" ;;
       esac
+      # Only the query says what a GraphQL call does; a variable is data, and a repository's name can
+      # have "mutation" in it (#836). A query's file is read; stdin can't be checked here.
+      [[ "$graphql" == yes && -n "$field" ]] || continue
+      [[ "$field" == query=* || ! "$field" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+      [[ "$field" != *mutation* && "$field" != query=@- ]] || not_read "$@"
+      [[ "$field" != query=@* ]] || ! grep -q mutation "${field#query=@}" 2>/dev/null || not_read "$@"
     done
     [[ -z "$method" ]] || method=$(tr '[:lower:]' '[:upper:]' <<<"$method")
     if [[ "$graphql" == no ]]; then

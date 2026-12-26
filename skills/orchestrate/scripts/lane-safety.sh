@@ -2138,7 +2138,11 @@ git_reads() {
   local sub=$1 t o ch dry=no; shift
   [[ $via_xargs == no || -n "$xrepl" ]] || return 1
   case "$sub:${1:-}" in
-    worktree:list | submodule:status | sparse-checkout:list) return 0 ;;
+    worktree:list | sparse-checkout:list) return 0 ;;
+    rebase:--show-current-patch | am:--show-current-patch | am:--show-current-patch=*) (($# == 1)); return ;;
+    submodule:*) # Alone it is submodule status.
+      while [[ "${1:-}" == --quiet || "${1:-}" == -q || "${1:-}" == --cached ]]; do shift; done
+      case "${1:-}" in '' | status | summary) return 0 ;; *) return 1 ;; esac ;;
     # They take git log's and git diff's options: --output=F writes F, and any start of the name will do.
     stash:list | stash:show) dry=yes; shift ;;
     clean:* | rm:* | mv:* | apply:*) ;;
@@ -2153,7 +2157,10 @@ git_reads() {
       stash:--o*) return 1 ;;
       stash:*) ;;
       apply:--check | apply:--stat | apply:--numstat | apply:--summary | clean:--dry-run | rm:--dry-run | mv:--dry-run) dry=yes ;;
-      apply:--index | apply:--cached | apply:--reverse | apply:--verbose | apply:-[Rv3] | apply:--3way | apply:-p[0-9]*) ;;
+      apply:--index | apply:--cached | apply:--reverse | apply:--verbose | apply:-[Rvqz3] | apply:--3way | apply:-[pC][0-9]*) ;;
+      apply:--quiet | apply:--recount | apply:--unidiff-zero | apply:--allow-empty | apply:--ignore-whitespace | apply:--ignore-space-change) ;;
+      apply:-[pC]) [[ "${1:-}" =~ ^[0-9]+$ ]] || return 1; shift ;;
+      apply:--whitespace=* | apply:--directory=* | apply:--include=* | apply:--exclude=*) if [[ "$t" == *'$'* ]] || xin_holds "$t"; then return 1; fi ;;
       clean:--exclude) (($# == 0)) || shift ;;
       clean:--exclude=* | clean:--force | clean:--quiet | rm:--force | rm:--quiet | rm:--cached | rm:--ignore-unmatch | mv:--force | mv:--verbose) ;;
       apply:* | *:--*) return 1 ;;
@@ -6003,28 +6010,57 @@ interp_rest() {
     [[ "${l%%$'\036'*}" == sub && "${lines[k]:-}" == $'paren\036('* ]] || return 0
   done
 }
-# re_codew: code of an interpreter that may write, delete or run something (#768). An `open(` is
-# judged by its mode instead (code_opens).
-re_codew='rmtree|unlink|remove|rmdir|rename|truncate|system|popen|spawn|exec|eval|subprocess|shutil|[Ww]rite|chmod|chown|symlink|copy|move|rmSync|rm\(|FileUtils|`'
+# re_codew: code of an interpreter that may write, delete or run something (#768): whole names, so
+# removesuffix, copyright, executable? and symlink? are none of them. An `open(` is judged by its mode
+# instead (code_opens). re_codedyn: python that can look a name up in a string, or run one; then
+# re_codeany, any part of a word, counts in its strings too.
+re_codew='(^|[^A-Za-z0-9_])(rmtree|(unlink|rmdir|rename|truncate|chmod|chown|symlink|move|remove|copy|copyFile|rm|cp|write)Sync|unlink(at)?|remove(dirs|xattr|_dir|_file|_tree|_entry|_entry_secure)?|rmdirs?|renames?|f?truncate|system|popen[0-9]?|(posix_)?spawn[a-z]*|exec([vl]p?e?|File|FileSync|Sync)?|((instance|class|module)_)?eval|[A-Za-z_]*subprocess[A-Za-z_]*|make_archive|unpack_archive|([a-z_]*_)?(f|gz|sys|bin|p)?write[A-Za-z0-9_]*|createWriteStream|file_put_contents|[lf]?chmod(_R)?|[lf]?chown(_R)?|symlink(_to)?|copy(2|file|fileobj|tree|mode|stat|File|_file|_stream|_entry)?|move(_uploaded_file)?|FileUtils)([^A-Za-z0-9_?]|$)|(^|[^A-Za-z0-9_])rm *\(|os\.replace|`'
+re_codeany='rmtree|unlink|remove|rmdir|rename|truncate|system|popen|spawn|exec|eval|subprocess|shutil|[Ww]rite|chmod|chown|symlink|copy|move|os\.replace'
+re_codedyn='getattr|__import__|import_module|__dict__|__builtins__|vars|globals|locals|attrgetter|methodcaller|runpy|FunctionType|timeit|[Pp]rofile|Interpreter|pdb|doctest'
 # re_stdw: a write to stdout or stderr, which changes no file: sys.stdout.write(, process.stderr.write(.
 re_stdw='(^|[^A-Za-z0-9_])((sys\.|process\.|\$)?(stdout|stderr)|STDOUT|STDERR)(\.buffer)?\.write *\('
-re_open='open[^A-Za-z0-9_]*\('
+re_open='open(Sync)?[^A-Za-z0-9_]*\('
 # code_writes INTERPRETER CODE: CODE may write, delete or run something (re_codew, code_opens).
 code_writes() {
   local s=$2
   while [[ "$s" =~ $re_stdw ]]; do s=${s/"${BASH_REMATCH[0]}"/ (}; done
-  # Python's ast.literal_eval reads a literal and runs nothing.
-  [[ "$1" != python* ]] || s=${s//literal_eval/}
+  if [[ "$1" == python* ]]; then
+    # ast.literal_eval reads a literal and runs nothing; platform.system names the system; a copy()
+    # with no argument copies a list or a dict.
+    s=${s//literal_eval/} s=${s//platform.system/} s=${s//.copy()/}
+    if [[ "$s" =~ $re_codedyn ]]; then [[ ! "$s" =~ $re_codeany ]] || return 0
+    else py_unquote "$s"; s=$REPLY; fi
+  fi
   [[ ! "$s" =~ $re_codew ]] || return 0
   [[ "$2" =~ $re_open ]] || return 1
   code_opens "$1" "$2"
+}
+# py_unquote CODE: python CODE without its comments and what its strings say, in REPLY: a string names
+# nothing that runs (`compile(x, y, 'exec')`). All of CODE when it holds an f-string, whose text can be
+# code, or a string that does not end.
+py_unquote() {
+  REPLY=$(LC_ALL=C awk 'BEGIN { RS = "\001"; q = "\047" }
+    { code = $0; n = length(code); out = ""
+      for (p = 1; p <= n; p++) { ch = substr(code, p, 1)
+        if (ch == "#") { while (p < n && substr(code, p + 1, 1) !~ /[\r\n\035]/) p++; continue }
+        if (ch != "\"" && ch != q) { out = out ch; continue }
+        i = p; while (i > 1 && substr(code, i - 1, 1) ~ /[A-Za-z0-9_]/) i--
+        if (substr(code, i, p - i) ~ /^([fFtT][rR]?|[rR][fFtT])$/) exit 1
+        three = substr(code, p, 3) == ch ch ch; if (three) p += 2
+        for (p++; ; p++) { if (p > n) exit 1
+          c = substr(code, p, 1)
+          if (c == "\\") { p++; continue }
+          if (!three && c ~ /[\r\n\035]/) exit 1
+          if (c == ch && (!three || substr(code, p, 3) == ch ch ch)) { if (three) p += 2; break } }
+        out = out ch ch }
+      printf "%s", out }' <<<"$1") || REPLY=$1
 }
 # code_opens INTERPRETER CODE: an `open(` in CODE that may write or run something: its mode writes or is
 # no literal, or it is an open this does not know. Known to read, with no mode or a literal one that reads:
 #   python: open, urlopen, and open of io, codecs, gzip, bz2, lzma, tarfile and Image, whose mode comes
 #     second or as mode=; any other X.open(...), as Path(p).open('r'), whose mode comes first
 #   ruby: File.open; not a bare open, which runs a path that starts with |
-#   node: open of fs, fsp and promises; php: fopen and gzopen, with a mode
+#   node: open and openSync of fs, fsp and promises; php: fopen and gzopen, with a mode
 #   perl: open(F, '<', path) and open(F, '<path'); any other two-argument form takes the mode from the path
 # It fails closed: only awk's exit 3 says that every open reads.
 code_opens() {
@@ -6061,7 +6097,7 @@ code_opens() {
         if (name != "open") return 0
         if (recv != "" && recv !~ /^(io|codecs|gzip|bz2|lzma|tarfile|Image|builtins)$/) at = 1
       } else if (lang == "ruby") { if (name != "open" || recv != "File") return 0 }
-      else if (name != "open" || recv !~ /^(fs|fsp|promises)$/) return 0
+      else if ((name != "open" && name != "openSync") || recv !~ /^(fs|fsp|promises)$/) return 0
       np = 0
       for (i = 1; i <= na; i++) { v = a[i]
         if (v ~ /^[*&]/) return 0
@@ -6073,11 +6109,11 @@ code_opens() {
         if (++np == at && !rmode(v)) return 0 }
       return 1 }
     { code = $0; sub(/\n$/, "", code); n = length(code); p = 1
-      while (match(substr(code, p), /open[ \t\r\n\035]*\(/)) {
+      while (match(substr(code, p), /open(Sync)?[ \t\r\n\035]*\(/)) {
         b = p + RSTART - 1; p = b + RLENGTH
         # The whole name, then the receiver before its dot.
         i = b; while (i > 1 && substr(code, i - 1, 1) ~ /[A-Za-z0-9_$]/) i--
-        name = substr(code, i, b - i) "open"; recv = ""
+        name = substr(code, i, b - i) (substr(code, b + 4, 4) == "Sync" ? "openSync" : "open"); recv = ""
         while (i > 1 && substr(code, i - 1, 1) ~ /[ \t\r\n\035]/) i--
         if (i > 1 && substr(code, i - 1, 1) ~ /[.:>]/ && (substr(code, i - 1, 1) == "." || lang ~ /^(ruby|perl|php)/)) {
           j = i - 1; while (j > 1 && substr(code, j - 1, 1) ~ /[A-Za-z0-9_$]/) j--

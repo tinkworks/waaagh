@@ -202,6 +202,7 @@ rm -rf $W/scratch/batch'; allowed
   decide 'rm -rf /var/folders/zz/x/T/y/build-* 2>/dev/null' "$MAIN"; allowed
   decide 'rm -rf /tmp/x/1 2>/dev/null && echo ok' "$MAIN"; allowed
   # A registered lane's worktree (#768).
+  mkdir -p "$HOME/worktrees.noindex/r/lane" "$HOME/worktrees/r/lane"
   register_lane "$HOME/worktrees.noindex/r/lane"
   register_lane "$HOME/worktrees/r/lane"
   decide "rm -rf $HOME/worktrees.noindex/r/lane/target/sub 2>/dev/null" "$MAIN"; allowed

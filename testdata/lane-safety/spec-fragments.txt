@@ -190,3 +190,5 @@ worktree list
 submodule status
 clean -n
 apply --check
+compile(x, y, 'exec')
+rebase --show-current-patch

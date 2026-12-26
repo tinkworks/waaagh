@@ -269,10 +269,10 @@ each() {
   git -C "$MAIN" worktree add -q "$w/reg" -b reg
   mkdir -p "$w/reg/build" "$w/other/build"
   register_lane "$w/reg"
-  expect allow 'rm -rf /var/folders/cc/abc/T/x 2>/dev/null' "$MAIN"
+  expect allow 'rm -rf /var/folders/q0/abc/T/x 2>/dev/null' "$MAIN"
   expect allow 'rm -rf ~/worktrees/r/reg/build 2>/dev/null' "$MAIN"
   local c
-  for c in 'rm -rf /var/folders/cc/* 2>/dev/null' 'rm -rf /var/folders/cc/abc 2>/dev/null' 'rm -rf /var/folders/cc/abc/C/x 2>/dev/null' \
+  for c in 'rm -rf /var/folders/q0/* 2>/dev/null' 'rm -rf /var/folders/q0/abc 2>/dev/null' 'rm -rf /var/folders/q0/abc/C/x 2>/dev/null' \
     'rm -rf ~/worktrees/r/other/build 2>/dev/null' 'rm -rf ~/worktrees/r/reg/.git 2>/dev/null'; do
     expect ask "$c" "$MAIN" "[ls-silenced]"
   done
@@ -333,5 +333,33 @@ each() {
     "$l mv a -- -n; done < l" 'while read -r d o; do git -C "$d" apply --check "$o"; done < l' "$l reset --hard; done < l"
   # A clean whose tree the hook cannot see may be refused for another reason first.
   each deny "" "$l clean -f; done < l" "$l clean -fd -e -n; done < l" "$l clean -f -- -n; done < l" "$l clean -nf --no-dry-run; done < l" "$l clean -f -e n; done < l"
+  done_
+}
+
+@test "a name counts in interpreter code when it is a whole name that writes, not in a python string (#768)" {
+  local x='ls | xargs -I{}'
+  each allow "" "$x python3 -c \"compile(open('{}').read(), '{}', 'exec')\"" "$x python3 -c \"print('{}'.removesuffix('.py'))\"" \
+    "$x ruby -e \"puts File.executable?('{}')\"" "$x ruby -e \"puts File.symlink?('{}')\"" "$x python3 -c \"import json; print(json.load(open('{}'))['copyright'])\"" \
+    "$x python3 -c \"import json; print(json.load(open('{}'))['system'])\"" "$x python3 -c \"import platform; print('{}', platform.system())\"" \
+    "$x python3 -c \"import json; d = json.load(open('{}')).copy()\"" "$x python3 -c \"import shutil; print(shutil.which('{}'))\"" "$x python3 -c \"import os; os.path.islink('{}')  # don't remove\"" \
+    "$x python3 -c \"print('''it's a copy''', '{}')\"" "$x node -e \"console.log(fs.openSync('{}', 'r'))\"" "$x node -e \"console.log(process.execPath, '{}')\""
+  each deny "[ls-xargs-code]" "$x python3 -c \"import os; os.remove('{}')\"" "$x python3 -c \"import shutil; shutil.copyfile('a', '{}')\"" "$x python3 -c \"exec(open('{}').read())\"" \
+    "$x python3 -c \"exec(compile(open('{}').read(), '{}', 'exec'))\"" "$x ruby -e \"system '{}'\"" "$x python3 -c \"import os; os.replace('a', '{}')\"" "$x python3 -c \"import os; os.removedirs('{}')\"" \
+    "$x python3 -c \"import os; os.execv('{}', [])\"" "$x python3 -c \"import shutil as s; s.copytree('a', '{}')\"" "$x python3 -c \"import os; getattr(os, 'remove')('{}')\"" \
+    "$x python3 -c \"import os; list(map(os.unlink, ['{}']))\"" "$x python3 -c \"import os; print(f'{os.remove(\\\"{}\\\")}')\"" "$x python3 -c \"from pathlib import Path; Path('{}').write_text('x')\"" \
+    "$x python3 -c \"import timeit; timeit.timeit('os.remove(\\\"{}\\\")', 'import os')\"" "$x node -e \"fs.openSync('{}', 'w')\"" "$x node -e \"fs.unlinkSync('{}')\"" "$x node -e \"fs['unlinkSync']('{}')\"" \
+    "$x node -e \"fs.createWriteStream('{}')\"" "$x node -e \"fs.rm('{}', f)\"" "$x perl -e \"unlink '{}'\"" "$x php -r \"file_put_contents('{}', '');\"" \
+    "$x python3 -c \$'# \\'\\'\\'\\nimport os; os.remove(\"{}\")\\n# \\'\\'\\''" "$x python3 -c \$'# don\\'t\\nimport os; os.remove(\"{}\")'"
+  done_
+}
+
+@test "more git that changes nothing passes in a loop over directories (#768)" {
+  local l='while read -r d; do git -C "$d"'
+  each allow "" "$l submodule; done < l" "$l submodule --quiet status; done < l" "$l submodule summary; done < l" "$l submodule -q; done < l" \
+    "$l apply --check -p 1 ../x.patch; done < l" "$l apply --check --whitespace=nowarn ../x.patch; done < l" "$l apply --check -C1 --directory=a ../x.patch; done < l" \
+    "$l rebase --show-current-patch; done < l" "$l am --show-current-patch=diff; done < l"
+  each deny "[ls-xargs-git]" "$l submodule --quiet update; done < l" "$l submodule deinit -f a; done < l" "$l apply -p 1 ../x.patch; done < l" "$l apply --check -p --apply ../x.patch; done < l" \
+    "$l apply --check --reject ../x.patch; done < l" "$l apply --check --build-fake-ancestor=f ../x.patch; done < l" "$l rebase --abort; done < l" "$l rebase --show-current-patch main; done < l" \
+    "$l am --abort; done < l" 'while read -r d n; do git -C "$d" apply --check -p $n x.patch; done < l'
   done_
 }

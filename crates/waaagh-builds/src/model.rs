@@ -1,8 +1,8 @@
 //! Model test (tear-pbt, docs/build-scheduler.md section 4, "The model"): the daemon's loop driven
 //! by a fake clock and fake builds, each a list of phases `(seconds, parallelism, takes_tokens)`, with
 //! external load, lost connections, waiters that leave and come back, and FIFO reads that race the
-//! build, adopts (repeated, and over held ids and groups), and reads that take more than asked. After
-//! every step it checks:
+//! build, adopts (repeated, and over held ids and groups), reads that take more than asked, and samples
+//! whose busy cores could not be read. After every step it checks:
 //!
 //! 1. At every grant, alone grants included, `⌊E⌋ + Σ claim ≤ B`: outside load counts in whole cores,
 //!    so an alone grant, which takes `B`, waits for `E < 1` (the owner's decision of 2026-12-21).
@@ -18,7 +18,8 @@
 //!    it needs while another grant holds its key or a resource.
 //!    With a stream of short builds that never ends, a long one starts within `overdue` and the time
 //!    what runs then takes to end (`a_long_build_starts_within_a_bound_whatever_stream_and_load_it_meets`).
-//! 5. A grant is freed in the tick after its connection is closed and its group is empty, not before.
+//! 5. A grant is freed in the tick after its connection is closed and its group is empty, not before,
+//!    also when that tick's busy sample failed.
 //! 9. The tokens held (FIFO bytes, implicit tokens, tokens in use) and the pool sum to `B`, and to one
 //!    more for each build adopted with the pool empty, until as many came back (`over`). Each
 //!    grant physically holds what the ledger says it does, adopts included: the same adopt again
@@ -55,7 +56,7 @@ use waaagh_core::clock::{Clock, Fake};
 
 use crate::history::Estimate;
 use crate::protocol::{Adopt, GrantId, Kind, Priority};
-use crate::sched::{Config, Grant, GrantObservation, Holder, Observation, Spec, State, TokenMove, Waiter, Why, admit, rebalance};
+use crate::sched::{Config, Grant, GrantObservation, Held, Holder, Observation, Spec, State, TokenMove, Waiter, Why, admit, rebalance};
 
 #[derive(Clone, Debug)]
 struct Phase {
@@ -97,6 +98,8 @@ enum Act {
     Race(u32),
     /// The next reads for a new grant take this many bytes more than asked.
     OverRead(u32),
+    /// The host's busy cores can't be read in the next samples, this many.
+    NoBusy(u32),
     /// A build of an earlier daemon is adopted with this many cores.
     Adopt(BuildSpec, u32),
     /// The n-th adopt from the last is sent again, as a wrapper retrying on a dropped connection does.
@@ -162,6 +165,7 @@ fn acts() -> Gen<Vec<Act>> {
         (2, gens::u32_range(0..=16_000).map(Act::ExternalMem)),
         (2, gens::u32_range(0..=3).map(Act::Race)),
         (1, gens::u32_range(0..=2).map(Act::OverRead)),
+        (2, gens::u32_range(1..=20).map(Act::NoBusy)),
         (1, gens::tuple((build(), gens::u32_range(1..=16))).map(|(b, c)| Act::Adopt(b, c))),
         (1, gens::u32_range(0..=4).map(Act::AdoptAgain)),
         (1, gens::tuple((gens::u32_range(0..=4), gens::bool())).map(|(i, id)| Act::AdoptOver(i, id))),
@@ -189,6 +193,7 @@ fn memory_acts() -> Gen<Vec<Act>> {
         (1, sized(gens::u32_range(31_809..=50_000)).map(Act::Arrive)),
         (10, gens::u32_range(1..=30).map(Act::Run)),
         (1, gens::u32_range(0..=16_000).map(Act::ExternalMem)),
+        (1, gens::u32_range(1..=30).map(Act::NoBusy)),
         (1, gens::tuple((sized(gens::u32_range(10_000..=60_000)), gens::u32_range(1..=4))).map(|(b, c)| Act::Adopt(b, c))),
     ]);
     gens::vec(act, 0..=60)
@@ -275,6 +280,8 @@ struct World {
     passed: BTreeMap<GrantId, u32>,
     race: u32,
     over_read: u32,
+    /// Samples to come whose busy cores can't be read.
+    no_busy: u32,
     next_pgid: u32,
     /// Every adopt that was recorded, to send again.
     adopts: Vec<(Adopt, BuildSpec)>,
@@ -298,6 +305,10 @@ struct World {
     /// Builds over [`MEM`] less the floor that ran, once the state knew the host's memory.
     grew: usize,
     gave_back: usize,
+    /// Closed grants freed in a tick whose busy sample failed.
+    freed_no_busy: usize,
+    /// Such a tick had a waiter past the memory bound.
+    past_bound_no_busy: bool,
 }
 
 /// The hosts' cores, 16 most of the time.
@@ -365,6 +376,7 @@ impl World {
             passed: BTreeMap::new(),
             race: 0,
             over_read: 0,
+            no_busy: 0,
             next_pgid: 1000,
             adopts: Vec::new(),
             next_old: 0,
@@ -384,6 +396,8 @@ impl World {
             overdue_granted: 0,
             grew: 0,
             gave_back: 0,
+            freed_no_busy: 0,
+            past_bound_no_busy: false,
         }
     }
 
@@ -525,7 +539,7 @@ impl World {
     fn check(&self, step: usize) -> Result<(), String> {
         let s = &self.state;
         // 9: tokens conserved, physically and in the ledger.
-        let ledger: u32 = s.grants().map(crate::sched::Held::allot).sum::<u32>() + s.pool();
+        let ledger: u32 = s.grants().map(Held::allot).sum::<u32>() + s.pool();
         let b = s.cfg.budget() + s.over();
         if ledger != b || (s.over() > 0 && s.pool() > 0) {
             return Err(format!("step {step}: pool {} + Σ allot = {ledger}, not {b}, {} over", s.pool(), s.over()));
@@ -730,6 +744,10 @@ impl World {
                     self.over_read = *n;
                     Ok(())
                 }
+                Act::NoBusy(n) => {
+                    self.no_busy = *n;
+                    Ok(())
+                }
                 Act::Adopt(b, cores) => self.adopt(b, *cores, step).and_then(|()| self.check(step)),
                 Act::AdoptAgain(i) => self.adopt_again(*i, step).and_then(|()| self.check(step)),
                 Act::AdoptOver(i, by_id) => self.adopt_over(*i, *by_id, step).and_then(|()| self.check(step)),
@@ -920,14 +938,25 @@ impl World {
             self.builds.remove(&id);
             self.admit(step)?;
         }
-        self.state.observe(now, &obs);
+        let no_busy = self.no_busy > 0;
+        self.no_busy = self.no_busy.saturating_sub(1);
+        if no_busy {
+            self.state.observe_without_busy(&obs);
+        } else {
+            self.state.observe(now, &obs);
+        }
         self.sampled_external_mem = self.external_mem;
         self.overfull = resident > MEM;
         self.was_overfull |= self.overfull;
-        // 5: a closed connection with a live group is never freed; an empty one is freed now.
-        let should_free: Vec<GrantId> =
-            self.state.grants().filter(|g| !g.connected && !g.group_alive && g.pgid.is_some()).map(|g| g.id.clone()).collect();
-        let kept: Vec<GrantId> = self.state.grants().filter(|g| !g.connected && g.group_alive).map(|g| g.id.clone()).collect();
+        // 5: a closed connection with a live group is never freed; an empty one is freed now. By what was
+        // sampled, not by what the state kept of it; a grant made since then has a live group.
+        let alive = |g: &Held| obs.grants.get(&g.id).is_none_or(|o| o.group_alive);
+        let closed = || self.state.grants().filter(|g| !g.connected && g.pgid.is_some());
+        let should_free: Vec<GrantId> = closed().filter(|g| !alive(g)).map(|g| g.id.clone()).collect();
+        let kept: Vec<GrantId> = closed().filter(|g| alive(g)).map(|g| g.id.clone()).collect();
+        if no_busy {
+            self.freed_no_busy += should_free.len();
+        }
         let moves = self.state.tick(now);
         self.ended(&moves, step)?;
         let state = &self.state;
@@ -986,6 +1015,7 @@ impl World {
         let past = self.state.waiters().iter().filter(|w| w.mem_passed >= self.state.cfg.mem_pass_max).count();
         self.held_past_bound += usize::from(past > 0);
         self.two_past_bound |= past > 1;
+        self.past_bound_no_busy |= no_busy && past > 0;
         // A build without a jobserver holds its allot whatever it runs: its tokens are all "in use".
         for (id, b) in &mut self.builds {
             if !b.spec.jobserver
@@ -1102,6 +1132,9 @@ fn the_rules_keep_their_invariants() {
         if w.gave_back > 0 {
             cx.collect("gave back");
         }
+        if w.freed_no_busy > 0 {
+            cx.collect("freed without a busy sample");
+        }
         if w.overdue_granted > 0 {
             cx.collect("overdue granted");
         }
@@ -1122,6 +1155,7 @@ fn the_rules_keep_their_invariants() {
     .cover("never fits", 1.0)
     .cover("overdue granted", 0.25)
     .cover("gave back", 1.0)
+    .cover("freed without a busy sample", 0.25)
     .check();
 }
 
@@ -1144,10 +1178,14 @@ fn a_host_short_of_memory_keeps_the_bound_on_passing() {
         if w.was_overfull {
             cx.collect("more resident than the host has");
         }
+        if w.past_bound_no_busy {
+            cx.collect("past the bound without a busy sample");
+        }
     })
     .cover("held past the bound", 10.0)
     .cover("two past the bound", 2.0)
     .cover("more resident than the host has", 2.0)
+    .cover("past the bound without a busy sample", 2.0)
     .check();
 }
 

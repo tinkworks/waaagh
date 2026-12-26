@@ -71,6 +71,7 @@ skills/orchestrate/scripts/mek-check.sh	93
 skills/orchestrate/scripts/merge-pass.sh	80
 skills/orchestrate/scripts/merge-queue.sh	93
 skills/orchestrate/scripts/merge-sensitive.sh	95
+skills/orchestrate/scripts/new-tool.sh	95
 skills/orchestrate/scripts/open-blockers.sh	99
 skills/orchestrate/scripts/orphan-sweep.sh	85
 skills/orchestrate/scripts/outgoing-hook.sh	83

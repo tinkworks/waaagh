@@ -52,6 +52,7 @@ check scripts=true hooks/hooks.json
 check scripts=true models/README.md
 check scripts=true README.md
 check scripts=true docs/formal-verification.md
+check scripts=true docs/spec-review/new/New.tla
 check scripts=true .claude/settings.json
 check scripts=true .mcp.json
 check scripts=true .claude-plugin/marketplace.json

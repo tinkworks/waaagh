@@ -9,7 +9,7 @@ load selftest_pr_setup
   run "$SCRIPTS/pr-merge.sh" --repo o/r --pr 1 --head abcdef0
   [ "$status" -eq 0 ]
   [[ "$output" == "merged 1 feedface" ]]
-  grep -q 'pr merge 1 --repo o/r --squash --match-head-commit abcdef0123456789abcdef0123456789abcdef01$' "$FX/calls"
+  grep -q 'pr merge 1 --repo o/r --squash --match-head-commit abcdef0123456789abcdef0123456789abcdef01 --subject ' "$FX/calls"
   grep -q $'head=abcdef0123456789abcdef0123456789abcdef01\tmerged feedface' "$ORCHESTRATE_STATE_DIR/o__r/merges.log"
 }
 

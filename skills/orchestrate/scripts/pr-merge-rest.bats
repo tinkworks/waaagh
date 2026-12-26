@@ -36,7 +36,7 @@ graphql_tries() { [ -f "$FX/rest-calls" ] || { echo 0; return; }; grep -cE '^(pr
   [ "$status" -eq 0 ]
   [ "$output" = "merged 1 feedface" ]
   [ "$(cat "$FX/writes")" = "rest-merge 1 sha=$HEAD" ]
-  grep -q "^api -X PUT repos/o/r/pulls/1/merge -f merge_method=squash -f sha=$HEAD$" "$FX/rest-calls"
+  grep -q "^api -X PUT repos/o/r/pulls/1/merge -f merge_method=squash -f sha=$HEAD -f commit_title=" "$FX/rest-calls"
   [ "$(graphql_tries)" -eq 0 ]
   grep -q $'\tmerged feedface method=squash admin=no api=rest$' "$ST/merges.log"
   [ "$(jq -r '.state + " " + .api' "$J")" = "merged rest" ]

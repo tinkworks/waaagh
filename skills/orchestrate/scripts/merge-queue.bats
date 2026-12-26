@@ -21,7 +21,7 @@ load merge_queue_setup
   run mqr run-once
   [ "$status" -eq 0 ]
   [ "$(outcome a)" = merged ]
-  grep -q "pr merge 5 --repo o/r --squash --match-head-commit $(git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse refs/heads/a)$" "$FX/calls"
+  grep -q "pr merge 5 --repo o/r --squash --match-head-commit $(git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse refs/heads/a) --subject " "$FX/calls"
   git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse -q --verify refs/heads/a
 }
 
@@ -166,4 +166,12 @@ load merge_queue_setup
   [ "$(outcome a)" = blocked ]
   [[ "$output" == *"fail:build"* ]]
   [ "$(grep -c 'pr merge' "$FX/calls" || true)" -eq 0 ]
+}
+
+@test "the queue's squash commit is named from the PR, not from the branch's commits (#800)" {
+  wt a
+  enqueue a
+  run mqr run-once
+  [ "$(outcome a)" = merged ]
+  grep -qE 'pr merge 5 .* --subject .*#5\)? --body-file ' "$FX/calls"
 }

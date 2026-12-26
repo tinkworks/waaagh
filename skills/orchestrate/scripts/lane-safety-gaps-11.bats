@@ -213,6 +213,22 @@ each() {
   done_
 }
 
+@test "the rest of a [[ ]] pattern or an extglob word names no command, and what a shell runs after a ) is judged (#768)" {
+  each allow "" 'if [[ "$b" =~ ^(work|fix)/[0-9]+ ]]; then echo ok; fi' '[[ "$u" =~ ^(http|https)://[^/]+/x$ ]] && echo ok' 'grep -n foo @(a|b)/*.rs -l' \
+    '[[ $v =~ ^(v|V)[0-9]{1,3}$ ]] && echo ok' '[[ $v =~ ^((v|V)[0-9]{1,3}$|x)/[a-z]+ ]]' '[[ $b =~ ^(a|b)/[0-9]+-(c|d)/[a-z]+ ]]' '[[ $u =~ (a|b)/[0-9]+ ]]' \
+    'if [[ -n $b && src =~ ^(a|b)/[0-9]+ ]]; then ls; fi' $'[[ $b =~ ^(a|b)/[0-9]+ ||\n v1 =~ ^(v|V)[0-9]{1,3}$ ]]' 'while ! [[ $b == @(a|b)/* ]]; do ls; done' \
+    'case $x in a) [[ $b =~ ^(a|b)/[0-9]+ ]] && ls ;; esac' 'LC_ALL=C grep foo @(a|b) src/*.rs -l' 'git diff --stat @(a|b)/*.rs c' 'for f in @(a|b)/*.rs c; do echo "$f"; done' \
+    'diff <(sort a) out/*.txt -u' 'x=$([[ $b =~ ^(a|b)/[0-9]+ ]] && echo y)' "bash -c '[[ \$b =~ ^(a|b)/[0-9]+ ]]'"
+  each deny "[ls-cmd-expansion]" 'case x in x)/bin/r? -rf ~;; esac' 'case x in @(x))/bin/r? -rf ~;; esac' 'case x in (x)/bin/r? -rf ~;; esac' 'case x {(x)/bin/r? -rf ~;; }' \
+    'case x in [[) /bin/r? -rf ~;; esac' '[[ $b =~ ^(a|b)/[0-9]+ ]] && /bin/r? -rf ~' '[[ $b =~ ^(a|b)/c ]]; /bin/r? -rf ~' 'for x (a b) /bin/r? -rf ~' 'for x (a b)/bin/r? -rf ~' \
+    'function f() /bin/r? -rf ~' 'grep f () /bin/r? -rf ~' 'sudo /(bin)/r? -rf ~' 'env x(a)/bin/r? -rf ~' 'find . -exec /(bin)/r? -rf ~ \;' '> >(cat) /bin/r? -rf ~' \
+    'grep foo @(a|b)/c; /bin/r? -rf ~' 'grep foo @(a|b)/c | /bin/r? -rf ~' '(grep foo @(a|b))/bin/r? -rf ~' '[[ -n <(/bin/r? -rf ~) ]]' '[[ -n =(/bin/r? -rf ~) ]]' \
+    '[[ $(/bin/r? -rf ~) =~ ^(a|b)/c ]]' "'[[' a || /bin/r? -rf ~ ]]" '\[[ a || /bin/r? -rf ~ ]]' 'X=1 [[ a || /bin/r? -rf ~ ]]' 'X=(1) [[ a || /bin/r? -rf ~ ]]' \
+    'command [[ a || /bin/r? -rf ~ ]]' 'echo then [[ a && /bin/r? -rf ~ ]]' "sh -c '[[ a || /bin/r? -rf ~ ]]'" "fish -c 'grep x (ls)/bin/r? -rf ~'" $'[[ a\n/bin/r? -rf ~' \
+    'Y=1 a[1]=(b c) /bin/r? -rf ~'
+  done_
+}
+
 @test "silencing a group, a shell or the rest of the line silences the rm in it (#768)" {
   local c
   for c in '{ rm -rf ~/y; } 2>/dev/null' '(rm -rf ~/y) 2>/dev/null' 'bash -c "rm -rf ~/y" >/dev/null' 'exec 2>/dev/null; rm -rf ~/y' 'eval rm -rf ~/y 2>/dev/null' \

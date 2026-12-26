@@ -909,6 +909,10 @@ git config alias.x '!rm -rf ~'; git x	main	deny	git-alias	spec:167
 /bin/r? -rf x	main	ask	cmd-expansion	spec:170
 (( a*100/b > 90 ))	lane	allow	cmd-expansion	spec:170
 (( a*100/b > 90 ))	main	allow	cmd-expansion	spec:170
+[[ $b =~ ^(work|fix)/[0-9]+ ]]	lane	allow	cmd-expansion	spec:170
+[[ $b =~ ^(work|fix)/[0-9]+ ]]	main	allow	cmd-expansion	spec:170
+grep -n foo @(a|b)/*.rs -l	lane	allow	cmd-expansion	spec:170
+grep -n foo @(a|b)/*.rs -l	main	allow	cmd-expansion	spec:170
 { rm -rf ~/y; } 2>/dev/null	main	ask	silenced	spec:171
 { rm -rf ~/y; } 2>/dev/null	lane	deny	silenced	spec:171
 source <(kubectl completion bash)	lane	deny	stdin-procsub	spec:175

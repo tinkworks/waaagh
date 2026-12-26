@@ -2473,7 +2473,8 @@ git_env_note() {
 # $N, $@, $(...), a backquote; not $HOME, $PWD, $TMPDIR or $#, $?, $$, $!, $-), else 0 (#594): a
 # shell that reads such a word as code runs what the hook cannot see. A "paren\036(\036\036" or
 # "paren\036)\036\036" line marks a ( or ) (subshell, function, array, case pattern), its last field
-# a or e at the ( that opens the arithmetic of a (( )) or $(( )) (amatch); an
+# a or e at the ( that opens the arithmetic of a (( )) or $(( )) (amatch); a "pat\036c\036\036" or
+# "pat\036w\036\036" line, that the next command is the rest of a pattern (wkind); an
 # "op\036<operator>\036\036" line, an operator that ends no command (after a `)`); a
 # "bad\036<why>\036\036" line, an ANSI-C string the hook cannot decode as the shells do; a
 # "baddq\036<why>\036\036" line, a $"..." string; a "badhd\036<why>\036\036" line, a heredoc the
@@ -2540,6 +2541,12 @@ tokenize() {
     SUB = "\\$[(][A-Za-z0-9_ ./:,=+%@-]+[)]"
     VAR = "\\$(" NM "|[{]#?" NM "[}]|[?#@*0-9])"
     DQ = "\"([^\"\\\\`$]|\\\\[\"\\\\$nt]|" VAR "|" ARI "|" SUB ")*\""
+    # Pattern words (wkind): the keywords a command may start with, and commands that run none of their
+    # operands.
+    split("if then else elif do while until ! { time", w, " ")
+    for (k in w) SK[w[k]] = 1
+    split("ls cat head tail wc grep egrep fgrep rg sed awk jq sort uniq cut tr diff cmp comm stat file du echo printf test [ cp mv rm ln mkdir touch chmod tee basename dirname realpath readlink shasum sha256sum md5sum shellcheck bats", w, " ")
+    for (k in w) OPR[w[k]] = 1
     G = 0; B = 0; nd = 0; nh = 0; psn = 0; top = 0; nmk = 0
   }
   # plain(t): every shell reads t alike, each command in it is one that sets no variable, and its
@@ -2635,11 +2642,31 @@ tokenize() {
     if (have) {
       if (word != "{" && word != "}" && ((wb > 0 && substr(word, 1, 1) == "{") || wb < 0)) doubt("a { or } that only some shells read as a word of its own; put blanks around it")
       if (CT && top && word ~ /^-[A-Za-z]+$/ && substr(cts, cpos - length(word), length(word)) == word) { ps_a[++psn] = cpos - length(word); ps_b[psn] = cpos - 1; ps_t[psn] = ntok + 1 }
-      toks = toks (ntok ? US : "") word; xf = xf (wx ? "1" : "0"); qf = qf (wq ? "1" : "0"); ntok++; last = word; word = ""; have = 0
+      toks = toks (ntok ? US : "") word; xf = xf (wx ? "1" : "0"); qf = qf (wq ? "1" : "0"); ntok++; last = word
+      if (kp || db) wkind()
+      word = ""; have = 0
     }
     wx = 0; wq = 0; wb = 0
   }
   function put(r) { out[++nout] = r }
+  # wkind(): notes what the word just read makes of the words after it, for the pattern words the split
+  # at a ( or ) hands on as commands (#768): the rest of `^(a|b)/[0-9]+` or `@(a|b)/*.rs`.
+  # db: inside a [[ ]] that [[ opened as a keyword (unquoted, where a command starts), dbp the paren
+  # depth it opened at. hw: this command runs none of its operands (OPR, a git file command, the words
+  # of `for NAME in`). kp: 1 where a command starts, 2 after an assignment, 3 and 4 after for and its
+  # name, 5 after git, 0 once settled.
+  function wkind() {
+    if (db && word == "]]" && !wq) db = 0
+    if (kp == 1 && !wq && (word in SK)) return
+    if (kp == 1 && !wq && word == "[[") { db = 1; dbp = pd; kp = 0 }
+    else if (kp == 1 && !wq && word ~ /^(for|foreach|select)$/) kp = 3
+    else if (kp == 3) kp = 4
+    else if (kp == 4) { hw = word == "in" && !wq; kp = 0 }
+    else if (kp == 5) { hw = word ~ /^(add|checkout|commit|diff|grep|log|ls-files|mv|restore|rm|show|status)$/; kp = 0 }
+    else if (kp && isasg(word)) kp = 2
+    else if (kp && word == "git") kp = 5
+    else if (kp) { hw = word in OPR; kp = 0 }
+  }
   # doubt(why): from here on the shells do not all read the text alike, so what follows may be read
   # wrong: refused (#780). The first one is always seen: up to it every shell reads what the hook reads.
   function doubt(why) { put("badsub\036" why "\036\036") }
@@ -2796,11 +2823,17 @@ tokenize() {
       psn = 0
     }
     # QF (the dump, #641): a fifth field, one character per token, 1 when any of it is quoted.
+    # A "pat" line: the next command is pattern words, c in a [[ ]] (cs: it was open where they start), w
+    # the operands of a command after a group or a <( ) in it (ct).
+    if (ntok && !CT && !QF && (cs || ct) && toks ~ /[*?[{]/) put("pat\036" (cs ? "c" : "w") "\036\036")
     if (ntok) { put(term "\036" toks "\036" cmdsubs "\036" xf (QF ? "\036" qf : "")); for (k = 1; k <= nhd; k++) if (!hcm[k]) hcm[k] = nout }
     else if (term ~ /^(&&|\|\||\||&|;|nl)$/) put("op\036" term "\036\036")
+    # A [[ ]] runs on past && and ||, a line end after one, and a | in its parens; never past the rest.
+    if (db && term !~ /^(sub|&&|\|\|)$/ && !(term == "|" && pd > dbp) && !(term == "nl" && !ntok && lop ~ /^(&&|\|\|)$/)) db = 0
+    lop = term; cs = db; ct = 0; hw = 0; kp = 1
     toks = ""; ntok = 0; cmdsubs = ""; last = ""; xf = ""; qf = ""
   }
-  function optok(o) { flush(); toks = toks (ntok ? US : "") OP o; xf = xf "0"; qf = qf "0"; ntok++; last = OP o }
+  function optok(o) { flush(); kp = 0; toks = toks (ntok ? US : "") OP o; xf = xf "0"; qf = qf "0"; ntok++; last = OP o }
   # xvar(s, i): the $ at i begins an expansion the hook cannot spell out (#594).
   function xvar(s, i,   r, nm) {
     r = substr(s, i + 1)
@@ -3031,9 +3064,9 @@ tokenize() {
   # scan(s): the commands of s. Where << is a shift or a pattern, not a heredoc (#644 review): in an
   # arithmetic command (( )) (pa: the paren depth pd it opened at), $[ ] (sb) or ${ } (sbr); a <<
   # there (sh) followed by a line end before it closes is refused, as a heredoc might start there.
-  function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip, hq, hb, rb, r, p, e, nx, pd, pa, sb, sh, bq, bs, p0, am) {
+  function scan(s,   i, c, n, n2, sq, dq, hd, line, k, j, delim, strip, hq, hb, rb, r, p, e, nx, pa, sb, sh, bq, bs, p0, am, g) {
     sq = 0; dq = 0; word = ""; have = 0; toks = ""; ntok = 0; nhd = 0; wantdelim = 0; cmdsubs = ""; xf = ""; wx = 0; qf = ""; wq = 0; nout = 0
-    pd = 0; pa = 0; sb = 0; sbr = 0; sh = 0; wb = 0
+    pd = 0; pa = 0; sb = 0; sbr = 0; sh = 0; wb = 0; db = 0; dbp = 0; cs = 0; ct = 0; hw = 0; kp = 1; lop = ""
     for (i = 1; i <= length(s); i++) {
       c = substr(s, i, 1); n = substr(s, i + 1, 1); n2 = substr(s, i + 2, 1); cpos = i
       if (sq) {
@@ -3133,9 +3166,22 @@ tokenize() {
         am = ""
         if (c == "(" && n == "(" && !pa && !have && (ntok == 0 || last ~ /^(if|then|else|elif|do|while|until|!|\{|time|for)$/)) { pa = pd + 1; k = amatch(s, i + 2); if (k && substr(s, k + 1, 1) == ")") am = "a" }
         if (c == "(" && i == 1 && SAR) am = "e"
+        # The words after a group (not an empty one, a zsh function) belong to the command that holds it
+        # (wkind). A <( ), >( ) or zsh =( ) in a [[ ]] runs commands: no pattern until it closes.
+        if (have) flush()
+        g = (hw || ct) && n !~ /^[ \t\n)\\]?$/
+        k = pd
         if (c == "(") pd++; else if (pd) pd--
         if (pa && pd < pa) { pa = 0; if (!sb && !sbr) sh = 0 }
-        emit("sub"); put("paren\036" c "\036\036" am); continue
+        emit("sub"); put("paren\036" c "\036\036" am)
+        if (c == "(") {
+          gct[pd] = g; gps[pd] = i > 1 && index("<>=", substr(s, i - 1, 1)); gdb[pd] = db; gdp[pd] = dbp
+          if (gps[pd]) db = 0
+        } else if (k) {
+          ct = gct[k]; kp = 0
+          if (gps[k]) { db = gdb[k]; dbp = gdp[k] } else if (pd < dbp) db = 0
+        } else db = 0
+        cs = db; continue
       }
       if (c == "$" && n == "(") { i = grab(s, i + 2, ")", 0); word = word "$(...)"; have = 1; wx = 1; continue }
       if (c == "`") { i = grab(s, i + 1, "`", 0); word = word "$(...)"; have = 1; wx = 1; continue }
@@ -3251,8 +3297,9 @@ analyze() {
   # after `exec 2>/dev/null`; grp: what rd_sh and dest held when each open group started; grp_rd,
   # grp_ds: that of the group just closed (group_end); arr_at: the subshell level of an open array
   # `NAME=(`, whose words are no commands; ari_at: that of an open (( )) or $(( )), whose words are
-  # none either; last_words: the last command's (#768).
-  local sin_up=${sin_up:-} line_sil=${line_sil:-no} grp=() grp_rd=0 grp_ds=0 arr_at=-1 ari_at=-1 last_words=""
+  # none either; pat_at: yes for a command that is the rest of a pattern (tokenize's "pat");
+  # last_words: the last command's (#768).
+  local sin_up=${sin_up:-} line_sil=${line_sil:-no} grp=() grp_rd=0 grp_ds=0 arr_at=-1 ari_at=-1 pat_at=no last_words=""
   # ari_sh: what the shell that runs this text reads as arithmetic: yes, (( )) and $(( )); exp,
   # $(( )) alone, as sh may be dash, which runs (( )) as subshells; no, neither (fish). The caller of
   # a nested script says so in ari_next.
@@ -3358,6 +3405,11 @@ analyze() {
     if [[ "$term" == toolong ]]; then glob_refuse ls-out-of-time "the command" "too much to check; split it, or write a long text to a file first"; continue; fi
     # Text some shells read otherwise (tokenize's doubt, #780).
     if [[ "$term" == badsub ]]; then glob_refuse ls-subst "the command" "$rest: the shells do not all read what follows alike"; continue; fi
+    # Pattern words: [[ ]] is a keyword in bash and zsh alone, and fish runs what a ( ) holds.
+    if [[ "$term" == pat ]]; then
+      case "$ari_sh:$rest" in yes:* | exp:w) pat_at=yes ;; esac
+      continue
+    fi
     if [[ "$term" == mark || "$term" == cont ]]; then
       if ((cursub > 0)); then
         hold="$pipe_at$US$cur$US$cwd_lost$US$cdepth$US$ch_cd$US$ch_any$US$ch_or$US$ch_exit$US$ch_pipe$US$func_seen$US$fs_calm$US${dstack[*]:-}$US${sv_cur[*]:-}$US${sv_lost[*]:-}$US${sv_ch[*]:-}"$'\036'
@@ -3482,6 +3534,7 @@ analyze() {
     plain=yes calm=no cd_moved="" cd_unsure="" mk_new=()
     if ((${#worlds[@]})); then may_judge
     else analyze_simple "$term" "$cur" "$depth" "${toks[@]}"; fi
+    pat_at=no
     [[ -z "$cd_moved" ]] || may_cd
     ((cursub > 0)) || mk_step "$term" "${toks[@]}"
     if ((cursub == 0)); then
@@ -6074,9 +6127,10 @@ analyze_simple() {
     fi
   fi
   # A brace expansion or a glob makes the command word (`{rm,-rf,~}`, `/bin/r? -rf ~`; #768), but in an
-  # array, arithmetic (`(( a*100/b > 90 ))`) or a case pattern (a word with no operand). The brace's words are judged as the command; a
-  # glob is refused when it names a path, or matches a file here.
-  if ((arr_at < 0 && ari_at < 0)); then
+  # array, arithmetic (`(( a*100/b > 90 ))`), the rest of a pattern (`^(a|b)/[0-9]+`, pat_at) or a case
+  # pattern (a word with no operand). The brace's words are judged as the command; a glob is refused
+  # when it names a path, or matches a file here.
+  if ((arr_at < 0 && ari_at < 0)) && [[ $pat_at == no ]]; then
     if [[ "${args[i]}" == *'{'*[,.]*'}'* ]]; then
       local prc=0
       pre_words "${args[i]}" "$base" "$um" || prc=$?

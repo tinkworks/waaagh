@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 # models/check-all.sh and models/stale-guard.sh (#487): the model checker as a CI gate and the
-# stale-model guard. Temp git repos and a stub checker stand in for TLC; no java is needed.
+# stale-model guard; models/parse-all.sh (#840). Temp git repos and stubs stand in for TLC and tlala.
 # Run: bats models.bats
 
 setup() {
@@ -447,4 +447,79 @@ STUB
   MODELS_CHECK_CMD=$T/stub run "$REPO/models/check-all.sh" --tier all
   [ "$status" -eq 0 ]
   [[ "$output" == *"PASS:"* ]]
+}
+
+# --- parse-all ---------------------------------------------------------------------------------
+
+# A root with two specs, and a stub tlala that exits with the code in the spec's first line.
+parse_root() {
+  P=$T/p
+  mkdir -p "$P/models/a" "$P/docs/b"
+  echo 0 >"$P/models/a/A.tla"
+  echo 0 >"$P/docs/b/B.tla"
+  cat >"$T/tlala" <<'STUB'
+#!/usr/bin/env bash
+[[ $1 == parse && $# == 2 ]] || exit 2
+echo "$2: stub says"
+exit "$(head -n 1 "$2")"
+STUB
+  chmod +x "$T/tlala"
+}
+parse_all() { TLALA=$T/tlala run "$REPO/models/parse-all.sh" --root "$P"; }
+
+@test "parse-all: every spec under models/ and docs/ is parsed (#840)" {
+  parse_root
+  parse_all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"exit 0 models/a/A.tla"* ]]
+  [[ "$output" == *"exit 0 docs/b/B.tla"* ]]
+  [[ "$output" == *"PASS: 2 specs, 0 not read by tlala yet, 0 failed"* ]]
+}
+
+@test "parse-all: exit 4 is reported with tlala's message, not failed (#840)" {
+  parse_root; echo 4 >"$P/models/a/A.tla"
+  parse_all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"unread exit 4 models/a/A.tla"* ]]
+  [[ "$output" == *"| models/a/A.tla: stub says"* ]]
+  [[ "$output" == *"1 not read by tlala yet, 0 failed"* ]]
+}
+
+@test "parse-all: any other exit fails, and the other specs still run (#840)" {
+  parse_root
+  local rc
+  for rc in 1 2 3 101; do
+    echo "$rc" >"$P/docs/b/B.tla"
+    parse_all
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL   exit $rc docs/b/B.tla"* ]]
+    [[ "$output" == *"exit 0 models/a/A.tla"* ]]
+  done
+}
+
+@test "parse-all: no tlala, no specs or a bad argument exits 2 (#840)" {
+  parse_root
+  TLALA=$T/none run "$REPO/models/parse-all.sh" --root "$P"
+  [ "$status" -eq 2 ]
+  run "$REPO/models/parse-all.sh" --root
+  [ "$status" -eq 2 ]
+  run "$REPO/models/parse-all.sh" --nope
+  [ "$status" -eq 2 ]
+  rm "$P/models/a/A.tla" "$P/docs/b/B.tla"
+  parse_all
+  [ "$status" -eq 2 ]
+}
+
+@test "parse-all: models/README.md lists exactly the repo's specs, at the workflow's tlala version (#840)" {
+  local version
+  (cd "$REPO" && find models docs -name '*.tla' | LC_ALL=C sort) >"$T/specs"
+  sed -n 's/^| `\([^`]*\.tla\)` | [04] | .*/\1/p' "$REPO/models/README.md" | LC_ALL=C sort >"$T/rows"
+  diff "$T/specs" "$T/rows"
+  # An exit 4 needs its tlala issue.
+  run awk -F'|' '/^\| `[^`]*\.tla` / && $3 + 0 == 4 && $4 !~ /tinkworks\/tlala/' "$REPO/models/README.md"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  version=$(sed -n 's/^ *TLALA_VERSION: //p' "$REPO/.github/workflows/models.yml")
+  [ -n "$version" ]
+  grep -qF "Exit codes with tlala $version," "$REPO/models/README.md"
 }

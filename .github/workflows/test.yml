@@ -231,6 +231,10 @@ jobs:
           [[ "$text" == 'Push with [ERK:'*'] now.' ]]
           test "$(out check --what brief <<<"$text")" = "$text"
           if grep -rqF -- "$key" "$ORCHESTRATE_STATE_DIR"; then echo "the key was kept" >&2; exit 1; fi
+          # The hook on Hive's tools: an ordinary launch passes, one with the key is denied.
+          hook() { jq -cn --arg g "$1" '{tool_name: "mcp__hive__hive_launch_session", tool_input: {goal: $g, name: "o/r#7: fix", repoUrl: "https://github.com/o/r", branch: "work/7-fix", idempotencyKey: "waaagh-o-r-7-1", workerOptions: {delivery: "pull-request"}}}' | skills/orchestrate/scripts/outgoing-hook.sh; }
+          test -z "$(hook 'Fix the docs.')"
+          test "$(hook "Push with $key now." | jq -r .hookSpecificOutput.permissionDecision)" = deny
       # Every spectra JSON field the scripts read (skills/orchestrate/spectra-contract.tsv, #370), run
       # against the release above: a field spectra renames or drops fails here. Read-only commands
       # under a scratch directory in the checkout (one idle process and a JVM, stopped on exit).

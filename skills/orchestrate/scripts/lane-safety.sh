@@ -1437,7 +1437,8 @@ blind_why="a setter in the command names a variable the hook cannot read (declar
 # from what the hook cannot see (a pipe, a file, $(...)), as xargs reads its input. may_n, may_v: the
 # values a name may hold where subst_var does not know it for certain: a for loop's literal words, and
 # (may_set) an assignment after && or in a compound command, or one of export, declare and the like.
-read_vars=" " may_n=() may_v=()
+# may_part: the names with a value left out of may_n, so what is there is not all they may hold.
+read_vars=" " may_n=() may_v=() may_part=" "
 note_loop() {
   local w nm
   while (($#)); do
@@ -1469,7 +1470,8 @@ note_loop() {
     export | declare | typeset | local | readonly) shift; may_set "$@" ;;
   esac
 }
-# may_set WORD...: each NAME=VALUE among WORDs whose value the hook can spell out goes to may_n, may_v.
+# may_set WORD...: each NAME=VALUE among WORDs whose value the hook can spell out goes to may_n, may_v;
+# the NAME of one it cannot goes to may_part.
 may_set() {
   local w
   for w in "$@"; do
@@ -1478,7 +1480,7 @@ may_set() {
     [[ "$w" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.+)$ ]]
     may_n+=("${BASH_REMATCH[1]}") may_v+=("${BASH_REMATCH[2]}")
     ! subst_word "${BASH_REMATCH[2]}" "$cur" || may_v[${#may_v[@]}-1]=$sw
-    [[ "${may_v[${#may_v[@]}-1]}" != *['$`']* ]] || { unset "may_n[${#may_n[@]}-1]" "may_v[${#may_v[@]}-1]"; }
+    [[ "${may_v[${#may_v[@]}-1]}" != *['$`']* ]] || { may_part+="${may_n[${#may_n[@]}-1]} "; unset "may_n[${#may_n[@]}-1]" "may_v[${#may_v[@]}-1]"; }
   done
 }
 # loop_only: a loop's body starts (its `do`) whose name lo_nm holds only the loop's words, the entries
@@ -1512,8 +1514,9 @@ from_read() {
 # known_value TEXT: adds to value_hint what to write for each $NAME or ${NAME} in TEXT, text the hook
 # refused as unread though the command itself sets NAME to one or a few literals (#704). Advice only:
 # the rewritten command is judged afresh. So NAME need not be known for certain (after &&, in a loop
-# or a nested script), but nothing for one set in another place too, filled by read or $(...), or
-# with a value of other than plain characters. A value that is no absolute path is named only where
+# or a nested script), but nothing for one set in another place too, filled by read or $(...),
+# with a value the hook cannot spell out (may_part: the ones named would pass for all of them), or
+# with one of other than plain characters. A value that is no absolute path is named only where
 # NAME is the whole of TEXT (a program's name, a script): elsewhere it may be any text, a token too.
 # Never for a path to delete (unread_path, dynamic scope): unquoted, `my dir` would be two.
 value_hint=""
@@ -1523,7 +1526,7 @@ known_value() {
   local names=(${var_names[@]+"${var_names[@]}"} ${may_n[@]+"${may_n[@]}"})
   local values=(${var_vals[@]+"${var_vals[@]}"} ${may_v[@]+"${may_v[@]}"})
   for n in ${names[@]+"${names[@]}"}; do
-    [[ "$seen" != *" $n "* ]] || continue
+    [[ "$seen" != *" $n "* && "$may_part" != *" $n "* ]] || continue
     seen+="$n "
     re="\\\$($n([^A-Za-z0-9_]|\$)|[{]${n}[}])"
     [[ "$text" =~ $re ]] && ! from_read "\$$n" && [[ "$(bare_count "$n")" == 1 ]] || continue

@@ -88,6 +88,7 @@ hints() {
   local c
   # shellcheck disable=SC2016 # the commands hold their own expansions
   for c in '$G x' 'G=$(cat f); $G x' 'read G <f; $G x' 'true && G=/a; G=/b; $G x' '$G x; G=/a' 'true && GH=/a; $G x' \
+    'for b in /bin/ls "$x"; do $b; done' 'for b in "$x" /bin/ls; do $b; done' \
     'for b in /bin/ls /a/*; do $b; done' 'for b in /1 /2 /3 /4 /5; do $b; done' 'true && F="/a b"; rm -rf "$F"' \
     'true && F="my dir"; rm -rf "$F"' 'true && F=sub; rm -rf "$F"' \
     'true && T=s3cret; bash -c "/abs/tool --token $T"'; do

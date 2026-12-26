@@ -255,6 +255,27 @@ STUB
   [ "$(grep -c 'thread=71020' "$ORCHESTRATE_STATE_DIR/o__r/thread-actions.log" || true)" -eq 0 ]
 }
 
+@test "thread-resolve: a reply with a key posts and resolves nothing; without erk only a REST session posts, and says so (#759)" {
+  cloud
+  tr_() { "$SCRIPTS/thread-resolve.sh" --thread 71010 --pr 71 --repo o/r "$@"; }
+  local key; key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+  run tr_ --reply "It logs in with $key."
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"reply on thread 71010"*"line 1 column 17 "*"reply again without the secret"* && "$output" != *"$key"* ]]
+  # This state root remembers that GraphQL was refused, which does not make it a cloud session.
+  [ -f "$MEMO" ] || echo "$ORCHESTRATE_NOW" >"$MEMO"
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run tr_ --reply "Tracked in #300."
+  [ "$status" -eq 12 ]
+  ERK_STUB_FAIL=1 ORCHESTRATE_GH_API=rest run tr_ --reply "Tracked in #300."
+  [ "$status" -eq 12 ]
+  [ ! -s "$FX/writes" ]
+  [ ! -s "$ORCHESTRATE_STATE_DIR/o__r/thread-actions.log" ]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" ORCHESTRATE_GH_API=rest run tr_ --reply "Tracked in #300."
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"reply on thread 71010 was not scanned"*"resolved 71010 pr=71" ]]
+  [ "$(cat "$FX/writes")" = "$(printf 'rest-reply 71010\nrest-resolve 71010')" ]
+}
+
 @test "thread-resolve: a GraphQL node id where GraphQL is refused is exit 4, pointing at the REST id" {
   cloud
   run "$SCRIPTS/thread-resolve.sh" --thread PRRT_iss --repo o/r

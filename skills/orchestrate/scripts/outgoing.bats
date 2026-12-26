@@ -218,3 +218,21 @@ no_key() {
   [ "$status" -eq 3 ]
   [[ "$output" == *"render lines 3 look like a credential"* ]]
 }
+
+@test "decision.sh send --here writes and shows no question with a key, and the queue doesn't suggest it" {
+  local ask=(send --repo o/r --issue 7 --option "yes: it leaked" --option "no: it is a test key" --blocks none --meanwhile nothing --here)
+  run "$SCRIPTS/decision.sh" "${ask[@]}" --question "Rotate $KEY?"
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"decision question"*"ask again without the secret"* ]]
+  no_key
+  [ ! -s "$STATE/decisions.md" ]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run "$SCRIPTS/decision.sh" "${ask[@]}" --question "Rotate it?"
+  [ "$status" -eq 12 ]
+  [ ! -s "$STATE/decisions.md" ]
+  local q="$BATS_TEST_TMPDIR/queue.md"
+  "$SCRIPTS/tick.sh" set decisions-go-to decisions --quote "ask me there" --repo o/r >/dev/null
+  "$SCRIPTS/decision-queue.sh" add --file "$q" --repo o/r --question "Rotate it?" --option "a: x" --option "b: y" --blocks "#7"
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run "$SCRIPTS/decision-queue.sh" ask --file "$q"
+  [ "$status" -eq 12 ]
+  [[ "$output" == *"q1 not marked"* && "$output" != *"--here"* ]]
+}

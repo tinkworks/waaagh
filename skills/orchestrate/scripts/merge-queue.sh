@@ -23,6 +23,9 @@
 #   add       --id ID --worktree DIR --branch B --title T --body-file F [--requires ID,ID|-|auto]
 #             Appends a row to <state dir>/merge-queue/queue.tsv. A duplicate id is refused.
 #             `--requires auto` depends on the queued item whose branch is `parent B`.
+#             The title and body are scanned with erk (#759): a finding queues nothing (exit 11), as
+#             does a text that could not be scanned (exit 12). run-once scans them again before it
+#             opens the PR: a finding is `error`, no scan is `waiting`.
 #   run-once  Refresh main health (reported as `main: ...`; red or unknown holds nothing,
 #             forward-fix.md), then process eligible items in file order, serially, until the
 #             pass ends. An item runs when it has no outcome (or `waiting` or `held`) and every id
@@ -110,6 +113,8 @@ set -euo pipefail
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority normal
 
 case "${1:-}" in -h | --help) orch_usage; exit 0 ;; -*) echo "merge-queue.sh: unknown argument: $1" >&2; exit 2 ;; esac
@@ -301,6 +306,8 @@ case "$cmd" in
       requires=$(awk -F'\t' -v p="$p" '$3 == p {print $1; exit}' "$queue")
       [[ -n "$p" && -n "$requires" ]] || { echo "refused: no queued parent for $branch" >&2; exit 3; }
     fi
+    # A body not written yet is scanned by run-once only.
+    outgoing_refuse "title and body of $id" "$title"$'\n\n'"$(file_of "$body")" "add it again without the secret" || exit $?
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$worktree" "$branch" "$title" "$body" "$requires" >>"$queue"
     echo "queued $id (requires $requires)"
     ;;
@@ -469,6 +476,13 @@ case "$cmd" in
           printf '%s\n' "$mpr" >"$qdir/$qid.pr"
           set_outcome "$qid" merged "PR $mpr (already merged at ${local_head:0:9})"; continue
         fi
+        # The body file can have changed since add (#759).
+        orc=0; outgoing_refuse "title and body of $qid" "$qtitle"$'\n\n'"$(file_of "$qbody")" "take it out of $qbody and retry $qid" 2>>"$log" || orc=$?
+        case "$orc" in
+          0) ;;
+          "$OUTGOING_HELD") set_outcome "$qid" error "no PR opened: erk found what looks like a secret in its title or body, see $log"; continue ;;
+          *) set_outcome "$qid" waiting "no PR opened: its title and body could not be scanned with erk, see $log"; continue ;;
+        esac
         # A create whose response was lost may still have opened the PR: look before reporting.
         gh pr create --repo "$repo" --head "$qbranch" --base "$base" --title "$qtitle" --body-file "$qbody" >>"$log" 2>&1 ||
           echo "pr create failed; checking whether it was created anyway" >>"$log"

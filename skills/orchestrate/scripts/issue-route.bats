@@ -261,3 +261,34 @@ JSON
     [ "$output" = "unverified: issue 7 could not be read" ]
   done
 }
+
+@test "a local-work comment with a key changes nothing; without erk only a REST session posts, and says so (#759)" {
+  local key; key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+  local set=(set --issue 4 --route needs-local:macos-xcode --requires "a Mac")
+  echo cloud-ready >"$FX/labels"
+  run ir "${set[@]}" --what "log in with $key"
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"comment on #4"*"route it again without the secret"* && "$output" != *"$key"* ]]
+  ORCHESTRATE_GH_API=rest run ir "${set[@]}" --what "log in with $key"
+  [ "$status" -eq 11 ]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ir "${set[@]}" --what "archive it"
+  [ "$status" -eq 12 ]
+  # A GraphQL refusal remembered on this state root reads over REST too, but is no cloud session.
+  local memo="$ORCHESTRATE_STATE_DIR/gh-no-graphql"
+  mkdir -p "${memo%/*}"; echo "${ORCHESTRATE_NOW:-$(date +%s)}" >"$memo"
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ir "${set[@]}" --what "archive it"
+  [ "$status" -eq 12 ]
+  rm "$memo"
+  ERK_STUB_FAIL=1 ORCHESTRATE_GH_API=rest run ir "${set[@]}" --what "archive it"
+  [ "$status" -eq 12 ]
+  [ "$(cat "$FX/labels")" = cloud-ready ]
+  [ ! -s "$FX/comments" ]
+  # A route with no comment has no text to scan.
+  : >"$FX/labels"
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ir set --issue 4 --route cloud-ready
+  [ "$status" -eq 0 ]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" ORCHESTRATE_GH_API=rest run ir "${set[@]}" --what "archive it"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"was not scanned"* ]]
+  [[ "$(cat "$FX/comments")" == "Local work needed: archive it."* ]]
+}

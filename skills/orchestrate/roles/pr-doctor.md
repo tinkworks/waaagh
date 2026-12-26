@@ -37,7 +37,8 @@ Your prompt gives: the PR numbers and their worktrees, and the feedback policy (
    **Optional findings after the fix round** (`{{SCRIPTS}}/../review-rounds.md`). An `optional`
    thread (an optional marker: yellow or purple circle, "(optional)") after round 1 is answered,
    not fixed: `{{SCRIPTS}}/review-followup.sh decline --repo {{REPO}} --pr <n> --thread <id>
-   --reason "<why it can wait>"` replies and resolves it. Never start a second fix round for one.
+   --reason "<why it can wait>"` replies and resolves it (exit 11: erk found a secret in the reason,
+   give it without; 12: it was not scanned, report it). Never start a second fix round for one.
 3. **Base.** Branch conflicts with or lacks `{{BASE}}` and its checks ran on a stale base: merge
    `origin/{{BASE}}` in (never rebase, never force-push), locally, so it goes out in the fix
    pass's one push (step 6), never as a push of its own. Generated-file conflicts

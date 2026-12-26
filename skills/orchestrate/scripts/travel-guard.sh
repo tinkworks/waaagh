@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # The travel guard (#268): a repository ruleset that makes GitHub refuse any merge to the default
-# branch without a success `orchestrate/review` commit status posted by the App whose ID is given (tinkworks-bot on tinkworks, waaagh-bot elsewhere; #771). On only
+# branch without a success `orchestrate/review` commit status posted by the repository's App
+# (tinkworks-bot on tinkworks, waaagh-bot elsewhere; #771). On only
 # while traveling, so cloud merges are guarded by GitHub itself even if the orchestrator has a bug;
 # off at home, where local merges do not post that status. Run it on the host, as the owner (it
 # needs admin on the repository): `on` when the trip starts, `off` on return.
 #
 # Usage: travel-guard.sh <on|off|status> [--repo OWNER/REPO] [--app-id N]
-#   on      create the ruleset "waaagh travel guard" (or set an existing one to active)
+#   on      create the ruleset "waaagh travel guard" (or set an existing one to active, requiring
+#           the App's status: it may have been made for another App)
 #   off     set it to disabled; the ruleset is kept for the next trip
 #   status  print `on`, `off` or `absent`, and the ruleset id
-#   --app-id  the App that must post the status (default $WAAAGH_APP_ID; needed for `on`)
+#   --app-id  the App that must post the status (`on` only). Default: the repository's App's
+#           ID (_lib.sh's orch_app_id_into); $WAAAGH_APP_ID when ORCHESTRATE_APP_LOGIN names another App
 # Exit: 0 done | 3 the rulesets could not be read or written | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -23,7 +26,7 @@ export WAAAGH_GH_SHIM=off
 
 op=${1:-}
 case "$op" in on | off | status) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
-repo="" app=${WAAAGH_APP_ID:-}
+repo="" app=""
 while (($#)); do
   case "$1" in
     --repo) repo=${2:-}; shift 2 ;;
@@ -32,8 +35,10 @@ while (($#)); do
     *) echo "travel-guard.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-[[ "$op" != on || "$app" =~ ^[1-9][0-9]*$ ]] || { echo "travel-guard.sh: on needs --app-id (or WAAAGH_APP_ID)" >&2; exit 2; }
+[[ "$op" != on || -z "$app" || "$app" =~ ^[1-9][0-9]*$ ]] || { echo "travel-guard.sh: --app-id needs a number" >&2; exit 2; }
 repo=$(orch_repo "$repo")
+[[ "$op" != on || -n "$app" ]] || orch_app_id_into app "$repo" ||
+  { echo "travel-guard.sh: the ID of $ORCHESTRATE_APP_LOGIN is not known: on needs --app-id (or WAAAGH_APP_ID)" >&2; exit 2; }
 NAME="waaagh travel guard"
 fail() { echo "travel-guard.sh: $1" >&2; exit 3; }
 
@@ -47,17 +52,20 @@ if [[ "$op" == status ]]; then
   exit 0
 fi
 
-enforcement=$([[ "$op" == on ]] && echo active || echo disabled)
-if [[ -z "$id" ]]; then
-  [[ "$op" == on ]] || { echo "absent (nothing to turn off)"; exit 0; }
-  body=$(jq -n --arg n "$NAME" --argjson app "$app" '{name: $n, target: "branch", enforcement: "active",
-    conditions: {ref_name: {include: ["~DEFAULT_BRANCH"], exclude: []}},
+if [[ "$op" == on ]]; then
+  body=$(jq -n --argjson app "$app" '{enforcement: "active",
     rules: [{type: "required_status_checks", parameters: {strict_required_status_checks_policy: false,
       required_status_checks: [{context: "orchestrate/review", integration_id: $app}]}}]}')
+else
+  body='{"enforcement": "disabled"}'
+fi
+if [[ -z "$id" ]]; then
+  [[ "$op" == on ]] || { echo "absent (nothing to turn off)"; exit 0; }
+  body=$(jq --arg n "$NAME" '. + {name: $n, target: "branch",
+    conditions: {ref_name: {include: ["~DEFAULT_BRANCH"], exclude: []}}}' <<<"$body")
   out=$(gh api -X POST "repos/$repo/rulesets" --input - <<<"$body" 2>&1) || fail "creating the ruleset failed: ${out:0:300}"
   echo "on id=$(jq -r .id <<<"$out") (created)"
   exit 0
 fi
-body=$(jq -n --arg e "$enforcement" '{enforcement: $e}')
 out=$(gh api -X PUT "repos/$repo/rulesets/$id" --input - <<<"$body" 2>&1) || fail "updating ruleset $id failed: ${out:0:300}"
 echo "$op id=$id"

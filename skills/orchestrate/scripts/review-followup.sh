@@ -42,7 +42,8 @@
 # Exit: 0 ok (or would) | 2 usage | 3 refused (thread not on the PR or ignored, --append issue not open, or
 #       decline of a thread with no optional marker) |
 #       4 a read failed | 5 a write failed (rerun finishes it) | 9 outcome unknown (rerun reconciles) |
-#       file: 11 held, 12 not scanned (no erk): nothing was posted
+#       file: 11 held, 12 not scanned (no erk): nothing was posted | decline: 11 erk found a secret in
+#       the reason (give it again without the secret), 12 not scanned: nothing was posted
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac

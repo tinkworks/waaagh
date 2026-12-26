@@ -308,3 +308,24 @@ load travel-cycle-common
   : >"$FX/calls"; cyc
   [ "$(calls 'issues -f title=')" -eq 0 ]
 }
+
+@test "a key in mek's reason stays out of the main-red issue, which is filed all the same (#759)" {
+  local key; key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+  echo 1 >"$FX/main-rc"; echo 'red aaaaaaaaa mek=failure' >"$FX/health"
+  export MEK_SAYS="mek red aaaaaaaaa: Failed: push with $key"
+  stub mek-check.sh 'echo "$MEK_SAYS"'
+  run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"line 1 column "* && "$output" != *"$key"* ]]
+  grep -q 'title=main is red: mek' "$FX/calls"
+  grep -qF -- '- https://github.com/o/r/commit/aaaaaaaaa/checks' "$FX/calls"
+  grep -q "mek's reason is left out" "$FX/calls"
+  [ "$(grep -cF -- "$key" "$FX/calls")" -eq 0 ]
+  # An erk that fails leaves the reason out as well.
+  echo 'red bbbbbbbbb mek=failure' >"$FX/health"; : >"$FX/calls"
+  export MEK_SAYS="mek red bbbbbbbbb: Failed: test"
+  ERK_STUB_FAIL=1 run cyc
+  grep -qF -- 'commit/bbbbbbbbb/checks' "$FX/calls"
+  grep -q "mek's reason is left out" "$FX/calls"
+  [ "$(grep -cF -- "Failed: test" "$FX/calls")" -eq 0 ]
+}

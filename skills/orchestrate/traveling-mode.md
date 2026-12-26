@@ -579,8 +579,9 @@ force-pushes.
   3. Copy the state into the store and set `MODE=traveling` and `LEASE holder=none`.
   4. Push.
   5. Turn off the self-hosted-runner variable.
-  6. Turn the travel guard on in each target repository (`travel-guard.sh on --app-id <App ID>`:
-     6221913, tinkworks-bot, on a tinkworks repository).
+  6. Turn the travel guard on in each target repository (`travel-guard.sh on`). It requires the
+     status from that repository's App: 6221913, tinkworks-bot, on a tinkworks repository, else 5846220,
+     waaagh-bot (`orch_app_id_into`).
   7. Write a local `TRAVELING` marker.
   8. The owner then enables the routines.
 - **exit**, in order:

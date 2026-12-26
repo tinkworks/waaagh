@@ -303,7 +303,8 @@ lost when the session ends. A ship whose findings lack the
 its `## Changed invariants` list (#496): `record` prints each as `owner sign-off:`; put them to the owner. With `ORCHESTRATE_REVIEW_POST=comment` the findings are also posted on
 the PR as a COMMENT review, once per head and verdict; it never approves or requests changes, and
 the account that posts is whatever gh is authenticated as (a bot token or gh shim makes it the
-bot). Set it per repo in Claude Code's `env` settings: waaagh commits it in `.claude/settings.json`;
+bot). erk scans them first (#759): on a finding nothing is posted, only the verdict is recorded. Tell the
+owner, take the secret out of the file and record the verdict again. Set it per repo in Claude Code's `env` settings: waaagh commits it in `.claude/settings.json`;
 a repo that keeps it out of version control puts it in `.claude/settings.local.json` (#362). The
 latest verdict is a merge gate (#206): anything but `ship` holds the PR on every merge path
 (`pr-ready.sh` SKIP `review:<verdict>`, `pr-merge.sh` exit 14, `merge-queue.sh` `held`) and adds a `hold.sh` hold until `review-ship`; a newer `ship` row releases
@@ -944,6 +945,7 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
 - **mek as the CI gate.** With the line `mek` in `<state dir>/ci-judge` (written on the owner's word, once
   mek's pipeline covers what CI does), `pr-ready.sh` and `main-health.sh` take mek's one check as the
   answer, and `"$SCRIPTS/mek-check.sh" why` says why it is red. Without the file nothing changes.
+  `travel.sh enter` takes the setting along; to switch it off during a trip, write `off` in the store's copy.
 - A classifier that reads only PR workflows misses push and default-branch runs; feed it both.
 - On slow platforms, setup and hook timeouts often surface as unnamed or anonymous failures:
   triage them as timeout headroom, not regression.

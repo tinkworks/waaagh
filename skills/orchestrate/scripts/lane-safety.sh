@@ -4494,8 +4494,26 @@ git_own() {
 # requote WORD FLAG: sets rq to WORD (its FLAG from tokenize) as shell text that reads as the same one word.
 # What the shell took as quoted stays quoted: a message holding a backquote, a `$` or a `;` is no code. What
 # it expands stays live: { } , * ^ ~ unmarked (MK), $HOME, $PWD and $TMPDIR, and with FLAG 1 every plain
-# expansion. With FLAG 1 a ${...} of another form is put back as it is, and judged as code (#768).
+# expansion. With FLAG 1 a double-quoted ${...} of any form stays live inside the quotes; one whose end
+# is not found (dq_closed), or an unquoted one beside a quote or backslash, becomes a live ${_} and its
+# text, so the word keeps its flag. Any other unquoted ${...} is put back as it is, and judged as code (#768).
 rq=""
+# dq_closed TEXT: TEXT, a word from a double-quoted ${ on, holds its }, counted as tokenize counts it (bq,
+# bs). At most 64 steps: past them it is taken as open.
+dq_closed() {
+  local t=$1 d=0 q=no k p
+  for ((k = 0; k < 64; k++)); do
+    p=${t%%[$'\022'\'\$]*} t=${t:${#p}}
+    case "$t" in
+      "") return 1 ;;
+      "'"*) if [[ $q == yes ]]; then q=no; else q=yes; fi ;;
+      $'\022'*) if [[ $q == no ]]; then d=$((d - 1)); ((d > 0)) || return 0; fi ;;
+      \$$'\021'*) d=$((d + 1)) ;;
+    esac
+    t=${t:1}
+  done
+  return 1
+}
 requote() {
   local v=$1 x=${2:-0} out='"' c p any='[\\"`${},*^~]'
   # \031: the star of a quoted "$*" (MK).
@@ -4512,7 +4530,11 @@ requote() {
       "\\" | '"' | '`') p="\\$c" ;;
       '$')
         if [[ $x == 1 && "$v" =~ $re_any ]]; then c=${BASH_REMATCH[0]} p=$c
-        elif [[ $x == 1 && "$v" == '$'[\{\(]* ]]; then unmark "$1"; rq=$um; return 0
+        elif [[ $x == 1 && "$v" == \$$'\021'* ]]; then
+          if dq_closed "$v"; then c=$'$\021' p='${'; else p='${_}'; fi
+        elif [[ $x == 1 && "$v" == '$'[\{\(]* ]]; then
+          if [[ "$1" != *[\"\'\\\`]* ]]; then unmark "$1"; rq=$um; return 0; fi
+          p='${_}'
         elif [[ "$v" =~ $re_home ]]; then c="\$${BASH_REMATCH[1]}" p=$c
         else p="\\$c"; fi ;;
       *) p="\"$c\"" ;;

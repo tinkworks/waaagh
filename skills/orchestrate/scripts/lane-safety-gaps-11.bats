@@ -139,6 +139,23 @@ each() {
   done_
 }
 
+@test "a double-quoted \${...} in an alias argument stays an expansion (#768)" {
+  git -C "$MAIN" config alias.ci commit
+  git -C "$MAIN" config alias.del '!rm -rf'
+  git -C "$MAIN" config alias.run '!sh -c'
+  git -C "$MAIN" config alias.ev '!eval'
+  local r
+  for r in 'git run' 'git ev' "git -c alias.x='!sh -c' x" "git -c alias.x='!eval' x"; do
+    # The last four: a quoted }, a nested one, an escaped \${ that hides the end, and one with no end.
+    each deny "[ls-unspelled]" "$r \"echo \${x}; ls\"" "$r \"echo \${x#a}; ls\"" "$r \"echo \${x:-y}; ls\"" "$r \"\${x}\"" "$r \"it's \${x#a}; ls\"" \
+      "$r \"echo \${x:-'}'}; ls\"" "$r \"echo \${x:-\${y}}; ls\"" "$r \"echo \${x:-'\\\${'}; ls\"" "$r \"echo \\\${a \${x}; ls\"" "$r \"it's \"\${x#a}"
+  done
+  each deny "" 'git del "${x}"' 'git del "${x#a}/b"' 'git ci -m "${x:-$(rm -rf ~)}"'
+  each allow "" 'git ci -m "bump ${V#v} (x)"' 'git ci -m "bump ${V}; rm -rf ~"' 'git ci -m "${V:-a (b)}; rm -rf ~"' "git ci -m \"it's \${V#v}; rm -rf ~\"" \
+    'git ci -m "\${a; rm -rf ~ $V"' 'git ci -m "say \"${V#v}\" \`rm -rf ~\`"' "git run 'echo hi'"
+  done_
+}
+
 @test "a shell that reads the stdin of the shell, group, loop, exec or function around it (#768)" {
   each deny "[ls-protected]" "sh -c sh <<<'rm -rf ~'" "eval sh <<<'rm -rf ~'" "{ sh; } <<<'rm -rf ~'" "(sh) <<<'rm -rf ~'" "(cd sub; sh) <<<'rm -rf ~'" \
     "exec <<<'rm -rf ~'; sh" "while true; do sh; done <<<'rm -rf ~'" "for i in 1; do sh; done <<<'rm -rf ~'" "if true; then sh; fi <<<'rm -rf ~'" \

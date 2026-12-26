@@ -49,6 +49,7 @@ case "$all" in
   "repo list "*) echo '[{"nameWithOwner":"o/api"},{"nameWithOwner":"o/web"}]' ;;
   *graphql*name=api*) cat "$FIX/api.json" ;;
   *graphql*name=web*) cat "$FIX/web.json" ;;
+  *"/issues?state=all"*"&page=2"*) cat "$FIX/all2.json" ;;
   *"/issues?state=all"*) cat "$FIX/all.json" ;;
   *"/comments?"*) cat "$FIX/comments.json" ;;
   *"/sub_issues?"* | *"/blocked_by?"*) cat "$FIX/links.json" ;;
@@ -792,4 +793,73 @@ NEW='.issues["o/api#90"] = (.issues["o/api#8"] + {ref: "o/api#90", number: 90, t
   CLOSED=9 run check --yes "$(id)"
   [ "$status" -eq 0 ]
   grep -q "POST repos/o/api/issues/2/dependencies/blocked_by" "$GH_LOG"
+}
+
+@test "apply: one of several added labels, a moved milestone or a moved parent that a person changed is GONE (#805)" {
+  snap
+  cat >plan.json <<'J'
+{
+ "issues":[{"ref":"o/api#2","add_labels":["blocked","epic"],"why":"w"},
+ {"ref":"o/api#6","parent":"#3","milestone":"M1","move":["parent"],"why":"w"}]}
+J
+  check --yes "$(id)"
+  run check
+  [[ "$output" == *"DONE  o/api#2 +blocked, epic"* && "$output" != *GONE* ]]
+  gone() {
+    run check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GONE  o/api#2 +epic: written 20"* && "$output" != *"+blocked"* ]]
+    [[ "$output" == *"GONE  o/api#6 parent o/api#3 (was o/api#1): "* && "$output" == *"GONE  o/api#6 milestone M1: "* ]]
+    [[ "$output" == *"0 action(s)"* && "$output" != *WOULD* ]]
+    : >"$GH_LOG"
+    run check --yes "$(id)"
+    [ "$status" -eq 0 ]
+    [ "$(grep -cE -- '-X (POST|PATCH|DELETE)' "$GH_LOG" || true)" -eq 0 ]
+  }
+  newer '.issues["o/api#2"].labels += ["blocked"] | .issues["o/api#6"] |= (.parent = "o/api#5" | .milestone = "M2") | .repos["o/api"].milestones.M2 = {number: 3, state: "open"}'
+  gone
+  jq -se 'any(.[]; .result == ["blocked","epic"])' plan.json.applied.jsonl
+  # A ledger that has the names of the labels in the action only.
+  jq -c 'if .result | type == "array" then .result = true else . end' plan.json.applied.jsonl >x && mv x plan.json.applied.jsonl
+  gone
+}
+
+@test "apply: a partly applied plan that closed an issue goes on with a fresh snapshot (#805)" {
+  snap
+  cat >plan.json <<'J'
+{"issues":[{"ref":"o/api#2","close":{"as":"not_planned","evidence":"The upstream tool does this now."},"why":"w"},
+ {"ref":"o/api#3","comment":"Hello.","why":"w"}]}
+J
+  LIMIT_ON="POST repos/o/api/issues/3/comments" run check --yes "$(id)"
+  [ "$status" -eq 75 ]
+  newer 'del(.issues["o/api#2"])'
+  run check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"o/api#2: an earlier run of this plan closed it (as not_planned)"*"WOULD o/api#3 comment "*"1 action(s)"* ]]
+  : >"$GH_LOG"
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- "-X POST" "$GH_LOG")" -eq 1 ]
+  # One that somebody else closed is still refused.
+  rm plan.json.applied.jsonl
+  run check
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"o/api#2: not an open issue in the snapshot"* ]]
+}
+
+@test "apply: a copied plan finds its new issue past the newest 100 (#805)" {
+  snap
+  echo '{"new_issues":[{"key":"k","repo":"o/api","title":"decision: format","body":"b","why":"w"}]}' >plan.json
+  jq -n '[range(100) | {number: (200 + .), title: "t", body: "", created_at: "2099-01-01T00:00:00Z"}]' >fix/all.json
+  echo '[{"number":90,"title":"decision: format","body":"b","created_at":"2099-01-01T00:00:00Z"}]' >fix/all2.json
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- "-X POST" "$GH_LOG" || true)" -eq 0 ]
+  # A page that ends before the snapshot is the last one read.
+  rm plan.json.applied.jsonl; : >"$GH_LOG"
+  jq '.[99].created_at = "2020-01-01T00:00:00Z"' fix/all.json >x && mv x fix/all.json
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "page=2" "$GH_LOG" || true)" -eq 0 ]
+  grep -q 'POST repos/o/api/issues --input' "$GH_LOG"
 }

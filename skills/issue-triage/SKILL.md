@@ -56,7 +56,7 @@ user's account. A yes covers the plan you showed and nothing added later.
    part of it, with an id of its own. Exit 75 is a rate limit: run the same command later. Finished
    writes are in `<plan>.applied.jsonl` and aren't repeated. When the snapshot gets older than 24 hours
    before the plan is done, take a new one, check the same plan file again and ask again: its own new
-   issues don't count as repeated titles. `GONE` in that check is a finished write that someone has undone
+   issues don't count as repeated titles, and the issues it closed are left out. `GONE` in that check is a finished write that someone has undone
    since. It isn't written again: tell the user. Move `<plan>.applied.jsonl` with the plan. A copy without
    it doesn't post a comment or a new issue twice, but its check can't show what is done.
 10. **Record.** Add to `state.md`: the date, what was applied, what was rejected and why, and the

@@ -38,6 +38,7 @@ import fcntl
 import fnmatch
 import hashlib
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -758,6 +759,10 @@ def same(a, b):
     return (a or "").replace("\r\n", "\n").strip() == (b or "").replace("\r\n", "\n").strip()
 
 
+def made(i):
+    return datetime.datetime.fromisoformat(i["created_at"].replace("Z", "+00:00"))
+
+
 def own_issues(plan, s, ledger):
     """{new:key: ref} of the plan's new issues that an earlier run made. One whose answer was lost is
     known by its title and body in the snapshot."""
@@ -856,9 +861,12 @@ def check(plan, s, ledger):
             if not str(r).startswith("new:") and str(r).split("#")[0] not in s.repos:
                 bad.append(f"{where}: {r} is in a repository outside the snapshot")
 
-    seen = collections.Counter()
+    seen, closed = collections.Counter(), []
     for x in plan["issues"]:
         ref = s.ref(x["ref"])
+        if ref not in s.issues and f"{ref} close as {(x.get('close') or {}).get('as')}" in ledger.done:
+            closed.append(x)  # by an earlier run of this plan
+            continue
         if ref not in s.issues:
             bad.append(f"{x['ref']}: not an open issue in the snapshot")
             continue
@@ -871,7 +879,7 @@ def check(plan, s, ledger):
         item(ref, repo, x, x.get("add_labels", []))
         for k in ("milestone", "parent"):
             want = real(x.get(k)) if k == "parent" else x.get(k)
-            if want and cur[k] and cur[k] != want and k not in x.get("move", []):
+            if want and cur[k] and cur[k] != want and k not in x.get("move", []) and not ledger.wrote(f"{ref} {k} {x[k]}"):
                 bad.append(f"{ref}: its {k} is {cur[k]!r}; say \"move\": [\"{k}\"] to change it")
         c = x.get("close")
         said = [e for v in (c or {}).values() for e in (v if isinstance(v, list) else [v])]
@@ -889,6 +897,8 @@ def check(plan, s, ledger):
             if keep or "OPEN" in cur["sub_issues"].values():
                 bad.append(f"{ref}: can't close it: it has {', '.join(sorted(keep)) or 'open sub-issues'}")
     bad += [f"{r}: {n} items for one issue; merge them" for r, n in seen.items() if n > 1]
+    notes += [f"{x['ref']}: an earlier run of this plan closed it (as {x['close']['as']}); nothing is left to do" for x in closed]
+    plan["issues"] = [x for x in plan["issues"] if x not in closed]
 
     titles = {(i["repo"], i["title"].strip().lower()): r for r, i in s.issues.items()}
     for x in plan["new_issues"]:
@@ -957,13 +967,23 @@ class Ledger:
 
     def __init__(self, path):
         self.path, self.done, self.at, self.started = path, {}, {}, set()
+        self.labels = {}  # {(ref, label): the write that added it}
         for line in path.read_text().splitlines() if path.exists() else []:
             e = json.loads(line)
             if "result" in e:
                 self.done[e["op"]] = e["result"]
                 self.at[e["op"]] = e.get("at")  # none in a ledger from before it was written down
+                ref, plus, names = e["op"].partition(" +")
+                if plus and REF.match(ref):  # older ledgers have the names in the op only
+                    names = e["result"] if isinstance(e["result"], list) else names.split(", ")
+                    self.labels.update({(ref, n): e["op"] for n in names})
             else:
                 self.started.add(e["op"])
+
+    def wrote(self, op):
+        """The finished write `op`, whatever it replaced: "(was X)" in its name comes from the snapshot
+        of that run. Else None."""
+        return next((d for d in self.done if d == op or d.startswith(op + " (was ")), None)
 
     def undone(self, op, s):
         """Whether the snapshot, which doesn't show the write, was taken after it."""
@@ -995,10 +1015,7 @@ class Writer:
         back, or a run of a copy of this plan, may have written it, and a second write would leave a
         second copy, or fail. `seen`: a snapshot taken after this write would show it, and this one doesn't."""
         if op in self.done and not self.fresh:
-            if not self.live and seen and self.ledger.undone(op, self.s):
-                print(f"GONE  {op}: written {self.ledger.at[op]}, undone in the newer snapshot; not written again")
-            elif not self.live:
-                print("DONE  " + op)
+            self.finished(op, op, seen)
             return self.done[op]
         if self.live and op not in self.approved:
             print(f"  skip {op}: not in what was approved")
@@ -1034,6 +1051,13 @@ class Writer:
         self.log(op=op, result=result, at=now().isoformat(timespec="seconds"))
         self.done[op] = result
         return result
+
+    def finished(self, op, name, seen):
+        """Say in a check that `name`, all or a part of the finished write `op`, is done, or was undone."""
+        if not self.live and seen and self.ledger.undone(op, self.s):
+            print(f"GONE  {name}: written {self.ledger.at[op]}, undone in the newer snapshot; not written again")
+        elif not self.live:
+            print("DONE  " + name)
 
     def has_labels(self, where, repo, names):
         """GitHub makes up a label it doesn't know, so each must exist, or be made before this."""
@@ -1102,7 +1126,8 @@ class Writer:
         if x.get("parent") and old != self.real(x["parent"]):
             # A new issue had no parent in the plan, so one that it has now is somebody's choice.
             move = old and not me.startswith("new:")
-            op = f"{me} parent {x['parent']}" + (f" (was {old})" if move else "")
+            op = f"{me} parent {x['parent']}"
+            op = self.ledger.wrote(op) or op + (f" (was {old})" if move else "")
             if old and not move and op not in self.done:
                 print(f"  skip {op}: its parent is {old} now")
             else:
@@ -1135,10 +1160,15 @@ class Writer:
             if mine:
                 return self.where(mine)[1]
             # The snapshot had no open issue with this title, so one made since is this one, edited or not.
-            return next((i["number"] for i in send(f"repos/{repo}/issues?state=all&sort=created&per_page=100")
-                         if i["title"] == x["title"] and not i.get("pull_request") and (
-                             same(i["body"], x["body"])
-                             or datetime.datetime.fromisoformat(i["created_at"].replace("Z", "+00:00")) >= self.s.taken)), None)
+            # Newest first: read on until the page ends before the snapshot.
+            for page in itertools.count(1):
+                got = send(f"repos/{repo}/issues?state=all&sort=created&per_page=100&page={page}")
+                for i in got:
+                    if i["title"] == x["title"] and not i.get("pull_request") and (
+                            same(i["body"], x["body"]) or made(i) >= self.s.taken):
+                        return i["number"]
+                if len(got) < 100 or made(got[-1]) < self.s.taken:
+                    return None
 
         num = self.do(
             op,
@@ -1162,21 +1192,33 @@ class Writer:
         if "issues" in self.only:
             # The snapshot says what to do; GitHub's state now can only make it less.
             add = sorted(set(x.get("add_labels", [])) - set(cur["labels"]))
+            # Label by label: a person may have taken away one of several that were added together.
+            before = collections.defaultdict(list)
+            for n in add:
+                if (ref, n) in self.ledger.labels:
+                    before[self.ledger.labels[ref, n]].append(n)
+            for op, names in before.items():
+                self.finished(op, f"{ref} +{', '.join(names)}", True)
+            add = [n for n in add if (ref, n) not in self.ledger.labels]
             todo = [n for n in add if not self.live or n not in have]
             if todo:
                 self.has_labels(ref, repo, todo)
-                self.do(f"{ref} +{', '.join(add)}", lambda: send(f"{path}/labels", "POST", {"labels": todo}) and None, seen=True)
+                self.do(f"{ref} +{', '.join(add)}", lambda: (send(f"{path}/labels", "POST", {"labels": todo}), add)[1])
             for name in sorted(set(x.get("remove_labels", [])) & set(cur["labels"]) & have):
                 self.do(f"{ref} -{name}",
                         lambda name=name: send(f"{path}/labels/{urllib.parse.quote(name, safe='')}", "DELETE") and None, seen=True)
             want = x.get("milestone")
-            if want and cur["milestone"] != want != milestone:
+            op = f"{ref} milestone {want}"
+            wrote = self.ledger.wrote(op)
+            if want and wrote and cur["milestone"] != want:
+                self.finished(wrote, wrote, True)
+            elif want and cur["milestone"] != want != milestone:
                 if milestone != cur["milestone"]:
                     print(f"  skip {ref} milestone: changed to {milestone!r} since the snapshot")
                 else:
                     new = self.milestone(ref, repo, want)
-                    self.do(f"{ref} milestone {want}" + (f" (was {milestone})" if milestone else ""),
-                            lambda: send(path, "PATCH", {"milestone": new}) and None, seen=True)
+                    self.do(op + (f" (was {milestone})" if milestone else ""),
+                            lambda: send(path, "PATCH", {"milestone": new}) and None)
             self.relate(ref, x)
         if "comments" in self.only and x.get("comment"):
             self.comment(ref, path, x["comment"])

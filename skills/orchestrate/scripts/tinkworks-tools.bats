@@ -30,7 +30,7 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
 @test "the page says which exit code of each checker is no answer (#801)" {
   local row
   while read -r row; do
-    grep -E "^\| \[${row%% *}\]" "$PAGE" | grep -qF "Exit ${row##* } means" || { echo "no exit code: $row"; return 1; }
+    grep -qE "^\| \[${row%% *}\].* Exit ${row##* } means" "$PAGE" || { echo "no exit code: $row"; return 1; }
   done <<'ROWS'
 ci-verdict 2
 lock-rules 2

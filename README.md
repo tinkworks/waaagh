@@ -288,7 +288,7 @@ seconds, and on a pull request that only changes covered scripts runs just the s
 them, judges just those scripts, and runs every suite when one is below its floor. The pre-push hook (`dev/githooks/pre-push`, #642) runs
 `dev/pre-push.sh` on the pushed range: shellcheck on the changed scripts, the stale-model guard (a
 `model-unaffected: <reason>` line in a commit message counts), the configurations of the affected
-models measured at 30 s or less, the changed scripts' own suites (`X.sh` to `X*.bats`) and, when
+models measured at 30 s or less, the changed scripts' own suites (`X.sh` to `X*.bats`, `triage.py` to `issue-triage.bats`) and, when
 lane-safety changed, the corpus gate (the spec lint, the replay, the AST cross-check). A tree that passed, or one with a `validate.sh` PASS, is
 skipped; past 120 s the push goes through and names what it left to CI. `WAAAGH_PREPUSH=skip` skips it. `cli-contract.bats` holds every script to the same command line: `-h`
 prints exactly its header comment, and an unknown flag exits 2 before any GitHub call.

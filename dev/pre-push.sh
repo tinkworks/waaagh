@@ -18,8 +18,8 @@
 #      (models/coverage.tsv) or files changed; configurations over 30 s are left to CI. No
 #      tla2tools.jar (or no java) and no MODELS_CHECK_CMD: prints "skipped"
 #   5. dev/test.sh on the bats files of the changed scripts: X.sh in skills/orchestrate/scripts
-#      maps to X*.bats there, dev/X.sh to dev-X*.bats, models/*.sh to models.bats, and a changed
-#      .bats file runs itself
+#      maps to X*.bats there, dev/X.sh to dev-X*.bats, models/*.sh to models.bats,
+#      skills/issue-triage/scripts/triage.py to issue-triage*.bats, and a changed .bats file runs itself
 #   6. the lane-safety corpus gate when lane-safety changed (its scripts, lane-safety.md,
 #      dev/lane-safety-{ast-diff,corpus,spec}.sh, their sandbox or testdata/lane-safety/): the spec lint (dev/lane-safety-spec.sh,
 #      #640: the contract's examples are corpus rows the hook agrees with), the replay
@@ -219,6 +219,7 @@ check_ref() {
       dev/*.sh) stem=${f##*/}; stem=${stem%.sh}; d=skills/orchestrate/scripts/dev-$stem ;;
       models/*/*) continue ;;
       models/*.sh) d=skills/orchestrate/scripts/models ;;
+      skills/issue-triage/scripts/triage.py) d=skills/orchestrate/scripts/issue-triage ;;
       *) continue ;;
     esac
     local n=0

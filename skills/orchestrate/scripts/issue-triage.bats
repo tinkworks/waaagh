@@ -43,12 +43,13 @@ case "$all" in
   *"repos/o/api/issues?state=open"*) cat "$FIX/api-rest.json" ;;
   *"repos/o/web/issues?state=open"*) cat "$FIX/web-rest.json" ;;
   *"orgs/o/repos?"*) echo '[{"full_name":"o/api"},{"full_name":"o/web"},{"full_name":"o/old","archived":true}]' ;;
-  *"repos/o/api/issues/1/sub_issues?"*) echo '[{"number":6,"state":"open","repository_url":"https://api.github.com/repos/o/api"}]' ;;
-  *"repos/o/api/issues/3/dependencies/blocked_by?"*) echo '[{"number":9,"state":"closed","repository_url":"https://api.github.com/repos/o/api"}]' ;;
-  *"repos/o/api/issues/5/dependencies/blocked_by?"*) echo '[{"number":2,"state":"open","repository_url":"https://api.github.com/repos/o/api"}]' ;;
+  *"repos/o/api/issues/1/sub_issues?"*) echo '[{"id":1006,"number":6,"state":"open","repository_url":"https://api.github.com/repos/o/api"}]' ;;
+  *"repos/o/api/issues/3/dependencies/blocked_by?"*) echo '[{"id":1009,"number":9,"state":"closed","repository_url":"https://api.github.com/repos/o/api"}]' ;;
+  *"repos/o/api/issues/5/dependencies/blocked_by?"*) echo '[{"id":1002,"number":2,"state":"open","repository_url":"https://api.github.com/repos/o/api"}]' ;;
   "repo list "*) echo '[{"nameWithOwner":"o/api"},{"nameWithOwner":"o/web"}]' ;;
   *graphql*name=api*) cat "$FIX/api.json" ;;
   *graphql*name=web*) cat "$FIX/web.json" ;;
+  *"/issues?state=all"*) cat "$FIX/all.json" ;;
   *"/comments?"*) cat "$FIX/comments.json" ;;
   *"/sub_issues?"* | *"/blocked_by?"*) cat "$FIX/links.json" ;;
   *"/labels?"*) cat "$FIX/labels.json" ;;
@@ -65,7 +66,7 @@ case "$all" in
 esac
 GH
   chmod +x bin/gh
-  echo "[]" | tee fix/comments.json >fix/links.json
+  echo "[]" | tee fix/comments.json fix/all.json >fix/links.json
   "$PY" -I - "$FIX" <<'PY'
 import json, sys
 def conn(nodes): return {"totalCount": len(nodes), "nodes": nodes}
@@ -128,6 +129,11 @@ PY
 }
 check() { "$PY" -I "$T" apply plan.json --snapshot out "$@"; }
 id() { check "$@" | sed -n 's/.*Plan id: //p'; }
+# newer JQ: out/snapshot.json as a snapshot taken a minute from now, with what JQ changes in it.
+newer() {
+  jq --arg t "$(date -u -d "@$(($(date +%s) + 60))" +%FT%T+00:00 2>/dev/null || date -u -v+60S +%FT%T+00:00)" \
+    ".taken = \$t | $1" out/snapshot.json >x && mv x out/snapshot.json
+}
 
 @test "the header is the help, and an unknown flag exits 2 before any GitHub call" {
   run "$PY" -I "$T" --help
@@ -619,4 +625,171 @@ J
   ERK_STUB_FAIL=1 run check --yes "$yes"
   [ "$status" -eq 3 ]
   [ ! -s "$GH_LOG" ]
+}
+
+@test "audit: a parent is proposed only when the body names no other issue it is part of (#805)" {
+  parent() { # BODY: the mechanical parent of o/api#2
+    jq --arg b "$1" '(.data.repository.issues.nodes[] | select(.number == 2) | .body) = $b' "$FIX/api.json" >api.new
+    mv api.new "$FIX/api.json"
+    snap
+    "$PY" -I "$T" audit out >/dev/null
+    jq -r '.issues[] | select(.ref == "o/api#2") | .parent // empty' out/mechanical.json
+  }
+  [ -z "$(parent $'Part of #1. It crashes.\nPart of #3 (second half).')" ]
+  [[ "$(cat out/audit.md)" == *"## several 'Part of' (1)"*"- o/api#2 Crash on start: o/api#1 o/api#3"* ]]
+  [ -z "$(parent $'Part of #1. It crashes.\nPart of: #3 (second half).')" ]
+  # One that the snapshot doesn't have is another issue too.
+  [ -z "$(parent $'Part of #1. It crashes.\nPart of elsewhere#3 (second half).')" ]
+  [ "$(parent $'Part of #1. It is the part of #1 that crashes, and part of #2 itself.')" = "o/api#1" ]
+}
+
+@test "snapshot and apply: a string where a list belongs is refused by name (#805)" {
+  bad() { # SETTINGS EXPECTED
+    echo "$1" >s.json
+    run "$PY" -I "$T" snapshot out o/api --settings s.json
+    [ "$status" -eq 2 ] && [[ "$output" == *"$2"* && "$output" != *Traceback* ]] || { echo "wanted: $2"; echo "$output"; return 1; }
+  }
+  bad '{"types":"bug"}' "need a list of strings: types"
+  bad '{"repos":{"o/a.b":{"bot_labels":["x",1]}}}' "repos.o/a.b.bot_labels"
+  bad '{"devices":"ios=x"}' "unknown settings: devices"
+  bad '{"x.types":["bug"]}' "unknown settings: x.types"
+  bad '{"repos":["o/api"]}' "settings: needs an object"
+  bad '["bug"]' "settings: needs an object"
+  [ ! -s "$GH_LOG" ]
+  echo '{"types":["bug"],"repos":{"o/api":{"types":["bug"]}}}' >s.json
+  "$PY" -I "$T" snapshot out o/api --settings s.json
+  snap
+  close() { # FIELD EXPECTED
+    echo "{\"issues\":[{\"ref\":\"o/api#2\",\"close\":{\"as\":\"completed\",\"evidence\":\"src/a.rs:10 no longer crashes\",$1},\"why\":\"w\"}]}" >plan.json
+    run check
+    [ "$status" -eq 3 ] && [[ "$output" == *"$2"* ]] || { echo "wanted: $2"; echo "$output"; return 1; }
+  }
+  close '"devices":"ios=ran it"' "o/api#2: close needs 'devices' as a list of strings, each platform=evidence"
+  close '"pr":true' "close needs 'pr' as a number"
+  close '"platforms":["ios"]' "close needs 'platforms' as a string"
+}
+
+@test "apply: a finished write that a newer snapshot shows undone is GONE, not DONE, and isn't redone (#805)" {
+  snap
+  echo '{"issues":[{"ref":"o/api#2","add_labels":["blocked"],"milestone":"M1","parent":"#1","blocked_by":["web#7"],"comment":"Hello.","why":"w"}]}' >plan.json
+  check --yes "$(id)"
+  # The snapshot from before the writes can't show them.
+  run check
+  [[ "$output" == *"DONE  o/api#2 +blocked"* && "$output" != *GONE* ]]
+  # The label and the parent are still there; the milestone and the blocker were taken away.
+  newer '.issues["o/api#2"] |= (.labels += ["blocked"] | .parent = "o/api#1")'
+  run check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"GONE  o/api#2 milestone M1: written 20"*"undone in the newer snapshot; not written again"* ]]
+  [[ "$output" == *"GONE  o/api#2 blocked by o/web#7: "* ]]
+  [[ "$output" == *"DONE  o/api#2 comment "* ]]   # the snapshot can't tell
+  [[ "$output" != *"+blocked"* && "$output" != *"parent"* && "$output" == *"0 action(s)"* ]]
+  : >"$GH_LOG"
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  ! grep -qE -- '-X (POST|PATCH|DELETE)' "$GH_LOG" || return 1
+  # A ledger from before the time was written down can't tell either.
+  jq -c 'del(.at)' plan.json.applied.jsonl >x && mv x plan.json.applied.jsonl
+  run check
+  [[ "$output" == *"DONE  o/api#2 milestone M1"* && "$output" != *GONE* ]]
+}
+
+@test "apply: a copy of a plan without its ledger posts no comment, new issue or link again (#805)" {
+  snap
+  cat >plan.json <<'J'
+{"new_issues":[{"key":"k","repo":"o/api","title":"decision: format","body":"b","why":"w"}],
+ "issues":[{"ref":"o/api#2","blocked_by":["web#7"],"comment":"Hello.","why":"w"}]}
+J
+  yes=$(id)
+  check --yes "$yes"
+  mkdir copy && cp plan.json copy/
+  echo '[{"body":"Hello.\r\n","html_url":"https://example.com/c"}]' >fix/comments.json
+  echo '[{"id":1007}]' >fix/links.json
+  copy() { rm -f copy/*.jsonl; : >"$GH_LOG"; run "$PY" -I "$T" apply copy/plan.json --snapshot out --yes "$yes"; }
+  # The new issue's body was edited since: it is still the plan's, as it was made after the snapshot.
+  echo '[{"number":90,"title":"decision: format","body":"edited","created_at":"2099-01-01T00:00:00Z"}]' >fix/all.json
+  copy
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "already on GitHub, not written again" <<<"$output")" -eq 3 ]
+  ! grep -q -- "-X POST" "$GH_LOG" || return 1
+  jq -se 'any(.[]; (.op | startswith("new issue k")) and .result == 90)' copy/plan.json.applied.jsonl
+  # An older issue with this title and another body, or a pull request, isn't.
+  echo '[{"number":70,"title":"decision: format","body":"other","created_at":"2020-01-01T00:00:00Z"},
+    {"number":71,"title":"decision: format","body":"b","created_at":"2099-01-01T00:00:00Z","pull_request":{"url":"u"}}]' >fix/all.json
+  copy
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- "-X POST" "$GH_LOG")" -eq 1 ] || { echo "$output"; cat "$GH_LOG"; return 1; }
+  grep -q 'POST repos/o/api/issues --input' "$GH_LOG"
+}
+
+# half: a plan whose new issue k is made (o/api#90), and whose comment on o/api#2 still has to be posted.
+half() {
+  snap
+  cat >plan.json <<'J'
+{"new_issues":[{"key":"k","repo":"o/api","title":"decision: format","body":"b","labels":["bug"],"parent":"#1","blocks":["#6"],"why":"w"}],
+ "issues":[{"ref":"o/api#2","parent":"new:k","comment":"Hello.","why":"w"}]}
+J
+  LIMIT_ON="POST repos/o/api/issues/2/comments" run check --yes "$(id)"
+  [ "$status" -eq 75 ]
+}
+NEW='.issues["o/api#90"] = (.issues["o/api#8"] + {ref: "o/api#90", number: 90, title: "decision: format", body: "b", labels: ["bug"], milestone: null, parent: "o/api#1"})'
+
+@test "apply: a partly applied plan goes on with a fresh snapshot that has its own new issue (#805)" {
+  half
+  # 100 sub-issues, the new one among them: it isn't counted twice.
+  newer "$NEW"' | .issues["o/api#2"].parent = "o/api#90" | .issues["o/api#6"].blocked_by = {"o/api#90": "OPEN"}
+    | .issues["o/api#1"].sub_issues = ([range(101; 200) | {"o/api#\(.)": "CLOSED"}] | add + {"o/api#90": "OPEN"})'
+  run check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"DONE  new issue k in o/api"*"WOULD o/api#2 comment "*"1 action(s)"* && "$output" != *GONE* ]]
+  : >"$GH_LOG"
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- "-X POST" "$GH_LOG")" -eq 1 ]
+  grep -q "POST repos/o/api/issues/2/comments" "$GH_LOG"
+  # Somebody else's issue with that title is still a problem.
+  newer '.issues["o/api#91"] = (.issues["o/api#90"] + {ref: "o/api#91", number: 91}) | del(.issues["o/api#90"])'
+  mv plan.json.applied.jsonl kept
+  run check
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"o/api#91 already has this title"* ]]
+}
+
+@test "apply: with a fresh snapshot, a new issue whose answer was lost is known, and its changed links aren't redone (#805)" {
+  half
+  # As when the answer to the POST never came: the ledger has the start only.
+  jq -c 'select((.op | startswith("new issue") | not) or (has("result") | not))' plan.json.applied.jsonl >x && mv x plan.json.applied.jsonl
+  jq -c 'select(.op | startswith("new:k parent") | not)' plan.json.applied.jsonl >x && mv x plan.json.applied.jsonl
+  newer "$NEW"' | .issues["o/api#90"].parent = "o/api#3" | .issues["o/api#2"].parent = "o/api#90"'
+  run check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"skip new:k parent o/api#1: its parent is o/api#3 now"* ]]   # a person's choice
+  [[ "$output" == *"GONE  o/api#6 blocked by new:k: "* ]]
+  : >"$GH_LOG"
+  run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  ! grep -qE "POST repos/o/api/issues --input|sub_issues --input" "$GH_LOG" || return 1
+  jq -se 'any(.[]; (.op | startswith("new issue k")) and .result == 90)' plan.json.applied.jsonl
+}
+
+@test "apply: a link is skipped when the issue on its other side closed or moved since the snapshot (#805)" {
+  snap
+  one() { # ITEM: its link with o/api#3, closed since
+    echo "{\"issues\":[{\"ref\":\"o/api#2\",$1,\"why\":\"w\"}]}" >plan.json
+    rm -f plan.json.applied.jsonl; : >"$GH_LOG"
+    CLOSED=3 run check --yes "$(id)"
+    [ "$status" -eq 0 ] && [[ "$output" == *"o/api#3 closed since the snapshot"*"0 action(s)"* ]] &&
+      ! grep -q -- "-X POST" "$GH_LOG" || { echo "$output"; return 1; }
+  }
+  one '"parent":"#3"'
+  one '"blocked_by":["#3"]'
+  one '"blocks":["#3"]'
+  MOVED=3 run check --yes "$(id)"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"o/api#3 moved to another repository"* ]]
+  # One that was closed in the snapshot already is what the plan's reader saw.
+  echo '{"issues":[{"ref":"o/api#2","blocked_by":["#9"],"why":"w"}]}' >plan.json
+  CLOSED=9 run check --yes "$(id)"
+  [ "$status" -eq 0 ]
+  grep -q "POST repos/o/api/issues/2/dependencies/blocked_by" "$GH_LOG"
 }

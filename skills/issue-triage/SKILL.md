@@ -54,7 +54,11 @@ user's account. A yes covers the plan you showed and nothing added later.
 9. **Apply.** The same command with `--yes <plan id>`, in the background when it is long: a write takes
    about 1.2 seconds. `--only issues` (or any of `labels,milestones,new,issues,comments,closes`) does
    part of it, with an id of its own. Exit 75 is a rate limit: run the same command later. Finished
-   writes are in `<plan>.applied.jsonl` and aren't repeated.
+   writes are in `<plan>.applied.jsonl` and aren't repeated. When the snapshot gets older than 24 hours
+   before the plan is done, take a new one, check the same plan file again and ask again: its own new
+   issues don't count as repeated titles. `GONE` in that check is a finished write that someone has undone
+   since. It isn't written again: tell the user. Move `<plan>.applied.jsonl` with the plan. A copy without
+   it doesn't post a comment or a new issue twice, but its check can't show what is done.
 10. **Record.** Add to `state.md`: the date, what was applied, what was rejected and why, and the
     snapshot's date as the next `--since`.
 
@@ -66,7 +70,7 @@ or `name#N`) into a public one. It also refuses a plan in whose texts erk finds 
 secret (#759), and says where: tell the user, take it out and check again. Without a working `erk` the
 check only notes it, and `--yes` writes nothing. It writes nothing from a snapshot older than 24 hours, and only one run
 of a plan goes at a time. It does only the actions that the check printed. It reads each issue again
-first, and skips what a person has changed since the snapshot.
+first, both sides of a link included, and skips what a person has changed since the snapshot.
 
 ## What to look for
 
@@ -188,7 +192,7 @@ Optional, as JSON. `repos` overrides the rest for one repository. The defaults a
 }
 ```
 
-A list replaces the default list. `bot_labels` are never added or removed, and may have wildcards
+Each setting is a list of strings, and replaces the default list. `bot_labels` are never added or removed, and may have wildcards
 (`hive-*`); issues with a `skip_labels`
 label aren't triaged. The audit asks for a type, priority, size, area or milestone only where the
 repository has such labels or an open milestone.

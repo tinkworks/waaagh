@@ -96,12 +96,12 @@ instrument() {
 
 @test "a copy that never finishes gives ask within the canary's time (#598)" {
   printf '#!/usr/bin/env bash\nexec sleep 30\n' >"$D/lane-safety.sh"
-  export WAAAGH_LANE_SAFETY_DEADLINE=4
+  export WAAAGH_LANE_SAFETY_DEADLINE=1
   s=$SECONDS
   hook 'ls'
   [ "$rc" -eq 0 ]
   [ "$(decision)" = ask ]
-  [[ "$(reason)" == *"did not finish in 6 seconds"* ]]
+  [[ "$(reason)" == *"did not finish in 3 seconds"* ]]
   if [[ ":${SHELLOPTS:-}:" != *:xtrace:* ]]; then ((SECONDS - s <= 9)); fi
 }
 

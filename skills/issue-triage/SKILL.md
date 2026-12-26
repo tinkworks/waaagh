@@ -161,8 +161,8 @@ since it was queued. If it is the same decision, drop it from the queue (`mark -
 Then `"$D/decision-queue.sh" mark --file "$STATE/decisions-queue.md" --id qN --answered`, or
 `--dropped --why TEXT` for one nobody needs answered. `record` and `answer` list the issues that wait
 on the decision, each with the unblock to propose: remove `blocked` once nothing else blocks it, or
-add the `blocked_by` link the answer implies. They only add `from-decision` to them: put the
-unblocks in the next plan, and apply it only with a yes.
+add the `blocked_by` link the answer implies. They only add `from-decision` and the line `Decision: <id>`
+(`../orchestrate/owner-decisions.md`) to them: put the unblocks in the next plan, and apply it only with a yes.
 
 ## Rules
 

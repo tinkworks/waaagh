@@ -41,7 +41,7 @@ calls() { grep -c "^$1" "$FX/calls" 2>/dev/null || true; }
 @test "record --dry-run prints the comment and the label, and calls nothing" {
   rec --dry-run --date 2026-11-08 --step "rotate the key"
   [ "$status" -eq 0 ]
-  [ "$output" = "$(printf 'would record on 4 (and remove needs-decision):\nOwner decision (2026-11-08): ship it\n\nOwner steps:\n- [ ] rotate the key')" ]
+  [ "$output" = "$(printf 'would record on 4 (and remove needs-decision):\nOwner decision (2026-11-08): ship it\n\nOwner steps:\n- [ ] rotate the key\n\nDecision: #4')" ]
   [ ! -e "$FX/calls" ]
   [ ! -e "$STATE/decisions.log" ]
 }

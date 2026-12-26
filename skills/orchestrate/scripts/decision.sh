@@ -98,6 +98,12 @@
 #           recorded decision. A repository's own name for it is the line "from-decision<TAB>NAME" of
 #           labels.tsv in that repository's state dir. "labelled" and "not labelled" lines say which;
 #           a label that can't be added (the repository lacks it) is no failure of the decision.
+#   the line "Decision: <id>" (after record and answer, #849; its form: _decision_line.sh): the comment that
+#           records the decision ends with it, and each open issue that waited gets a comment that is
+#           only this line, once: rN when the question has an id, else #N, the issue it is recorded on.
+#           Several decisions give several lines. In another repository it is OWNER/REPO#N, and only
+#           when this repository is public: the line must not name a private one. "Decision line on"
+#           and "no Decision line on" lines say which; one that is missing is no failure either.
 #   withdraw  closes a question nobody needs answered and prints the message that says so. One asked
 #           here has no id: name it by --issue and --question. Until it is answered or withdrawn,
 #           send refuses the same question on every issue. Refused (exit 3): no such open question
@@ -119,6 +125,8 @@ source "$here/_lib.sh"
 source "$here/_ledger_lock.sh"
 # shellcheck source=_outgoing.sh
 source "$here/_outgoing.sh"
+# shellcheck source=_decision_line.sh
+source "$here/_decision_line.sh"
 orch_gh_priority normal
 
 usage() { orch_usage >&2; exit 2; }
@@ -220,8 +228,9 @@ recorded_since() {
 
 # post_comment BODY: BODY as one comment on the issue, never twice; leaves the issue in info. Exits
 # on a failure (5, 9); a --dry-run prints it and returns 1. note_answer runs as soon as the comment
-# may be there, before anything else can fail.
-keep_label=no info=""
+# may be there, before anything else can fail. The Decision lines (decision_refs) go after the marker:
+# a rerun, which may no longer know the question's id, still finds its comment by the same key.
+keep_label=no info="" decision_refs=()
 post_comment() {
   local body=$1 key marker rc=0 s first
   if ((${#steps[@]})); then
@@ -234,7 +243,7 @@ post_comment() {
   if [[ "$dry" == yes ]]; then
     s=" (and remove $label)"
     [[ "$keep_label" == no ]] || s=""
-    printf 'would record on %s%s:\n%s\n' "$issue" "$s" "$body"
+    printf 'would record on %s%s:\n%s\n\n%s\n' "$issue" "$s" "$body" "$(decision_lines "${decision_refs[@]}")"
     return 1
   fi
   info=$(exec 8>&-; orch_read_retry 3 gh issue view "$issue" --repo "$repo" --json labels,comments) ||
@@ -251,7 +260,9 @@ post_comment() {
   if ! jq -e --arg m "$marker" '[.comments[]?.body | select(contains($m))] | length > 0' <<<"$info" >/dev/null; then
     gh issue comment "$issue" --repo "$repo" --body "$body
 
-$marker" >/dev/null 2>&1 8>&- || rc=$?
+$marker
+
+$(decision_lines "${decision_refs[@]}")" >/dev/null 2>&1 8>&- || rc=$?
     info=$(exec 8>&-; orch_read_retry 3 gh issue view "$issue" --repo "$repo" --json labels,comments) ||
       { note_answer; echo "unverified: decision comment on $issue sent (exit $rc) but not read back; rerun to reconcile"; exit 9; }
     jq -e --arg m "$marker" '[.comments[]?.body | select(contains($m))] | length > 0' <<<"$info" >/dev/null ||
@@ -312,10 +323,25 @@ record_pick() {
   if ((open > ticks)); then keep_label=yes; fi
 }
 
+# record_refs: sets decision_refs to the id of each question that record_pick picked: its rN, the last
+# one when it was sent again, or the issue for one that was never sent, and when there is no question.
+record_refs() {
+  local l r
+  decision_refs=()
+  while IFS= read -r l; do
+    [[ -n "$l" ]] || continue
+    r=$(line_ids "$l" | tail -n 1)
+    add_ref "${r:-#$issue}"
+  done <<<"$picked"
+  ((${#decision_refs[@]})) || decision_refs=("#$issue")
+}
+add_ref() { [[ " ${decision_refs[*]-} " == *" $1 "* ]] || decision_refs+=("$1"); }
+
 record() {
   local l r picked
   [[ -n "$date" ]] || { undated=yes date=$(today); }
   record_pick
+  record_refs
   post_comment "Owner decision ($date): $text" || return 0
   drop_label
   if [[ -n "$picked" ]]; then
@@ -535,6 +561,7 @@ answer_question() {
   if [[ -n "$still_open" ]] || L="$q_line" awk -v n="- [ ] #$issue " 'index($0, n) == 1 && $0 != ENVIRON["L"] { f = 1 } END { exit !f }' "$state/decisions.md"; then keep_label=yes; fi
   [[ -z "$earlier" ]] || noted=yes
   entry=$now_said
+  decision_refs=("$id")
   post_comment "$body" || return 0
   awk -F'\t' -v n="issue=$issue" -v ids="$ids" '($2 == "decision" || $2 == "relayed" && !index(ids, " " substr($4, 4) " ")) && $3 == n {
     print "earlier on #" substr(n, 7) ": " substr($1, 1, 10) " " $5 " (if they disagree, show the owner both)" }' "$log"
@@ -562,9 +589,10 @@ from_decision_label() {
 
 # unblock_proposal LINES: the issues that wait on the decision just recorded, from the "blocks"
 # field of LINES (decisions.md lines) and --blocks, each with the unblock to propose. Reads each one
-# once; its only write is the from-decision label on the open ones. Nothing is printed when nothing waits.
+# once; its only writes are the from-decision label and the Decision line on the open ones. Nothing is
+# printed when nothing waits.
 unblock_proposal() {
-  local refs="" r rp n info out="" l done_="" failed=""
+  local refs="" r rp n info out="" l done_="" failed="" lined="" unlined="" public=""
   for r in $( (printf '%s\n' "$1" | awk '{ n = split($0, f, " — "); for (i = 2; i <= n; i++) if (f[i] ~ /^blocks /) print substr(f[i], 8) }'
     printf '%s\n' "$blocks") | grep -oE '([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+' || true); do
     [[ "$r" != "$repo#"* ]] || r=${r#"$repo"}
@@ -574,7 +602,7 @@ unblock_proposal() {
   for r in $refs; do
     rp=${r%%#*} n=${r#*#}
     [[ -n "$rp" ]] || rp=$repo
-    if ! info=$(exec 8>&-; orch_read_retry 3 gh issue view "$n" --repo "$rp" --json state,labels 2>/dev/null); then
+    if ! info=$(exec 8>&-; orch_read_retry 3 gh issue view "$n" --repo "$rp" --json state,labels,comments 2>/dev/null); then
       out+=$'\n'"- $r: could not be read; check it by hand"
       continue
     elif [[ "$(jq -r '.state // "OPEN"' <<<"$info")" == CLOSED ]]; then
@@ -592,8 +620,34 @@ unblock_proposal() {
     else
       failed+=$'\n'"not labelled \`$l\`: $r (does $rp have the label? issue-triage's plan makes it; then: gh issue edit $n --repo $rp --add-label '$l')"
     fi
+    if [[ "$rp#$n" != "$repo#$issue" ]]; then waiting_line; fi # that one has it in the decision's comment
   done
-  printf 'waiting on this decision (propose; apply only with the owner'"'"'s yes):%s\n' "$out$done_$failed"
+  printf 'waiting on this decision (propose; apply only with the owner'"'"'s yes):%s\n' "$out$done_$failed$lined$unlined"
+}
+
+# waiting_line: unblock_proposal's step for one open issue (r, rp, n, info): the comment with the Decision
+# lines that no comment of ours, an owner or a member has there yet.
+waiting_line() {
+  local want=("${decision_refs[@]}") new=() has i text
+  if [[ "$rp" != "$repo" ]]; then
+    # An rN means nothing there, and the reference names this repository.
+    want=("$repo#$issue")
+    [[ -n "$public" ]] || public=$(exec 8>&-; orch_read_retry 3 gh api "repos/$repo" 2>/dev/null | jq -r '.private == false' 2>/dev/null) || public=""
+    if [[ "$public" != true ]]; then
+      public=no unlined+=$'\n'"no Decision line on $r: $repo is not known to be public, and the line would name it"
+      return 0
+    fi
+  fi
+  has=" $(jq -r "$ORCH_BY_OWNER_JQ$ORCH_DECISION_JQ"'[.comments[]? | select(by_owner or .viewerDidAuthor == true) | .body | decision_ids[]] | join(" ")' <<<"$info") "
+  for i in "${want[@]}"; do [[ "$has" == *" $i "* ]] || new+=("$i"); done
+  if ((${#new[@]})); then
+    text=$(decision_lines "${new[@]}")
+    gh issue comment "$n" --repo "$rp" --body "$text" >/dev/null 2>&1 8>&- || {
+      unlined+=$'\n'"no Decision line on $r: the comment failed; if it is not there, comment on $rp#$n: ${text//$'\n'/, }"
+      return 0
+    }
+  fi
+  lined+=$'\n'"Decision line on $r: ${want[*]}"
 }
 
 # withdraw_here: withdraws the question asked in this chat, which has no relay id.

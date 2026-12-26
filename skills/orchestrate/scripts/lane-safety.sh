@@ -176,7 +176,8 @@
 #   so this is denied" (#568). WAAAGH_SUBAGENT_ASK=ask keeps the ask. The main session still asks.
 # Text the hook cannot read (a command named by a variable, an eval or -c script with an expansion,
 #   rm -r of an unknown "$VAR", ...; rewrite_ids) is refused once per session with a call to rewrite
-#   it, and asked when the same command comes back (#704). A payload with no session_id asks.
+#   it, naming a variable's value where the command sets it to a literal (known_value), and asked
+#   when the same command comes back (#704). A payload with no session_id asks.
 #   WAAAGH_LANE_SAFETY_REWRITE=ask asks at once.
 # A newline in a nested sh/bash/zsh -c or eval script (any depth; under find -exec and xargs too) ends
 #   a command as `;` does; one quoted inside that script stays text (#588). `function f { BODY; }`
@@ -1133,11 +1134,12 @@ forbid_why() { printf '%s' "$1 is in the orchestrator's checkout $2 ($state_root
 # lane-safety.md): it ends MSG in the reason as [ID] and goes to the decision log.
 # more (dynamic scope): yes while a finding is one more on a line that may be refused for a rewrite
 # anyway (#704): it does not turn that refusal into a question (own_ids: the ask_ids without it).
+# unread (dynamic scope): the text a finding could not read, whose known values go to value_hint.
 # may_note: where a command is judged when an earlier cd may have failed (analyze, #699), else empty.
 may_note=""
 denies="" asks="" line_bg=no deny_ids=() ask_ids=() own_ids=()
 deny() { denies="${denies:+$denies; }$2$may_note [$1]"; deny_ids+=("$1"); }
-ask() { asks="${asks:+$asks; }$2$may_note [$1]"; ask_ids+=("$1"); [[ "${more:-no}" == yes ]] || own_ids+=("$1"); }
+ask() { asks="${asks:+$asks; }$2$may_note [$1]"; ask_ids+=("$1"); [[ "${more:-no}" == yes ]] || own_ids+=("$1"); [[ -z "${unread:-}" ]] || known_value "$unread"; }
 # lane_deny ID MSG: a lane-mode rule; denied in a known lane, asked in the owner's own worktree session.
 lane_deny() {
   if is_known; then deny "$1" "$2"
@@ -1507,6 +1509,41 @@ from_read() {
   for v in $read_vars; do [[ ! "$um" =~ \$\{?[#!]?$v([^A-Za-z0-9_]|$) ]] || return 0; done
   return 1
 }
+# known_value TEXT: adds to value_hint what to write for each $NAME or ${NAME} in TEXT, text the hook
+# refused as unread though the command itself sets NAME to one or a few literals (#704). Advice only:
+# the rewritten command is judged afresh. So NAME need not be known for certain (after &&, in a loop
+# or a nested script), but nothing for one set in another place too, filled by read or $(...), or
+# with a value of other than plain characters. A value that is no absolute path is named only where
+# NAME is the whole of TEXT (a program's name, a script): elsewhere it may be any text, a token too.
+# Never for a path to delete (unread_path, dynamic scope): unquoted, `my dir` would be two.
+value_hint=""
+known_value() {
+  local text k n v vals count re seen=" "
+  unmark "$1"; text=$um
+  local names=(${var_names[@]+"${var_names[@]}"} ${may_n[@]+"${may_n[@]}"})
+  local values=(${var_vals[@]+"${var_vals[@]}"} ${may_v[@]+"${may_v[@]}"})
+  for n in ${names[@]+"${names[@]}"}; do
+    [[ "$seen" != *" $n "* ]] || continue
+    seen+="$n "
+    re="\\\$($n([^A-Za-z0-9_]|\$)|[{]${n}[}])"
+    [[ "$text" =~ $re ]] && ! from_read "\$$n" && [[ "$(bare_count "$n")" == 1 ]] || continue
+    vals="" count=0
+    for ((k = 0; k < ${#names[@]}; k++)); do
+      [[ "${names[k]}" == "$n" ]] || continue
+      v=${values[k]}
+      # Once each: a command judged in two directories (#699) sets it twice.
+      [[ " or $vals or " != *" or \`$v\` or "* ]] || continue
+      count=$((count + 1))
+      if [[ "$v" == /* ]]; then [[ "$v" =~ ^[A-Za-z0-9_./@%+=:,-]+$ ]] || count=99
+      else [[ "${unread_path:-no}" == no && "$v" =~ ^[A-Za-z0-9_./@%+=:,\ -]+$ && ( "$text" == "\$$n" || "$text" == "\${$n}" ) ]] || count=99; fi
+      ((count <= 4)) || break
+      vals+="${vals:+ or }\`$v\`"
+    done
+    ((count <= 4)) || continue
+    v="write $vals instead of \`\$$n\`"
+    [[ "; $value_hint; " == *"; $v; "* ]] || value_hint+="${value_hint:+; }$v"
+  done
+}
 # may_words WORD: sets maw to WORD ($NAME or ${NAME}, then a path) with each value NAME may hold (may_n).
 # `**/` is read as `*/`: a loop over `**/*.c` is no reason to refuse. Its callers judge each with
 # loop_v=yes and a glob_left of its own: a loop writes file by file, so it isn't refused for the number
@@ -1569,7 +1606,7 @@ check_delete() {
     local why=$var_why
     [[ $vars_blind == no ]] || why="$var_why ($blind_why)"
     # Refused already: no second finding, which could turn a refusal for a rewrite into a question (#704).
-    if [[ $rec == yes && -n "$lane" ]]; then [[ $tied == yes ]] || lane_deny ls-rm-var "$what $w: $why"; return 0; fi
+    if [[ $rec == yes && -n "$lane" ]]; then [[ $tied == yes ]] || unread=$w unread_path=yes lane_deny ls-rm-var "$what $w: $why"; return 0; fi
     if from_read "$w"; then
       glob_refuse ls-read-delete "$what $w" "it deletes the paths a loop reads from its input, which the hook cannot see; list them and delete literal paths"; return 0
     fi
@@ -5610,7 +5647,7 @@ analyze_simple() {
   if [[ "${argx[i]:-0}" == 1 || "$um" == *'$'[~=^]* ]]; then
     local cw=$um lit lw=() k
     if [[ "${cw##*/}" == *['$`}']* ]]; then
-      if ! lit=$(cmd_lit "$cw"); then glob_refuse ls-cmd-expansion "$cw" "the command is named by an expansion the hook cannot spell out, so it cannot tell what runs; name the command"; return 0; fi
+      if ! lit=$(cmd_lit "$cw"); then unread=$cw glob_refuse ls-cmd-expansion "$cw" "the command is named by an expansion the hook cannot spell out, so it cannot tell what runs; name the command"; return 0; fi
       read -r -a lw <<<"$lit"
       lit_used=yes
       local tok_x=""
@@ -6445,7 +6482,7 @@ analyze_simple() {
       for ((k = 0; k < ${#scs[@]}; k++)); do
         # A script holding an expansion the hook cannot see runs code it cannot judge (#594).
         if [[ ${scx[k]} == 1 ]]; then
-          glob_refuse ls-unspelled "$c -c" "its script holds an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which the shell runs as code; put the commands in the script itself"
+          unread=${scs[k]} glob_refuse ls-unspelled "$c -c" "its script holds an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which the shell runs as code; put the commands in the script itself"
           continue
         fi
         # Under xargs: xargs_script (#566, #580), or with words after the script xargs_words (#890).
@@ -6461,7 +6498,7 @@ analyze_simple() {
       # judged there, not as a command named by an expansion (#609).
       if [[ " ${ax[*]:-} " == *" 1 "* ]]; then
         if ((n == 1)) && [[ "${a[0]}" == '$(...)' && "$cmd_subs" =~ ^[0-9]+$ ]]; then ev_subs+=("$cmd_subs"); return 0
-        else glob_refuse ls-unspelled "eval" "its words hold an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which eval runs as code; run the commands directly"; fi
+        else unread="${a[*]}" glob_refuse ls-unspelled "eval" "its words hold an expansion the hook cannot spell out (\$NAME, \$(...), a backquote), which eval runs as code; run the commands directly"; fi
       fi
       analyze "${a[*]:-}" "$base" $((depth + 1))
       ((cd_count == cds)) || { lose eval "a cd inside it"; cd_moved="eval"; } ;;
@@ -6674,7 +6711,7 @@ elif [[ -n "$asks" ]]; then
   # (#704): a deny stops more than an ask. WAAAGH_LANE_SAFETY_REWRITE=ask asks at once.
   ((${#own_ids[@]})) || own_ids=("${ask_ids[@]}")
   if [[ "${WAAAGH_LANE_SAFETY_REWRITE:-deny}" != ask ]] && rewritable "$(rule_ids "${own_ids[@]}")" && rewrite_first; then
-    decision=deny reason="lane safety (lane-safety.md; write the command so the hook can read it: literal absolute paths, the program named, one step per call; the same command again asks the owner): ${asks// (this worktree is no registered lane: approve only if you are the owner)/}"
+    decision=deny reason="lane safety (lane-safety.md; write the command so the hook can read it: literal absolute paths, the program named, one step per call; the same command again asks the owner): ${asks// (this worktree is no registered lane: approve only if you are the owner)/}${value_hint:+; $value_hint}"
   fi
 fi
 if [[ -n "$denies" ]]; then ids=$(rule_ids "${deny_ids[@]}")

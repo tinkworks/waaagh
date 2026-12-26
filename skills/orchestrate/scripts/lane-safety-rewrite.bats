@@ -55,6 +55,47 @@ again="the same command again asks the owner"
   in_session s1 'rm -rf "$X"/y' "$OWN"; asked "approve only if you are the owner"
 }
 
+# hints CMD TEXT: CMD is denied in the owner's worktree with TEXT in the reason, then asked without it.
+hints() {
+  in_session s1 "$1" "$OWN"; denied "$again"
+  [[ "$(reason)" == *"; write $2" ]] || { echo "$1: reason does not end in '$2': $(reason)"; return 1; }
+  in_session s1 "$1" "$OWN"; asked
+  [[ "$(reason)" != *'; write `'* ]] || { echo "$1: the ask kept the hint: $(reason)"; return 1; }
+}
+
+@test "the refusal names the value where the command sets the variable to a literal" {
+  # shellcheck disable=SC2016 # the commands hold their own expansions
+  {
+    hints 'true && G=/abs/gh; $G --version' '`/abs/gh` instead of `$G`'
+    hints 'cd /abs/dir && G=/abs/gh && ${G} --version' '`/abs/gh` instead of `$G`'
+    hints 'cd /abs/dir; true && G=/abs/gh; $G --version' '`/abs/gh` instead of `$G`'
+    hints 'G=/abs/gh; $G api "$W"' '`/abs/gh` instead of `$G`'
+    hints "bash -c 'G=/abs/gh; \$G --version'" '`/abs/gh` instead of `$G`'
+    hints 'for b in /bin/ls /bin/date; do $b; done' '`/bin/ls` or `/bin/date` instead of `$b`'
+    hints "true && F=$OWN/a; rm -rf \"\$F/x\"" "\`$OWN/a\` instead of \`\$F\`"
+    hints 'true && B=/abs/tool; bash -c "$B --version"' '`/abs/tool` instead of `$B`'
+    hints "true && X='ls -l'; eval \"\$X\"" '`ls -l` instead of `$X`'
+  }
+}
+
+@test "the command written with the named value passes" {
+  # shellcheck disable=SC2016 # the command holds its own expansion
+  in_session s1 '/abs/gh api "$W"' "$OWN"; [ -z "$output" ]
+  in_session s1 "rm -rf $OWN/a/x" "$OWN"; [ -z "$output" ]
+}
+
+@test "no value is named that the hook has not seen, may be another, or is text beside a program" {
+  local c
+  # shellcheck disable=SC2016 # the commands hold their own expansions
+  for c in '$G x' 'G=$(cat f); $G x' 'read G <f; $G x' 'true && G=/a; G=/b; $G x' '$G x; G=/a' 'true && GH=/a; $G x' \
+    'for b in /bin/ls /a/*; do $b; done' 'for b in /1 /2 /3 /4 /5; do $b; done' 'true && F="/a b"; rm -rf "$F"' \
+    'true && F="my dir"; rm -rf "$F"' 'true && F=sub; rm -rf "$F"' \
+    'true && T=s3cret; bash -c "/abs/tool --token $T"'; do
+    in_session s1 "$c" "$OWN"; denied "$again"
+    [[ "$(reason)" != *'; write `'* ]] || { echo "$c: named a value: $(reason)"; return 1; }
+  done
+}
+
 @test "another session, directory or command starts over" {
   # shellcheck disable=SC2016
   local c='$X --version'

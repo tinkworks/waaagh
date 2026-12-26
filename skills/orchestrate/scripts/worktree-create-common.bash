@@ -36,15 +36,41 @@ nojq_path() {
 }
 remove() { printf '{"hook_event_name":"WorktreeRemove","cwd":"%s","worktree_path":"%s"}' "$M" "$1" | "$SCRIPTS/worktree-create.sh" remove; }
 
-# slow_branch: $T/xp/git, a `git` first on PATH whose `git branch` (the hook's own, via PATH)
-# waits $1 s first, to hold two creates in the same window.
-slow_branch() {
-  local real
-  real=$(git --exec-path)
-  mkdir -p "$T/xp"
-  printf '#!/bin/bash\nexport GIT_EXEC_PATH=%q\nif [[ "$1" == branch || "$3" == branch ]]; then sleep %s; fi\nexec "$GIT_EXEC_PATH/git" "$@"\n' "$real" "$1" >"$T/xp/git"
-  chmod +x "$T/xp/git"
+# hold_branch COND: $T/xp/git, a `git` first on PATH whose `git branch` (the hook's own, via PATH)
+# first marks its arrival as a file in $T/at and then waits until COND, a bash condition, holds: the
+# event a test needs, not a guessed time (#796). After 20 s it gives up, leaves $T/gave-up and goes
+# on. $T/xp/sleep marks $T/waiting: the hook sleeps only while another create holds its lock.
+hold_branch() {
+  local real slp
+  real=$(git --exec-path) slp=$(command -v sleep)
+  mkdir -p "$T/xp" "$T/at"
+  cat >"$T/xp/git" <<EOF
+#!/bin/bash
+export GIT_EXEC_PATH=$real
+arrived() { local f=("$T/at"/*); [[ -e "\${f[0]}" ]] && ((\${#f[@]} >= \$1)); }
+if [[ "\$1" == branch || "\$3" == branch ]]; then
+  : >"$T/at/\$\$"
+  end=\$((SECONDS + 20))
+  while :; do
+    if $1; then break; fi
+    if ((SECONDS >= end)); then : >"$T/gave-up"; break; fi
+    "$slp" 0.05
+  done
+fi
+exec "\$GIT_EXEC_PATH/git" "\$@"
+EOF
+  printf '#!/bin/bash\n: >%q\nexec %q "$@"\n' "$T/waiting" "$slp" >"$T/xp/sleep"
+  chmod +x "$T/xp/git" "$T/xp/sleep"
 }
+# until_true CMD...: wait until CMD succeeds, for at most 20 s.
+until_true() {
+  local end=$((SECONDS + 20))
+  while ((SECONDS < end)); do if "$@"; then return 0; fi; sleep 0.05; done
+  echo "never true: $*" >&2
+  return 1
+}
+# reached: a create is held in its `git branch`.
+reached() { [ -n "$(ls -A "$T/at")" ]; }
 
 # take_a2 MODE: $T/xp/git, a `git` first on PATH that, once, lets another actor take
 # $R/a-2 (a stray file in it, so the add there fails). MODE worktree: just before the hook's

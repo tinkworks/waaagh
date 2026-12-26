@@ -21,7 +21,8 @@
 #           review of SHA (#675): a comment on PR N by a broker caller with a line of its own
 #           `<!-- waaagh:review SHA VERDICT -->`, whose newest VERDICT matches STATE (success: ship;
 #           failure: fix-first or rethink). TEXT is public on the commit, so erk scans it first (#759);
-#           a cloud session without erk sends it unscanned, with a note on stderr
+#           a cloud session (CLAUDE_CODE_REMOTE=true, or ORCHESTRATE_GH_API=rest) without erk sends
+#           it unscanned, with a note on stderr
 #   merge   dispatch op=merge: the run merges PR N at SHA only if the newest orchestrate/review on
 #           SHA is success and was posted by the App itself
 #   rerun   dispatch op=rerun: the App re-runs the failed jobs of workflow run ID (--full: every
@@ -399,6 +400,8 @@ elif [[ "$op" == dispatch ]]; then
   body=$(jq -cn --arg w "$workflow" --arg ref "$ref" '{event_type: "app-broker", client_payload: {op: "dispatch", workflow: $w, ref: $ref}}')
 else
   if [[ "$op" == status && -n "$description" ]]; then
+    # The review routine sets no ORCHESTRATE_GH_API, and without its status nothing merges.
+    if [[ "${CLAUDE_CODE_REMOTE:-}" == true ]]; then ORCHESTRATE_GH_API=${ORCHESTRATE_GH_API:-rest}; fi
     outgoing_refuse_cloud "status description" "$description" "give the description again without the secret" || exit $?
   fi
   body=$(jq -cn --arg op "$op" --arg pr "$pr" --arg sha "$sha" --arg state "$state" --arg d "$description" --arg m "$method" '

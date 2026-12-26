@@ -40,6 +40,8 @@ unquoted list variables, arrays and globs like `--include=*.md` break there, #44
 operations go through `orch_git_net` (`_lib.sh`): no ssh or credential prompt, and a time limit
 (`ORCHESTRATE_GIT_NET_TIMEOUT`, default 90 s) for the ssh-agent approval BatchMode cannot refuse; a
 per-repo `git-net.env` is read as data and admits only `url.<base>.insteadOf` rewrites (failure-triage.md).
+By hand, commit and fetch with `git-net.sh` and push with `push-verify.sh`: when one says `agent-not-answering`
+or `approval-pending`, tell the owner at once; every lane on this host is about to stop on it (#809).
 
 ## Roles and routing
 

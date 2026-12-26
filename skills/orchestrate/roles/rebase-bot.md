@@ -32,7 +32,8 @@ live.
      orchestrator assigns a conflict lane. A conflict in both generated and registry files goes
      to a conflict lane: neither script resolves the other's files.
    - Exit 5 (regeneration unstable or touching non-generated files): it already aborted; report it
-     with its output line. Never hand-merge a generated file or grow a ratchet baseline.
+     with its output line. Exit 7 (the merge commit failed): the same; an `agent-not-answering` or
+     `approval-pending` in that line is for the owner at once. Never hand-merge a generated file or grow a ratchet baseline.
 4. Gates before every push: {{REBASE_GATES}}. A failing gate means do not push: leave the merge
    commit unpushed and report the first error line.
 5. A push rejected because the remote moved means someone else is writing: stop on that PR.

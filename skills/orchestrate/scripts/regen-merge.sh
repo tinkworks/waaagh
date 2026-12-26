@@ -15,10 +15,14 @@
 #   must change nothing (exit 5 otherwise, merge aborted). A regenerate command that touches a
 #   path outside the spec also aborts (exit 5). Then commit the merge (unless --no-commit).
 # Output: "up-to-date" | "merged clean" | "merged, regenerated: <globs>" | "conflict: <paths>" |
-#   "unstable: <why>"
+#   "unstable: <why>" | "stopped: <why>"
 # Exit: 0 merged or up to date | 3 conflict outside generated files | 5 regeneration not stable or
-#   out of bounds | 2 usage / not a clean worktree
+#   out of bounds | 7 the merge commit failed (git's reason, e.g. commit signing; merge aborted) |
+#   2 usage / not a clean worktree
 set -euo pipefail
+case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
+# shellcheck source=_lib.sh
+source "$here/_lib.sh"
 
 wt="" base="" spec=${ORCHESTRATE_GENERATED_FILES:-} commit=yes
 while (($#)); do
@@ -40,19 +44,29 @@ if [[ -z "$spec" ]] && url=$(g remote get-url origin 2>/dev/null); then
   [[ "$slug" == */* ]] && spec="${ORCHESTRATE_STATE_DIR:-$HOME/.claude/orchestrate}/${slug//\//__}/generated-files.tsv"
 fi
 [[ -z "$spec" || -f "$spec" ]] || spec=""
-g fetch -q origin
+orch_git_net -C "$wt" fetch -q origin
 if [[ -z "$base" ]]; then
   base=$(g symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
   base=${base#origin/}
 fi
 
+# commit_merge: conclude the merge. The worktree was clean when we started (checked above), so on a
+# failure returning it to HEAD loses nothing of anyone else's.
+commit_merge() {
+  local err
+  ! err=$(orch_git_net -C "$wt" commit -q --no-edit 2>&1) || return 0
+  g merge --abort >/dev/null 2>&1 || true
+  g reset -q --hard; g clean -qfd
+  echo "stopped: the merge commit failed: $(awk 'NF { s = s (s == "" ? "" : "; ") $0 } END { print s }' <<<"$err"); merge aborted"
+  exit 7
+}
 before=$(g rev-parse HEAD)
 if g merge --no-edit --no-commit "origin/$base" >/dev/null 2>&1; then
   if [[ -z "$(g rev-parse -q --verify MERGE_HEAD || true)" ]]; then
     if [[ "$(g rev-parse HEAD)" == "$before" ]]; then echo "up-to-date"; else echo "merged clean (fast-forward)"; fi
     exit 0
   fi
-  if [[ "$commit" == yes ]]; then g commit -q --no-edit; fi
+  if [[ "$commit" == yes ]]; then commit_merge; fi
   echo "merged clean"; exit 0
 fi
 
@@ -112,5 +126,5 @@ run_regen || abort_regen "unstable: a regenerate command failed on the second ru
 if [[ -n "$(g diff --name-only)$(g ls-files --others --exclude-standard)" ]]; then
   abort_regen "unstable: regenerating twice gives different output ($(g diff --name-only | awk 'NR <= 3' | tr '\n' ' '))"
 fi
-if [[ "$commit" == yes ]]; then g commit -q --no-edit; fi
+if [[ "$commit" == yes ]]; then commit_merge; fi
 echo "merged, regenerated: $(for i in $uniq_idx; do printf '%s ' "${globs[$i]}"; done | sed 's/ $//')"

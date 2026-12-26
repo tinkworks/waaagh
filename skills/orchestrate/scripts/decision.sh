@@ -4,7 +4,7 @@
 # Format and rules: owner-decisions.md.
 #
 # Usage: decision.sh record --issue N --text TEXT [--step TEXT]... [--date YYYY-MM-DD]
-#                           [--id rN | --question Q | --all] [--blocks REFS]
+#                           [--id rN | --question Q | --all | --none] [--blocks REFS]
 #                           [--label L] [--repo OWNER/REPO] [--dry-run] [--kind scope]
 #        decision.sh batch [--here] [--file PATH] [--repo OWNER/REPO]
 #        decision.sh default [--issue N] --question Q --default D [--date YYYY-MM-DD] [--file PATH]
@@ -24,10 +24,14 @@
 #           "Owner steps:" checklist when --step is given, then removes label L (default
 #           needs-decision) and ticks the "- [ ] #N ..." line in <state dir>/decisions.md. The
 #           comment carries a hidden marker, so a rerun after a partial failure never posts it twice.
+#           A rerun on a later day finds it too: without --date it keeps the date of the issue's last
+#           decision when that says the same (not when that one was recorded in full and a question
+#           is still open: then the same words answer another question).
 #           Appends one line to <state dir>/decisions.log.
 #           With more than one open line on the issue, say which one the owner decided: --id rN, or
 #           --question Q for a line without an id, or --all. Without that it is refused (exit 3).
-#           Only that line is ticked, and label L stays while another one is open.
+#           Only that line is ticked, and label L stays while another one is open. --none: the
+#           decision answers none of the open questions; no line is ticked and label L stays.
 #           Then, as answer does, it lists the issues that wait on the decision with the unblock to
 #           propose (below); --blocks REFS ("#N" or "OWNER/REPO#N") adds to its line's "blocks".
 #   batch   prints ONE question for every open "- [ ]" line of decisions.md (default <state
@@ -35,7 +39,8 @@
 #           one at a time, option 3 leaves them. A line names its recommendation in a
 #           "— recommend: X —" field; lines without one are listed apart, for one at a time.
 #           When the owner named a decision session (below) it lists what is not sent yet and what
-#           waits there instead; --here asks anyway (the decision session's own use).
+#           waits there instead; --here asks in this chat anyway. The decision session asks from
+#           the messages it got, which have the ids, options and costs that this list leaves out.
 #   default records a question whose safe default you are taking now instead of asking and
 #           waiting: appends "- [ ] [#N ]Q — default taken (DATE): D — recommend: D — overridable"
 #           to decisions.md (default <state dir>/decisions.md) unless an open line for Q is already
@@ -82,6 +87,8 @@
 #           line, a session the question was not sent to, an --irreversible question, a --chose
 #           that can't be checked against the message sent, and an answer unlike the recorded one
 #           (both are printed, for the owner). The same answer again changes nothing.
+#           A question sent again after "gone" has two ids: an answer to either one answers it, and
+#           closes both messages.
 #   unblock (after record and answer, #823): every #N or OWNER/REPO#N in the "blocks" field of the
 #           lines it ticked, read once each, as "- #N: PROPOSAL": remove `blocked` (once nothing else
 #           blocks it), or add the blocked_by link the answer implies; closed, or could not be read.
@@ -91,7 +98,8 @@
 #           decisions.md, batch asks here again, and send refuses until the owner names a session.
 # Exit: 0 ok | 2 usage (also an unknown scope --id) | 6 apply refused: items not acknowledged | 4 an issue could not be read (steps: the others are still printed)
 #       | 3 refused (the decision session's commands; record: which question?)
-#       | 7 another run holds the lock of decisions.md and relay.tsv (nothing written; try again)
+#       | 7 no lock on decisions.md and relay.tsv, nothing written: another run holds it (try again), or
+#         the state folder can't be written (stderr says which)
 #       | 5 a write failed (rerun finishes it) | 9 outcome unknown (record: no readback; rerun)
 #       | record, answer, send: 11 erk found a secret in the text (give it again without the secret),
 #         12 not scanned (no erk): nothing was sent or written
@@ -113,7 +121,7 @@ if [[ -n "$cmd" ]]; then shift; fi
 repo="" issue="" issues="" text="" date="" label=needs-decision file="" dry=no question="" dflt=""
 kind="" id="" item="" note="" unchanged=no
 blocks="" meanwhile="" irreversible=no another=no said="" chose="" covers="" still_open="" why="" ask_here=no
-from="" all=no
+from="" all=no none=no undated=no
 steps=() options=()
 while (($#)); do
   case "$1" in
@@ -146,6 +154,7 @@ while (($#)); do
     --here) ask_here=yes; shift ;;
     --from) from=$2; shift 2 ;;
     --all) all=yes; shift ;;
+    --none) none=yes; shift ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "decision.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -159,7 +168,7 @@ case "$cmd" in
   record) [[ "$issue" =~ ^[0-9]+$ && -n "$text" ]] || usage
     [[ -z "$date" || "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || usage
     [[ -z "$kind" || "$kind" == scope ]] || usage
-    case "${id:+i}${question:+q}${all%no}" in "" | i | q | yes) ;; *) usage ;; esac
+    case "${id:+i}${question:+q}${all%no}${none%no}" in "" | i | q | yes) ;; *) usage ;; esac
     [[ -z "$id" || "$id" =~ ^r[0-9]+$ ]] || usage ;;
   ack) [[ "$id" =~ ^[0-9]+$ && "$item" =~ ^(prompts|hooks|memory)$ ]] || usage ;;
   apply) [[ "$id" =~ ^[0-9]+$ ]] || usage
@@ -185,12 +194,27 @@ state=$(orch_state_dir "$repo")
 
 today() { orch_iso "$(orch_now)" | cut -c1-10; }
 
+# first_date REST: the date of the issue's last decision (in info) when that is "Owner decision (DATE)REST"
+# as post_comment writes it, else nothing. Only the last one: words the owner came back to after another
+# decision are a new decision.
+first_date() {
+  jq -r --arg n "$issue" --arg r "$1" '[.comments[]?.body | select(test("^Owner decision \\([0-9]{4}-[0-9]{2}-[0-9]{2}\\)"))] | last // ""
+    | select(.[27:] | startswith($r + "\n\n<!-- waaagh:decision issue=" + $n + " ")) | .[16:26]' <<<"$info"
+}
+
+# recorded_since DATE: decisions.log has this decision as recorded in full, on DATE or later.
+recorded_since() {
+  [[ -f "$state/decisions.log" ]] || return 1
+  T="${text%%[$'\t\n']*}" awk -F'\t' -v n="issue=$issue" -v d="$1" '
+    $2 == "decision" && $3 == n && $5 == ENVIRON["T"] && substr($1, 1, 10) >= d { f = 1 } END { exit !f }' "$state/decisions.log"
+}
+
 # post_comment BODY: BODY as one comment on the issue, never twice; leaves the issue in info. Exits
 # on a failure (5, 9); a --dry-run prints it and returns 1. note_answer runs as soon as the comment
 # may be there, before anything else can fail.
 keep_label=no info=""
 post_comment() {
-  local body=$1 key marker rc=0 s
+  local body=$1 key marker rc=0 s first
   if ((${#steps[@]})); then
     body+=$'\n\nOwner steps:'
     for s in "${steps[@]}"; do body+=$'\n'"- [ ] $s"; done
@@ -206,6 +230,15 @@ post_comment() {
   fi
   info=$(exec 8>&-; orch_read_retry 3 gh issue view "$issue" --repo "$repo" --json labels,comments) ||
     { echo "unverified: issue $issue could not be read"; exit 9; }
+  if [[ "$undated" == yes ]]; then
+    first=$(first_date "${body:27}")
+    # Recorded in full, and a question is open: the same words are the answer to that one.
+    if [[ -n "$first" && "$first" != "$date" ]] && ! { [[ -n "$picked" ]] && recorded_since "$first"; }; then
+      date=$first body="Owner decision ($first)${body:27}"
+      key=$(printf '%s' "$body" | cksum | cut -d' ' -f1)
+      marker="<!-- waaagh:decision issue=$issue key=$key -->"
+    fi
+  fi
   if ! jq -e --arg m "$marker" '[.comments[]?.body | select(contains($m))] | length > 0' <<<"$info" >/dev/null; then
     gh issue comment "$issue" --repo "$repo" --body "$body
 
@@ -236,10 +269,11 @@ note_answer() {
 }
 
 # record_pick: sets picked to the open decisions.md lines that this decision answers, and
-# keep_label=yes when others on the issue stay open. Exit 3 when it can't tell which ones.
+# keep_label=yes when others on the issue stay open, or with --none. Exit 3 when it can't tell which ones.
 record_pick() {
   local l want="" this hits=0 open=0 ticks=0 list="" nl=$'\n'
   picked=""
+  if [[ "$none" == yes ]]; then keep_label=yes; return 0; fi
   [[ -z "$question" ]] || want=$(same_question "$question")
   if [[ -f "$state/decisions.md" ]]; then
     while IFS= read -r l || [[ -n "$l" ]]; do
@@ -264,21 +298,21 @@ record_pick() {
   elif [[ -n "$want" ]] && ((hits == 0)); then
     refuse "#$issue has no question \"$question\" in decisions.md; nothing recorded"
   elif [[ -z "$id$want" && "$all" == no ]] && ((open > 1)); then
-    refuse "#$issue has $open open questions; say which one the owner decided: --id rN, --question Q for one without an id, or --all$list"
+    refuse "#$issue has $open open questions; say which one the owner decided: --id rN, --question Q for one without an id, --all, or --none$list"
   fi
   if ((open > ticks)); then keep_label=yes; fi
 }
 
 record() {
   local l r picked
-  [[ -n "$date" ]] || date=$(today)
+  [[ -n "$date" ]] || { undated=yes date=$(today); }
   record_pick
   post_comment "Owner decision ($date): $text" || return 0
   drop_label
   if [[ -n "$picked" ]]; then
     # The owner answered here what the decision session was still to ask.
     while IFS= read -r l; do
-      r=$(grep -oE ' — sent \([0-9-]+, r[0-9]+\)' <<<"$l" | tail -n 1 | sed 's/.*, //; s/)$//' || true)
+      r=$(waiting_id "$l")
       [[ -n "$r" ]] || continue
       line_question "$l"
       relay_done "$r" "answered here: #$issue"
@@ -305,6 +339,10 @@ tick_lines() {
 }
 # id_field ID: the regex of ID's field in a decisions.md line.
 id_field() { printf ' — (sent|not delivered) \\([0-9-]+, %s\\)' "$1"; }
+# line_ids LINE: every id the question of a decisions.md line was sent under, one per line: more than one
+# when it was sent again after "gone". waiting_id LINE: the one the decision session still has, if any.
+line_ids() { { grep -oE ' — (sent|not delivered) \([0-9-]+, r[0-9]+\)' <<<"$1" || true; } | sed 's/.*, //; s/)$//'; }
+waiting_id() { { grep -oE ' — sent \([0-9-]+, r[0-9]+\)' <<<"$1" || true; } | tail -n 1 | sed 's/.*, //; s/)$//'; }
 # line_question LINE: sets q_text to the question of a decisions.md line, without its issue.
 line_question() { q_text=${1:6} q_text=${q_text%% — *} q_text=${q_text#\#* }; }
 # relay CMD ARGS...: relay.sh under the lock this run holds.
@@ -442,8 +480,9 @@ question_read() {
 quoted() { printf '%s' "$1" | awk '{ gsub(/\r/, " ") } NR > 1 { printf "\n> " } { printf "%s", $0 }'; }
 
 answer_question() {
-  local words now_said earlier="" earlier_date="" body peer log=$state/decisions.log
+  local words now_said earlier="" earlier_date="" body peer log=$state/decisions.log ids r
   question_read "$id"
+  ids=" $(line_ids "$q_line" | tr '\n' ' ')"
   peer=$(awk -F'\t' -v i="$id" '$1 == i { print $2; exit }' "$state/relay.tsv" 2>/dev/null || true)
   # A copied state may have no relay.tsv: then the session that is named now.
   if [[ -z "$peer" ]]; then session_read; [[ -z "$session" ]] || peer=$(peer_of "$session"); fi
@@ -454,8 +493,8 @@ answer_question() {
   now_said=$(printf '%s; covers: %s' "$words" "$covers" | tr '\t\r\n' '   ')
   touch "$log"
   # Logged as soon as its comment was sent, so also when a later step failed and the line is open.
-  IFS=$'\t' read -r earlier_date earlier < <(awk -F'\t' -v i="id=$id" '
-    $2 == "relayed" && $4 == i { l = ($6 == "" ? "-" : $6) "\t" $5 } END { print l }' "$log") || true
+  IFS=$'\t' read -r earlier_date earlier < <(awk -F'\t' -v ids="$ids" '
+    $2 == "relayed" && index(ids, " " substr($4, 4) " ") { l = ($6 == "" ? "-" : $6) "\t" $5 } END { print l }' "$log") || true
   if [[ "$q_state" == answered && -z "$earlier" ]]; then earlier="answered without the decision session, see #$issue"; fi
   if [[ "$q_state" != withdrawn && -n "$earlier" && "$earlier" != "$now_said" ]]; then
     printf 'earlier: %s\nnow: %s\n' "$earlier" "$now_said"
@@ -484,12 +523,17 @@ answer_question() {
   [[ -z "$earlier" ]] || noted=yes
   entry=$now_said
   post_comment "$body" || return 0
-  awk -F'\t' -v n="issue=$issue" -v i="id=$id" '($2 == "decision" || $2 == "relayed") && $3 == n && $4 != i {
+  awk -F'\t' -v n="issue=$issue" -v ids="$ids" '($2 == "decision" || $2 == "relayed" && !index(ids, " " substr($4, 4) " ")) && $3 == n {
     print "earlier on #" substr(n, 7) ": " substr($1, 1, 10) " " $5 " (if they disagree, show the owner both)" }' "$log"
   drop_label
   tick_lines "$q_line" " — answered ($date, relayed)"
   relay_done "$id" "recorded on #$issue"
   echo "recorded relayed decision $id on $issue"
+  r=$(waiting_id "$q_line")
+  if [[ -n "$r" && "$r" != "$id" ]]; then
+    relay_done "$r" "answered as $id: #$issue"
+    echo "$r is the same question, sent again; tell the decision session: \"ANSWERED $r: the owner answered this as $id (#$issue, $q_text). Do not ask it.\""
+  fi
   blocks="" unblock_proposal "$q_line"
 }
 
@@ -521,8 +565,11 @@ unblock_proposal() {
 }
 
 withdraw_question() {
+  local r
   question_read "$id"
   [[ "$q_state" == open ]] || refuse "$id is $q_state already"
+  r=$(waiting_id "$q_line") # sent again after "gone": the message to take back is the new one
+  id=${r:-$id}
   tick_lines "$q_line" " — withdrawn ($(today)): $why"
   relay_done "$id" "withdrawn: $why"
   echo "withdrew $id; tell the decision session:"

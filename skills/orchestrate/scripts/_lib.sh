@@ -32,8 +32,9 @@ orch_script_path() {
   echo "$f"
 }
 orch_run() {
-  local f
-  f=$(orch_script_path "$1")
+  # orch_script_path's rule with no subshell: a merge-queue pass comes through here about 25 times (#796).
+  local f="$_orch_lib_dir/$1"
+  [[ -z "${ORCHESTRATE_SCRIPTS_DIR:-}" || ! -x "$ORCHESTRATE_SCRIPTS_DIR/$1" ]] || f="$ORCHESTRATE_SCRIPTS_DIR/$1"
   shift
   "$f" "$@"
 }

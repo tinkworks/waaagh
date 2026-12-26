@@ -157,10 +157,11 @@ done
 [[ "$cmd" != retry || -n "$arg" ]] || { echo "merge-queue.sh: retry needs an id" >&2; exit 2; }
 
 repo=$(orch_repo "$repo")
-qdir="$(orch_state_dir "$repo")/merge-queue"
-mkdir -p "$qdir/logs"
+orch_state_dir_into qdir "$repo"
+qdir+=/merge-queue
+[[ -d "$qdir/logs" ]] || mkdir -p "$qdir/logs"
 queue="$qdir/queue.tsv"
-touch "$queue"
+[[ -e "$queue" ]] || touch "$queue"
 
 # Builtin reads, no head or cat process: every queue row pays for them on every pass (#112).
 outcome_of() {
@@ -346,8 +347,9 @@ case "$cmd" in
       if [[ -n "$miss" ]]; then echo "$qid: blocked on $miss"; continue; fi
       log="$qdir/logs/$qid.log"
       [[ "$prev" == waiting || "$prev" == held ]] || : >"$log"
-      if [[ -n "$(git -C "$qwt" status --porcelain)" ]] ||
-        [[ "$(git -C "$qwt" branch --show-current)" != "$qbranch" ]]; then
+      # Clean and on the branch, from one git: only `# ` header lines, one of them the branch (#796).
+      wst=$'\n'$(git -C "$qwt" status --porcelain=v2 --branch) || wst=""
+      if [[ "$wst" == *$'\n'[!#]* || "$wst"$'\n' != *$'\n'"# branch.head $qbranch"$'\n'* ]]; then
         set_outcome "$qid" error "worktree dirty or not on $qbranch"; continue
       fi
       # The PR this item already has, if any, is inspected first (merged included), so a pass after
@@ -452,7 +454,7 @@ case "$cmd" in
         orch_git_net -C "$qwt" push -q origin "$qbranch" >>"$log" 2>&1 || { set_outcome "$qid" error "push rejected, see $log"; continue; }
         local_head=$(git -C "$qwt" rev-parse HEAD)
         printf '%s\n' "$local_head" >"$qdir/$qid.pushed"
-        rm -f "$qdir/$qid.refresh"
+        [[ ! -e "$qdir/$qid.refresh" ]] || rm -f "$qdir/$qid.refresh"
         pushes=$((pushes + 1))
         rargs=(--repo "$repo" --source merge-queue)
         [[ ! -f "$qdir/$qid.pr" ]] || rargs+=(--pr "$(<"$qdir/$qid.pr")")
@@ -498,7 +500,8 @@ case "$cmd" in
       fi
       margs=(--repo "$repo" --pr "$pr" --head "$head")
       if [[ "${ORCHESTRATE_DIRECT_MERGE:-0}" != 1 ]]; then
-        row=$(ORCHESTRATE_GIT_DIR=$qwt orch_run pr-ready.sh --repo "$repo" --base "$base" --pr "$pr" 2>"$qdir/$qid.ready-err" | awk 'NR == 1') || row=""
+        row=$(ORCHESTRATE_GIT_DIR=$qwt orch_run pr-ready.sh --repo "$repo" --base "$base" --pr "$pr" 2>"$qdir/$qid.ready-err") || row=""
+        row=${row%%$'\n'*}
         cat "$qdir/$qid.ready-err" >>"$log" 2>/dev/null || true
         orch_thread_lines "$qdir/$qid.ready-err" >&2   # not only in the log: the merge goes past them
         rm -f "$qdir/$qid.ready-err"

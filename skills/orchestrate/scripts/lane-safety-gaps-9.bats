@@ -214,3 +214,27 @@ E"
   expect deny "$c$D" "$LANE" "protected path $HOME/.ssh"
   done_
 }
+
+@test "a comment or a case arm inside \$(...) hides no command (#780)" {
+  local c
+  for c in $'cat <<E\n$(echo a #)\nrm -rf /\n)\nE' $'x=$(echo a #)\'\nrm -rf /\n) #\'' 'echo $(case x in x) rm -rf /;; esac)'; do
+    expect deny "$c" "$LANE"
+    expect ask "$c" "$MAIN"
+  done
+  refused $'cat <<-E\n\t$(echo a #)\n\trm -rf /\n\t)\n\tE' $'echo `echo a #)\nrm -rf /\n`' $'cat <(echo a #)\nrm -rf /\n)' \
+    $'x=$(echo $(echo b #)\nrm -rf /\n))' 'echo "$(case x in x) rm -rf /;; esac)"' $'cat <<E\n$(case x in x) rm -rf /;; esac)\nE' \
+    'echo $(case x in x) case y in y) rm -rf /;; esac;; esac)' $'echo $(case x in x) echo a #)\nrm -rf /;; esac)'
+  done_
+}
+
+@test "a brace expansion that spells a recorded name for a setter, eval too, leaves its value unknown (#780)" {
+  local c
+  for c in 'export {X,}Y=/' 'declare X{Y,Z}=/' 'eval {X,}Y=/' 'eval X{Y,Z}=/' 'eval "{X,}Y=/"' 'eval -- {X,}"Y"=/' 'builtin eval {X,}Y=/' \
+    'eval true\; {X,}Y=/' 'eval X{Y..Y}=/'; do
+    expect deny "XY=$LANE/x; $c; rm -rf \$XY/etc" "$LANE" "[ls-vars-moved]"
+    expect ask "XY=$LANE/x; $c; rm -rf \$XY/etc" "$MAIN" "[ls-vars-moved]"
+  done
+  # An eval whose braces and globs spell another name says nothing about this one.
+  allowed "XY=$LANE/x; eval ls {a,b} *.txt; rm -rf \$XY/etc" "XY=$LANE/x; eval {A,B}=1; rm -rf \$XY/etc"
+  done_
+}

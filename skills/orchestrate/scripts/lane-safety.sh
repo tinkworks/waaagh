@@ -1341,7 +1341,7 @@ code_text() {
 # value of one is known.
 vset=" "
 vars_set() {
-  local n sp rs='(^|[^A-Za-z0-9_-])((read|readarray|mapfile|getopts|vared|export|declare|typeset|local|readonly|unset|integer|float)([^A-Za-z0-9_-]|$)|(printf|print)[[:space:]]+-)'
+  local n sp rs='(^|[^A-Za-z0-9_-])((read|readarray|mapfile|getopts|vared|export|declare|typeset|local|readonly|unset|integer|float|eval)([^A-Za-z0-9_-]|$)|(printf|print)[[:space:]]+-)'
   vset=" "
   [[ $vars_plain == no && $# != 0 && "$vars_text" =~ $rs ]] || return 0
   [[ -n "$vars_code" ]] || vars_code=$(code_text)

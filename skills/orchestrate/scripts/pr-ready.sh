@@ -153,7 +153,7 @@ if [[ -z "$base" ]]; then
   derr=$(mktemp); trap 'rm -f "$derr"' EXIT
   default=$(orch_default_branch "$repo" 2>"$derr") && [[ -n "$default" && "$default" != null ]] ||
     { echo "pr-ready: the default branch of $repo could not be read; no verdicts: $(head -c 300 "$derr")" >&2; exit 3; }
-  rm -f "$derr"
+  rm -f "$derr"; trap - EXIT
   base=$default
 fi
 # --advisory-file: the campaign's advisory checks (<state dir>/advisory-checks, #412) as --ignore-check.
@@ -181,7 +181,7 @@ fi
 diag_dir="$(orch_state_dir "$repo")/diagnostics"
 diag_at=$(orch_iso "$(orch_now)")
 diag="$diag_dir/pr-ready-${diag_at//:/}-$$.log"
-mkdir -p "$diag_dir"
+[[ -d "$diag_dir" ]] || mkdir -p "$diag_dir"
 note() { # record a read problem in a diagnostics file; the verdicts carry only its category
   mkdir -p "$diag_dir"
   printf '%s\n' "$*" >>"$diag"
@@ -502,6 +502,7 @@ if [[ "$threads" == yes ]]; then
     | group_by(.number) | map({number: .[0].number, own: ($own[.[0].number | tostring] // ""), threads: (map(.threads) | add)})' "$tfile" >"$tfile.in"
   judged_threads=$(orch_threads "$repo" <"$tfile.in") || { judged_threads='[]'; tbad+="${ready_nums[*]-} "; note "review threads could not be judged"; }
   rm -f "$tfile" "$tfile.in"
+  [[ "$api" == rest ]] || trap - EXIT
   ignored=$(orch_threads_ignored "$judged_threads")
   # Per PR: how many threads count and block, the newest answer (--answered-threads: a thread started by
   # someone else than the PR's author whose last counted comment is that author's reply; "-" none, "?"
@@ -638,6 +639,6 @@ fi
 [[ -z "$extra_bad" ]] || summary+=" extra-unreadable=$extra_bad"
 [[ "$policy" == known ]] || summary+=" policy=unknown"
 [[ "$api" != rest ]] || summary+=" api=rest"
-if [[ -s "$diag" ]]; then summary+=" diagnostics=$diag"; else rm -f "$diag"; fi
+if [[ -s "$diag" ]]; then summary+=" diagnostics=$diag"; elif [[ -e "$diag" ]]; then rm -f "$diag"; fi
 [[ -z "$ignored" ]] || printf '%s\n' "$ignored" >&2
 echo "$summary" >&2

@@ -11,6 +11,7 @@ setup() {
 #!/usr/bin/env bash
 all="$*"; all=${all% --include}
 echo "$all" >>"$FX/calls"
+esc=no; case "$all" in *" --allow-escape-sequences") esc=yes; all=${all% --allow-escape-sequences} ;; esac
 case "$all" in
   "api repos/o/r/actions/jobs/"*/logs)
     id=${all#api repos/o/r/actions/jobs/}; id=${id%/logs}
@@ -19,6 +20,9 @@ case "$all" in
     if [ "$(wc -l <"$FX/mode-$id" 2>/dev/null || echo 0)" -gt 1 ]; then sed -i.bak 1d "$FX/mode-$id"; fi
     case "$mode" in
       ok) cat "$FX/log-$id" ;;
+      escapes) # gh 2.108: refuses terminal codes unless told to pass them
+        [ "$esc" = yes ] || { echo "the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway" >&2; exit 1; }
+        cat "$FX/log-$id" ;;
       empty) : ;;
       403) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;;
       sig) echo "gh: AuthenticationFailed: Signature not valid in the specified time frame (HTTP 403)" >&2; exit 1 ;;
@@ -144,4 +148,27 @@ jl() { "$SCRIPTS/job-log.sh" --repo o/r "$@"; }
   run jl --pr 7 --check ext
   [ "$status" -eq 15 ]
   [[ "$output" == "unresolved no Actions job for check 'ext'"* ]]
+}
+
+@test "a log gh refuses for its terminal codes is fetched with --allow-escape-sequences and saved without them (#800)" {
+  job 51 completed failure 2026-09-27T11:50:00Z
+  printf 'plain \303\251\n\033[1;31mError:\033[0m boom\033[K\n\033]8;;https://example.com\033\\link\033]8;;\007 failed\n\033(Bend\033\n' >"$FX/log-51"
+  echo escapes >"$FX/mode-51"
+  run jl --job 51
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"2:Error: boom"* ]]
+  [[ "$output" != *$'\033'* ]]
+  [ "$(cat "$ORCHESTRATE_STATE_DIR/o__r/logs/900/1/51.log")" = $'plain \303\251\nError: boom\nlink failed\nend' ]
+  # Refused once, then asked once with the flag.
+  [ "$(grep -c 'jobs/51/logs$' "$FX/calls")" -eq 1 ]
+  [ "$(grep -c 'jobs/51/logs --allow-escape-sequences$' "$FX/calls")" -eq 1 ]
+  [ -z "$(find "$ORCHESTRATE_STATE_DIR/o__r/logs/900/1" -name '*.tmp')" ]
+}
+
+@test "the escape flag is never sent for another failure: an older gh does not know it (#800)" {
+  job 52 completed failure 2026-09-20T00:00:00Z
+  printf '500\n500\n' >"$FX/mode-52"
+  run jl --job 52
+  [ "$status" -eq 14 ]
+  [ "$(grep -c -- '--allow-escape-sequences' "$FX/calls" || true)" -eq 0 ]
 }

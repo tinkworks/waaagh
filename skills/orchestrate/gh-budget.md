@@ -6,6 +6,14 @@ fleet: on one campaign the core REST budget hit 0/5,000 mid-afternoon, and for a
 merge loop and triage could not see main health, PR readiness or reviews. These rules keep the
 hour's budget lasting the hour.
 
+## One budget per account
+
+- The hourly limit (5,000 REST calls) belongs to the account: every session, worker and tool shares
+  it. One loop that fetched logs across 17 repositories used it up and stopped all of them for the
+  rest of the hour.
+- Plain `git fetch`, `git log` and `git show` do not count against it. When the budget is gone, carry
+  on with those.
+
 ## One shared pacer
 
 `"$SCRIPTS/gh-budget.sh" run <high|normal|low> -- <gh args>` runs one gh command under the budget.

@@ -72,7 +72,7 @@ calls() { cat "$FX/registry-calls" 2>/dev/null || true; }
   [ "$(calls)" = "--repo o/r --worktree $BATS_TEST_TMPDIR/a --base main" ]
   [ "$(git -C "$BATS_TEST_TMPDIR/origin.git" show refs/heads/a:reg/list.txt)" = $'alpha\nbravo\ncharlie\nzulu' ]
   grep -q '^merged, resolved: reg/list.txt$' "$ORCHESTRATE_STATE_DIR/o__r/merge-queue/logs/a.log"
-  grep -q "pr merge 5 --repo o/r --squash --match-head-commit $(git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse refs/heads/a)$" "$FX/calls"
+  grep -q "pr merge 5 --repo o/r --squash --match-head-commit $(git -C "$BATS_TEST_TMPDIR/origin.git" rev-parse refs/heads/a) --subject " "$FX/calls"
 }
 
 @test "a registry conflict registry-merge.sh refuses parks the item with its reason, the branch unchanged" {

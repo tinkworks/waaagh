@@ -133,7 +133,7 @@ denied):`. `WAAAGH_SUBAGENT_ASK=ask` keeps the ask. The main session still asks.
 
 **The owner is asked last about text the hook cannot read (#704).** When every reason for an ask is
 that the hook cannot read the command, the main session gets a deny that says to rewrite it, and the
-owner is asked only when the same command comes back in the same session and directory. The ids:
+owner is asked only when the same command comes back in the same session and directory. Where the command itself sets the variable to a literal, the deny names the value to write in its place. The ids:
 `ls-cmd-expansion`, `ls-rm-var`, `ls-vars-blind`, `ls-vars-moved`, `ls-unspelled`,
 `ls-unseen-setup`, `ls-stdin-expansion`, `ls-xargs-sh-inword`,
 `ls-xargs-sh-pass`, `ls-xargs-repl`, `ls-heredoc`, `ls-subst`, `ls-ansi-c`, `ls-dollar-quote`,

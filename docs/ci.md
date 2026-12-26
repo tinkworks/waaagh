@@ -84,7 +84,15 @@ then fix forward on a branch. A red main deploys nothing.
 
 ## Caches
 
-`rust-cache` and the toolchain are saved only from pushes to main, never from a failed run.
+`check` gets its code, the pinned toolchain and the dependencies from
+[tinkworks/ci-setup](https://github.com/tinkworks/ci-setup), in two steps: the code first, then, if
+the plan says `rust`, both caches at the same time. Its last step, `ci-setup/save`, saves what was
+missed, only from a push to main and never from a failed run; `trim` leaves the workspace's own
+crates out. The toolchain's key is `rust-toolchain.toml`; the dependencies' is that, `Cargo.lock`,
+every `Cargo.toml` and `.cargo/config.toml`, and the runner's image. `ci-setup services` starts
+Postgres and Valkey (user, password and database `rb`).
+
+What Bazel fetches, about 700 MB, is saved from pushes to main too, by `bazel.yml` ([bazel.md](bazel.md)).
 
 ## A broken target dir
 
@@ -105,5 +113,6 @@ Anything else, an ordinary compile error or a failing test, fails as it would ha
 
 ## Tool versions
 
-Every tool CI installs is pinned in `ci/tools.txt`, which `make tools` and `scripts/lint.sh` use
-too. Bump by editing the line. Actions are pinned by commit; Dependabot proposes updates monthly.
+Every tool CI installs is pinned in `ci/tools.txt`, which `make tools` uses too, but for lock-rules
+and repo-rules: the pinned commit of ci-setup names their versions. Bump by editing the line. Actions are
+pinned by commit; Dependabot proposes updates.

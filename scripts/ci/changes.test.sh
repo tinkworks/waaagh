@@ -52,6 +52,7 @@ check scripts=true hooks/hooks.json
 check scripts=true models/README.md
 check scripts=true README.md
 check scripts=true docs/formal-verification.md
+check scripts=true docs/spec-review/new/New.tla
 check scripts=true .claude/settings.json
 check scripts=true .mcp.json
 check scripts=true .claude-plugin/marketplace.json
@@ -81,7 +82,7 @@ check kani= docs/ci.md
 repo=$(mktemp -d)
 trap 'rm -rf "$repo"' EXIT
 mkdir -p "$repo/scripts/ci" "$repo/ci" "$repo/.fake/bin"
-cp "$here/changes.sh" "$here/verdict.sh" "$here/pinned-binary.sh" "$here/tools.sh" "$repo/scripts/ci/"
+cp "$here/changes.sh" "$here/verdict.sh" "$here/pinned-binary.sh" "$repo/scripts/ci/"
 cat >"$repo/.fake/ci-verdict" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >>"$CALLS"

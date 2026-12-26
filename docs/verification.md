@@ -135,7 +135,7 @@ Install Kani at the pinned version; `cargo kani setup` downloads its own nightly
 solver bundle:
 
 ```bash
-cargo install --locked "kani-verifier@$(scripts/ci/tools.sh version kani-verifier)" && cargo kani setup
+cargo install --locked "kani-verifier@$(awk '$1 == "kani-verifier" { print $2 }' ci/tools.txt)" && cargo kani setup
 ```
 
 ## Not worth it here

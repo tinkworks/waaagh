@@ -5,6 +5,7 @@ setup() {
   load test_helper
   SCRIPTS="$(cd "$(dirname "$BATS_TEST_FILENAME")" && pwd)"
   FX="$BATS_TEST_TMPDIR/fx"; mkdir -p "$FX" "$BATS_TEST_TMPDIR/bin"
+  export REAL403="$SCRIPTS/testdata/graphql403"
   export FX PATH="$BATS_TEST_TMPDIR/bin:$PATH" ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state"
   export ORCHESTRATE_NOW=1790510400 GH_READ_FAKE_SLEEP=1 GH_READ_JITTER=0
   cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
@@ -16,6 +17,15 @@ case "$mode" in
     printf 'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"GitHub GraphQL is not available from Claude Code sessions"}\n'
     echo "HTTP 403: GitHub GraphQL is not available from Claude Code sessions (https://api.github.com/graphql)" >&2
     exit 1 ;;
+  real) # what a real Claude Code cloud session answered (testdata/graphql403)
+    if [[ "$1" == api ]]; then
+      printf 'HTTP/2.0 403 Forbidden\r\n\r\n'; cat "$REAL403/api-graphql.out"; cat "$REAL403/api-graphql.err" >&2
+    else cat "$REAL403/$1-$2.err" >&2; fi
+    exit 1 ;;
+  lines) printf 'gh: GitHub GraphQL is not available;\nuse the REST API (HTTP 403)\n' >&2; exit 1 ;;
+  saml) # another 403, after output that names GraphQL
+    for i in 1 2 3 4; do echo "+++ trace $i: cat GraphQL.txt" >&2; done
+    echo "HTTP 403: Resource protected by organization SAML enforcement" >&2; exit 1 ;;
   boom)
     printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n{}\n'
     echo "gh: Bad Gateway (HTTP 502)" >&2
@@ -41,6 +51,25 @@ gql() { (source "$SCRIPTS/_lib.sh" && orch_gql_read "$@"); }
   [ "$status" -eq 2 ]
   [ "$output" = refused ]
   [ "$(cat "$ORCHESTRATE_STATE_DIR/gh-no-graphql")" = 1790510400 ]
+}
+
+@test "orch_gql_read knows a real session's refusal, a refusal on two lines, and another 403 (#836)" {
+  local cmd
+  for cmd in "api graphql -f query={viewer{login}}" "issue list --repo o/r" "repo list o"; do
+    echo real >"$FX/mode"; rm -f "$ORCHESTRATE_STATE_DIR/gh-no-graphql"
+    # shellcheck disable=SC2086
+    run gql 3 gh $cmd
+    [ "$status" -eq 2 ] || { echo "not a refusal: $cmd: $output"; false; }
+    [ -s "$ORCHESTRATE_STATE_DIR/gh-no-graphql" ]
+  done
+  rm "$ORCHESTRATE_STATE_DIR/gh-no-graphql"
+  echo saml >"$FX/mode"
+  run gql 3 gh issue list --repo o/r
+  [ "$status" -eq 1 ]
+  [ ! -e "$ORCHESTRATE_STATE_DIR/gh-no-graphql" ]
+  echo lines >"$FX/mode"
+  run gql 3 gh issue list --repo o/r
+  [ "$status" -eq 2 ]
 }
 
 @test "orch_gql_read does not treat a refusal as one when ORCHESTRATE_GH_API=graphql" {

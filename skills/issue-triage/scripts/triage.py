@@ -67,7 +67,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 ORCHESTRATE = pathlib.Path(os.environ.get("TRIAGE_ORCHESTRATE", HERE.parent.parent / "orchestrate/scripts"))
 ERK = os.environ.get("ORCHESTRATE_ERK") or "erk"
 PAUSE = float(os.environ.get("TRIAGE_PAUSE", "1.2"))
-NO_GRAPHQL = pathlib.Path(os.environ.get("ORCHESTRATE_STATE_DIR") or pathlib.Path.home() / ".claude/orchestrate") / "gh-no-graphql"
+STATE_ROOT = pathlib.Path(os.environ.get("ORCHESTRATE_STATE_DIR") or pathlib.Path.home() / ".claude/orchestrate")
+NO_GRAPHQL = STATE_ROOT / "gh-no-graphql"
 MAX_AGE_HOURS = 24
 MAX_SUB_ISSUES = 100
 PARTS = ["labels", "milestones", "new", "issues", "comments", "closes"]
@@ -84,6 +85,11 @@ DEFAULTS = {
     # Issues a workflow opens and closes.
     "skip_labels": ["main-red"],
 }
+# Labels that scripts and lanes count on in every repository (taxonomy.md): audit puts each one that a
+# repository lacks in mechanical.json, so apply makes it once the user said yes to the plan.
+SHARED_LABELS = [
+    {"name": "from-decision", "color": "0e8a16", "description": "Implements a recorded owner decision"},
+]
 # issue-close.sh refuses to close these too.
 KEEP_OPEN = {"pinned", "epic", "needs-human", "needs-decision"}
 CANT_START = {"blocked", "needs-decision"}
@@ -97,11 +103,11 @@ class Limited(Exception):
 
 class Failed(Exception):
     """A failed call; str() is the message cut to its first and last 300 characters (the error is often
-    at the end, after other stderr output), .text the whole of it."""
+    at the end, after other stderr output), .code the exit code of gh-read.sh when it made the call."""
 
-    def __init__(self, msg, text=None):
+    def __init__(self, msg, code=None):
         super().__init__(msg)
-        self.text = msg if text is None else text
+        self.code = code
 
 
 def stop(code, *lines):
@@ -119,12 +125,27 @@ def run(args, stdin=None):
         if r.returncode == 75 or re.search(r"rate limit|HTTP 429|abuse detection", msg, re.I):
             raise Limited(msg[:300])
         short = msg if len(msg) <= 600 else f"{msg[:300]} ... {msg[-300:]}"
-        raise Failed(short or f"{args[0]} exited {r.returncode}", msg)
+        raise Failed(short or f"{args[0]} exited {r.returncode}")
     return r.stdout
 
 
 def gh(*args, stdin=None):
     return run(["gh", *args], stdin)
+
+
+def gh_graphql(*args):
+    """One GraphQL read through gh-read.sh, which says what kind of failure it was as it does for the
+    shell scripts, so a refusal is the same thing to both (fall_back). One attempt, and time for every
+    page of a large repository."""
+    r = subprocess.run([str(ORCHESTRATE / "gh-read.sh"), "--tries", "1", "--timeout", "600", "--", *args],
+                       capture_output=True, text=True)
+    if r.returncode:
+        said = [x for x in r.stderr.splitlines() if x.startswith("gh-read: ")]  # its last line is the outcome
+        msg = said[-1] if said else r.stderr.strip()[-300:] or f"gh-read.sh exited {r.returncode}"
+        if r.returncode in (6, 9) or re.search(r"rate limit|abuse detection", msg, re.I):
+            raise Limited(msg)
+        raise Failed(msg, r.returncode)
+    return r.stdout
 
 
 def documents(text):
@@ -169,15 +190,6 @@ def ref_of(node):
     return f"{node['repository']['nameWithOwner']}#{node['number']}"
 
 
-def refused(e):
-    """GitHub refusing GraphQL itself, as Claude Code cloud sessions do for every call (an HTTP 403 whose
-    message names GraphQL; _lib.sh, orch_gh_refused), not a failed query. Any line of the whole message:
-    the refusal may come after other stderr output (a shell trace), past the cut str(e) shows, and both
-    marks on one line keep an unrelated 403 beside a line that names GraphQL from counting."""
-    return any("GraphQL" in line and re.search(r"HTTP 403|forbidden", line, re.I)
-               for line in getattr(e, "text", str(e)).splitlines())
-
-
 def api_mode():
     """graphql or rest: what to read issues with first. ORCHESTRATE_GH_API as _lib.sh reads it, and a
     refusal it remembered (<state root>/gh-no-graphql) for 12 hours."""
@@ -194,14 +206,13 @@ def api_mode():
 
 
 def fall_back(e):
-    """True, and the refusal remembered, when a failed GraphQL read may be done again over REST."""
-    if not refused(e) or os.environ.get("ORCHESTRATE_GH_API", "auto") != "auto":
+    """True, and the refusal remembered, when a failed GraphQL read may be done again over REST: GitHub
+    refused GraphQL itself, as Claude Code cloud sessions do for every call. _lib.sh's orch_gh_refused
+    decides, for the shell scripts and for this one."""
+    if e.code is None or subprocess.run(
+            ["bash", "-c", '. "$1/_lib.sh" && orch_gh_refused "$2" "$3"', "triage.py", str(ORCHESTRATE), str(e.code), str(e)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         return False
-    with contextlib.suppress(OSError):
-        NO_GRAPHQL.parent.mkdir(parents=True, exist_ok=True)
-        tmp = NO_GRAPHQL.with_name(f"gh-no-graphql.tmp.{os.getpid()}")
-        tmp.write_text(f"{int(time.time())}\n")
-        tmp.replace(NO_GRAPHQL)
     print("GitHub refused GraphQL; reading over REST", file=sys.stderr)
     return True
 
@@ -219,8 +230,8 @@ def read_issues(repo):
 
 def read_issues_graphql(repo):
     owner, name = repo.split("/")
-    docs = documents(gh("api", "graphql", "--paginate", "-f", f"owner={owner}", "-f", f"name={name}",
-                        "-f", f"query={QUERY}"))
+    docs = documents(gh_graphql("api", "graphql", "--paginate", "-f", f"owner={owner}", "-f", f"name={name}",
+                                "-f", f"query={QUERY}"))
     got = [d["data"]["repository"] for d in docs]
     if not got or not all(got):
         raise Failed(f"{repo}: GitHub shows no such repository")
@@ -245,20 +256,56 @@ def rest_links(path):
         for x in pages(path)]}
 
 
+def last_comments(repo, counts):
+    """{issue: its last 3 comments, oldest first} for counts, {issue: how many it has}. The repository's
+    newest comments come 100 a call for all issues together: read on while a page finishes at least two
+    issues, then read what is left issue by issue (one call each, so a page never costs more than it saves
+    but for the last one)."""
+    got, left, page = collections.defaultdict(dict), {n for n, c in counts.items() if c}, 0
+    while len(left) > 1:
+        page += 1
+        new = send(f"repos/{repo}/issues/comments?sort=created&direction=desc&per_page=100&page={page}") or []
+        before = len(left)
+        for c in new:
+            n = int(c["issue_url"].rstrip("/").split("/")[-1])
+            if n in left:
+                got[n][c["id"]] = c  # by id: a comment written meanwhile shifts the pages
+                if len(got[n]) == min(3, counts[n]):
+                    left.discard(n)
+        if len(new) < 100 or before - len(left) < 2:
+            break
+    out = {n: list(cs.values())[::-1] for n, cs in got.items() if n not in left}
+    for n in left:
+        # One page, never --paginate: the page before the last only when the last has fewer than 3.
+        path, at = f"repos/{repo}/issues/{n}/comments?per_page=100&page=", (counts[n] - 1) // 100 + 1
+        out[n] = (send(f"{path}{at}") or [])[-3:]
+        if len(out[n]) < 3 and at > 1:
+            out[n] = ((send(f"{path}{at - 1}") or []) + out[n])[-3:]
+    return out
+
+
+# The repositories whose issues came with a parent_issue_url, in this run. GitHub leaves the field out of
+# an issue that has no parent, so only a server that never sends it needs a read of /parent per issue.
+PARENT_URLS = []
+
+
 def read_issues_rest(repo):
-    """The same nodes as the GraphQL query, over REST: a few reads per issue (its parent, sub-issues,
-    blockers and last comments, each only when the issue's summary says it has any)."""
+    """The same nodes as the GraphQL query, over REST: a read per issue for its sub-issues and one for
+    its blockers, each only when the issue's summary says it has any; the last comments of all issues
+    together (last_comments); parents from the list of issues."""
     head = send(f"repos/{repo}")
     if not head or "full_name" not in head:
         raise Failed(f"{repo}: GitHub shows no such repository")
     full = head["full_name"]
     nodes = {}
-    for x in pages(f"repos/{full}/issues?state=open&per_page=100"):
-        if "pull_request" in x:
-            continue
+    issues = [x for x in pages(f"repos/{full}/issues?state=open&per_page=100") if "pull_request" not in x]
+    if any("parent_issue_url" in x for x in issues):
+        PARENT_URLS.append(full)
+    comments = last_comments(full, {x["number"]: x["comments"] for x in issues})
+    for x in issues:
         n, base = x["number"], f"repos/{full}/issues/{x['number']}"
-        if "parent_issue_url" in x:  # .../repos/o/r/issues/N, or null
-            u = (x["parent_issue_url"] or "").rstrip("/").split("/")
+        if PARENT_URLS:  # .../repos/o/r/issues/N, null or left out
+            u = (x.get("parent_issue_url") or "").rstrip("/").split("/")
             up = {"number": int(u[-1]), "repository_url": "/".join(u[:-2])} if len(u) > 4 else None
         else:
             try:
@@ -271,13 +318,6 @@ def read_issues_rest(repo):
         # total_blocked_by counts closed blockers too (blocked_by only open ones), as GraphQL's blockedBy
         # lists them; without the summary, read the list.
         blocked = (x.get("issue_dependencies_summary") or {}).get("total_blocked_by")
-        last = []
-        if x["comments"]:
-            # One page, never --paginate: the page before the last only when the last has fewer than 3.
-            at = (x["comments"] - 1) // 100 + 1
-            last = (send(f"{base}/comments?per_page=100&page={at}") or [])[-3:]
-            if len(last) < 3 and at > 1:
-                last = ((send(f"{base}/comments?per_page=100&page={at - 1}") or []) + last)[-3:]
         nodes[n] = {
             "number": n, "title": x["title"], "body": x["body"], "createdAt": x["created_at"],
             "updatedAt": x["updated_at"], "author": {"login": x["user"]["login"]} if x.get("user") else None,
@@ -286,7 +326,7 @@ def read_issues_rest(repo):
             "comments": {"totalCount": x["comments"], "nodes": [
                 {"author": {"login": c["user"]["login"], "__typename": c["user"].get("type")} if c.get("user") else None,
                  "createdAt": c["created_at"], "updatedAt": c.get("updated_at"),
-                 "authorAssociation": c.get("author_association"), "body": c["body"]} for c in last]},
+                 "authorAssociation": c.get("author_association"), "body": c["body"]} for c in comments.get(n, [])]},
             "parent": {"number": up["number"], "repository": {"nameWithOwner": repo_of(up["repository_url"])}} if up else None,
             "subIssues": rest_links(f"{base}/sub_issues?per_page=100") if subs != 0 else {"totalCount": 0, "nodes": []},
             "blockedBy": rest_links(f"{base}/dependencies/blocked_by?per_page=100") if blocked != 0
@@ -347,7 +387,7 @@ def list_repos(owner):
     if api_mode() == "graphql":
         try:
             return [x["nameWithOwner"] for x in json.loads(
-                gh("repo", "list", owner, "-L", "1000", "--no-archived", "--json", "nameWithOwner"))]
+                gh_graphql("repo", "list", owner, "-L", "1000", "--no-archived", "--json", "nameWithOwner"))]
         except Failed as e:
             if not fall_back(e):
                 raise
@@ -610,10 +650,13 @@ def audit(a):
         for ref, i in sorted(s.issues.items(), key=lambda x: (x[1]["repo"], x[1]["number"])):
             print(ref, i["milestone"] or "-", i["parent"] or "-", ",".join(i["labels"]) or "-",
                   " ".join(i["title"].split()), sep="\t", file=f)
-    (s.dir / "mechanical.json").write_text(json.dumps({"issues": [fix[r] for r in sorted(fix)]}, indent=2))
+    declare, lacks = shared_labels(s)
+    (s.dir / "mechanical.json").write_text(
+        json.dumps({"labels": declare, "issues": [fix[r] for r in sorted(fix)]}, indent=2))
 
     head = [f"{len(s.issues)} open issues in {len(s.repos)} repositories; {len(judge)} need judgment "
             f"({len(shards)} shards); {len(fix)} have a mechanical fix; {len(skipped)} belong to a bot."]
+    head += [f"Shared label '{x['name']}' to make in: {', '.join(x['repos'])}." for x in declare] + lacks
     blind = [r for r, v in s.repos.items() if v["mentions"] is None]
     if blind:
         head.append(f"No checkout, so commits weren't read: {', '.join(blind)}.")
@@ -632,6 +675,35 @@ def audit(a):
             for ref, text in rows:
                 print(f"- {ref} {s.issues[ref]['title'][:100]}" + (f": {text}" if text else ""), file=f)
     print(*head, "", *table, sep="\n")
+
+
+def own_labels(repo):
+    """{shared name: the repository's own}, from labels.tsv in its state dir. decision.sh reads it too."""
+    try:
+        lines = (STATE_ROOT / repo.replace("/", "__") / "labels.tsv").read_text().splitlines()
+    except FileNotFoundError:
+        return {}
+    rows = [x.split("\t") for x in lines]
+    return {x[0]: x[1] for x in rows if len(x) > 1 and x[1]}
+
+
+def shared_labels(s):
+    """The labels to declare, and a line for each one that a repository's own label file must add."""
+    declare, lacks = [], []
+    for x in SHARED_LABELS:
+        repos = []
+        for repo, v in s.repos.items():
+            own = own_labels(repo).get(x["name"])
+            if (own or x["name"]).lower() in {n.lower() for n in v["labels"]}:
+                continue
+            if own:
+                lacks.append(f"{repo} lacks the label '{own}', its own name for '{x['name']}': "
+                             "add it to that repository's label file.")
+            else:
+                repos.append(repo)
+        if repos:
+            declare.append({**x, "repos": repos})
+    return declare, lacks
 
 
 # ---- diff and ready: what a recurring pass reports
@@ -748,6 +820,7 @@ def ready(a):
 
 def merge(a):
     labels, milestones, issues, new, conflicts = {}, {}, {}, {}, []
+    whys = collections.defaultdict(dict)  # {issue: its reasons, in order, each once}
 
     def keep(store, key, item, what, name):
         if key in store and store[key] != item:
@@ -775,8 +848,10 @@ def merge(a):
                 if k in cur and cur[k] != x[k]:
                     conflicts.append(f"{x['ref']} {k}: kept {cur[k]!r}, dropped {x[k]!r} ({name})")
                 cur.setdefault(k, x[k])
-            cur["why"] = "; ".join(dict.fromkeys(w for w in (cur.get("why"), x.get("why")) if w))
-    for x in issues.values():
+            if x.get("why"):
+                whys[x["ref"].lower()][x["why"]] = None
+    for key, x in issues.items():
+        x["why"] = "; ".join(whys[key])
         both = set(x.get("add_labels", [])) & set(x.get("remove_labels", []))
         if both:
             conflicts.append(f"{x['ref']} adds and removes {', '.join(sorted(both))}")

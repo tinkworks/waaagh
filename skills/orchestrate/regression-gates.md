@@ -145,6 +145,9 @@ The TLA+ models under `models/` (#478) are a gate, in `.github/workflows/models.
   `ci` (pushes to main, and PRs that touch `models/`, a covered script or the workflow) or `slow`
   (`--tier all`, the workflow's manual run). A `.cfg` with no row, or a row with no `.cfg`, fails
   the job.
+- **Every spec is parsed by tlala too** (#840). `models/parse-all.sh` runs a pinned `tlala parse` on
+  each `.tla` under `models/` and `docs/`. Exit 4, TLA+ tlala doesn't read yet, is reported only; the
+  table in `models/README.md` lists each spec's exit code.
 - **A model must not go stale.** `models/coverage.tsv` maps each model directory to the scripts it
   models. `models/stale-guard.sh` fails a PR that changes a covered script while nothing under its
   model directory changed. Either update the model (and its `expected.tsv` rows), or, when the

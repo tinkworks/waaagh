@@ -15,7 +15,7 @@
 #        decision.sh sent
 #        decision.sh answer --id rN --from SESSION (--said WORDS | --chose NAME) --covers SCOPE
 #                           [--open TEXT] [--date YYYY-MM-DD] [--step TEXT]... [--label L] [--dry-run]
-#        decision.sh withdraw --id rN --why TEXT
+#        decision.sh withdraw (--id rN | --issue N --question Q) --why TEXT
 #        decision.sh gone
 #        decision.sh ack --id N --item prompts|hooks|memory [--unchanged] [--note TEXT] [--repo OWNER/REPO]
 #        decision.sh apply --id N [--date YYYY-MM-DD] [--repo OWNER/REPO]
@@ -39,7 +39,8 @@
 #           one at a time, option 3 leaves them. A line names its recommendation in a
 #           "— recommend: X —" field; lines without one are listed apart, for one at a time.
 #           When the owner named a decision session (below) it lists what is not sent yet and what
-#           waits there instead; --here asks in this chat anyway. The decision session asks from
+#           waits there instead, and what was asked in this chat (send --here) and still waits;
+#           --here asks in this chat anyway. The decision session asks from
 #           the messages it got, which have the ids, options and costs that this list leaves out.
 #   default records a question whose safe default you are taking now instead of asking and
 #           waiting: appends "- [ ] [#N ]Q — default taken (DATE): D — recommend: D — overridable"
@@ -92,8 +93,14 @@
 #   unblock (after record and answer, #823): every #N or OWNER/REPO#N in the "blocks" field of the
 #           lines it ticked, read once each, as "- #N: PROPOSAL": remove `blocked` (once nothing else
 #           blocks it), or add the blocked_by link the answer implies; closed, or could not be read.
-#           It changes nothing on them: the owner's yes applies it (issue-triage's plan).
-#   withdraw  closes a question nobody needs answered and prints the message that says so
+#           It changes no link and no `blocked`: the owner's yes applies it (issue-triage's plan).
+#           It does add one label to each open one, `from-decision` (#847): its work implements a
+#           recorded decision. A repository's own name for it is the line "from-decision<TAB>NAME" of
+#           labels.tsv in that repository's state dir. "labelled" and "not labelled" lines say which;
+#           a label that can't be added (the repository lacks it) is no failure of the decision.
+#   withdraw  closes a question nobody needs answered and prints the message that says so. One asked
+#           here has no id: name it by --issue and --question. Until it is answered or withdrawn,
+#           send refuses the same question on every issue. Refused (exit 3): no such open question
 #   gone    the named session no longer exists: its open questions become "unsent" and stay in
 #           decisions.md, batch asks here again, and send refuses until the owner names a session.
 # Exit: 0 ok | 2 usage (also an unknown scope --id) | 6 apply refused: items not acknowledged | 4 an issue could not be read (steps: the others are still printed)
@@ -182,7 +189,9 @@ case "$cmd" in
     for s in ${steps[@]+"${steps[@]}"}; do [[ "$s" != *[$'\n\r']* ]] || usage; done
     [[ -n "$said$chose" && ( -z "$said" || -z "$chose" ) ]] || usage
     [[ -z "$date" || "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || usage ;;
-  withdraw) [[ "$id" =~ ^r[0-9]+$ ]] && field_ok "$why" || usage ;;
+  withdraw) field_ok "$why" || usage
+    if [[ -n "$id" ]]; then [[ "$id" =~ ^r[0-9]+$ && -z "$issue$question" ]] || usage
+    else [[ "$issue" =~ ^[0-9]+$ && -n "$question" ]] || usage; fi ;;
   default) [[ -z "$issue" || "$issue" =~ ^[0-9]+$ ]] || usage
     [[ -n "$question" && -n "$dflt" && "$question$dflt" != *" — "* && "$question$dflt" != *$'\n'* ]] || usage
     [[ -z "$date" || "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || usage ;;
@@ -386,6 +395,9 @@ session_read() {
 # same_question TEXT: TEXT in lower case, one space between words, without its end mark.
 same_question() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | awk '{ $1 = $1; sub(/ ?[?.!]+$/, ""); print }'; }
 
+# here_hint N: how a question asked here on issue N is closed.
+here_hint() { echo "decision.sh record --issue $1 --question Q records the answer; withdraw --issue $1 --question Q --why TEXT closes it without one"; }
+
 send_question() {
   local want r n st q queued="" out msg o i=0 names="" line=""
   if [[ "$ask_here" == no ]]; then
@@ -398,14 +410,15 @@ send_question() {
     if [[ "$n" != "#$issue" ]]; then
       # The same question asked on another issue is the same decision: the owner is not asked twice.
       case "$st" in
-        sent | answered | here) [[ "$(same_question "$q")" != "$want" ]] || refuse "already asked on $n ($st): $r $q" ;;
+        sent | answered) [[ "$(same_question "$q")" != "$want" ]] || refuse "already asked on $n ($st): $r $q" ;;
+        here) [[ "$(same_question "$q")" != "$want" ]] || refuse "already asked on $n ($st): $q ($(here_hint "${n#\#}"))" ;;
       esac
       continue
     fi
     if [[ "$(same_question "$q")" == "$want" ]]; then
       case "$st" in
         sent | answered) refuse "already $st: $r $n $q" ;;
-        here) refuse "already asked here: $n $q (decision.sh record --question Q records the answer)" ;;
+        here) refuse "already asked here: $n $q ($(here_hint "$issue"))" ;;
         unsent) queued=$q ;;
       esac
     elif [[ "$st" == sent && "$another" == no ]]; then
@@ -537,11 +550,21 @@ answer_question() {
   blocks="" unblock_proposal "$q_line"
 }
 
+# from_decision_label OWNER/REPO: what that repository calls `from-decision`. It reads the mapping in
+# place: orch_state_dir would make a state dir for a repository that only an issue reference names.
+from_decision_label() {
+  local root name="" f
+  orch_state_root_into root
+  f="$root/${1//\//__}/labels.tsv"
+  [[ ! -f "$f" ]] || name=$(awk -F'\t' '$1 == "from-decision" && $2 != "" { sub(/\r$/, "", $2); print $2; exit }' "$f")
+  echo "${name:-from-decision}"
+}
+
 # unblock_proposal LINES: the issues that wait on the decision just recorded, from the "blocks"
 # field of LINES (decisions.md lines) and --blocks, each with the unblock to propose. Reads each one
-# once; writes nothing. Nothing is printed when nothing waits.
+# once; its only write is the from-decision label on the open ones. Nothing is printed when nothing waits.
 unblock_proposal() {
-  local refs="" r rp n info out=""
+  local refs="" r rp n info out="" l done_="" failed=""
   for r in $( (printf '%s\n' "$1" | awk '{ n = split($0, f, " — "); for (i = 2; i <= n; i++) if (f[i] ~ /^blocks /) print substr(f[i], 8) }'
     printf '%s\n' "$blocks") | grep -oE '([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+' || true); do
     [[ "$r" != "$repo#"* ]] || r=${r#"$repo"}
@@ -553,19 +576,45 @@ unblock_proposal() {
     [[ -n "$rp" ]] || rp=$repo
     if ! info=$(exec 8>&-; orch_read_retry 3 gh issue view "$n" --repo "$rp" --json state,labels 2>/dev/null); then
       out+=$'\n'"- $r: could not be read; check it by hand"
+      continue
     elif [[ "$(jq -r '.state // "OPEN"' <<<"$info")" == CLOSED ]]; then
       out+=$'\n'"- $r: closed; nothing to unblock"
+      continue
     elif jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null; then
       out+=$'\n'"- $r: remove \`blocked\` if nothing else blocks it (open-blockers.sh --repo $rp $n)"
     else
       out+=$'\n'"- $r: no \`blocked\` label; add the blocked_by link the answer implies, if it makes $r wait on other work"
     fi
+    l=$(from_decision_label "$rp")
+    if jq -e --arg l "$l" '[.labels[]?.name] | index($l)' <<<"$info" >/dev/null ||
+      gh issue edit "$n" --repo "$rp" --add-label "$l" >/dev/null 2>&1 8>&-; then
+      done_+=$'\n'"labelled \`$l\`: $r"
+    else
+      failed+=$'\n'"not labelled \`$l\`: $r (does $rp have the label? issue-triage's plan makes it; then: gh issue edit $n --repo $rp --add-label '$l')"
+    fi
   done
-  printf 'waiting on this decision (propose; apply only with the owner'"'"'s yes):%s\n' "$out"
+  printf 'waiting on this decision (propose; apply only with the owner'"'"'s yes):%s\n' "$out$done_$failed"
+}
+
+# withdraw_here: withdraws the question asked in this chat, which has no relay id.
+withdraw_here() {
+  local l want picked="" nl=$'\n'
+  want=$(same_question "$question")
+  if [[ -f "$state/decisions.md" ]]; then
+    while IFS= read -r l || [[ -n "$l" ]]; do
+      [[ "$l" == "- [ ] #$issue "*" — asked here ("* ]] || continue
+      line_question "$l"
+      [[ "$(same_question "$q_text")" != "$want" ]] || picked+="$l$nl"
+    done <"$state/decisions.md"
+  fi
+  [[ -n "$picked" ]] || refuse "#$issue has no open question \"$question\" that was asked here; one that was sent is withdrawn by its id (decision.sh sent lists them)"
+  tick_lines "$picked" " — withdrawn ($(today)): $why"
+  echo "withdrew #$issue $question; do not ask the owner. If decision-queue.sh asked it: decision-queue.sh mark --id qN --dropped --why TEXT"
 }
 
 withdraw_question() {
   local r
+  if [[ -z "$id" ]]; then withdraw_here; return 0; fi
   question_read "$id"
   [[ "$q_state" == open ]] || refuse "$id is $q_state already"
   r=$(waiting_id "$q_line") # sent again after "gone": the message to take back is the new one
@@ -680,10 +729,12 @@ batch() {
         { n = ($2 == "-" ? "" : $2 " ") }
         $3 == "unsent" { u = u "   - " n $4 "\n" }
         $3 == "sent" { s = s "   - " $1 " " n $4 "\n" }
+        $3 == "here" { h = h "   - " n $4 "\n" }
         END {
           if (u != "") printf "Not sent yet (decision.sh send):\n%s", u
           if (s != "") printf "Sent, waiting for the owner:\n%s", s
-          if (u s == "") print "no open decisions"
+          if (h != "") printf "Asked in this chat, waiting for the owner (decision.sh record or withdraw, --issue N --question Q):\n%s", h
+          if (u s h == "") print "no open decisions"
         }'
       return 0
     fi

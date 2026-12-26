@@ -128,8 +128,19 @@ read_() { "$SCRIPTS/gh-read.sh" "$@"; }
     run read_ -- $args
     [ "$status" -eq 2 ] || { echo "not refused: $args"; false; }
   done
+  # A query in any spelling of the flag, in a file, or where it can't be inspected (stdin, --input).
+  echo 'mutation{x}' >"$FX/q.graphql"
+  for args in "-fquery=mutation{x}" "--raw-field=query=mutation{x}" "--field query=mutation{x}" "-F query=@$FX/q.graphql" \
+              "-Fquery=@-" "--field=query=@$FX/q.graphql" "--input q.json" "--input=q.json"; do
+    # shellcheck disable=SC2086
+    run read_ -- api graphql $args
+    [ "$status" -eq 2 ] || { echo "not refused: api graphql $args"; false; }
+  done
   [ ! -e "$FX/calls" ]
   run read_ -- api graphql -f 'query=query{viewer{login}}'
+  [ "$status" -eq 0 ]
+  # A variable is data: a repository can have "mutation" in its name (#836).
+  run read_ -- api graphql --paginate -f owner=mutation -F name=mutation-lab -f 'query=query{viewer{login}}'
   [ "$status" -eq 0 ]
   run read_ -- api -X GET search/issues -f q=x
   [ "$status" -eq 0 ]

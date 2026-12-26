@@ -29,8 +29,9 @@ user's account. A yes covers the plan you showed and nothing added later.
    `--checkout` lets the audit find issues that commits on the default branch name. It fetches in
    that clone and changes nothing else. The snapshot stops with exit 4 when it can't read everything,
    so an audit never runs on half a tracker. Where GitHub refuses GraphQL (a Claude Code cloud
-   session) it reads over REST, a few calls per issue, into the same snapshot; REST has no pull
-   request that closes an issue, so `audit.md` names that check as skipped.
+   session) it reads over REST into the same snapshot, with a call or two for each issue that has
+   blockers or sub-issues; REST has no pull request that closes an issue, so `audit.md` names that
+   check as skipped.
 3. **Audit it.** `python3 -I "$T" audit "$OUT" --since <date of the last pass>`. It writes `audit.md`
    (counts, then each finding), `mechanical.json` (fixes that need no judgment), `overview.tsv` (one
    line per issue) and `shards/NN.json` (the issues that need judgment, 30 each, one repository at a
@@ -76,7 +77,8 @@ first, both sides of a link included, and skips what a person has changed since 
 
 - **Labels.** Choose from the body, not the title. `taxonomy.md` has the rules; a repository's own
   (`.github/labels.tsv`, `docs/triage.md`, `CONTRIBUTING.md`) win. Don't bring in a new set of labels
-  unless the user asks for one.
+  unless the user asks for one. `mechanical.json` declares `from-decision` where it is missing; a
+  repository with its own label file needs the mapping in `taxonomy.md` first.
 - **Milestone.** A child usually takes its epic's. `Backlog` means "read, and not planned", not "unsure".
 - **Links.** `parent` when the issue is a step of an epic. `blocked_by` when it can't start, or can't be
   checked, until the other one lands. "Related" and "follow-up to" are neither. Two issues for the same
@@ -159,8 +161,8 @@ since it was queued. If it is the same decision, drop it from the queue (`mark -
 Then `"$D/decision-queue.sh" mark --file "$STATE/decisions-queue.md" --id qN --answered`, or
 `--dropped --why TEXT` for one nobody needs answered. `record` and `answer` list the issues that wait
 on the decision, each with the unblock to propose: remove `blocked` once nothing else blocks it, or
-add the `blocked_by` link the answer implies. They change none of them: put those in the next plan,
-and apply it only with a yes.
+add the `blocked_by` link the answer implies. They only add `from-decision` to them: put the
+unblocks in the next plan, and apply it only with a yes.
 
 ## Rules
 

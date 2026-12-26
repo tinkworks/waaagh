@@ -71,7 +71,12 @@ When the decision answers none of the open questions, also when there is only on
 ticks nothing and `needs-decision` stays.
 Then `record`, and `answer` below, list the issues in the line's "blocks" field (and `--blocks`),
 each with the unblock to propose: remove `blocked`, or add the `blocked_by` link the answer implies.
-They change none of them: that waits for the owner's yes.
+They change no link and no `blocked`: that waits for the owner's yes.
+They do label each open one `from-decision`, and say which they could not label (the repository may
+lack the label: issue-triage makes it, `../issue-triage/taxonomy.md`, which also has the mapping for a
+repository with its own label file). `decided` is another label: it marks the decision's own issue,
+kept open as the record until its work is done. `from-decision` marks the work, and a lane carries it
+from the issue to its pull request.
 Only a comment whose `author_association` is OWNER or MEMBER counts as a decision, for the scripts
 (`issue-close.sh`, `decision.sh steps`) and for a worker (the briefs say how to read the field over
 REST): on a public repository anyone can write the same words. One exception: until 2026-12-13 the
@@ -111,7 +116,7 @@ waits and the owner answers in one place.
 ```
 
 It is a line of `owner-settings.md`, so it survives a compaction. While it is set, `decision.sh
-batch` lists what to send and what is waiting instead of asking. The decision session asks from the
+batch` lists what to send and what is waiting, there or in this chat, instead of asking. The decision session asks from the
 messages it got: each has the id, the options and what they cost. It doesn't run `batch --here`, whose
 list has none of these; that is for asking in the working session's own chat although a session is named.
 
@@ -134,11 +139,13 @@ default (below). `decisions.md` is the list. `sent` prints each question's state
 | `withdrawn` | nobody needs the answer any more |
 | `unsent` | the session was gone; the question is still open here |
 
-`send` refuses a question that is on the list as sent or answered. It also refuses a second open
-question on the same issue, unless `--another` says it is a different decision. Compare by meaning
-too: the script recognizes the same words, not the same question in other words. When a question
-is no longer needed, run `"$SCRIPTS/decision.sh" withdraw --id rN --why "<reason>"` and pass on the
-line it prints.
+`send` refuses a question that is on the list as sent, asked here or answered, on this issue or
+another. It also refuses a second question on an issue while one sent there is open, unless
+`--another` says it is a different decision. Compare by meaning too: the script recognizes the same
+words, not the same question in other words. When a question is no longer needed, run
+`"$SCRIPTS/decision.sh" withdraw --id rN --why "<reason>"` and pass on the line it prints. A question
+asked in this chat (`send --here`, `decision-queue.sh ask --here`) has no id: withdraw it with
+`--issue N --question "<question>"` instead of `--id rN`.
 
 **An answer** comes back as `ANSWER rN`. Record it at once, but only when it came from the session
 the question was sent to. `--from` is the name of the session that really sent you the message, not

@@ -25,6 +25,7 @@ set -euo pipefail
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
 # shellcheck source=_lib.sh
 source "$here/_lib.sh"
+orch_gh_priority normal
 
 ORG=tinkworks MEK=tinkworks/mek VAR=MEK_GITHUB_REPOSITORIES
 usage() { echo "new-tool.sh: $1 (-h shows the usage)" >&2; exit 2; }

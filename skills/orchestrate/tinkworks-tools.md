@@ -18,6 +18,7 @@ When a tool has moved on, its README wins: fix this page in the same pull reques
   which counts from the next deploy on, and the GitHub App installed on it
   ([hosting.md](https://github.com/tinkworks/mek/blob/main/docs/hosting.md#switching-it-on)). Setting the
   variable replaces the whole list and several sessions edit it: read it again right before you write it.
+  `new-tool.sh connect` does that; the whole way for a new repository is [new-tool.md](new-tool.md).
 - **A merge to mek's `main` deploys**, once CI passes there; a red main deploys nothing. After a merge, check
   the Deploy run of your commit, or of a newer one that has it. Read its summary too: without a Fly token the
   run is green and deployed nothing.

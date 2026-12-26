@@ -19,6 +19,8 @@ Usage: triage.py snapshot OUT REPO... [--checkout OWNER/REPO=DIR]... [--settings
   apply     check a plan against the snapshot and print each action and the plan's id; offline.
             With --yes PLAN_ID it writes those actions to GitHub, and no others. The id covers the
             plan, the snapshot and --only. PARTS: labels,milestones,new,issues,comments,closes.
+            erk (ORCHESTRATE_ERK, default erk on PATH) scans the text of every action first (#759): a
+            plan with a finding is refused. Without a working erk the check says so and --yes refuses.
 
 Finished writes go to PLAN.applied.jsonl, so a rerun doesn't repeat them; only one run at a time can
 hold that file. Each issue is read again before it is changed. Exit: 0 ok | 1 a write failed | 2 usage | 3 the plan has problems, or merge
@@ -44,6 +46,7 @@ import urllib.parse
 
 HERE = pathlib.Path(__file__).resolve().parent
 ORCHESTRATE = pathlib.Path(os.environ.get("TRIAGE_ORCHESTRATE", HERE.parent.parent / "orchestrate/scripts"))
+ERK = os.environ.get("ORCHESTRATE_ERK") or "erk"
 PAUSE = float(os.environ.get("TRIAGE_PAUSE", "1.2"))
 NO_GRAPHQL = pathlib.Path(os.environ.get("ORCHESTRATE_STATE_DIR") or pathlib.Path.home() / ".claude/orchestrate") / "gh-no-graphql"
 MAX_AGE_HOURS = 24
@@ -891,6 +894,7 @@ class Writer:
         self.live, self.approved, self.fresh = approved is not None, approved, fresh
         self.done, self.started, self.errors, self.ops = {}, set(), [], set()
         self.created, self.ids = {}, {}
+        self.texts = []  # (action, the text it posts)
         self.milestones = {(r, t): m["number"] for r, v in s.repos.items()
                            for t, m in v["milestones"].items() if m["state"] == "open"}
         for line in ledger.read_text().splitlines() if ledger.exists() else []:
@@ -919,6 +923,8 @@ class Writer:
         self.ops.add(op)
         print(("APPLY " if self.live else "WOULD ") + op, flush=True)
         if not self.live:
+            if show:
+                self.texts.append((op, show))
             for line in (show or "").splitlines():
                 print("      | " + line)
             return None
@@ -1112,6 +1118,33 @@ class Writer:
                     print("  ERROR", self.errors[-1])
 
 
+def scan(texts):
+    """(problems, why it could not be scanned) of the texts that the actions post. A problem says where
+    the secret is, never the secret: an action whose own name has it is given by its first word."""
+    lines, at = [], []
+    for op, text in texts:
+        # Split as erk counts lines: splitlines() has more line ends than \n.
+        for n, line in enumerate(f"{op}\n{text}".split("\n")):
+            lines.append(line)
+            at.append((op, n))
+    if not lines:
+        return [], None
+    try:
+        r = subprocess.run([ERK, "scan", "-"], capture_output=True, input=("\n".join(lines) + "\n").encode())
+    except OSError:
+        return [], f"erk not found ({ERK}); install erk 0.1.0 or newer (https://github.com/tinkworks/erk), or set ORCHESTRATE_ERK to its path"
+    if r.returncode == 0:
+        return [], None
+    found = re.findall(r"(?m)^-:(\d+):(\d+) (\S+) ", r.stdout.decode(errors="replace"))
+    if r.returncode != 1 or not found or any(not 0 < int(f[0]) <= len(at) for f in found):
+        return [], f"erk scan failed (exit {r.returncode})"
+    hits = [(*at[int(line) - 1], column, kind) for line, column, kind in found]
+    named = {op for op, n, _, _ in hits if n == 0}
+    return [f"{op.split()[0] + ' ...' if op in named else op}: erk found what looks like a secret in "
+            + (f"line {n} column {column} of its text" if n else "its name") + f" ({kind})"
+            for op, n, column, kind in hits], None
+
+
 def apply(a):
     only = [p for p in a.only.split(",") if p]
     if not only or set(only) - set(PARTS):
@@ -1137,6 +1170,13 @@ def apply(a):
         whole.all()
     if whole.errors:
         stop(3, f"{len(whole.errors)} problem(s), nothing applied:", *whole.errors)
+    secrets, unscanned = scan(whole.texts)
+    if secrets:
+        stop(3, f"{len(secrets)} problem(s), nothing applied:", *secrets)
+    if unscanned and a.yes:
+        stop(3, f"nothing applied, the plan was not scanned for secrets: {unscanned}")
+    if unscanned:
+        notes.append(f"not scanned for secrets, so --yes will refuse: {unscanned}")
     plan_id = hashlib.sha256(b"\0".join([text, s.bytes, ",".join(only).encode()])).hexdigest()[:12]
     if a.yes and a.yes != plan_id:
         stop(3, f"--yes {a.yes} is for another plan, snapshot or --only; this one is {plan_id}. Show it and ask again.")

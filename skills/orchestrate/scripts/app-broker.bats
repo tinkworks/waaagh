@@ -49,6 +49,30 @@ review_by() {
     '[{id: 1, user: {login: $l}, created_at: "2026-12-01T00:00:00Z", body: $b}]' >>"$FX/comments.json"
 }
 
+@test "a status description with a secret is not dispatched (#759)" {
+  key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+  unset ORCHESTRATE_GH_API CLAUDE_CODE_REMOTE
+  run ab status --pr 5 --sha "$SHA" --description "ship $key"
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"what looks like a secret in the status description"* && "$output" != *"$key"* ]]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ab status --pr 5 --sha "$SHA" --description "ship"
+  [ "$status" -eq 12 ]
+  [ ! -e "$FX/calls" ]
+  # A cloud session without erk goes on and says so, also the review routine's, which sets no
+  # ORCHESTRATE_GH_API; an erk that is there still stops the text.
+  for cloud in ORCHESTRATE_GH_API=rest CLAUDE_CODE_REMOTE=true; do
+    run env "$cloud" ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" "$SCRIPTS/app-broker.sh" status --pr 5 --sha "$SHA" --description "ship" --repo o/r
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"the status description was not scanned for secrets"* ]]
+    run env "$cloud" "$SCRIPTS/app-broker.sh" status --pr 5 --sha "$SHA" --description "ship $key" --repo o/r
+    [ "$status" -eq 11 ]
+  done
+  [ "$(grep -c dispatches "$FX/calls")" -eq 2 ]
+  # A status with no description needs no erk.
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ab status --pr 5 --sha "$SHA"
+  [ "$status" -eq 0 ]
+}
+
 @test "status and merge send a repository_dispatch with the request as its payload" {
   run ab status --pr 5 --sha "$SHA" --description "ship at head"
   [ "$status" -eq 0 ]

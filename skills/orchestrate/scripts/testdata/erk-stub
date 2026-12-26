@@ -2,9 +2,10 @@
 # erk's `scan -` and `redact -` for the suites (test_helper.bash): a GitHub token (ghp_ and 36
 # characters) is the one secret it knows. Same output shape and exit codes as erk 0.1.0:
 # 0 clean, 1 findings, 2 error. test.yml's `checks` runs outgoing.sh on the real one.
-# ERK_STUB_FAIL=1 fails every call.
+# ERK_STUB_FAIL=1 fails every call; ERK_STUB_HANG=1 makes each take a minute.
 set -euo pipefail
 if [[ "${ERK_STUB_FAIL:-0}" == 1 ]]; then echo "erk: error" >&2; exit 2; fi
+if [[ "${ERK_STUB_HANG:-0}" == 1 ]]; then sleep 60; fi
 text=$(cat)
 case "${1:-} ${2:-}" in
   "scan -") awk '{ at = 0; rest = $0

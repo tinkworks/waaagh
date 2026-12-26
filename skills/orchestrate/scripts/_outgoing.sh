@@ -6,10 +6,17 @@
 # exit 12. There is no way past the gate with the original text. outgoing.sh lists and releases.
 # ORCHESTRATE_ERK: the erk binary (default `erk` on PATH; tests point it at a stub). erk also matches
 # the secrets enrolled with `erk known add`. It is a best effort: a secret it does not know passes.
+# ORCHESTRATE_ERK_TIMEOUT: seconds one erk run may take (default 20). One stopped there has failed.
 # <state dir>/held/hN.what (what it is), hN.report (one "line L column C KIND" per finding, never the
 # secret), hN.txt (the redacted text), hN.released (there once released). No file is rewritten.
 OUTGOING_HELD=11 OUTGOING_UNSCANNED=12
 ORCH_ERK_INSTALL="install erk 0.1.0 or newer (https://github.com/tinkworks/erk), or set ORCHESTRATE_ERK to its path"
+
+# _outgoing_erk COMMAND TEXT: erk COMMAND on TEXT, within the time limit (exit 124 past it).
+_outgoing_erk() {
+  local _orch_timeout_stdin=1
+  orch_timeout "${ORCHESTRATE_ERK_TIMEOUT:-20}" "${ORCHESTRATE_ERK:-erk}" "$1" - <<<"$2" 2>/dev/null
+}
 
 # outgoing_scan TEXT: sets outgoing_report ("" when clean). Returns 0 clean, 1 findings, 12 not scanned.
 outgoing_scan() {
@@ -19,11 +26,15 @@ outgoing_scan() {
     echo "${0##*/}: not sent: erk not found ($erk), so the text was not scanned for secrets; $ORCH_ERK_INSTALL" >&2
     return "$OUTGOING_UNSCANNED"
   fi
-  raw=$("$erk" scan - <<<"$1" 2>/dev/null) || rc=$?
+  raw=$(_outgoing_erk scan "$1") || rc=$?
   if ((rc == 0)); then return 0; fi
   # "-:LINE:COL KIND PLACEHOLDER[ label LABEL]" per finding.
   if ((rc == 1)); then outgoing_report=$(sed -nE 's/^-:([0-9]+):([0-9]+) ([^ ]+) .*$/line \1 column \2 \3/p' <<<"$raw"); fi
   if [[ -n "$outgoing_report" ]]; then return 1; fi
+  if ((rc == 124)); then
+    echo "${0##*/}: not sent: erk scan did not finish in ${ORCHESTRATE_ERK_TIMEOUT:-20} s, so the text was not scanned for secrets" >&2
+    return "$OUTGOING_UNSCANNED"
+  fi
   echo "${0##*/}: not sent: erk scan failed (exit $rc), so the text was not scanned for secrets" >&2
   return "$OUTGOING_UNSCANNED"
 }
@@ -35,7 +46,7 @@ outgoing_gate() {
   outgoing_scan "$3" || rc=$?
   if ((rc != 1)); then return "$rc"; fi
   report=$outgoing_report rc=0
-  redacted=$("${ORCHESTRATE_ERK:-erk}" redact - <<<"$3" 2>/dev/null) || rc=$?
+  redacted=$(_outgoing_erk redact "$3") || rc=$?
   # erk redact exits 1 when it redacted something. What it wrote must itself scan clean.
   if ((rc != 1)) || [[ -z "$redacted" ]] || ! outgoing_scan "$redacted"; then
     echo "${0##*/}: not sent: erk found a secret in the $what but gave no clean redacted text" >&2

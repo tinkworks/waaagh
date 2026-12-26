@@ -253,7 +253,9 @@ Subagents share none of your context; each brief stands alone. For the standing 
 templates in `roles/` (see `roles/README.md`): fill the placeholders once into
 `<state dir>/briefs/`, keep repository-specific rules in `<state dir>/lane-rules.md`, and pass each
 pass's inputs in a short prompt ("Read `<state>/briefs/lane-prompt.md` and `lane-rules.md`, then:
-…"), never the rules pasted again.
+…"), never the rules pasted again. On a `tinkworks/*` repository, read
+[tinkworks-tools.md](tinkworks-tools.md) first, and point a brief to it instead of repeating what it
+says about mek and the tools.
 
 **Implementation spec** (to a lane; `roles/implementation-lane.md` wraps it). The model is the
 Agent call's `model` (Sonnet or Opus, per the routing table), not a line in the spec:
@@ -303,7 +305,7 @@ lost when the session ends. A ship whose findings lack the
 its `## Changed invariants` list (#496): `record` prints each as `owner sign-off:`; put them to the owner. With `ORCHESTRATE_REVIEW_POST=comment` the findings are also posted on
 the PR as a COMMENT review, once per head and verdict; it never approves or requests changes, and
 the account that posts is whatever gh is authenticated as (a bot token or gh shim makes it the
-bot). erk scans them first (#759): on a finding nothing is posted, only the verdict is recorded. Tell the
+bot). erk scans them first (#759): on a finding, or when erk is missing or fails, nothing is posted, only the verdict is recorded. Tell the
 owner, take the secret out of the file and record the verdict again. Set it per repo in Claude Code's `env` settings: waaagh commits it in `.claude/settings.json`;
 a repo that keeps it out of version control puts it in `.claude/settings.local.json` (#362). The
 latest verdict is a merge gate (#206): anything but `ship` holds the PR on every merge path
@@ -708,7 +710,9 @@ and MCP docs tables, the `AGENTS.md` map, the `lib.rs` module lists, CLI flag ta
   from the newest main SHA whose post-merge workflows are all verified green, and let merges go on.
   `"$SCRIPTS/freeze.sh" start` is refused (exit 4); `freeze.sh end` lifts a freeze an older copy
   started (re-arming the auto-merges it disarmed; exit 6 means GitHub refused the GraphQL-only
-  mutation: do the listed PRs another way, then rerun).
+  mutation: do the listed PRs another way, then rerun). An agent gets a crate to
+  crates.io only through its repository's release workflow, never with `cargo publish` or a tag by
+  hand: `crate-publishing.md` has the steps, the checks before a release, and who decides.
 - **Merge-sensitive paths: green alone is not green together.** List shared, append-mostly paths
   in `<state dir>/merge-sensitive`, one glob or `dir/` per line (see "Registry hotspots").
   `pr-merge.sh` then serializes merges per path (a lock in `locks/`; exit 12 `busy:`) and refuses a

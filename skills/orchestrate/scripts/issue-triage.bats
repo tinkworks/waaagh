@@ -554,3 +554,69 @@ J
   [[ "$log" == *"--repo o/api --issue 2 --as fixed --evidence src/a.rs:10 no longer crashes --pr 9"* ]]
   [[ "$log" == *'issues/3/comments --input - {"body": "The upstream tool does this now."}'*'PATCH repos/o/api/issues/3 --input - {"state": "closed", "state_reason": "not_planned"}'* ]]
 }
+
+@test "apply: a plan with a secret in any text it posts is refused, and the secret isn't printed" {
+  snap
+  secret=ghp_$(printf 'a%.0s' {1..36})
+  jq -n --arg s "$secret" '{issues: [
+    {ref: "o/api#2", comment: "Hello.\nThe key is \($s)", why: "w"},
+    {ref: "o/api#3", close: {as: "not_planned", evidence: "Uses \($s) upstream."}, why: "w"},
+    {ref: "o/api#5", close: {as: "fixed", pr: 9, evidence: "src/a.rs:10 has \($s)"}, why: "w"}],
+    new_issues: [{key: "k", repo: "o/api", title: "Rotate \($s)", body: "## Done when\n\nIt is.", labels: ["bug"], why: "w"}]}' >plan.json
+  : >"$GH_LOG"
+  run check
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"4 problem(s), nothing applied"* ]]
+  [[ "$output" == *"o/api#2 comment "*"line 2 column 12 of its text (github-pat)"* ]]
+  [[ "$output" == *"o/api#3 comment "* && "$output" == *"o/api#5 close as fixed: "* ]]
+  [[ "$output" == *"new ...: erk found what looks like a secret in its name (github-pat)"* ]]
+  [[ "$output" != *"$secret"* && "$output" != *"Plan id"* ]]
+  [ ! -s "$GH_LOG" ]
+  # A part that is left out isn't scanned.
+  run check --only issues
+  [ "$status" -eq 0 ]
+}
+
+@test "apply: without a working erk the check says so and --yes writes nothing" {
+  snap
+  echo '{"issues":[{"ref":"o/api#2","comment":"Hello.","why":"w"}]}' >plan.json
+  yes=$(id)
+  : >"$GH_LOG"
+  ERK_STUB_FAIL=1 run check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"NOTE   not scanned for secrets, so --yes will refuse: erk scan failed (exit 2)"* ]]
+  ERK_STUB_FAIL=1 run check --yes "$yes"
+  [ "$status" -eq 3 ]
+  ORCHESTRATE_ERK="$PWD/none" run check --yes "$yes"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"erk not found"* ]]
+  # An erk that hangs is stopped at the time limit.
+  ERK_STUB_HANG=1 ORCHESTRATE_ERK_TIMEOUT=1 run check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"so --yes will refuse: erk scan did not finish in 1 s"* ]]
+  ERK_STUB_HANG=1 ORCHESTRATE_ERK_TIMEOUT=1 run check --yes "$yes"
+  [ "$status" -eq 3 ]
+  [ ! -s "$GH_LOG" ]
+}
+
+@test "apply: a secret in a milestone's title without a description, or after a line break in a title, is refused and not printed" {
+  snap
+  secret=ghp_$(printf 'a%.0s' {1..36})
+  jq -n --arg s "$secret" '{milestones: [{repo: "o/api", title: "M \($s)", why: "w"}]}' >plan.json
+  run check
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"milestone ...: erk found what looks like a secret in its name (github-pat)"* ]]
+  [[ "$output" != *"$secret"* && "$output" != *"Plan id"* ]]
+  jq -n --arg s "$secret" '{new_issues: [{key: "k", repo: "o/api", title: "A\n\($s)", body: "## Done when\n\nIt is.", labels: ["bug"], why: "w"}]}' >plan.json
+  run check
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"new ...: erk found what looks like a secret in its name (github-pat)"* ]]
+  [[ "$output" != *"$secret"* ]]
+  # Such a milestone alone still needs a working erk.
+  echo '{"milestones":[{"repo":"o/api","title":"M9","why":"w"}]}' >plan.json
+  yes=$(id)
+  : >"$GH_LOG"
+  ERK_STUB_FAIL=1 run check --yes "$yes"
+  [ "$status" -eq 3 ]
+  [ ! -s "$GH_LOG" ]
+}

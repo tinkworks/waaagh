@@ -128,6 +128,7 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
    ```
    Exit 11 held it: erk found what looks like a secret. Show the owner the report, and once they
    agree launch with the text `outgoing.sh release --id hN` prints. Exit 12: it was not scanned; don't launch.
+   The plugin's `outgoing-hook.sh` scans each launch, message and answer again and denies the call on a finding.
 
    Then launch with `hive_launch_session`:
    - `goal`: the scanned brief, with the context pack. `repoUrl`: `https://github.com/OWNER/REPO`.

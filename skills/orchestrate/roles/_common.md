@@ -54,7 +54,8 @@
    `git ls-remote origin refs/heads/<branch>` with the commit; exit 0 is the only success). Remove
    a worktree only after it verifies; if it is already gone, `--ref <sha>` pushes by SHA.
 8. Read `{{STATE}}/lane-rules.md` if it exists and obey it; where it conflicts with this file, it
-   wins.
+   wins. If `{{REPO}}` is a `tinkworks/*` repository, first read `{{SCRIPTS}}/../tinkworks-tools.md`
+   (mek and the tinkworks tools).
 9. Keep long output in files under `{{STATE}}/`, never inside a checkout (it would change the
    fingerprint), and quote excerpts (`{{SCRIPTS}}/excerpt.sh <log>`) plus the path, never whole
    logs or whole messages.

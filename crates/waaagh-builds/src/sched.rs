@@ -765,8 +765,8 @@ impl State {
     }
 
     /// The sample when the host's busy cores could not be read (waaagh#853): memory, disk and each
-    /// grant's group, RSS and FIFO bytes are recorded, and `freed_rss_mb` reset, as in `observe`; `E`
-    /// and the halt take no sample, so they keep their last values.
+    /// grant's group, live CPU, RSS and FIFO bytes are recorded, and `freed_rss_mb` reset, as in
+    /// `observe`; `E` and the halt take no sample, so they keep their last values.
     pub fn observe_without_busy(&mut self, obs: &Observation) {
         self.observe_grants(obs);
         self.observe_memory(obs);
@@ -1896,6 +1896,30 @@ mod tests {
         s.observe_without_busy(&o);
         assert_eq!(s.mem_available_mb(), Some(25_000), "memory read");
         assert_eq!(s.mem_room_mb(), Some(25_000 - i128::from(s.cfg.floor_mem_mb)), "freed RSS reset");
+    }
+
+    /// waaagh#855: a closed grant is freed once a sample finds its group empty, also when the busy cores
+    /// could not be read; not while the group lives. Before waaagh#853's fix that sample was dropped, and
+    /// the grant held its cores until a busy one came.
+    #[test]
+    fn a_failed_busy_sample_still_frees_a_closed_grant_with_an_empty_group() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        s.request(spec("a", "k-a"), clock.now());
+        let a = grant_all(&mut s, clock.now()).pop().expect("a starts");
+        s.start(&a, 4242);
+        sample(&mut s, clock.now(), 100_000, &[(&a, 1_000)]);
+        assert_eq!(s.disconnect(&a, clock.now()), [], "its group may live on");
+        let mut group = |group_alive: bool| {
+            clock.advance(Duration::from_secs(1));
+            let mut o = obs(0.0);
+            o.grants.insert(a.clone(), GrantObservation { group_alive, ..GrantObservation::default() });
+            s.observe_without_busy(&o);
+            let moves = s.tick(clock.now());
+            (moves.len(), s.grant(&a).is_some(), s.pool() == s.cfg.budget())
+        };
+        assert_eq!(group(true), (0, true, false), "its group lives: kept");
+        assert_eq!(group(false), (1, false, true), "its group is empty: freed, its cores back in the pool");
     }
 
     /// waaagh#852, the second review's probe: the daemon admits on `end` at once, before it samples

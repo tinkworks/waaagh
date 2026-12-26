@@ -592,3 +592,25 @@ J
   [[ "$output" == *"erk not found"* ]]
   [ ! -s "$GH_LOG" ]
 }
+
+@test "apply: a secret in a milestone's title without a description, or after a line break in a title, is refused and not printed" {
+  snap
+  secret=ghp_$(printf 'a%.0s' {1..36})
+  jq -n --arg s "$secret" '{milestones: [{repo: "o/api", title: "M \($s)", why: "w"}]}' >plan.json
+  run check
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"milestone ...: erk found what looks like a secret in its name (github-pat)"* ]]
+  [[ "$output" != *"$secret"* && "$output" != *"Plan id"* ]]
+  jq -n --arg s "$secret" '{new_issues: [{key: "k", repo: "o/api", title: "A\n\($s)", body: "## Done when\n\nIt is.", labels: ["bug"], why: "w"}]}' >plan.json
+  run check
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"new ...: erk found what looks like a secret in its name (github-pat)"* ]]
+  [[ "$output" != *"$secret"* ]]
+  # Such a milestone alone still needs a working erk.
+  echo '{"milestones":[{"repo":"o/api","title":"M9","why":"w"}]}' >plan.json
+  yes=$(id)
+  : >"$GH_LOG"
+  ERK_STUB_FAIL=1 run check --yes "$yes"
+  [ "$status" -eq 3 ]
+  [ ! -s "$GH_LOG" ]
+}

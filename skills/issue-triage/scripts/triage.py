@@ -923,7 +923,7 @@ class Writer:
         self.ops.add(op)
         print(("APPLY " if self.live else "WOULD ") + op, flush=True)
         if not self.live:
-            if show:
+            if show is not None:  # "" too: a milestone without a description still posts its title
                 self.texts.append((op, show))
             for line in (show or "").splitlines():
                 print("      | " + line)
@@ -1126,7 +1126,7 @@ def scan(texts):
         # Split as erk counts lines: splitlines() has more line ends than \n.
         for n, line in enumerate(f"{op}\n{text}".split("\n")):
             lines.append(line)
-            at.append((op, n))
+            at.append((op, max(0, n - op.count("\n"))))  # 0: in the name, which can have line breaks
     if not lines:
         return [], None
     try:

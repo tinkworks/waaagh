@@ -863,3 +863,160 @@ J
   [ "$(grep -c "page=2" "$GH_LOG" || true)" -eq 0 ]
   grep -q 'POST repos/o/api/issues --input' "$GH_LOG"
 }
+
+# edit JQ: out/snapshot.json, changed by JQ.
+edit() { jq "$1" out/snapshot.json >x && mv x out/snapshot.json; }
+ready() { "$PY" -I "$T" ready out "$@" 2>/dev/null; }
+
+@test "diff: names what is new, closed, changed and unblocked, and nothing else (#822)" {
+  snap
+  cp -R out old
+  # The same tracker: a touched issue (updated, a label, another spelling of an App's login) is no change.
+  edit '.issues["o/api#8"].updated = "2026-02-02T00:00:00Z" | .issues["o/api#8"].labels += ["enhancement"]'
+  run "$PY" -I "$T" diff old out
+  [ "$status" -eq 0 ]
+  [ "$output" = "0 new, 0 closed, 0 changed, 0 unblocked" ]
+  newer 'del(.issues["o/api#4"])
+    | .issues["o/api#20"] = (.issues["o/api#8"] | .ref = "o/api#20" | .number = 20 | .title = "Fresh\tone\n")
+    | .issues["o/api#8"].body = "other" | .issues["o/api#6"].comments = 2
+    | .issues["o/api#5"].blocked_by["o/api#2"] = "CLOSED"
+    | .issues["o/api#3"].labels = ["bug"]'
+  run "$PY" -I "$T" diff old out
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf '%s\t%s\t%s\t%s\n' new "o/api#20" "Fresh one" "opened 2026-01-08" \
+    closed "o/api#4" "main is red" "" \
+    changed "o/api#6" Step "2 comment(s) more" changed "o/api#8" Alone body \
+    unblocked "o/api#3" "Old wait" "was: blocked" unblocked "o/api#5" Format "was: o/api#2"
+    echo "1 new, 1 closed, 2 changed, 2 unblocked")" ]
+  [ ! -s "$GH_LOG" ]
+  # The older one goes first.
+  run "$PY" -I "$T" diff out old
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"the older snapshot goes first"* ]]
+}
+
+@test "diff: a stale label, one hold of two, an edited comment, and a repository only one snapshot has (#822)" {
+  snap
+  edit '.issues["o/api#5"].labels += ["blocked"] | .issues["o/api#8"].labels += ["needs-human", "needs-evidence"]
+    | .issues["o/api#6"] += {comments: 1, last_comments: [{author: "waaagh-bot", created: "2026-01-01T00:00:00Z", body: "a"}]}
+    | .issues["o/api#2"] += {comments: 1, last_comments: [{author: "waaagh-bot", created: "2026-01-01T00:00:00Z", body: "a"}]}'
+  cp -R out old
+  newer '.issues["o/api#5"].blocked_by["o/api#2"] = "CLOSED" | .issues["o/api#8"].labels -= ["needs-human"]
+    | .issues["o/api#6"].last_comments[0].body = "b" | .issues["o/api#2"].last_comments[0].author = "waaagh-bot[bot]"
+    | del(.repos["o/web"], .issues["o/web#7"])'
+  run "$PY" -I "$T" diff old out
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(echo "o/web: only in old, not compared"
+    printf '%s\t%s\t%s\t%s\n' changed "o/api#6" Step comments \
+      unblocked "o/api#5" Format "was: o/api#2 blocked; still labelled blocked"
+    echo "0 new, 0 closed, 1 changed, 1 unblocked")" ]
+}
+
+@test "ready: leaves out what is held, epics and a bot's issues (#822)" {
+  snap
+  run "$PY" -I "$T" ready out
+  [ "$status" -eq 0 ]
+  # Not #1 (epic), #3 (labelled blocked, its blocker closed), #4 (main-red) or #5 (an open blocker).
+  [ "$output" = "$(printf '%s\tbug\t%s\n' "o/api#2" "Crash on start" "o/api#6" Step "o/api#8" Alone "o/web#7" "Crash on start"
+    echo "4 ready")" ]
+  local l
+  for l in needs-decision needs-evidence needs-human blocked; do
+    snap
+    edit ".issues[\"o/api#8\"].labels += [\"$l\"]"
+    [ "$(ready | cut -f1 | tr '\n' ' ')" = "o/api#2 o/api#6 o/web#7 " ]
+  done
+  # The snapshot's settings say what an epic is.
+  snap
+  edit '.settings = {repos: {"O/API": {epic_labels: ["epic", "bug"]}}}'
+  [ "$(ready | cut -f1)" = "o/web#7" ]
+  [ ! -s "$GH_LOG" ]
+}
+
+@test "ready: an issue is reported once, and again only when it changed (#822)" {
+  snap
+  # Without --record nothing is written, so a list that wasn't delivered is given again.
+  [ "$(ready --sent state/sent.tsv | wc -l)" -eq 4 ]
+  [ ! -e state ]
+  [ "$(ready --sent state/sent.tsv --record "lead 1" | wc -l)" -eq 4 ]
+  [ "$(cut -f2,4 state/sent.tsv)" = "$(printf '%s\tlead 1\n' "o/api#2" "o/api#6" "o/api#8" "o/web#7")" ]
+  # The same pass again, and a pass over a tracker with nothing new.
+  cp state/sent.tsv before
+  run "$PY" -I "$T" ready out --sent state/sent.tsv --record "lead 1"
+  [ "$status" -eq 0 ]
+  [ "$output" = "0 ready, 4 more already sent" ]
+  snap
+  [ -z "$(ready --sent state/sent.tsv)" ]
+  cmp state/sent.tsv before
+  # Freed, edited and commented on: these three; a label is no change.
+  newer '.issues["o/api#5"].blocked_by["o/api#2"] = "CLOSED" | .issues["o/api#8"].body = "other"
+    | .issues["o/web#7"].comments = 1 | .issues["o/api#6"].labels += ["enhancement"]'
+  [ "$(ready --sent state/sent.tsv --record two | cut -f1 | tr '\n' ' ')" = "o/api#5 o/api#8 o/web#7 " ]
+  [ "$(wc -l <state/sent.tsv)" -eq 7 ]
+  [ -z "$(ready --sent state/sent.tsv)" ]
+}
+
+@test "ready: refuses a record without a file or a one-line name, and a sent.tsv it can't read (#822)" {
+  snap
+  run "$PY" -I "$T" ready out --record x
+  [ "$status" -eq 2 ]
+  local name
+  for name in "" " " $'a\tb' $'a\nb'; do
+    run "$PY" -I "$T" ready out --sent sent.tsv --record "$name"
+    [ "$status" -eq 2 ]
+  done
+  [ ! -e sent.tsv ]
+  ready --sent sent.tsv --record x >/dev/null
+  cp sent.tsv good
+  echo "o/api#2" >>sent.tsv
+  cp sent.tsv bad
+  run "$PY" -I "$T" ready out --sent sent.tsv --record x
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"sent.tsv:5: "* ]]
+  cmp sent.tsv bad
+  printf '%s' "$(cat good)" >sent.tsv
+  run "$PY" -I "$T" ready out --sent sent.tsv
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"cut off"* ]]
+}
+
+@test "ready: two passes that record at once report each issue once (#822)" {
+  snap
+  "$PY" - sent.tsv <<'PY' &
+import fcntl, pathlib, sys, time
+with open(sys.argv[1], "a") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    pathlib.Path("held").touch()
+    while not pathlib.Path("go").exists():
+        time.sleep(0.01)
+PY
+  local holder=$! one two
+  until [ -e held ]; do sleep 0.01; done
+  ready --sent sent.tsv --record one >one &
+  one=$!
+  ready --sent sent.tsv --record two >two &
+  two=$!
+  touch go
+  wait "$holder" "$one" "$two"
+  [ "$(cat one two | wc -l)" -eq 4 ]
+  [ "$(wc -l <sent.tsv)" -eq 4 ]
+}
+
+@test "the recurring pass of SKILL.md: a rerun reports nothing new, and two snapshots are kept (#822)" {
+  # The block itself, so that the doc can't drift from what works.
+  sed -n '/^\*\*The pass\*\*/,/^A variable/p' "$BATS_TEST_DIRNAME/../../issue-triage/SKILL.md" |
+    sed -n '/^```bash$/,/^```$/p' | sed -e '/^```/d' -e "s|python3 -I|\"$PY\" -I|" -e 's|OWNER/REPO|o/api o/web|' >pass.sh
+  [ -s pass.sh ]
+  # A clock of its own: passes in the same second would share a name.
+  printf '#!/bin/sh\necho "20260101T00000${PASS}Z"\n' >bin/date && chmod +x bin/date
+  export STATE="$PWD/state" OUT="$PWD/out" T
+  PASS=1 run bash -e pass.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"o/api#2"*"4 ready, 0 more already sent"* ]]
+  PASS=2 run bash -e pass.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"0 new, 0 closed, 0 changed, 0 unblocked"*"0 ready, 4 more already sent"* ]]
+  [[ "$output" != *"o/api#"* ]]
+  PASS=3 bash -e pass.sh
+  [ "$(ls state/passes | tr '\n' ' ')" = "20260101T000002Z 20260101T000003Z " ]
+  [ "$(grep -c -- "-X \(POST\|PATCH\|DELETE\)" "$GH_LOG" || true)" -eq 0 ]
+}

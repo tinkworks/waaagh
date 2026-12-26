@@ -49,6 +49,23 @@ review_by() {
     '[{id: 1, user: {login: $l}, created_at: "2026-12-01T00:00:00Z", body: $b}]' >>"$FX/comments.json"
 }
 
+@test "a status description with a secret is not dispatched (#759)" {
+  key="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
+  unset ORCHESTRATE_GH_API
+  run ab status --pr 5 --sha "$SHA" --description "ship $key"
+  [ "$status" -eq 11 ]
+  [[ "$output" == *"what looks like a secret in the status description"* && "$output" != *"$key"* ]]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ab status --pr 5 --sha "$SHA" --description "ship"
+  [ "$status" -eq 12 ]
+  [ ! -e "$FX/calls" ]
+  # A cloud session without erk goes on and says so; a status with no description needs no erk.
+  ORCHESTRATE_GH_API=rest ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ab status --pr 5 --sha "$SHA" --description "ship"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the status description was not scanned for secrets"* ]]
+  ORCHESTRATE_ERK="$BATS_TEST_TMPDIR/no-erk" run ab status --pr 5 --sha "$SHA"
+  [ "$status" -eq 0 ]
+}
+
 @test "status and merge send a repository_dispatch with the request as its payload" {
   run ab status --pr 5 --sha "$SHA" --description "ship at head"
   [ "$status" -eq 0 ]

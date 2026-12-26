@@ -20,7 +20,8 @@
 #           which must still be the PR's head when the run starts. The run refuses without proof of a
 #           review of SHA (#675): a comment on PR N by a broker caller with a line of its own
 #           `<!-- waaagh:review SHA VERDICT -->`, whose newest VERDICT matches STATE (success: ship;
-#           failure: fix-first or rethink)
+#           failure: fix-first or rethink). TEXT is public on the commit, so erk scans it first (#759);
+#           a cloud session without erk sends it unscanned, with a note on stderr
 #   merge   dispatch op=merge: the run merges PR N at SHA only if the newest orchestrate/review on
 #           SHA is success and was posted by the App itself
 #   rerun   dispatch op=rerun: the App re-runs the failed jobs of workflow run ID (--full: every
@@ -71,6 +72,7 @@
 # Exit: 0 dispatched, or check/result printed, or doctor found nothing that would refuse an op | 1 doctor: something
 #   would refuse an op (the fixes are printed) | 3 the dispatch was refused, or check/result/doctor
 #   could not read | 4 check: no orchestrate/review on SHA; result: no workflow_dispatch run | 2 usage
+#   | 11 erk found a secret in --description | 12 it could not be scanned; nothing was dispatched
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -78,6 +80,8 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 source "$here/_lib.sh"
 # shellcheck source=_broker_env.sh
 source "$here/_broker_env.sh"
+# shellcheck source=_outgoing.sh
+source "$here/_outgoing.sh"
 orch_gh_priority high
 
 op=${1:-}
@@ -394,6 +398,9 @@ if [[ "$op" == rerun ]]; then
 elif [[ "$op" == dispatch ]]; then
   body=$(jq -cn --arg w "$workflow" --arg ref "$ref" '{event_type: "app-broker", client_payload: {op: "dispatch", workflow: $w, ref: $ref}}')
 else
+  if [[ "$op" == status && -n "$description" ]]; then
+    outgoing_refuse_cloud "status description" "$description" "give the description again without the secret" || exit $?
+  fi
   body=$(jq -cn --arg op "$op" --arg pr "$pr" --arg sha "$sha" --arg state "$state" --arg d "$description" --arg m "$method" '
     {event_type: "app-broker", client_payload: ({op: $op, pr: $pr, sha: $sha}
       + (if $op == "status" then {state: $state, description: $d} else {method: $m} end))}')

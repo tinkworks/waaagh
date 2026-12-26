@@ -710,7 +710,9 @@ and MCP docs tables, the `AGENTS.md` map, the `lib.rs` module lists, CLI flag ta
   from the newest main SHA whose post-merge workflows are all verified green, and let merges go on.
   `"$SCRIPTS/freeze.sh" start` is refused (exit 4); `freeze.sh end` lifts a freeze an older copy
   started (re-arming the auto-merges it disarmed; exit 6 means GitHub refused the GraphQL-only
-  mutation: do the listed PRs another way, then rerun).
+  mutation: do the listed PRs another way, then rerun). An agent gets a crate to
+  crates.io only through its repository's release workflow, never with `cargo publish` or a tag by
+  hand: `crate-publishing.md` has the steps, the checks before a release, and who decides.
 - **Merge-sensitive paths: green alone is not green together.** List shared, append-mostly paths
   in `<state dir>/merge-sensitive`, one glob or `dir/` per line (see "Registry hotspots").
   `pr-merge.sh` then serializes merges per path (a lock in `locks/`; exit 12 `busy:`) and refuses a

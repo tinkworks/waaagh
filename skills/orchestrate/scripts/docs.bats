@@ -178,3 +178,16 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
     [[ "$text" == *"\`git checkout -- <path>\` is allowed inside the lane's own worktree, to undo your own uncommitted change"* ]] || { echo "not said in $f"; return 1; }
   done
 }
+
+@test "crate publishing: one page with the checks before a release and who decides, linked (#802)" {
+  P="$ROOT/skills/orchestrate/crate-publishing.md"
+  has "$P" "Merging never publishes."
+  has "$P" "An approval covers one version of one crate."
+  has "$P" "**CI is green on the commit.**"
+  has "$P" "**The review is done.**"
+  has "$P" "**The last release's bump pull request is merged.**"
+  has "$P" "**No lock is waiting for something.**"
+  has "$P" "gh run rerun <id> --failed"
+  has "$SKILL" "\`crate-publishing.md\`"
+  has "$ROOT/skills/orchestrate/release-freeze.md" "\`crate-publishing.md\`"
+}

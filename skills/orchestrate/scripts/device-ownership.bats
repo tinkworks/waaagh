@@ -10,36 +10,30 @@ setup() {
   L="$BATS_TEST_TMPDIR/device.lock"
   BIN="$BATS_TEST_TMPDIR/bin"
   mkdir -p "$BIN"
-  # adb stub: `adb -s SERIAL emu avd name` prints the AVD named in $BIN/avd-SERIAL, then OK.
-  cat >"$BIN/adb" <<EOF
-#!/usr/bin/env bash
-echo "\$*" >>"$BATS_TEST_TMPDIR/adb.calls"
-[[ "\$1" == -s && "\$3 \$4 \$5" == "emu avd name" ]] || exit 1
-f="$BIN/avd-\$2"
-[[ -f "\$f" ]] || { echo "error: device '\$2' not found" >&2; exit 1; }
-printf '%s\r\nOK\r\n' "\$(cat "\$f")"
-EOF
-  # xcrun stub: `xcrun simctl list devices` lists the UDIDs in $BIN/sims.
-  cat >"$BIN/xcrun" <<EOF
-#!/usr/bin/env bash
-[[ "\$*" == "simctl list devices" ]] || exit 1
-echo "== Devices =="
-while read -r u; do echo "    iPhone 17 (\$u) (Booted)"; done <"$BIN/sims"
-EOF
-  chmod +x "$BIN/adb" "$BIN/xcrun"
-  : >"$BIN/sims"
+  # adb and xcrun stubs: the device list comes from spectra alone (#787), so a call to either is recorded.
+  for t in adb xcrun; do
+    printf '#!/usr/bin/env bash\necho "%s $*" >>"%s/direct.calls"; exit 1\n' "$t" "$BATS_TEST_TMPDIR" >"$BIN/$t"
+    chmod +x "$BIN/$t"
+  done
   export PATH="$BIN:$PATH"
-  # spectra devices (#369): no simulator booted and adb's server not running until a test says
-  # otherwise, so the adb and simctl stubs above decide.
+  # spectra devices (#369): adb's server not running and no simulator, until a test calls devices.
   stub_spectra
 }
 
-# devices ANDROID_STATUS SERIALS SIM_STATUS UDIDS: what the spectra stub's `devices --json` lists
-# (SERIALS and UDIDS space-separated).
+teardown() {
+  [ ! -e "$BATS_TEST_TMPDIR/direct.calls" ] || { echo "asked directly: $(cat "$BATS_TEST_TMPDIR/direct.calls")"; return 1; }
+}
+
+# devices ANDROID_STATUS SERIALS SIM_STATUS UDIDS: what the spectra stub's `devices --json` lists,
+# space-separated: SERIAL or SERIAL=AVD (avd is left out when spectra cannot read it), and UDID
+# (shut down) or UDID=Booted.
 devices() {
-  jq -n --arg as "$1" --arg ad "$2" --arg ss "$3" --arg su "$4" '{os: "darwin",
-    android: {status: $as, devices: [$ad | splits(" ") | select(. != "") | {serial: ., state: "device", emulator: true}]},
-    ios_simulators: {status: $ss, booted: [$su | splits(" ") | select(. != "") | {udid: ., name: "iPhone 17", state: "Booted"}]}}' \
+  jq -n --arg as "$1" --arg ad "$2" --arg ss "$3" --arg su "$4" '
+    [$su | splits(" ") | select(. != "") | split("=") | {udid: .[0], name: "iPhone 17", state: (.[1] // "Shutdown")}] as $sims
+    | {os: "darwin",
+    android: {status: $as, devices: [$ad | splits(" ") | select(. != "") | split("=")
+      | {serial: .[0], state: "device", emulator: true} + (if .[1] then {avd: .[1]} else {} end)]},
+    ios_simulators: {status: $ss, booted: [$sims[] | select(.state == "Booted")], all: $sims}}' \
     >"$BATS_TEST_TMPDIR/spectra-devices.json"
 }
 
@@ -87,24 +81,29 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   [[ "$output" == *"(recorded: none)" ]]
 }
 
-@test "check --avd compares the emulator's AVD name with the lane's suffix" {
-  echo "Pixel_9_API_36_lane-a" >"$BIN/avd-emulator-5554"
-  echo "Automotive_API_35_lane-b" >"$BIN/avd-emulator-5556"
+@test "check --avd compares the AVD name spectra reports with the lane's suffix (#787)" {
   lock claim --name lane-a --pid $$ --device emulator-5554 --device emulator-5556 >/dev/null
+  devices ok "emulator-5554=Pixel_9_API_36_lane-a emulator-5556=Automotive_API_35_lane-b" ok ""
   run lock check --name lane-a --device emulator-5554 --avd _lane-a
   [ "$status" -eq 0 ]
-  grep -qx -- "-s emulator-5554 emu avd name" "$BATS_TEST_TMPDIR/adb.calls"
+  [ "$output" = "owned emulator-5554 by lane-a" ]
+  # adb's server is started when none runs, as the adb command after the check would do.
+  grep -qx 'devices --json --start-adb' "$BATS_TEST_TMPDIR/spectra-calls"
   # Recorded by mistake, but the emulator runs another lane's AVD.
   run lock check --name lane-a --device emulator-5556 --avd _lane-a
   [ "$status" -eq 4 ]
   [ "$output" = "not owned: emulator-5556 runs AVD Automotive_API_35_lane-b, not *_lane-a" ]
-  rm "$BIN/avd-emulator-5554"
+  # Listed without a name, then not listed.
+  devices ok "emulator-5554" ok ""
   run lock check --name lane-a --device emulator-5554 --avd _lane-a
   [ "$status" -eq 4 ]
-  [ "$output" = "not owned: adb could not read the AVD name of emulator-5554" ]
+  [ "$output" = "not owned: spectra could not read the AVD name of emulator-5554" ]
+  run lock check --name lane-a --device emulator-5556 --avd _lane-a
+  [ "$status" -eq 4 ]
+  [ "$output" = "not owned: spectra lists no Android device emulator-5556" ]
 }
 
-@test "record adds a simulator UDID after the claim; check --simulator needs simctl to list it" {
+@test "record adds a simulator UDID after the claim; check --simulator needs spectra to list it" {
   udid=0D3C1E2A-1111-4222-8333-944455556666
   out=$(lock claim --name lane-ios --pid $$)
   tok=$(echo "$out" | sed -n 's/^token //p')
@@ -119,10 +118,11 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   [ "$(sed -n 3p "$L")" = "devices=$udid" ]
   [[ "$(sed -n 4p "$L")" == proc=?* ]]
   [ "$(wc -l <"$L" | tr -d ' ')" -eq 4 ]
+  devices ok "" ok ""
   run lock check --token "$tok" --device "$udid" --simulator
   [ "$status" -eq 4 ]
-  [ "$output" = "not owned: simctl lists no simulator $udid" ]
-  echo "$udid" >"$BIN/sims"
+  [ "$output" = "not owned: spectra lists no simulator $udid" ]
+  devices ok "" ok "$udid"
   run lock check --token "$tok" --device "$udid" --simulator
   [ "$status" -eq 0 ]
   run lock check --token wrong --device "$udid"
@@ -132,80 +132,45 @@ has() { grep -qF -- "$2" "$1" || { echo "missing in ${1#"$ROOT"/}: $2"; return 1
   [ "$output" = released ]
 }
 
-@test "check --simulator: a simulator spectra lists as booted is present without simctl" {
+@test "check --simulator: a simulator is present booted or shut down, from spectra alone (#787)" {
   udid=0D3C1E2A-1111-4222-8333-944455556666
   lock claim --name lane-ios --pid $$ --device "$udid" >/dev/null
-  printf '#!/usr/bin/env bash\ntouch "%s/xcrun.called"; exit 1\n' "$BATS_TEST_TMPDIR" >"$BIN/xcrun"   # simctl is not asked
-  devices ok "" ok "AAAA0000-1111-4222-8333-944455556666 $udid"
+  for sims in "$udid=Booted" "AAAA0000-1111-4222-8333-944455556666=Booted $udid"; do
+    devices ok "" ok "$sims"
+    run lock check --name lane-ios --device "$udid" --simulator
+    [ "$status" -eq 0 ]
+    [ "$output" = "owned $udid by lane-ios" ]
+  done
+  grep -qx 'devices --json --all-simulators' "$BATS_TEST_TMPDIR/spectra-calls"
+  devices ok "" ok "AAAA0000-1111-4222-8333-944455556666=Booted"
   run lock check --name lane-ios --device "$udid" --simulator
-  [ "$status" -eq 0 ]
-  [ "$output" = "owned $udid by lane-ios" ]
-  grep -qx 'devices --json' "$BATS_TEST_TMPDIR/spectra-calls"
-  [ ! -e "$BATS_TEST_TMPDIR/xcrun.called" ]
+  [ "$status" -eq 4 ]
+  [ "$output" = "not owned: spectra lists no simulator $udid" ]
 }
 
-@test "check --simulator: one spectra does not list as booted is looked up with simctl (spectra#704)" {
+@test "check --avd or --simulator: a probe spectra could not run is not owned, naming its status (#787)" {
   udid=0D3C1E2A-1111-4222-8333-944455556666
-  lock claim --name lane-ios --pid $$ --device "$udid" >/dev/null
-  devices ok "" ok "AAAA0000-1111-4222-8333-944455556666"
-  run lock check --name lane-ios --device "$udid" --simulator
-  [ "$status" -eq 4 ]
-  [ "$output" = "not owned: simctl lists no simulator $udid" ]
-  echo "$udid" >"$BIN/sims"   # shut down, before simctl boot
-  run lock check --name lane-ios --device "$udid" --simulator
-  [ "$status" -eq 0 ]
-  # simctl also decides when spectra could not ask it.
-  : >"$BIN/sims"
-  devices ok "" error "$udid"
-  run lock check --name lane-ios --device "$udid" --simulator
-  [ "$status" -eq 4 ]
-  [ "$output" = "not owned: simctl lists no simulator $udid" ]
-}
-
-@test "check --avd: with adb's status ok, spectra must list the serial; the AVD name still comes from adb" {
-  echo "Pixel_9_API_36_lane-a" >"$BIN/avd-emulator-5554"
-  echo "Pixel_9_API_36_lane-a" >"$BIN/avd-emulator-5556"
-  lock claim --name lane-a --pid $$ --device emulator-5554 --device emulator-5556 >/dev/null
-  devices ok "emulator-5554" ok ""
-  run lock check --name lane-a --device emulator-5554 --avd _lane-a
-  [ "$status" -eq 0 ]
-  [ "$output" = "owned emulator-5554 by lane-a" ]
-  grep -qx -- "-s emulator-5554 emu avd name" "$BATS_TEST_TMPDIR/adb.calls"
-  # Gone from adb's list: not owned, and adb is not asked.
-  run lock check --name lane-a --device emulator-5556 --avd _lane-a
-  [ "$status" -eq 4 ]
-  [ "$output" = "not owned: spectra lists no Android device emulator-5556" ]
-  [ "$(grep -c emulator-5556 "$BATS_TEST_TMPDIR/adb.calls" || true)" -eq 0 ]
-  # Listed, but running another lane's AVD.
-  devices ok "emulator-5554 emulator-5556" ok ""
-  echo "Automotive_API_35_lane-b" >"$BIN/avd-emulator-5556"
-  run lock check --name lane-a --device emulator-5556 --avd _lane-a
-  [ "$status" -eq 4 ]
-  [ "$output" = "not owned: emulator-5556 runs AVD Automotive_API_35_lane-b, not *_lane-a" ]
-}
-
-@test "check --avd: adb decides when spectra's adb status is not ok (server_not_running)" {
-  echo "Pixel_9_API_36_lane-a" >"$BIN/avd-emulator-5554"
-  lock claim --name lane-a --pid $$ --device emulator-5554 >/dev/null
-  devices server_not_running "" ok ""
-  run lock check --name lane-a --device emulator-5554 --avd _lane-a
-  [ "$status" -eq 0 ]
-  grep -qx -- "-s emulator-5554 emu avd name" "$BATS_TEST_TMPDIR/adb.calls"
-  rm "$BIN/avd-emulator-5554"
+  lock claim --name lane-a --pid $$ --device emulator-5554 --device "$udid" >/dev/null
+  devices error "emulator-5554=Pixel_lane-a" unsupported "$udid"
   run lock check --name lane-a --device emulator-5554 --avd _lane-a
   [ "$status" -eq 4 ]
-  [ "$output" = "not owned: adb could not read the AVD name of emulator-5554" ]
+  [ "$output" = "not owned: spectra could not list the Android devices (error)" ]
+  run lock check --name lane-a --device "$udid" --simulator
+  [ "$status" -eq 4 ]
+  [ "$output" = "not owned: spectra could not list the simulators (unsupported)" ]
+  : >"$BATS_TEST_TMPDIR/spectra-devices.json"
+  run lock check --name lane-a --device emulator-5554 --avd _lane-a
+  [ "$status" -eq 4 ]
+  [ "$output" = "not owned: spectra could not list the Android devices (no answer)" ]
 }
 
 @test "check --avd or --simulator without spectra is not owned, with spectra's named error" {
-  echo "Pixel_9_API_36_lane-a" >"$BIN/avd-emulator-5554"
   lock claim --name lane-a --pid $$ --device emulator-5554 >/dev/null
   rm "$BIN/spectra"
   run lock check --name lane-a --device emulator-5554 --avd _lane-a
   [ "$status" -eq 4 ]
-  [[ "$output" == *"spectra: not found ($SPECTRA). waaagh requires it; install spectra 0.1.2 or newer:"* ]]
+  [[ "$output" == *"spectra: not found ($SPECTRA). waaagh requires it; install spectra 0.1.3 or newer:"* ]]
   [[ "$output" == *"not owned: spectra cannot list the host's devices" ]]
-  [ ! -f "$BATS_TEST_TMPDIR/adb.calls" ]
   run lock check --name lane-a --device emulator-5554 --simulator
   [ "$status" -eq 4 ]
   # A plain check reads only the lock.

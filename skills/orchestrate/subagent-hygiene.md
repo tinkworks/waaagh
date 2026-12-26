@@ -104,7 +104,7 @@ Lane briefs and role templates state them; `roles/_common.md` rules 1 and 6 carr
    `device-lock.sh claim --name <lane> --device <serial or UDID>` (a simulator the lane creates
    after the claim is added with `record --token <T> --device <UDID>`). Before any `adb` or
    `simctl` command the lane runs `device-lock.sh check --name <lane> --device <id>`, with
-   `--avd <lane AVD suffix>` for an emulator (`adb -s <serial> emu avd name` must end with it) or
+   `--avd <lane AVD suffix>` for an emulator (the AVD name spectra reports must end with it) or
    `--simulator` for a simulator; exit 4 means the device is not the lane's: stop and report. One
    lane ran `cmd lock_settings` against another lane's car emulator and set and cleared a PIN
    there. A host whose lanes each own a device gives each device its own lock file, named in the

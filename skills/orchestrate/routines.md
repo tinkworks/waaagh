@@ -54,7 +54,7 @@ python3 -I skills/issue-triage/scripts/triage.py apply STORE/<owner>__<repo>/tri
 ```
 
 A changed plan or snapshot is another id (exit 3), and a snapshot older than 24 hours writes nothing:
-then take a new one, check again and ask again. No step needs the App broker (tinkworks/waaagh#811).
+then take a new one, check again and ask again. No step needs the App broker (`../app-broker/SKILL.md`).
 
 ## Ground rules
 
@@ -118,7 +118,8 @@ Prerequisites, per target repository. Check each one, and fix any that is missin
    `APP_BROKER_ACTORS` lists who may start the broker: the owner's login, which cloud routines and
    Hive workers dispatch as. Unset, it is the owner on a personal repository, and nobody on an
    organization's (#810): set it there. `app-broker.sh workflow --repo R` checks it and prints the
-   command; `app-broker.sh doctor --repo R` reports the broker of one repository, and where the
+   command; with `--agents <checkout>/AGENTS.md` it also adds the line that names the `app-broker`
+   skill (#811), for the same PR; `app-broker.sh doctor --repo R` reports the broker of one repository, and where the
    App's key can be read.
 3. **The briefs.** Install them with `scripts/cloud-dispatch.sh briefs install --gates "<the repo's
    gate commands>"`, then commit `.claude/briefs/implement.md` and `repair.md` through a PR.

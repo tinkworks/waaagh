@@ -1,5 +1,5 @@
 # Rules about this repository's own files, checked without compiling anything by
-# https://github.com/tinkworks/repo-rules (scripts/ci/repo-rules.sh, CI's `policy` job).
+# https://github.com/tinkworks/repo-rules (CI's `policy` job).
 # "Today" names the check a rule runs beside until that check is deleted.
 # Patterns don't spell the crate prefix, which scripts/template/init.py renames.
 
@@ -59,6 +59,23 @@ why = "pin actions to a full commit SHA"
 files = [".github/workflows/*.yml"]
 pattern = 'uses: [^@]+@(?:[^0-9a-f]|[0-9a-f]{1,39}(?:[^0-9a-f]|$))'
 
+# Today: nothing.
+[[agree]]
+id = "ci-setup"
+why = "ci-setup and ci-setup/save run one release: save refuses what another one's setup step left"
+at = [
+    { file = ".github/workflows/ci.yml", pattern = 'tinkworks/ci-setup@([0-9a-f]{40})' },
+    { file = ".github/workflows/ci.yml", pattern = 'tinkworks/ci-setup/save@([0-9a-f]{40})' },
+    { file = ".github/workflows/test.yml", pattern = 'tinkworks/ci-setup@([0-9a-f]{40})' },
+]
+
+# Today: nothing.
+[[forbid]]
+id = "one-setup"
+why = "tinkworks/ci-setup gets the toolchain, the caches, the services and the tools' versions (docs/ci.md)"
+files = [".github/workflows/{ci,test}.yml"]
+pattern = 'uses: (Swatinem/rust-cache|\./\.github/actions/toolchain)|scripts/ci/(services|tools)\.sh'
+
 # Today: e2e test tool_pins_have_their_checksums.
 [[agree]]
 id = "binstall-sha256"
@@ -76,16 +93,6 @@ at = [
     { file = "ci/tools.txt", pattern = '^shellcheck\s+(\S+)' },
     { file = "ci/tools.sha256", pattern = '  shellcheck-v([\d.]+)\.linux\.x86_64\.' },
     { file = "ci/tools.sha256", pattern = '  shellcheck-v([\d.]+)\.linux\.aarch64\.' },
-]
-
-[[agree]]
-id = "lock-rules-sha256"
-why = "a new version needs its SHA-256 in ci/tools.sha256"
-at = [
-    { file = "ci/tools.txt", pattern = '^lock-rules\s+(\S+)' },
-    { file = "ci/tools.sha256", pattern = '  lock-rules-x86_64-unknown-linux-musl-v([\d.]+)\.tar' },
-    { file = "ci/tools.sha256", pattern = '  lock-rules-aarch64-unknown-linux-musl-v([\d.]+)\.tar' },
-    { file = "ci/tools.sha256", pattern = '  lock-rules-aarch64-apple-darwin-v([\d.]+)\.tar' },
 ]
 
 # Today: part of e2e test bazel_names_every_crate_and_the_pinned_toolchain.

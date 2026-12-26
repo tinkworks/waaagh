@@ -20,7 +20,8 @@ esac
 
 sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
-version=$(scripts/ci/tools.sh version "$name")
+version=$(awk -v t="$name" '$1 == t { print $2 }' ci/tools.txt)
+[[ -n "$version" ]] || { echo "$name is not in ci/tools.txt" >&2; exit 1; }
 archive="$name-$target-v$version.tar.gz"
 want=$(awk -v n="$archive" '$2 == n { print $1 }' ci/tools.sha256)
 [[ -n "$want" ]] || { echo "$name: no SHA-256 for $archive in ci/tools.sha256" >&2; exit 1; }

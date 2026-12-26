@@ -63,11 +63,14 @@ docker:           ## shipping image (thin LTO)
 docker-dev:       ## quick local image (release profile, incremental)
 	docker build -f ci/Dockerfile --build-arg PROFILE=release -t waaagh:dev .
 
+# Every tool in ci/tools.txt that comes from crates.io, as `crate@version`.
+BINSTALL = awk '!/^\#/ && NF >= 2 && $$3 != "-" { print (NF > 2 ? $$3 : $$1) "@" $$2 }' ci/tools.txt
+
 tools:            ## dev tools as prebuilt binaries, at CI's versions (ci/tools.txt)
-	@command -v cargo-binstall >/dev/null || cargo install --locked $$(scripts/ci/tools.sh binstall cargo-binstall)
-	cargo binstall -y --locked $$(scripts/ci/tools.sh binstall cargo-nextest bacon sccache cargo-deny cargo-llvm-cov typos zizmor)
+	@command -v cargo-binstall >/dev/null || cargo install --locked $$($(BINSTALL) | grep '^cargo-binstall@')
+	cargo binstall -y --locked $$($(BINSTALL) | grep -v '^cargo-binstall@')
 	scripts/ci/actionlint.sh
-	@echo "shellcheck $$(scripts/ci/tools.sh version shellcheck): install it from its release or your package manager"
+	@echo "shellcheck $$(awk '$$1 == "shellcheck" { print $$2 }' ci/tools.txt): install it from its release or your package manager"
 
 props:            ## property and model tests (tear) at 20x the runs, random seed (docs/development.md)
 	PBT_MAX_RUNS=$${PBT_MAX_RUNS:-50000} cargo test --workspace --lib -- props model

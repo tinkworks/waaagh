@@ -398,7 +398,7 @@ case "$fail" in
   5) stop 5 "a declared check failed; merge aborted" ;;
   6) stop 6 "a budget baseline was raised; merge aborted" ;;
 esac
-if [[ "$commit" == yes ]] && ! err=$(g commit -q --no-edit 2>&1); then
+if [[ "$commit" == yes ]] && ! err=$(orch_git_net -C "$wt" commit -q --no-edit 2>&1); then
   checks_ran=yes
   stop 7 "the merge commit failed: $(printf '%s\n' "$err" | awk 'NF { s = s (s == "" ? "" : "; ") $0 } END { print s }'); merge aborted"
 fi

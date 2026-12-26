@@ -15,7 +15,7 @@ In this order, each its own pull request:
 1. Sign-in with GitHub, for the owner's account only.
 2. The method table, the CLI's `call`, and MCP over stdio, from the template.
 3. The Rune web app, compiled to WASM, with one page: the service's health.
-4. `waaagh-github`: webhook types and signatures, App tokens, posting checks. mek depends on it.
+4. `waaagh-github`, on the crate shared with mek for webhooks, App tokens and checks (docs/hosted-service.md, "mek").
 
 ## Working rules
 
@@ -76,6 +76,8 @@ Parallel PRs conflict on shared append points and long lines, not on code:
 Three jobs: `check`, `policy` and the required `ci`. Add a step, not a job: each Rust job compiles
 the workspace again. What was cut is in docs/ci.md. When CI passes on main, `deploy.yml` deploys that
 commit to Fly.
+
+App broker: to post `orchestrate/review`, merge, re-run a flaky run or start a listed workflow as the GitHub App, read waaagh's [app-broker skill](https://github.com/tinkworks/waaagh/blob/main/skills/app-broker/SKILL.md).
 
 ## Build & validate
 

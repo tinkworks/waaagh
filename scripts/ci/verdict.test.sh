@@ -9,7 +9,7 @@ trap 'rm -rf "$tmp"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 mkdir -p "$tmp/repo/scripts/ci" "$tmp/repo/ci" "$tmp/bin"
-cp "$here/verdict.sh" "$here/pinned-binary.sh" "$here/tools.sh" "$tmp/repo/scripts/ci/"
+cp "$here/verdict.sh" "$here/pinned-binary.sh" "$tmp/repo/scripts/ci/"
 # Says what it was asked.
 cat >"$tmp/ci-verdict" <<'EOF'
 #!/usr/bin/env bash

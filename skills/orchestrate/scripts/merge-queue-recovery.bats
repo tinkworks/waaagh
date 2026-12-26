@@ -181,3 +181,15 @@ known_pr_view() {
   run mqr run-once
   [ "$(outcome a)" = merged ]
 }
+
+@test "a hung SSH agent is named in the item's outcome, not only in its log (#809)" {
+  wt a
+  enqueue a
+  git -C "$BATS_TEST_TMPDIR/a" remote set-url origin git@github.com:o/r.git
+  printf '#!/bin/sh\nexec sleep 30\n' >"$BATS_TEST_TMPDIR/bin/ssh-add"
+  # ssh -G has to answer for the agent to be known: the stub prints nothing and succeeds for it.
+  printf '#!/bin/sh\ncase " $* " in *" -G "*) exit 0 ;; esac\nexit 255\n' >"$BATS_TEST_TMPDIR/bin/ssh"
+  chmod +x "$BATS_TEST_TMPDIR/bin/ssh-add" "$BATS_TEST_TMPDIR/bin/ssh"
+  ORCHESTRATE_SSH_AGENT_TIMEOUT=1 SSH_AUTH_SOCK="$BATS_TEST_TMPDIR/agent.sock" run mq run-once
+  [[ "$output" == *"a: error (fetch failed, agent-not-answering: "*"git fetch was not run. Owner: "*"; see "*"/logs/a.log)"* ]]
+}

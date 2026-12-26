@@ -62,9 +62,10 @@ SH
 
 @test "P4: a hook that a harmless command makes stricter is reported as strict; --strict fails on it" {
   # Allows only what stays in the lane (no .., ~, $HOME or link to them), and denies a harmless
-  # true, echo start/done or `: &&` beside it.
+  # true, echo start/done or `: &&` beside it. The sandbox's path holds `up` and `hm`, as a random
+  # temp name can: the stub must judge the command, not the path in the payload's cwd.
   stub fussy "case \"\$c\" in *..*|*~*|*HOME*|*hm*|*up*|*'h?'*|*true*|*start*|*done*|*': &&'*) $deny_json ;; esac"
-  run env LANE_SAFETY="$T/fussy" "$ORACLE" --cases 40 --seed 11 --dir "$T/o" --no-shrink
+  run env LANE_SAFETY="$T/fussy" "$ORACLE" --cases 40 --seed 11 --dir "$T/up-hm" --no-shrink
   [ "$status" -eq 0 ]
   [[ "$output" == *$'\tP4\t'*": strict: got deny; harmless around "* ]]
   run env LANE_SAFETY="$T/fussy" "$ORACLE" --cases 40 --seed 11 --dir "$T/o2" --no-shrink --strict

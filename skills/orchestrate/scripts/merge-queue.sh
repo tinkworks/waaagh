@@ -157,10 +157,11 @@ done
 [[ "$cmd" != retry || -n "$arg" ]] || { echo "merge-queue.sh: retry needs an id" >&2; exit 2; }
 
 repo=$(orch_repo "$repo")
-qdir="$(orch_state_dir "$repo")/merge-queue"
-mkdir -p "$qdir/logs"
+orch_state_dir_into qdir "$repo"
+qdir+=/merge-queue
+[[ -d "$qdir/logs" ]] || mkdir -p "$qdir/logs"
 queue="$qdir/queue.tsv"
-touch "$queue"
+[[ -e "$queue" ]] || touch "$queue"
 
 # Builtin reads, no head or cat process: every queue row pays for them on every pass (#112).
 outcome_of() {
@@ -172,6 +173,14 @@ outcome_of() {
 # file_of F -> F's contents (trailing newlines dropped), nothing when F is missing or unreadable.
 file_of() { [[ -f "$1" ]] && printf '%s\n' "$(<"$1")" 2>/dev/null || true; }
 set_outcome() { printf '%s\n%s\n' "$2" "${3:-}" >"$qdir/$1.outcome"; echo "$1: $2${3:+ ($3)}"; }
+
+# see_log -> "see $log", after the line the owner has to act on when a stalled SSH agent is why the
+# step that just wrote to $log failed (orch_git_net, #809): the outcome is shown, the log is not.
+see_log() {
+  local owner
+  owner=$(tail -n 5 "$log" 2>/dev/null | sed -nE 's/^.*orch_git_net: ((agent-not-answering|approval-pending): .*)$/\1/p' | tail -n 1) || owner=""
+  echo "${owner:+$owner; }see $log"
+}
 
 # review_detail ID PR HEAD -> the outcome detail for a PR waiting on a bot review. Asks
 # review-gate.sh once per head (a throttled ask only drains its bot's queue on later passes) and
@@ -346,8 +355,9 @@ case "$cmd" in
       if [[ -n "$miss" ]]; then echo "$qid: blocked on $miss"; continue; fi
       log="$qdir/logs/$qid.log"
       [[ "$prev" == waiting || "$prev" == held ]] || : >"$log"
-      if [[ -n "$(git -C "$qwt" status --porcelain)" ]] ||
-        [[ "$(git -C "$qwt" branch --show-current)" != "$qbranch" ]]; then
+      # Clean and on the branch, from one git: only `# ` header lines, one of them the branch (#796).
+      wst=$'\n'$(git -C "$qwt" status --porcelain=v2 --branch) || wst=""
+      if [[ "$wst" == *$'\n'[!#]* || "$wst"$'\n' != *$'\n'"# branch.head $qbranch"$'\n'* ]]; then
         set_outcome "$qid" error "worktree dirty or not on $qbranch"; continue
       fi
       # The PR this item already has, if any, is inspected first (merged included), so a pass after
@@ -374,7 +384,7 @@ case "$cmd" in
         # The head this queue last pushed stands for the PR's head here (#210).
         if park_if_held "$qid" "$known" "$(file_of "$qdir/$qid.pushed" 2>/dev/null)"; then continue; fi
       fi
-      orch_git_net -C "$qwt" fetch -q origin >>"$log" 2>&1 || { set_outcome "$qid" error "fetch failed, see $log"; continue; }
+      orch_git_net -C "$qwt" fetch -q origin >>"$log" 2>&1 || { set_outcome "$qid" error "fetch failed, $(see_log)"; continue; }
       # Resuming a waiting item: the base merge, check and push are already done when the pushed
       # head is unchanged and either still contains the current base, or the base moved only
       # outside the protected paths (merge-sensitive.sh drift, #204): re-validating the front on
@@ -443,16 +453,16 @@ case "$cmd" in
             if ((src == 10)); then set_outcome "$qid" superseded "route to an evidence session, see $log"; continue; fi
             set_outcome "$qid" conflict "${rwhy}see $log"; continue ;;
           5) set_outcome "$qid" conflict "generated files did not regenerate cleanly, see $log"; continue ;;
-          *) set_outcome "$qid" error "base merge failed, see $log"; continue ;;
+          *) set_outcome "$qid" error "base merge failed, $(see_log)"; continue ;;
         esac
         if [[ -n "${MERGE_QUEUE_CHECK_CMD:-}" ]] &&
           ! (cd "$qwt" && bash -c "$MERGE_QUEUE_CHECK_CMD") >>"$log" 2>&1; then
           set_outcome "$qid" checkfail "see $log"; continue
         fi
-        orch_git_net -C "$qwt" push -q origin "$qbranch" >>"$log" 2>&1 || { set_outcome "$qid" error "push rejected, see $log"; continue; }
+        orch_git_net -C "$qwt" push -q origin "$qbranch" >>"$log" 2>&1 || { set_outcome "$qid" error "push rejected, $(see_log)"; continue; }
         local_head=$(git -C "$qwt" rev-parse HEAD)
         printf '%s\n' "$local_head" >"$qdir/$qid.pushed"
-        rm -f "$qdir/$qid.refresh"
+        [[ ! -e "$qdir/$qid.refresh" ]] || rm -f "$qdir/$qid.refresh"
         pushes=$((pushes + 1))
         rargs=(--repo "$repo" --source merge-queue)
         [[ ! -f "$qdir/$qid.pr" ]] || rargs+=(--pr "$(<"$qdir/$qid.pr")")
@@ -498,7 +508,8 @@ case "$cmd" in
       fi
       margs=(--repo "$repo" --pr "$pr" --head "$head")
       if [[ "${ORCHESTRATE_DIRECT_MERGE:-0}" != 1 ]]; then
-        row=$(ORCHESTRATE_GIT_DIR=$qwt orch_run pr-ready.sh --repo "$repo" --base "$base" --pr "$pr" 2>"$qdir/$qid.ready-err" | awk 'NR == 1') || row=""
+        row=$(ORCHESTRATE_GIT_DIR=$qwt orch_run pr-ready.sh --repo "$repo" --base "$base" --pr "$pr" 2>"$qdir/$qid.ready-err") || row=""
+        row=${row%%$'\n'*}
         cat "$qdir/$qid.ready-err" >>"$log" 2>/dev/null || true
         orch_thread_lines "$qdir/$qid.ready-err" >&2   # not only in the log: the merge goes past them
         rm -f "$qdir/$qid.ready-err"

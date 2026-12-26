@@ -434,6 +434,18 @@ trial_env() { export ORCHESTRATE_TRIAL_LOCK="$BATS_TEST_TMPDIR/trial.lock" ORCHE
   [ "$(cores_held)" -eq 0 ]
 }
 
+@test "regression (#820): a timing run takes its slots when the caller left descriptors 10 to 18 open" {
+  trial_env
+  # Stock bash 3.2 (CI's $BASH32, macOS's /bin/bash) kept the caller's file on them, and locked that.
+  for b in bash "${BASH32:-/bin/bash}"; do
+    run "$b" "$SCRIPTS/trial-slot.sh" --wait 5 --alone -- perl -MFcntl=:flock -e '
+      for my $n ("", ".2", ".3", ".4") { open(my $f, ">>", "$ENV{ORCHESTRATE_TRIAL_LOCK}$n") or die; print flock($f, LOCK_EX | LOCK_NB) ? "free " : "held " }' \
+      10</dev/null 11</dev/null 12</dev/null 13</dev/null 14</dev/null 15</dev/null 16</dev/null 17</dev/null 18</dev/null
+    [ "$status" -eq 0 ] || { echo "$b: exit $status: $output"; false; }
+    [ "$output" = "held held held held " ] || { echo "$b: $output"; false; }
+  done
+}
+
 @test "regression (#820): a plain gate inside a cargo build keeps the build's jobs for the cargo below it" {
   printf '#!/bin/sh\ncase "$1" in build) exec "%s/gate-slot.sh" --wait 3 -- make-plain ;; *) echo "inner=${CARGO_BUILD_JOBS:-}" ;; esac\n' "$SCRIPTS" >"$BATS_TEST_TMPDIR/bin/cargo"
   printf '#!/bin/sh\nexec cargo inner\n' >"$BATS_TEST_TMPDIR/bin/make-plain"

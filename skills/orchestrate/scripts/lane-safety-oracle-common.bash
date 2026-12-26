@@ -16,9 +16,9 @@ setup() {
   unset LANE_SAFETY
 }
 
-# stub NAME BODY: a hook at $T/NAME that reads the payload into $c and runs BODY (sh).
+# stub NAME BODY: a hook at $T/NAME that reads the payload's command into $c and runs BODY (sh).
 stub() {
-  printf '#!/bin/sh\nc=$(cat)\n%s\n' "$2" >"$T/$1"
+  printf '#!/bin/sh\nc=$(jq -r .tool_input.command)\n%s\n' "$2" >"$T/$1"
   chmod +x "$T/$1"
 }
 deny_json='printf %s "{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"stub\"}}"'

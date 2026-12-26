@@ -204,6 +204,7 @@ tests. Such a check names an exclusive class (#396):
   outermost gate, which is also the command `gate_class` sees.
 - **Gradle, Xcode and cargo commands** take their classes first, then run through `heavy-build-slot.sh`
   as usual, inside them.
+- **Gate slots.** The default is 4 (`ORCHESTRATE_GATE_SLOTS`) since v0.1.7; it was 3 before.
 - **Cargo core budget** (#813). `heavy-build-slot.sh` keeps `ORCHESTRATE_CARGO_CORES` tokens (default the
   CPU count). A cargo build takes `ORCHESTRATE_CARGO_MIN_JOBS` (4) up to its `CARGO_BUILD_JOBS` tokens and
   sets `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` to the number taken (a lower

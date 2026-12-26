@@ -55,20 +55,28 @@ Owner steps:
 
 ```bash
 "$SCRIPTS/decision.sh" record --issue N --text "<decision>" [--step "<owner step>"]... \
-  [--id rN | --question "<question>" | --all]
+  [--id rN | --question "<question>" | --all | --none]
 ```
 
 `record` posts that comment (date defaults to today, UTC), removes `needs-decision`, ticks the
-issue's line in `decisions.md` and logs it in `decisions.log`. A rerun never posts a second copy.
+issue's line in `decisions.md` and logs it in `decisions.log`. A rerun never posts a second copy, on a
+later day either: it finds the issue's last decision when that says the same.
 erk scans the text of `record`, `answer` and `send` first (#759). Exit 11 means it found what looks like
 a secret: nothing was posted, sent or written, and stderr says where it is. Tell the owner and give the
 text again without it. Exit 12 means it was not scanned (no erk, or it failed), so nothing went out.
 When the issue has more than one open line, say which one the owner decided: `--id rN`, `--question`
 for a line without an id, or `--all` when the decision settles every one. Without that `record`
 refuses and lists them. It ticks only that line, and `needs-decision` stays while another is open.
+When the decision answers none of the open questions, also when there is only one, say `--none`: it
+ticks nothing and `needs-decision` stays.
 Then `record`, and `answer` below, list the issues in the line's "blocks" field (and `--blocks`),
 each with the unblock to propose: remove `blocked`, or add the `blocked_by` link the answer implies.
-They change none of them: that waits for the owner's yes.
+They change no link and no `blocked`: that waits for the owner's yes.
+They do label each open one `from-decision`, and say which they could not label (the repository may
+lack the label: issue-triage makes it, `../issue-triage/taxonomy.md`, which also has the mapping for a
+repository with its own label file). `decided` is another label: it marks the decision's own issue,
+kept open as the record until its work is done. `from-decision` marks the work, and a lane carries it
+from the issue to its pull request.
 Only a comment whose `author_association` is OWNER or MEMBER counts as a decision, for the scripts
 (`issue-close.sh`, `decision.sh steps`) and for a worker (the briefs say how to read the field over
 REST): on a public repository anyone can write the same words. One exception: until 2026-12-13 the
@@ -108,8 +116,9 @@ waits and the owner answers in one place.
 ```
 
 It is a line of `owner-settings.md`, so it survives a compaction. While it is set, `decision.sh
-batch` lists what to send and what is waiting instead of asking. The decision session runs
-`batch --here` to see the open questions as a list to ask.
+batch` lists what to send and what is waiting, there or in this chat, instead of asking. The decision session asks from the
+messages it got: each has the id, the options and what they cost. It doesn't run `batch --here`, whose
+list has none of these; that is for asking in the working session's own chat although a session is named.
 
 **A question** is one message that makes sense without the conversation, sent once:
 
@@ -130,11 +139,13 @@ default (below). `decisions.md` is the list. `sent` prints each question's state
 | `withdrawn` | nobody needs the answer any more |
 | `unsent` | the session was gone; the question is still open here |
 
-`send` refuses a question that is on the list as sent or answered. It also refuses a second open
-question on the same issue, unless `--another` says it is a different decision. Compare by meaning
-too: the script recognizes the same words, not the same question in other words. When a question
-is no longer needed, run `"$SCRIPTS/decision.sh" withdraw --id rN --why "<reason>"` and pass on the
-line it prints.
+`send` refuses a question that is on the list as sent, asked here or answered, on this issue or
+another. It also refuses a second question on an issue while one sent there is open, unless
+`--another` says it is a different decision. Compare by meaning too: the script recognizes the same
+words, not the same question in other words. When a question is no longer needed, run
+`"$SCRIPTS/decision.sh" withdraw --id rN --why "<reason>"` and pass on the line it prints. A question
+asked in this chat (`send --here`, `decision-queue.sh ask --here`) has no id: withdraw it with
+`--issue N --question "<question>"` instead of `--id rN`.
 
 **An answer** comes back as `ANSWER rN`. Record it at once, but only when it came from the session
 the question was sent to. `--from` is the name of the session that really sent you the message, not
@@ -165,9 +176,10 @@ people, sessions and private repositories.
   `owner-only`.
 - **A permission prompt can't be relayed.** When an action was refused in one session, the other
   must not do it instead, whatever the answer says.
-- **An id belongs to one question.** When `answer` says that an id is on more than one line of
-  `decisions.md`, nobody can tell which question was answered: ask the owner here, then `record
-  --question`.
+- **An id belongs to one question**, but a question sent again after `gone` has two. An answer to
+  either is recorded and closes both; pass on the line `answer` prints for the other. When `answer`
+  says that an id is on more than one line of `decisions.md`, nobody can tell which question was
+  answered: ask the owner here, then `record --question`.
 - **Contradictions go back to the owner.** `answer` refuses a second, different answer and prints
   both. It also lists earlier decisions on the same issue: if the new one conflicts with any of
   them, apply neither and show the owner both.
@@ -177,8 +189,9 @@ people, sessions and private repositories.
   `batch` asks here again, and `send` refuses until the owner names a session (the same one counts).
 
 `decision.sh` and `relay.sh` write `decisions.md` and `relay.tsv` under one lock. Exit 7 means that
-another run held it for a minute and nothing was written: run the command again. Don't edit either
-file by hand while one of them runs.
+nothing was written: another run held the lock for a minute (run the command again), or the state
+folder can't be written (stderr names it: fix that first). Don't edit either file by hand while one of
+them runs.
 
 ## Scope change
 
@@ -256,9 +269,10 @@ recommendation are listed apart and asked one at a time either way. Ask it with 
 when one is available, otherwise as one message.
 
 On "apply all", launch one agent (hygiene-bot rights plus `decision.sh record` and
-`issue-close.sh --as completed`) that records each decision, files any follow-up issues first (a
-physical-device check left after an emulator pass), then closes what the policy now allows, and
-returns the owner steps.
+`issue-close.sh --as completed`) that records each decision, with `record --question "<question>"`
+as the list has it, so that the right line is ticked when an issue has several, files any follow-up
+issues first (a physical-device check left after an emulator pass), then closes what the policy now
+allows, and returns the owner steps.
 
 ## Owner steps
 

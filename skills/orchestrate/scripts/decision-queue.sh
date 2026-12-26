@@ -35,7 +35,7 @@
 # unblocks. Every write puts the open decisions first (asked, then pending by RANK, most first,
 # then by id), then the closed ones by id.
 # Exit: 0 ok | 2 usage | 3 refused | 4 malformed queue (nothing written) | 7 another run holds the
-#       queue's lock (nothing written; try again) | 5 ask: decision.sh send printed no id | other: decision.sh send's
+#       queue's lock, or its folder can't be written (nothing written; stderr says which) | 5 ask: decision.sh send printed no id | other: decision.sh send's
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac

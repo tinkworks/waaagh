@@ -66,6 +66,14 @@ denied() {
   allowed
 }
 
+@test "free text that ends in Id is not the name of an address: its value is scanned" {
+  for name in "Which project Id" "Which session Ids"; do
+    run --separate-stderr H mcp__hive__hive_answer_question "{\"questionId\":\"q1\",\"answers\":{\"$name\":\"$KEY\"}}"
+    denied
+    [[ "$reason" == *"the unnamed parameter of hive_answer_question:"*"line 1 column 1 github-pat"* ]]
+  done
+}
+
 @test "an erk that hangs is stopped at the time limit, and the call is denied" {
   ERK_STUB_HANG=1 ORCHESTRATE_ERK_TIMEOUT=1 run --separate-stderr launch "clean"
   denied

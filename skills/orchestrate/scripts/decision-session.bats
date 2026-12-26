@@ -25,7 +25,7 @@ case "$*" in
   "issue comment"*)
     while [ $# -gt 0 ]; do [ "$1" != --body ] || b=$2; shift; done
     jq --arg b "$b" '. + [{body: $b, authorAssociation: "MEMBER"}]' "$FX/comments" >"$FX/c2" && mv "$FX/c2" "$FX/comments" ;;
-  "issue edit"*) echo '[]' >"$FX/labels" ;;
+  "issue edit"*) [[ "$*" != *--remove-label* ]] || echo '[]' >"$FX/labels" ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac
 STUB
@@ -264,6 +264,61 @@ comments() { jq length "$FX/comments"; }
   run ask
   [ "$status" -eq 0 ]
   [ "$(d sent | cut -f1,3 | tr '\t\n' '  ')" = "r1 withdrawn r2 sent " ]
+}
+
+@test "a question asked here is withdrawn by its issue and text, and then blocks no issue" {
+  ask 12 "which retry cap?" --here
+  ask 12 "which port?" --here
+  # Asked here blocks the question everywhere, and the refusal says how to close it.
+  run ask 13 "Which retry cap" --here
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"already asked on #12 (here): which retry cap? ("*"withdraw --issue 12 --question Q --why TEXT"* ]]
+  run ask 12 "which retry cap?" --here
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"already asked here: #12 which retry cap? ("*"withdraw --issue 12 "* ]]
+  cp "$ST/decisions.md" "$BATS_TEST_TMPDIR/before"
+  # Another issue, another question, and a call that names it by halves or twice change nothing.
+  run d withdraw --issue 13 --question "which retry cap?" --why x
+  [ "$status" -eq 3 ]
+  [[ "$output" == *'#13 has no open question "which retry cap?" that was asked here'* ]]
+  run d withdraw --issue 12 --question "which color?" --why x
+  [ "$status" -eq 3 ]
+  for a in "--issue 12" "--question q" "--id r1 --issue 12" "--id r1 --question q" ""; do
+    # shellcheck disable=SC2086
+    run d withdraw $a --why x
+    [ "$status" -eq 2 ] || { echo "accepted: $a"; false; }
+  done
+  run d withdraw --issue 12 --question "which retry cap?"
+  [ "$status" -eq 2 ]
+  cmp "$ST/decisions.md" "$BATS_TEST_TMPDIR/before"
+  run d withdraw --issue 12 --question "Which  retry CAP" --why "settled in #40"
+  [ "$status" -eq 0 ]
+  [[ "$output" == "withdrew #12 "* ]]
+  [ "$(sed -n 1p "$ST/decisions.md")" = "- [x] #12 which retry cap? — three / five — recommend: three — blocks #31 — meanwhile: three, easy to change later — asked here (2026-11-08) — withdrawn (2026-11-08): settled in #40" ]
+  [ "$(sed -n 2p "$ST/decisions.md")" = "$(sed -n 2p "$BATS_TEST_TMPDIR/before")" ]
+  run d withdraw --issue 12 --question "which retry cap?" --why again
+  [ "$status" -eq 3 ]
+  run ask 13 "which retry cap?" --here
+  [ "$status" -eq 0 ]
+  # One that was sent has an id, and is withdrawn by it: its session must hear of it.
+  name_it
+  ask 14 "which log level?" >/dev/null
+  run d withdraw --issue 14 --question "which log level?" --why x
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"withdrawn by its id"* ]]
+  [ ! -e "$FX/calls" ]
+}
+
+@test "batch lists a question asked in this chat, also while a decision session is named" {
+  ask 12 "which retry cap?" --here
+  name_it
+  run d batch
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'Asked in this chat, waiting for the owner ('*$'):\n   - #12 which retry cap?' ]]
+  [[ "$output" != *"no open decisions"* && "$output" != *"Not sent yet"* ]]
+  d withdraw --issue 12 --question "which retry cap?" --why x >/dev/null
+  run d batch
+  [[ "$output" == *"no open decisions" && "$output" != *"retry cap"* ]]
 }
 
 @test "a named session that is gone: questions stay open, sending stops until the owner names one again" {
@@ -671,4 +726,163 @@ slow_relay() {
   printf -- '- [ ] #5 split the parser? — recommend: split' >"$ST/decisions.md"
   d default --issue 6 --question "a?" --default b >/dev/null
   [ "$(wc -l <"$ST/decisions.md")" -eq 2 ]
+}
+
+# Leftovers of #807's review (#808).
+
+@test "record --none answers none of the open questions: no line is ticked and the label stays" {
+  name_it
+  ask >/dev/null
+  run d record --issue 12 --none --text "keep the old client"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"ANSWERED"* ]]
+  [ "$(comments)" -eq 1 ]
+  [ "$(d sent | cut -f1,3)" = $'r1\tsent' ]
+  [ "$(relay_state r1)" = queued ]
+  [ "$(jq length "$FX/labels")" -eq 1 ]
+  # It is one of the ways to say which, and is named where record asks for one.
+  run d record --issue 12 --none --all --text x
+  [ "$status" -eq 2 ]
+  ask 12 "how many retries?" --another >/dev/null
+  run d record --issue 12 --text x
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"--none"* ]]
+  run d record --issue 12 --none --text "keep the old server too"
+  [ "$status" -eq 0 ]
+  [ "$(d sent | cut -f3 | tr '\n' ' ')" = "sent sent " ]
+}
+
+@test "a rerun of record on a later day finds its comment, finished or not" {
+  name_it
+  ask >/dev/null
+  local later=$((ORCHESTRATE_NOW + 2 * 86400))
+  # The first run posts, then fails on the label.
+  mv "$BATS_TEST_TMPDIR/bin/gh" "$BATS_TEST_TMPDIR/bin/gh-ok"
+  printf '#!/usr/bin/env bash\ncase "$*" in "issue edit"*) exit 1 ;; esac\nexec "%s" "$@"\n' "$BATS_TEST_TMPDIR/bin/gh-ok" >"$BATS_TEST_TMPDIR/bin/gh"
+  chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  run d record --issue 12 --text "cap three" --step "raise the quota"
+  [ "$status" -eq 5 ]
+  mv "$BATS_TEST_TMPDIR/bin/gh-ok" "$BATS_TEST_TMPDIR/bin/gh"
+  ORCHESTRATE_NOW=$later run d record --issue 12 --text "cap three" --step "raise the quota"
+  [ "$status" -eq 0 ]
+  [ "$(comments)" -eq 1 ]
+  [ "$(d sent | cut -f3)" = answered ]
+  [ "$(jq length "$FX/labels")" -eq 0 ]
+  # And once more, with everything done.
+  ORCHESTRATE_NOW=$((later + 86400)) run d record --issue 12 --text "cap three" --step "raise the quota"
+  [ "$status" -eq 0 ]
+  [ "$(comments)" -eq 1 ]
+  # A date that is given is meant.
+  run d record --issue 12 --text "cap three" --step "raise the quota" --date 2026-11-12
+  [ "$status" -eq 0 ]
+  [ "$(comments)" -eq 2 ]
+}
+
+@test "the same words on a later day are a new decision for another question, or after another decision" {
+  name_it
+  ask >/dev/null
+  ask 12 "publish 1.0?" --another >/dev/null
+  d record --issue 12 --id r1 --text yes >/dev/null
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 86400)) run d record --issue 12 --id r2 --text yes
+  [ "$status" -eq 0 ]
+  [ "$(comments)" -eq 2 ]
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 2 * 86400)) d record --issue 12 --text no >/dev/null
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 3 * 86400)) d record --issue 12 --text yes >/dev/null
+  [ "$(jq -r '.[].body | split("\n")[0]' "$FX/comments")" = "Owner decision (2026-11-08): yes
+Owner decision (2026-11-09): yes
+Owner decision (2026-11-10): no
+Owner decision (2026-11-11): yes" ]
+}
+
+# sent_again: question r1 was marked gone and sent again as r2.
+sent_again() {
+  name_it
+  ask >/dev/null
+  d gone >/dev/null
+  name_it
+  ask >/dev/null
+  [ "$(d sent)" = $'r2\t#12\tsent\twhich retry cap?' ]
+}
+
+@test "a late answer to the first id of a question sent again closes the second message too" {
+  sent_again
+  run ans --id r1 --chose three --covers "the API client"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"ANSWERED r2: '*"which retry cap?"* ]]
+  [ "$(relay_state r2)" = done ]
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 86400)) run "$SCRIPTS/relay.sh" check --repo o/r
+  [ "$status" -eq 0 ]
+  # The answer is known under both ids.
+  run ans --id r2 --chose three --covers "the API client"
+  [ "$status" -eq 0 ]
+  [ "$output" = "already recorded: r2" ]
+  run ans --id r2 --chose five --covers "the API client"
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"earlier: chose three"*"now: chose five"* ]]
+  [ "$(comments)" -eq 1 ]
+}
+
+@test "withdrawing a question sent again takes back the message that waits" {
+  sent_again
+  run d withdraw --id r1 --why "decided in the code"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WITHDRAWN r2 (#12"* ]]
+  [ "$(relay_state r2)" = done ]
+}
+
+@test "a state folder that can't be written is named at once, not taken for a busy lock" {
+  unset ORCHESTRATE_LEDGER_LOCK_WAIT
+  local start=$SECONDS
+  # Neither can be written by anyone, root included.
+  mkdir -p "$ST/ledger-lock/.lock.flock"
+  run d default --question "a?" --default b
+  [ "$status" -eq 7 ]
+  [[ "$output" == *"cannot write $ST/ledger-lock"* && "$output" != *"another run"* ]]
+  rm -r "$ST/ledger-lock"
+  touch "$ST/ledger-lock"
+  run d default --question "a?" --default b
+  [ "$status" -eq 7 ]
+  [[ "$output" == *"cannot write $ST/ledger-lock"* && "$output" != *"another run"* ]]
+  rm "$ST/ledger-lock"
+  # Permissions, which root passes over.
+  mkdir "$ST/ledger-lock"
+  chmod a-w "$ST"
+  if [ ! -w "$ST" ]; then
+    run d default --question "a?" --default b
+    [ "$status" -eq 7 ]
+    [[ "$output" == *"cannot write $ST ("* ]]
+  fi
+  chmod u+w "$ST"
+  [ ! -e "$ST/decisions.md" ]
+  [ $((SECONDS - start)) -lt 50 ]
+}
+
+@test "the child of a killed run takes the lock itself" {
+  local pid flocked
+  mkdir -p "$ST/ledger-lock/.lock"
+  sleep 0 3>&- &
+  pid=$!
+  wait "$pid"
+  echo "$pid" >"$ST/ledger-lock/.lock/pid"
+  # Another run is about to clear the dead one's lock: it has the flock.
+  perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; open(my $r, ">", $ARGV[1]) or die; close $r; sleep 300' \
+    "$ST/ledger-lock/.lock.flock" "$FX/flocked" 3>&- &
+  flocked=$!
+  wait_for "$FX/flocked"
+  ORCHESTRATE_LEDGER_LOCK_PID=$pid ORCHESTRATE_LEDGER_LOCK_WAIT=0 run "$SCRIPTS/relay.sh" send --repo o/r --to peer --text x
+  kill "$flocked"
+  wait "$flocked" 2>/dev/null || true
+  [ "$status" -eq 7 ]
+  [ ! -s "$ST/relay.tsv" ]
+  # With that run gone it takes over the dead one's lock.
+  ORCHESTRATE_LEDGER_LOCK_PID=$pid run "$SCRIPTS/relay.sh" send --repo o/r --to peer --text x
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = r1 ]
+  [ ! -e "$ST/ledger-lock/.lock" ]
+}
+
+@test "doctrine: the decision session asks from its messages, and a batch is recorded by question" {
+  od=$(tr '\n' ' ' <"$SKILL/owner-decisions.md")
+  [[ "$od" == *"The decision session asks from the messages it got"*"doesn't run \`batch --here\`"* ]]
+  [[ "$od" == *'with `record --question "<question>"`'* ]]
 }

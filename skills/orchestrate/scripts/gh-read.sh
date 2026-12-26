@@ -10,7 +10,7 @@
 #   --tries    attempts at most (default 4)
 #   --json     the output must parse as JSON; malformed output is retried, then reported
 # Reads allowed: `api` (GET; `api graphql` with a query, never a mutation), `pr list|view|checks|
-# diff`, `issue list|view`, `run list|view`, `repo view`, `label list`, `release list|view`,
+# diff`, `issue list|view`, `run list|view`, `repo list|view`, `label list`, `release list|view`,
 # `search ...`. Anything else exits 2 without running.
 # Output: the command's stdout on success. On failure, one line on stderr:
 #   gh-read: <class> status=<http|-> request-id=<id|-> retry-at=<iso|-> msg=<sanitized message>
@@ -42,21 +42,28 @@ done
 not_read() { echo "gh-read: refused: not a read: gh $*" >&2; exit 2; }
 case "$1 ${2:-}" in
   "pr list" | "pr view" | "pr checks" | "pr diff" | "issue list" | "issue view" | "run list" | \
-    "run view" | "repo view" | "label list" | "release list" | "release view" | "search "*) ;;
+    "run view" | "repo view" | "repo list" | "label list" | "release list" | "release view" | "search "*) ;;
   "api "*)
     # gh api sends POST when fields are given without -X; only GET (and GraphQL queries) read.
     method="" fields=no graphql=no
     [[ "${2:-}" == graphql ]] && graphql=yes
     for ((i = 2; i <= $#; i++)); do
-      a=${!i} j=$((i + 1))
+      a=${!i} j=$((i + 1)) field=""
       case "$a" in
         -X | --method) method=${!j:-} ;;
         -X?*) method=${a#-X} ;;
         --method=*) method=${a#--method=} ;;
-        -f | -F | --field | --raw-field | --input)
-          fields=yes
-          [[ "$graphql" == no || "${!j:-}" != *mutation* ]] || not_read "$@" ;;
+        -f | -F | --field | --raw-field) fields=yes field=${!j:-} ;;
+        -f?* | -F?*) fields=yes field=${a#-?} ;;
+        --field=* | --raw-field=*) fields=yes field=${a#*=} ;;
+        --input | --input=*) fields=yes; [[ "$graphql" == no ]] || not_read "$@" ;;
       esac
+      # Only the query says what a GraphQL call does; a variable is data, and a repository's name can
+      # have "mutation" in it (#836). A query's file is read; stdin can't be checked here.
+      [[ "$graphql" == yes && -n "$field" ]] || continue
+      [[ "$field" == query=* || ! "$field" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+      [[ "$field" != *mutation* && "$field" != query=@- ]] || not_read "$@"
+      [[ "$field" != query=@* ]] || ! grep -q mutation "${field#query=@}" 2>/dev/null || not_read "$@"
     done
     [[ -z "$method" ]] || method=$(tr '[:lower:]' '[:upper:]' <<<"$method")
     if [[ "$graphql" == no ]]; then
@@ -114,7 +121,16 @@ done
 is_api=no
 [[ "$1" == api ]] && is_api=yes
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap '[[ ! -d "$work" ]] || rm -rf "$work"' EXIT
+# print_split FROM: print $work/out, from the byte after its header block when FROM is yes, then
+# remove $work: one perl for what a split, a cat and an rm did (#796). A write that fails is exit 1
+# (or SIGPIPE), as cat's was, and leaves $work to the trap.
+print_split() {
+  perl -e 'my ($d, $h) = @ARGV; open(I, "<", "$d/out") or die "$!\n"; binmode $_ for *I, *STDOUT;
+    if ($h eq "yes") { while (<I>) { last if /^\r?$/ } }
+    local $/ = \65536; while (<I>) { print or exit 1 } close(STDOUT) or exit 1;
+    unlink "$d/out", "$d/err"; rmdir $d' "$work" "$1"
+}
 
 attempt=0 backoff=1
 while :; do
@@ -133,15 +149,16 @@ while :; do
   # body byte for byte, as the other reads pass it: awk would end it with a newline it lacks (#186).
   first="" headers=no body="$work/out"
   IFS= read -r first <"$work/out" || true
-  if [[ "$is_api" == yes && "$first" =~ ^HTTP/[0-9.]+\ [0-9]{3} ]]; then
-    headers=yes body="$work/body"
+  [[ "$is_api" == no || ! "$first" =~ ^HTTP/[0-9.]+\ [0-9]{3} ]] || headers=yes
+  if ((rc == 0)) && [[ "$want_json" == no ]]; then
+    print_split "$headers" || exit $?
+    exit 0
+  fi
+  if [[ "$headers" == yes ]]; then
+    body="$work/body"
     perl -e 'open(I, "<", $ARGV[0]) && open(H, ">", $ARGV[1]) && open(B, ">", $ARGV[2]) or die "$!\n";
       binmode $_ for *I, *H, *B; <I>; while (<I>) { last if /^\r?$/; tr/\r//d; print H } print B while <I>;
       close(H) && close(B) or die "$!\n"' "$work/out" "$work/headers" "$body"
-  fi
-  if ((rc == 0)) && [[ "$want_json" == no ]]; then
-    cat "$body"
-    exit 0
   fi
   if ((rc == 0)); then
     # --json: one jq both checks and prints the body (#177). It accepts what `jq -e .` accepts (one
@@ -174,7 +191,10 @@ while :; do
   [[ -n "$status" ]] || status=$({ grep -oE '(HTTP|status code:) [0-9]{3}' "$work/err" || true; } | tail -1 | grep -oE '[0-9]{3}$' || true)
   # awk reads to the end, so nothing upstream is cut off: where SIGPIPE is ignored (some CI
   # runners), an early-closed pipe makes cat print "Broken pipe" to stderr instead of dying quietly.
-  msg=$(cat "$work/err" "$body" 2>/dev/null | awk 'NF && n < 3 { print; n++ }' || true)
+  # From gh's own error on, when stderr has one: other output before it (a shell trace) would push it
+  # past the lines kept here, or lend the message a word such as GraphQL (orch_gh_refused, #836).
+  msg=$({ awk '/^(gh: |GraphQL: |HTTP [0-9][0-9][0-9]|non-200 )/ { on = 1 } { all = all $0 "\n"; if (on) own = own $0 "\n" }
+    END { printf "%s", on ? own : all }' "$work/err"; cat "$body"; } 2>/dev/null | awk 'NF && n < 3 { print; n++ }' || true)
 
   if ((rc == 0)); then class=malformed   # the success path above already returned
   elif ((rc == 142)); then class=timeout

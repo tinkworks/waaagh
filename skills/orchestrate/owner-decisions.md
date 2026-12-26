@@ -71,7 +71,12 @@ When the decision answers none of the open questions, also when there is only on
 ticks nothing and `needs-decision` stays.
 Then `record`, and `answer` below, list the issues in the line's "blocks" field (and `--blocks`),
 each with the unblock to propose: remove `blocked`, or add the `blocked_by` link the answer implies.
-They change none of them: that waits for the owner's yes.
+They change no link and no `blocked`: that waits for the owner's yes.
+They do label each open one `from-decision`, and say which they could not label (the repository may
+lack the label: issue-triage makes it, `../issue-triage/taxonomy.md`, which also has the mapping for a
+repository with its own label file). `decided` is another label: it marks the decision's own issue,
+kept open as the record until its work is done. `from-decision` marks the work, and a lane carries it
+from the issue to its pull request.
 Only a comment whose `author_association` is OWNER or MEMBER counts as a decision, for the scripts
 (`issue-close.sh`, `decision.sh steps`) and for a worker (the briefs say how to read the field over
 REST): on a public repository anyone can write the same words. One exception: until 2026-12-13 the

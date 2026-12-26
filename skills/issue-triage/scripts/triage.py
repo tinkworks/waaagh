@@ -53,7 +53,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 ORCHESTRATE = pathlib.Path(os.environ.get("TRIAGE_ORCHESTRATE", HERE.parent.parent / "orchestrate/scripts"))
 ERK = os.environ.get("ORCHESTRATE_ERK") or "erk"
 PAUSE = float(os.environ.get("TRIAGE_PAUSE", "1.2"))
-NO_GRAPHQL = pathlib.Path(os.environ.get("ORCHESTRATE_STATE_DIR") or pathlib.Path.home() / ".claude/orchestrate") / "gh-no-graphql"
+STATE_ROOT = pathlib.Path(os.environ.get("ORCHESTRATE_STATE_DIR") or pathlib.Path.home() / ".claude/orchestrate")
+NO_GRAPHQL = STATE_ROOT / "gh-no-graphql"
 MAX_AGE_HOURS = 24
 MAX_SUB_ISSUES = 100
 PARTS = ["labels", "milestones", "new", "issues", "comments", "closes"]
@@ -70,6 +71,11 @@ DEFAULTS = {
     # Issues a workflow opens and closes.
     "skip_labels": ["main-red"],
 }
+# Labels that scripts and lanes count on in every repository (taxonomy.md): audit puts each one that a
+# repository lacks in mechanical.json, so apply makes it once the user said yes to the plan.
+SHARED_LABELS = [
+    {"name": "from-decision", "color": "0e8a16", "description": "Implements a recorded owner decision"},
+]
 # issue-close.sh refuses to close these too.
 KEEP_OPEN = {"pinned", "epic", "needs-human", "needs-decision"}
 CANT_START = {"blocked", "needs-decision"}
@@ -630,10 +636,13 @@ def audit(a):
         for ref, i in sorted(s.issues.items(), key=lambda x: (x[1]["repo"], x[1]["number"])):
             print(ref, i["milestone"] or "-", i["parent"] or "-", ",".join(i["labels"]) or "-",
                   " ".join(i["title"].split()), sep="\t", file=f)
-    (s.dir / "mechanical.json").write_text(json.dumps({"issues": [fix[r] for r in sorted(fix)]}, indent=2))
+    declare, lacks = shared_labels(s)
+    (s.dir / "mechanical.json").write_text(
+        json.dumps({"labels": declare, "issues": [fix[r] for r in sorted(fix)]}, indent=2))
 
     head = [f"{len(s.issues)} open issues in {len(s.repos)} repositories; {len(judge)} need judgment "
             f"({len(shards)} shards); {len(fix)} have a mechanical fix; {len(skipped)} belong to a bot."]
+    head += [f"Shared label '{x['name']}' to make in: {', '.join(x['repos'])}." for x in declare] + lacks
     blind = [r for r, v in s.repos.items() if v["mentions"] is None]
     if blind:
         head.append(f"No checkout, so commits weren't read: {', '.join(blind)}.")
@@ -652,6 +661,35 @@ def audit(a):
             for ref, text in rows:
                 print(f"- {ref} {s.issues[ref]['title'][:100]}" + (f": {text}" if text else ""), file=f)
     print(*head, "", *table, sep="\n")
+
+
+def own_labels(repo):
+    """{shared name: the repository's own}, from labels.tsv in its state dir. decision.sh reads it too."""
+    try:
+        lines = (STATE_ROOT / repo.replace("/", "__") / "labels.tsv").read_text().splitlines()
+    except FileNotFoundError:
+        return {}
+    rows = [x.split("\t") for x in lines]
+    return {x[0]: x[1] for x in rows if len(x) > 1 and x[1]}
+
+
+def shared_labels(s):
+    """The labels to declare, and a line for each one that a repository's own label file must add."""
+    declare, lacks = [], []
+    for x in SHARED_LABELS:
+        repos = []
+        for repo, v in s.repos.items():
+            own = own_labels(repo).get(x["name"])
+            if (own or x["name"]).lower() in {n.lower() for n in v["labels"]}:
+                continue
+            if own:
+                lacks.append(f"{repo} lacks the label '{own}', its own name for '{x['name']}': "
+                             "add it to that repository's label file.")
+            else:
+                repos.append(repo)
+        if repos:
+            declare.append({**x, "repos": repos})
+    return declare, lacks
 
 
 # ---- merge

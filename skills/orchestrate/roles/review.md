@@ -126,13 +126,20 @@ When the change comes from a formal verification lane (`roles/formal-verificatio
 prompt names the frozen property file. Check, before anything else:
 1. The property file is byte-identical at the head and on the base branch
    (`git -C <worktree> diff --quiet <base> <head> -- <property file>` exits 0). Any change, even
-   whitespace, is a blocker.
+   whitespace, is a blocker. First check that the base has it
+   (`git -C <worktree> cat-file -e <base>:<property file>` exits 0). If it does not, the diff
+   above fails for that reason alone: report one blocker, "the property file must land on the base
+   branch first", and not that the lane changed it.
 2. Every harness, model or theorem states its bound, and the bound used is at least the minimum
    the property file gives. A missing or lowered bound is a blocker.
 3. The diff adds no assumption, no stub of the function under proof or its reference oracle, no
    disabled or skipped check, and no `sorry`, `admit` or `axiom` that the property file does not
    list. Each one found is a blocker.
-4. Where the prompt gives one, the mutation check: the planted bug makes the proof fail.
+4. The asserts in the harness (Kani `assert!`s and the reference oracle, TLA+ invariants and
+   temporal properties, the Lean theorem statement) match the property file word for word: put each
+   one beside its line in the file. One that is missing, reworded or weaker is a blocker, even when
+   the checker passes. Differences in indentation and line breaks alone are not findings.
+5. Only where your prompt gives one, the mutation check: the planted bug makes the proof fail.
 
 A `TIMEOUT` the lane reported is not a finding against the lane; it is an owner question about the
 bound or the budget.

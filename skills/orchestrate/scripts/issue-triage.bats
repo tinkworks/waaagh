@@ -687,7 +687,7 @@ J
   : >"$GH_LOG"
   run check --yes "$(id)"
   [ "$status" -eq 0 ]
-  ! grep -qE -- '-X (POST|PATCH|DELETE)' "$GH_LOG" || return 1
+  [ "$(grep -cE -- '-X (POST|PATCH|DELETE)' "$GH_LOG" || true)" -eq 0 ]
   # A ledger from before the time was written down can't tell either.
   jq -c 'del(.at)' plan.json.applied.jsonl >x && mv x plan.json.applied.jsonl
   run check
@@ -711,7 +711,7 @@ J
   copy
   [ "$status" -eq 0 ]
   [ "$(grep -c "already on GitHub, not written again" <<<"$output")" -eq 3 ]
-  ! grep -q -- "-X POST" "$GH_LOG" || return 1
+  [ "$(grep -c -- "-X POST" "$GH_LOG" || true)" -eq 0 ]
   jq -se 'any(.[]; (.op | startswith("new issue k")) and .result == 90)' copy/plan.json.applied.jsonl
   # An older issue with this title and another body, or a pull request, isn't.
   echo '[{"number":70,"title":"decision: format","body":"other","created_at":"2020-01-01T00:00:00Z"},
@@ -768,7 +768,7 @@ NEW='.issues["o/api#90"] = (.issues["o/api#8"] + {ref: "o/api#90", number: 90, t
   : >"$GH_LOG"
   run check --yes "$(id)"
   [ "$status" -eq 0 ]
-  ! grep -qE "POST repos/o/api/issues --input|sub_issues --input" "$GH_LOG" || return 1
+  [ "$(grep -cE "POST repos/o/api/issues --input|sub_issues --input" "$GH_LOG" || true)" -eq 0 ]
   jq -se 'any(.[]; (.op | startswith("new issue k")) and .result == 90)' plan.json.applied.jsonl
 }
 
@@ -779,7 +779,7 @@ NEW='.issues["o/api#90"] = (.issues["o/api#8"] + {ref: "o/api#90", number: 90, t
     rm -f plan.json.applied.jsonl; : >"$GH_LOG"
     CLOSED=3 run check --yes "$(id)"
     [ "$status" -eq 0 ] && [[ "$output" == *"o/api#3 closed since the snapshot"*"0 action(s)"* ]] &&
-      ! grep -q -- "-X POST" "$GH_LOG" || { echo "$output"; return 1; }
+      [ "$(grep -c -- "-X POST" "$GH_LOG" || true)" -eq 0 ] || { echo "$output"; return 1; }
   }
   one '"parent":"#3"'
   one '"blocked_by":["#3"]'

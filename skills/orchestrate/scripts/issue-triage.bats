@@ -434,6 +434,10 @@ rate() {
 
 @test "pacer: every gh call goes through gh-shim, and out of budget is exit 75 with nothing written (#827)" {
   "$PY" -I "$T" snapshot plain o/api o/web >/dev/null
+  # The pacer runs without bashcov's trace, as the fake gh does: it would push the pacer's message out
+  # of the part of stderr that triage.py keeps.
+  paced() { env -u SHELLOPTS -u BASH_XTRACEFD "$PY" -I "$T" "$@"; }
+  check() { paced apply plan.json --snapshot out "$@"; }
   # On, with the pacer's fake clock: waits are logged, not slept.
   unset TRIAGE_PACER GH_BUDGET_PRIORITY GH_BUDGET_MAX_WAIT GH_BUDGET_TTL
   export ORCHESTRATE_NOW=1790510400 GH_BUDGET_FAKE_SLEEP=1
@@ -441,7 +445,7 @@ rate() {
   [ ! -e "$budget" ]
   rate 5000
   : >"$GH_LOG"
-  "$PY" -I "$T" snapshot out o/api o/web >/dev/null
+  paced snapshot out o/api o/web >/dev/null
   jq -e --slurpfile p plain/snapshot.json 'del(.taken) == ($p[0] | del(.taken))' out/snapshot.json
   [ "$(grep -c '^api rate_limit' "$GH_LOG")" -eq 1 ]
   # Each call was counted: two GraphQL reads, and the labels and milestones of two repositories.
@@ -450,7 +454,7 @@ rate() {
   # Below the floor of its priority: no call goes out, for a read or for a write.
   spent() { rm -rf "$ORCHESTRATE_STATE_DIR/gh-budget"; rate "$1"; : >"$GH_LOG"; }
   spent 900
-  run "$PY" -I "$T" snapshot late o/api
+  run paced snapshot late o/api
   [ "$status" -eq 75 ]
   [[ "$output" == *"rate limit: gh-budget: out-of-budget priority=normal resource=graphql remaining=900"* ]]
   [ ! -e late ]

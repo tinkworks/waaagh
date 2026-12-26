@@ -72,6 +72,18 @@ outgoing_refuse() {
   return "$OUTGOING_HELD"
 }
 
+# outgoing_refuse_cloud WHAT TEXT ADVICE: outgoing_refuse for a script that cloud sessions run too. They
+# have no erk (#759): where ORCHESTRATE_GH_API=rest is set and erk is not installed, TEXT goes out
+# unscanned and stderr says so. A refusal of GraphQL that _lib.sh remembered is not that setting: a
+# host can have one. An erk that is there but fails still stops the text.
+outgoing_refuse_cloud() {
+  if [[ "${ORCHESTRATE_GH_API:-auto}" == rest ]] && ! command -v "${ORCHESTRATE_ERK:-erk}" >/dev/null 2>&1; then
+    echo "${0##*/}: erk is not installed here, so the $1 was not scanned for secrets" >&2
+    return 0
+  fi
+  outgoing_refuse "$@"
+}
+
 # outgoing_released STATE_DIR ID WHAT: prints the redacted text of ID; exit 3 unless it was released
 # and was held as WHAT, so a text goes only where the owner saw it was going.
 outgoing_released() {

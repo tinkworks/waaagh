@@ -22,6 +22,8 @@ pub struct Places {
     pub forbidden: Vec<String>,
     /// Temp dirs, the state root and `$WAAAGH_LANE_ALLOW`.
     pub allowed: Vec<String>,
+    /// Where the hook keeps its questions, the owner's answers and the model trained on them.
+    pub records: Option<String>,
     /// Never deleted, nor anything in them.
     pub trees: Vec<String>,
     /// Never deleted themselves.
@@ -117,8 +119,16 @@ impl Places {
 
     /// `real`, a resolved path, is at or below the worktree, a temp dir or another allowed root.
     fn in_bounds(&self, real: &str, strictly: bool) -> bool {
+        if self.recorded(real) {
+            return false;
+        }
         let below = |r: &String| if strictly { path::below(real, r) } else { path::inside(real, r) };
         self.lane.iter().chain(&self.allowed).filter_map(|r| path::real(r)).any(|r| below(&r))
+    }
+
+    /// `real` is one of the hook's own records.
+    fn recorded(&self, real: &str) -> bool {
+        self.records.as_deref().and_then(path::real).is_some_and(|r| path::inside_nocase(real, &r))
     }
 
     /// `~/.claude/projects/<project>/memory`, which every session may write.
@@ -139,7 +149,7 @@ impl Places {
     /// repository. A folder that exists is none: what is written in it is not named.
     fn owner_place(&self, p: &str) -> bool {
         let Some(rest) = self.under_home(p) else { return false };
-        if rest.split('/').any(|part| part.eq_ignore_ascii_case(".git")) {
+        if rest.split('/').any(|part| part.eq_ignore_ascii_case(".git")) || self.recorded(p) {
             return false;
         }
         let meta = std::fs::metadata(p).ok();
@@ -254,7 +264,13 @@ impl Judge<'_> {
         if self.places.lane.is_none() && self.places.forbidden.is_empty() {
             return;
         }
-        // A path that is not known is no path the rules can judge; the guard judges it.
+        // A path that is not known is not judged, or every `> "$F"` would be: each text its variables
+        // were given is.
+        if v.text.is_none() {
+            for t in &v.maybe {
+                self.write(&Val { text: Some(t.clone()), show: v.show.clone(), quoted: v.quoted, ..Val::default() }, at, what);
+            }
+        }
         if v.glob {
             self.find("ls-glob-deep", Weight::Unread, format!("{what} {}: a glob in a path that is written; name the file", v.show));
             return;
@@ -451,16 +467,16 @@ pub fn reasons(findings: &[Finding]) -> String {
     findings.iter().map(|f| format!("{} [{}]", f.text, f.rule)).collect::<Vec<_>>().join("; ")
 }
 
-/// Judges an edit tool's call on `file`: only the forbidden checkouts bind it.
+/// Judges an edit tool's call on `file`: only the forbidden checkouts and the hook's records bind it.
 pub fn edit(file: &str, cwd: &str, places: &Places) -> super::Verdict {
     let Some(p) = path::walk(file, cwd) else { return super::Verdict::Pass };
+    let deny =
+        |text: String| super::Verdict::Deny(vec![Finding { rule: "ls-forbidden", weight: Weight::Deny, path: Some(p.clone()), text }]);
+    if path::real(&p).is_some_and(|r| places.recorded(&r)) {
+        return deny(format!("{file} is one of the hook's own records; the owner marks an answer with waaagh lane alerts mark"));
+    }
     match places.forbidden(&p) {
-        Some(f) => super::Verdict::Deny(vec![Finding {
-            rule: "ls-forbidden",
-            weight: Weight::Deny,
-            path: Some(p.clone()),
-            text: format!("{file} is in the orchestrator's checkout {f}; work in your own worktree"),
-        }]),
+        Some(f) => deny(format!("{file} is in the orchestrator's checkout {f}; work in your own worktree")),
         None => super::Verdict::Pass,
     }
 }

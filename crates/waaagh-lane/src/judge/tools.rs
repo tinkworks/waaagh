@@ -1,6 +1,6 @@
 //! What each command does with its operands.
 
-use super::{At, Judge, Val, Weight};
+use super::{At, Finding, Judge, Val, Weight, guard_reads, guardable};
 use crate::{path, shell};
 
 /// Commands that change nothing, whatever their operands.
@@ -61,11 +61,34 @@ pub(super) fn is_shell(name: &str) -> bool {
     matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
 }
 
-fn name(v: &Val) -> Option<&str> {
-    match v.text.as_deref() {
-        Some(t) => Some(t.rsplit('/').next().unwrap_or(t)),
-        None => v.tail.as_deref().filter(|t| !t.is_empty()),
+/// Commands with a second name on a Mac: Homebrew puts GNU's under a `g`.
+const GNU: &[&str] = &[
+    "awk", "cat", "chgrp", "chmod", "chown", "cp", "cut", "date", "dd", "df", "du", "echo", "env", "find", "grep", "head", "install",
+    "kill", "link", "ln", "ls", "mkdir", "mv", "nice", "nohup", "printf", "readlink", "realpath", "rm", "rmdir", "sed", "shred", "sort",
+    "stat", "stdbuf", "tail", "tar", "tee", "test", "time", "timeout", "touch", "tr", "truncate", "uniq", "unlink", "wc", "xargs",
+];
+
+/// The program `text` names: without its folder and GNU's `g`, and in lower case, as this disk finds it.
+fn known(text: &str) -> String {
+    let name = text.rsplit('/').next().unwrap_or(text).to_ascii_lowercase();
+    match name.strip_prefix('g').filter(|n| GNU.contains(n)) {
+        Some(n) => n.to_owned(),
+        None => name,
     }
+}
+
+/// The program a command's first word names; none when an expansion or a glob makes it.
+pub(super) fn name(v: &Val) -> Option<String> {
+    match v.text.as_deref() {
+        Some(t) => (!v.glob || matches!(t, "[" | "[[")).then(|| known(t)),
+        None => v.tail.as_deref().filter(|t| !t.is_empty()).map(known),
+    }
+}
+
+/// The program `c` names in its first word, when that is written out.
+pub(super) fn program(c: &shell::Cmd) -> Option<String> {
+    let mut words = c.words.iter().map(shell::Word::literal);
+    words.find(|w| !matches!(w.as_deref(), Some("command" | "builtin")))?.map(|t| known(&t))
 }
 
 /// `-r`, `-rf`, `--recursive`, or a word that may be one.
@@ -87,7 +110,7 @@ pub(super) fn reads(vals: &[Val]) -> bool {
     };
     let Some(n) = vals.first().and_then(name) else { return vals.is_empty() };
     let rest = vals.get(1..).unwrap_or_default();
-    match n {
+    match n.as_str() {
         "sed" => !rest.iter().any(|v| {
             v.text.is_none() && !v.quoted
                 || v.starts("-i")
@@ -151,6 +174,10 @@ struct Unwrapped<'v> {
     git_env: bool,
     /// `time -o FILE`.
     writes: Vec<&'v Val>,
+    /// `env` changes a variable the deletion guard reads.
+    guard_env: bool,
+    /// It runs as another user.
+    sudo: bool,
 }
 
 struct Wrapper {
@@ -173,16 +200,9 @@ const WRAPPERS: &[Wrapper] = &[
         flags: &["-p", "-l", "-h", "-v", "-a", "-lp", "-ph"],
         operands: 0,
     },
-    Wrapper { name: "gtime", valued: &["-o", "-f", "--output", "--format"], flags: &["-p", "-v", "-a"], operands: 0 },
     Wrapper { name: "nice", valued: &["-n", "--adjustment"], flags: &[], operands: 0 },
     Wrapper {
         name: "timeout",
-        valued: &["-s", "-k", "--signal", "--kill-after"],
-        flags: &["-v", "--verbose", "--foreground", "--preserve-status"],
-        operands: 1,
-    },
-    Wrapper {
-        name: "gtimeout",
         valued: &["-s", "-k", "--signal", "--kill-after"],
         flags: &["-v", "--verbose", "--foreground", "--preserve-status"],
         operands: 1,
@@ -206,15 +226,19 @@ const WRAPPERS: &[Wrapper] = &[
     Wrapper { name: "taskpolicy", valued: &["-c", "-d", "-g", "-t", "-l"], flags: &["-b", "-B", "-a", "-s"], operands: 0 },
     Wrapper { name: "arch", valued: &["-arch", "-e", "-d"], flags: &["-arm64", "-x86_64", "-arm64e", "-64"], operands: 0 },
     Wrapper { name: "sandbox-exec", valued: &["-n", "-f", "-p", "-D"], flags: &[], operands: 0 },
+    Wrapper { name: "chronic", valued: &[], flags: &["-e", "-v", "-ev", "-ve"], operands: 0 },
+    Wrapper { name: "setsid", valued: &[], flags: &["-c", "-f", "-w", "--ctty", "--fork", "--wait"], operands: 0 },
+    Wrapper { name: "unbuffer", valued: &[], flags: &["-p"], operands: 0 },
     Wrapper { name: "busybox", valued: &[], flags: &[], operands: 0 },
     Wrapper { name: "toybox", valued: &[], flags: &[], operands: 0 },
 ];
 
 /// Past every wrapper in front of the command, or the rule and reason it cannot be followed by.
 fn unwrap(vals: &[Val]) -> Result<Unwrapped<'_>, (&'static str, String)> {
-    let mut out = Unwrapped { rest: vals, git_env: false, writes: Vec::new() };
+    let mut out = Unwrapped { rest: vals, git_env: false, writes: Vec::new(), guard_env: false, sudo: false };
     loop {
         let Some(w) = out.rest.first().and_then(name).and_then(|n| WRAPPERS.iter().find(|w| w.name == n)) else { return Ok(out) };
+        out.sudo |= matches!(w.name, "sudo" | "doas");
         let mut rest = out.rest.get(1..).unwrap_or_default();
         let mut ended = false;
         while let Some(v) = rest.first() {
@@ -222,12 +246,14 @@ fn unwrap(vals: &[Val]) -> Result<Unwrapped<'_>, (&'static str, String)> {
             let sets = |t: &str| t.split_once('=').is_some_and(|(n, _)| shell::is_name(n));
             if w.name == "env" && v.text.is_none() && sets(&v.show) {
                 out.git_env |= v.show.starts_with("GIT_");
+                out.guard_env |= v.show.split('=').next().is_some_and(guard_reads);
                 rest = rest.get(1..).unwrap_or_default();
                 continue;
             }
             let Some(t) = v.text.as_deref() else { break };
             if w.name == "env" && t.contains('=') && !t.starts_with('-') {
                 out.git_env |= t.starts_with("GIT_");
+                out.guard_env |= t.split('=').next().is_some_and(guard_reads);
             } else if ended || !t.starts_with('-') || (t == "-" && w.name != "env") {
                 break;
             } else if t == "--" {
@@ -251,6 +277,8 @@ fn unwrap(vals: &[Val]) -> Result<Unwrapped<'_>, (&'static str, String)> {
             {
                 return Err(("ls-wrap-opt", format!("{} {t}: an option the hook does not know", w.name)));
             }
+            // `env -i` and `env -u NAME`.
+            out.guard_env |= w.name == "env" && !t.contains('=') && !matches!(t, "--" | "-v" | "-0");
             rest = rest.get(1..).unwrap_or_default();
         }
         out.rest = rest.get(w.operands..).unwrap_or_default();
@@ -311,9 +339,14 @@ impl Judge<'_> {
             self.write(w, at, "time -o");
         }
         let git_env = git_env || un.git_env;
+        self.guard_env |= un.guard_env;
         let vals = un.rest;
+        // What another user deletes is nobody's to lose quietly.
+        let mut own = at.clone();
+        own.errors_only &= !un.sudo;
+        let at = &own;
         let Some(first) = vals.first() else { return };
-        let Some(cmd) = name(first).map(str::to_owned) else {
+        let Some(cmd) = name(first) else {
             self.find(
                 "ls-cmd-expansion",
                 Weight::Unread,
@@ -325,6 +358,7 @@ impl Judge<'_> {
         let has = |t: &str| args.iter().any(|v| v.is(t));
         // A script this command holds inherits them.
         let outer = std::mem::replace(&mut self.git_env, git_env);
+        let fed = std::mem::replace(&mut self.fed, at.piped_in);
         match cmd.as_str() {
             "pkill" => self.find("ls-kill-name", Weight::Deny, "pkill: kill only the PIDs you recorded, by number"),
             "killall" if args.iter().any(|v| v.starts("Simulator")) => {
@@ -440,15 +474,17 @@ impl Judge<'_> {
                     }
                 }
             }
-            "cp" | "gcp" | "mv" | "gmv" | "install" | "ginstall" | "ln" | "gln" => self.copy(cmd.trim_start_matches('g'), args, at),
+            "cp" | "mv" | "install" | "ln" => self.copy(&cmd, args, at),
+            "link" => self.copy("ln", args, at),
+            "waaagh" => self.waaagh(args, at, git_env),
             "ditto" => {
                 if let [.., last] = operands(args, &["--arch", "--bom"]).as_slice() {
                     self.write(last, at, "ditto");
                 }
             }
             "rsync" => self.rsync(args, at),
-            "sed" | "gsed" | "perl" => self.in_place(&cmd, args, at),
-            "find" | "gfind" | "bfs" => self.find_command(args, at, git_env),
+            "sed" | "perl" => self.in_place(&cmd, args, at),
+            "find" | "bfs" => self.find_command(args, at, git_env),
             "fd" if args
                 .iter()
                 .position(|v| ["-x", "-X", "--exec"].iter().any(|f| v.starts(f)))
@@ -456,7 +492,7 @@ impl Judge<'_> {
             {
                 self.find("ls-find-sh", Weight::Unread, "fd -x: what it runs on each match is not followed");
             }
-            "xargs" | "gxargs" => self.xargs(args, at, git_env),
+            "xargs" => self.xargs(args, at, git_env),
             "git" => self.git(args, at, git_env),
             "eval" => self.eval(args, at),
             "trap" => {
@@ -510,6 +546,45 @@ impl Judge<'_> {
             _ => {}
         }
         self.git_env = outer;
+        self.fed = fed;
+    }
+
+    /// This program: its guard runs a command, its scheduler too, and its records are the owner's.
+    fn waaagh(&mut self, args: &[Val], at: &At, git_env: bool) {
+        let texts: Vec<Option<&str>> = args.iter().map(|v| v.text.as_deref()).collect();
+        match texts.as_slice() {
+            [Some("lane"), Some("guard"), Some("--profile")] => {}
+            [Some("lane"), Some("guard"), Some(inner)] => {
+                let before = self.findings.len();
+                self.script(inner, at.cwds.clone());
+                let in_lane = |c: &String| self.places.lane.as_deref().is_some_and(|l| path::inside(c, l));
+                let same = !self.guard_env && !at.cwds.is_empty() && at.cwds.iter().all(|c| *c == self.start || in_lane(c));
+                let unread = self.findings.iter().skip(before).any(|f| f.weight == Weight::Unread);
+                if unread && !same {
+                    let text = "waaagh lane guard: a cd or a variable before it changes what it lets through; run it alone".to_owned();
+                    self.findings.insert(before, Finding { rule: "ls-guard-changed", weight: Weight::Code, text, path: None });
+                } else if unread && guardable(inner) && !self.places.agent && !self.places.known_lane {
+                    // It runs under the guard, as the hook would have it.
+                    let mut i = 0_usize;
+                    self.findings.retain(|f| {
+                        i = i.saturating_add(1);
+                        i <= before || f.weight != Weight::Unread
+                    });
+                }
+            }
+            [Some("lane"), Some("guard"), ..] => {
+                self.find("ls-guard-changed", Weight::Code, "waaagh lane guard: write its command out, as one quoted word");
+            }
+            [Some("lane"), Some("alerts"), Some("mark"), ..] => {
+                self.find("ls-alert-mark", Weight::Code, "waaagh lane alerts mark: it records an answer in the owner's name");
+            }
+            [Some("build"), Some("run"), rest @ ..] => {
+                if let Some(p) = rest.iter().position(|t| *t == Some("--")) {
+                    self.command(args.get(p.saturating_add(3)..).unwrap_or_default(), at, git_env);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// A destructive command run where nobody sees it fail. `fine`: a form that loses nothing by it.
@@ -615,9 +690,12 @@ impl Judge<'_> {
             (Some(d), all) => (all.to_vec(), Some(d.clone())),
             (None, [one]) if cmd == "ln" => (vec![*one], Some(Val::known("."))),
             (None, [from @ .., last]) if !from.is_empty() => (from.to_vec(), Some((*last).clone())),
+            // `cp -S a ~/x`: the option takes a value in GNU's and none in the Mac's.
+            (None, [last]) if args.iter().any(|v| v.starts("-S")) => (Vec::new(), Some((*last).clone())),
             _ => return,
         };
         let links = cmd == "ln"
+            || cmd == "install" && args.iter().any(|v| v.starts("-l"))
             || cmd == "cp"
                 && args.iter().any(|v| {
                     v.is("--link")
@@ -659,16 +737,19 @@ impl Judge<'_> {
     /// The files a copy of `sources` makes in the folder `dest`, in the owner's session, which is asked
     /// about a file and not the folder. None when one name is not known (`cp -R x/. d`, a glob).
     fn copied(&self, sources: &[&Val], dest: &Val, args: &[Val], at: &At) -> Option<Vec<Val>> {
-        let whole = |v: &Val| {
-            v.text.as_deref().is_none_or(|t| {
-                t.starts_with("--p") || t.starts_with("--no-t") || !t.starts_with("--") && t.starts_with('-') && t.contains('T')
+        // Options that surely take no value and change no name, on a Mac and in GNU's.
+        let plain = |v: &Val| {
+            v.text.as_deref().is_some_and(|t| {
+                matches!(t, "--" | "--recursive" | "--force" | "--verbose" | "--archive" | "--no-clobber" | "-t")
+                    || t.starts_with('-') && t.chars().skip(1).all(|c| "RrapfvnicHLPX".contains(c))
             })
         };
         let dir = dest.text.as_deref()?;
         let is_dir = |c: &String| path::walk(dir, c).is_some_and(|p| std::path::Path::new(&p).is_dir());
         if self.places.known_lane
             || self.places.agent
-            || args.iter().any(|v| v.starts("-") && whole(v))
+            || sources.is_empty()
+            || args.iter().any(|v| v.starts("-") && !plain(v))
             || at.cwds.is_empty()
             || !at.cwds.iter().all(is_dir)
         {
@@ -676,7 +757,10 @@ impl Judge<'_> {
         }
         let name = |s: &&Val| {
             let name = s.text.as_deref().map_or(s.tail.as_deref(), |t| t.rsplit('/').next())?;
-            (!s.glob && !matches!(name, "" | "." | "..")).then(|| Val::known(&format!("{}/{name}", dir.trim_end_matches('/'))))
+            // `$X/a.md` with a blank in X is two names.
+            let several = s.glob || s.text.is_none() && s.splits;
+            let real = !matches!(name, "" | "." | "..");
+            (real && !several).then(|| Val::known(&format!("{}/{name}", dir.trim_end_matches('/'))))
         };
         sources.iter().map(name).collect()
     }
@@ -701,6 +785,9 @@ impl Judge<'_> {
                 .filter_map(|c| path::walk(d, c))
                 .map(|p| if std::path::Path::new(&p).is_dir() { p } else { path::norm("..", &p) })
                 .collect();
+        }
+        if target.text.is_none() && target.maybe.is_empty() && !self.places.known_lane && !self.places.agent {
+            self.find("ls-link-target", Weight::Unread, format!("{cmd} {}: a link to a path the hook cannot spell out", target.show));
         }
         self.write(target, &from, &format!("{cmd} (the link's target)"));
     }
@@ -903,6 +990,9 @@ impl Judge<'_> {
             if t == "--help" || t == "--version" {
                 return;
             }
+            if matches!(t, "--rcfile" | "--init-file" | "--emulate") {
+                i = i.saturating_add(1);
+            }
             if !t.starts_with("--") {
                 script |= t.contains('c');
                 if t.ends_with('o') || t.ends_with('O') {
@@ -936,7 +1026,7 @@ impl Judge<'_> {
     }
 
     /// A shell that reads its script from stdin.
-    fn stdin_script(&mut self, sh: &str, at: &At) {
+    pub(super) fn stdin_script(&mut self, sh: &str, at: &At) {
         match &at.stdin {
             Some(Val { text: Some(t), .. }) => self.script(&t.clone(), at.cwds.clone()),
             Some(v) if v.output => self.find("ls-stdin-procsub", Weight::Code, format!("{sh}: it runs a command's output as code")),

@@ -6,6 +6,7 @@
 //! - nothing renames or removes a protected root, a folder on the way to one, or the worktree;
 //! - a shell and its writing tools write no configuration, secret, protected root or other checkout
 //!   of this repository;
+//! - none of them changes the hook's own records;
 //! - `pkill` and `killall` reach only what the command itself started.
 //!
 //! The kernel applies it to the file really reached, whatever the command called it, and to every
@@ -88,6 +89,16 @@ pub fn profile(places: &Places, search: &[String]) -> Result<String, String> {
         tools(WRITERS),
         list("subpath", [library]) + &list("subpath", main_checkout(places)),
     );
+
+    // The questions, the owner's answers and the model.
+    if let Some(records) = places.records.as_deref().and_then(path::real) {
+        out += &format!(
+            "(deny file-write* (require-all (process-path{}{}){}))\n",
+            tools(DELETERS),
+            tools(WRITERS),
+            list("subpath", [records])
+        );
+    }
 
     let kill = tools(&["pkill", "killall"]);
     out += &format!("(deny signal (process-path{kill}))\n(allow signal (require-all (process-path{kill}) (target same-sandbox)))\n");

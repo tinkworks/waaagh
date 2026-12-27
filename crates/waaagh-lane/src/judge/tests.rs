@@ -57,14 +57,26 @@ impl World {
 
     #[track_caller]
     fn check(&self, who: Who, cmd: &str, want: &str) {
-        let v = self.judge(who, "wt", cmd);
-        let got = match &v {
-            Verdict::Pass => "pass".to_owned(),
-            Verdict::Guard(f) => format!("guard {}", f[0].rule),
-            Verdict::Ask(f) => format!("ask {}", f[0].rule),
-            Verdict::Deny(f) => format!("deny {}", f[0].rule),
-        };
-        assert_eq!(got, want, "{cmd}: {v:?}");
+        self.check_all(who, &[(cmd, want)]);
+    }
+
+    /// Judges every row before it fails, naming each that is wrong.
+    #[track_caller]
+    fn check_all(&self, who: Who, rows: &[(&str, &str)]) {
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter_map(|(cmd, want)| {
+                let v = self.judge(who, "wt", cmd);
+                let got = match &v {
+                    Verdict::Pass => "pass".to_owned(),
+                    Verdict::Guard(f) => format!("guard {}", f[0].rule),
+                    Verdict::Ask(f) => format!("ask {}", f[0].rule),
+                    Verdict::Deny(f) => format!("deny {}", f[0].rule),
+                };
+                (got != *want).then(|| format!("  {cmd:?}: {got}, not {want}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "wrong:\n{}", wrong.join("\n"));
     }
 }
 
@@ -115,7 +127,7 @@ fn what_is_never_right_is_refused_to_everyone() {
         ("pkill -f node", "ls-kill-name"),
         ("kill $(pgrep node)", "ls-kill-search"),
         ("P=`lsof -ti :80`; kill -9 $P", "ls-kill-search"),
-        ("pgrep x | while read p; do kill $p; done; pgrep x | xargs kill", "ls-xargs-kill"),
+        ("pgrep x | xargs kill", "ls-xargs-kill"),
         ("kill -9 -1", "ls-kill-all"),
         ("adb kill-server", "ls-adb-kill-server"),
         ("open -a Simulator", "ls-sim-open"),
@@ -341,6 +353,147 @@ fn the_guards_own_line_is_judged_by_its_command() {
     assert!(matches!(w.judge(Who::Agent, "wt", "waaagh lane guard 'rm -rf \"$X\"'"), Verdict::Deny(_)));
 }
 
+/// The review of 6d5a0bd: each of these ran without a question.
+#[test]
+fn what_the_review_found_stays_found() {
+    let w = World::new();
+    let rows = [
+        // `]]` ends a test right before an operator.
+        ("[[ -d sub ]]; rm -rf ~; [[ -d x ]]", "deny ls-protected"),
+        ("[[ -d sub ]]&& rm -rf ~", "deny ls-protected"),
+        ("([[ -d sub ]]) && rm -rf ~", "deny ls-protected"),
+        ("if [[ -d sub ]]; then echo x; fi", "pass"),
+        ("[[ -e <(rm -rf ~) ]]", "guard ls-subst"),
+        // What a process search prints reaches kill through `read`.
+        ("pgrep x | while read p; do kill $p; done", "deny ls-kill-search"),
+        ("pgrep x | while read; do kill $REPLY; done", "deny ls-kill-search"),
+        ("while read -r a p; do kill $p; done < <(ps aux)", "deny ls-kill-search"),
+        // Other names of a tool.
+        ("grm -rf ~/photos", "ask ls-delete-outside"),
+        ("RM -rf ~/photos", "ask ls-delete-outside"),
+        ("grmdir ~/photos", "ask ls-delete-outside"),
+        ("gshred -u ~/photos/a", "ask ls-delete-outside"),
+        ("echo x | gtee ~/.zshrc", "ask ls-write-outside"),
+        ("gdd if=a of=$HOME/.zshrc", "ask ls-write-outside"),
+        ("gtouch ~/.zshrc", "ask ls-write-outside"),
+        ("chronic rm -rf ~/photos", "ask ls-delete-outside"),
+        ("ls | xargs grm -rf", "deny ls-xargs-rm-r"),
+        ("ls | xargs chronic rm -rf", "deny ls-xargs-rm-r"),
+        ("find ~/photos -name x -exec grm {} \\;", "ask ls-delete-outside"),
+        ("/bin/r? -rf ~/photos", "guard ls-cmd-expansion"),
+        ("[ -d sub ] && echo x", "pass"),
+        ("bash --rcfile /dev/null -c 'rm -rf ~/photos'", "ask ls-delete-outside"),
+        ("bash --init-file x -c 'rm -rf ~/photos'", "ask ls-delete-outside"),
+        // Code from a pipe, wherever the shell that runs it stands.
+        ("cat x | if true; then sh; fi", "ask ls-stdin-pipe"),
+        ("cat x | { true; bash -s; }", "ask ls-stdin-pipe"),
+        ("cat x | while true; do sh; done", "ask ls-stdin-pipe"),
+        ("cat x | tee >(sh)", "ask ls-stdin-pipe"),
+        ("cat x | echo $(sh)", "ask ls-stdin-pipe"),
+        ("cat x | bash -c 'sh'", "ask ls-stdin-pipe"),
+        ("f() { sh; }; cat x | f", "ask ls-stdin-pipe"),
+        ("{ sh; } < <(cat x)", "ask ls-stdin-procsub"),
+        ("{ sh; } <<'E'\nrm -rf ~\nE", "deny ls-protected"),
+        ("cat x | while read -r l; do echo $l; done", "pass"),
+        ("cat x | while read -r l; do sh sub/$l.sh; done", "pass"),
+        // The guard's places are the call's own.
+        ("WAAAGH_LANE_ALLOW=~ waaagh lane guard 'rm -rf ~/photos'", "ask ls-delete-outside"),
+        ("WAAAGH_LANE_ALLOW=~ waaagh lane guard 'rm -rf $X'", "ask ls-guard-changed"),
+        ("env HOME=/x waaagh lane guard 'rm -rf $X'", "ask ls-guard-changed"),
+        ("env -i waaagh lane guard 'rm -rf $X'", "ask ls-guard-changed"),
+        ("export WAAAGH_LANE_ALLOW=/; waaagh lane guard 'rm -rf $X'", "ask ls-guard-changed"),
+        ("cd ~ && waaagh lane guard 'rm -rf $X'", "ask ls-guard-changed"),
+        ("waaagh lane guard \"$X\"", "ask ls-guard-changed"),
+        ("cd sub && waaagh lane guard 'rm -rf ~'", "deny ls-protected"),
+        ("rm -rf $Y; waaagh lane guard 'ls'", "ask ls-rm-var"),
+        ("waaagh build run --kind test -- rm -rf ~/photos", "ask ls-delete-outside"),
+        ("waaagh build run --kind test --wait 90m -- cargo test", "pass"),
+        // A body runs where it is called, a loop's again after its last command.
+        ("clean() { rm -rf build; }; cd ~/photos && clean", "ask ls-delete-outside"),
+        ("clean() { rm -rf build; }; (cd ~/photos && clean)", "ask ls-delete-outside"),
+        ("clean() { rm -rf build; }; (cd ~/photos && ls); clean", "pass"),
+        ("for d in a b; do rm -rf build; cd ~/photos; done", "ask ls-delete-outside"),
+        ("for d in a b; do echo x > .zshrc; cd ..; done", "deny ls-cwd-lost"),
+        ("for d in a b; do (cd $d && ls); rm -rf build; done", "pass"),
+        ("for d in a b; do rm -rf build; done; cd ~/photos", "pass"),
+        ("trap 'rm -rf a' EXIT; cd ~/photos", "ask ls-delete-outside"),
+        ("trap 'rm -rf a' EXIT; ls", "pass"),
+        ("eval 'cd ~/photos'; rm -rf a", "deny ls-cwd-lost"),
+        ("cd ~/photos; cd @/tmp/x & rm -rf a", "ask ls-delete-outside"),
+        ("cd @/tmp/x | ls; rm -rf sub", "pass"),
+        ("{ rm -rf sub/x; } &", "ask ls-backgrounded"),
+        ("{ ls; } &", "pass"),
+        // Text the shells read in another way than it looks.
+        ("rm -rf sub \r# x\nrm -rf ~", "guard ls-subst"),
+        ("cat <<E$\n$(rm -rf ~)\nE$", "guard ls-subst"),
+        ("bash <<E\necho \\\\\\; rm -rf ~\nE", "guard ls-stdin-expansion"),
+        ("cat <<E \"$(echo hi\nrm -rf ~\nE\n)\"\nbody\nE", "guard ls-subst"),
+        ("echo ${X:-<(rm -rf ~)}", "guard ls-subst"),
+        // A variable given more than one text is judged as each.
+        ("F=a; F=~/.zshrc; echo x >> $F", "ask ls-write-outside"),
+        ("D=~/.ssh; test -f q && D=~/notes; echo x > $D/config", "ask ls-write-outside"),
+        ("for d in ~/notes ~/.ssh; do echo x > $d/config; done", "ask ls-write-outside"),
+        ("F=a; F=b; echo x >> $F; echo x >> \"$G\"", "pass"),
+        ("sudo rm -rf @/tmp/x/1 2>/dev/null", "ask ls-silenced"),
+        // The owner's answers and the model.
+        ("waaagh lane alerts mark last false_alarm", "ask ls-alert-mark"),
+        ("echo x >> @/state/lane-safety/marks.tsv", "ask ls-write-outside"),
+        ("cp m.json @/state/lane-safety/model.json", "ask ls-write-outside"),
+        ("rm @/state/lane-safety/marks.tsv", "ask ls-delete-outside"),
+        ("cat @/state/lane-safety/marks.tsv", "pass"),
+        ("echo x >> @/state/r/notes.md", "pass"),
+    ];
+    w.check_all(Who::Owner, &rows);
+    // The guard cannot run the first, and a lane may delete one file of an unknown name.
+    w.check(Who::Owner, "waaagh lane guard 'curl x | rm $X'", "ask ls-read-delete");
+    w.check(Who::Owner, "cd sub && waaagh lane guard 'rm -rf $X'", "pass");
+    for (cmd, want) in rows {
+        assert_eq!(w.judge(Who::Lane, "wt", cmd) == Verdict::Pass, want == "pass", "in a lane: {cmd}");
+    }
+    let env = |n: &str| match n {
+        "HOME" => Some(format!("{}/home", w.root)),
+        "ORCHESTRATE_STATE_DIR" => Some(format!("{}/state", w.root)),
+        _ => None,
+    };
+    let at = format!("{}/wt", w.root);
+    let p = session::places(&at, false, &env);
+    assert!(matches!(edit(&format!("{}/state/lane-safety/model.json", w.root), &at, &p), Verdict::Deny(_)));
+}
+
+/// The review of cace053, the same rule in the other hook: a copy is plain only when every name it
+/// writes is surely known.
+#[test]
+fn a_copy_with_a_name_in_doubt_is_asked() {
+    let w = World::new();
+    let silent: Vec<&str> = [
+        "cp -S x/.zshrc a.txt ~/",
+        "cp -fS x/.zshrc a.txt ~/",
+        "cp -S a.txt ~/",
+        "install -S x/.zshrc a.txt ~/",
+        "install -D x/.zshrc a.txt ~/",
+        "cp $(echo .zshrc x)/a.md ~/",
+        "cp $S/a.md ~/",
+        "cp \"${F[@]}\"/a.md ~/",
+        "cp \"$*\"/a.md ~/",
+        "bash -c 'S=\".zshrc x\"; cp $S/a.md ~/'",
+        "rsync -aR .ssh/config ~/",
+        "cd ~/.claude; [ -d triage ] && cd triage; echo x > settings.json",
+        "cd ~; true || cd notes; echo x > .zshrc",
+        "cd ~/.ssh; test -f q && cd ~/notes; echo x > config",
+        "cd ~/notes; f() { echo x > ~/notes/a; echo x > .zshrc; }; f; cd ~; f",
+        "ln -s \"$(echo ~/.ssh)\" ~/notes/k9 && echo x > ~/notes/k9/config",
+        "install -l s ~/.ssh ~/notes/k7 && echo x > ~/notes/k7/config",
+        "link ~/.zshrc ~/notes/k7 && echo x > ~/notes/k7",
+    ]
+    .into_iter()
+    .filter(|cmd| w.judge(Who::Owner, "wt", cmd) == Verdict::Pass)
+    .collect();
+    assert!(silent.is_empty(), "silent: {silent:#?}");
+    for cmd in ["cp -Rp a.md \"$X/b.md\" ~/notes/", "cd ~/notes && cp @/wt/a.md .", "ln -s sub/a sub/b"] {
+        w.check(Who::Owner, cmd, "pass");
+    }
+}
+
 #[test]
 fn a_silenced_or_backgrounded_kill_is_asked() {
     let w = World::new();
@@ -414,6 +567,14 @@ mod props {
             "kill ",
             "eval ",
             "for i in ",
+            "[[ ",
+            " ]]",
+            "{ ",
+            "; }",
+            "f() ",
+            "& ",
+            "while ",
+            "\r",
             "do ",
             "done",
         ]);
@@ -444,6 +605,12 @@ mod props {
             "(ls)",
             "if x; then y; fi",
             "for i in 1 2; do ls; done",
+            "[[ -d a ]]; ls",
+            "[[ -d a || -d b ]]&& ls",
+            "ls | cat",
+            "ls | while read x; do echo $x; done",
+            "f() { ls; }; f",
+            "{ ls; } &",
             "echo $(date)",
             "cat <<E\nrm\nE",
         ]);

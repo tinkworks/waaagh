@@ -128,7 +128,7 @@ impl Judge<'_> {
 
     /// A command `find` runs on each match.
     fn on_match(&mut self, cmd: &[Val], starts: &[Val], at: &At, m: &Match) {
-        let name = cmd.iter().find_map(|v| v.text.as_deref()).map_or("", |t| t.rsplit('/').next().unwrap_or(t)).to_owned();
+        let name = cmd.first().and_then(tools::name).unwrap_or_default();
         if tools::reads(cmd) {
             return;
         }
@@ -141,7 +141,11 @@ impl Judge<'_> {
         let elsewhere = m.dir && cmd.iter().skip(1).any(|v| !v.starts("-") && beside(v).is_none());
         if elsewhere || m.follow || joined || tools::is_shell(&name) || cmd.iter().any(|v| v.text.is_none()) {
             let script = cmd.iter().rev().take_while(|v| !v.is("-c")).last();
-            if tools::is_shell(&name) && script.and_then(|v| v.text.as_deref()).is_some_and(|t| t != name && tools::script_reads(t)) {
+            if tools::is_shell(&name)
+                && script
+                    .and_then(|v| v.text.as_deref())
+                    .is_some_and(|t| script.is_some_and(|v| tools::name(v).as_deref() != Some(name.as_str())) && tools::script_reads(t))
+            {
                 return;
             }
             self.find(
@@ -215,7 +219,7 @@ impl Judge<'_> {
         let inner = tools::unwrap_simple(inner);
         let Some(first) = inner.first() else { return };
         let input = |v: &Val| replace.as_deref().is_some_and(|r| v.show.contains(r));
-        let Some(name) = first.text.as_deref().filter(|_| !input(first)).map(|t| t.rsplit('/').next().unwrap_or(t).to_owned()) else {
+        let Some(name) = Some(first).filter(|v| v.text.is_some() && !input(v)).and_then(tools::name) else {
             self.find("ls-xargs-code", Weight::Code, "xargs runs its input as a command");
             return;
         };

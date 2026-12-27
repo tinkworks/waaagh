@@ -5,6 +5,8 @@
 //! read as both shells do goes to [`Script::unread`], and a caller must treat the whole line as only
 //! partly known then. Quoted text, comments and heredoc bodies are data.
 
+#![deny(clippy::arithmetic_side_effects)]
+
 /// How deep substitutions and groups may nest before the reader gives up.
 const MAX_DEPTH: usize = 24;
 
@@ -31,6 +33,8 @@ pub enum Piece {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Word {
     pub pieces: Vec<Piece>,
+    /// An expansion in it can make several words: one outside quotes, or `"$@"` and `"${A[@]}"`.
+    pub splits: bool,
 }
 
 impl Word {
@@ -100,6 +104,18 @@ pub struct Scope {
     /// A subshell or substitution: a `cd` or assignment inside ends with it. Otherwise a loop,
     /// condition or brace group.
     pub sub: bool,
+    pub runs: Runs,
+}
+
+/// When the commands of a scope run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runs {
+    /// Where they are written.
+    Here,
+    /// Again after the last of them: a loop.
+    Again,
+    /// Where it is called: a function.
+    Called,
 }
 
 /// One simple command.
@@ -121,6 +137,10 @@ pub struct Cmd {
     pub after_or: bool,
     pub piped_in: bool,
     pub piped_out: bool,
+    /// Its stdin may be a pipe: its own, or that of the group, function or substitution it is in.
+    pub fed: bool,
+    /// It is the redirects after a group or subshell: this one.
+    pub closes: Option<usize>,
     pub background: bool,
     pub scope: Vec<Scope>,
 }
@@ -137,6 +157,8 @@ pub struct Heredoc {
 pub struct Script {
     pub cmds: Vec<Cmd>,
     pub heredocs: Vec<Heredoc>,
+    /// Each function's name and the scope of its body.
+    pub functions: Vec<(String, usize)>,
     /// Names an arithmetic or parameter expansion may set.
     pub sets: Vec<String>,
     /// What the reader did not surely read, for a message; empty when it read everything.
@@ -180,6 +202,14 @@ struct Reader {
     out: Script,
     waiting: Vec<Waiting>,
     scope: Vec<Scope>,
+    /// For each scope: what is in it may read from a pipe.
+    feeds: Vec<bool>,
+    /// The list each open loop, condition or brace group stands in.
+    groups: Vec<List>,
+    /// The command being read may read from a pipe.
+    fed: bool,
+    /// `name()` was read: the group that follows is its body.
+    body: bool,
     next_scope: usize,
     next_list: usize,
     depth: usize,
@@ -198,6 +228,7 @@ pub(crate) fn is_name(s: &str) -> bool {
 }
 
 /// The list being read: which commands belong to it, for a later `&` or `|`.
+#[derive(Clone, Copy)]
 struct List {
     first: usize,
     pipe_first: usize,
@@ -232,9 +263,24 @@ impl Reader {
         hit
     }
 
-    fn push_scope(&mut self, sub: bool) {
+    fn push_scope(&mut self, sub: bool, runs: Runs) {
         self.next_scope = self.next_scope.saturating_add(1);
-        self.scope.push(Scope { id: self.next_scope, sub });
+        self.scope.push(Scope { id: self.next_scope, sub, runs });
+        self.feeds.push(self.fed);
+    }
+    fn pop_scope(&mut self) {
+        self.scope.pop();
+        self.feeds.pop();
+    }
+
+    /// The commands from `first` on run in a process of their own: a part of a pipeline, or a list
+    /// sent to the background.
+    fn apart(&mut self, first: usize) {
+        self.next_scope = self.next_scope.saturating_add(1);
+        let (at, own) = (self.scope.len(), Scope { id: self.next_scope, sub: true, runs: Runs::Here });
+        for c in self.out.cmds.iter_mut().skip(first) {
+            c.scope.insert(at.min(c.scope.len()), own);
+        }
     }
 
     fn new_list(&mut self) -> List {
@@ -259,6 +305,7 @@ impl Reader {
         done.cond = list.cond || self.scope.iter().any(|s| !s.sub);
         done.after_or = list.after_or;
         done.piped_in = list.piped_in;
+        done.fed = list.piped_in || self.feeds.last().is_some_and(|f| *f);
         done.scope.clone_from(&self.scope);
         self.out.cmds.push(done);
     }
@@ -272,6 +319,7 @@ impl Reader {
             return;
         }
         let groups = self.scope.len();
+        let heredocs = self.waiting.len();
         let mut list = self.new_list();
         let mut cmd = Cmd::default();
         while let Some(c) = self.peek() {
@@ -279,8 +327,9 @@ impl Reader {
                 return;
             }
             let starting = cmd.words.is_empty() && cmd.loop_var.is_none();
+            self.fed = list.piped_in || self.feeds.last().is_some_and(|f| *f);
             match c {
-                ' ' | '\t' | '\r' => self.skip(1),
+                ' ' | '\t' => self.skip(1),
                 '\\' if self.ahead(1) == Some('\n') => self.skip(2),
                 '#' => {
                     while self.peek().is_some_and(|c| c != '\n') {
@@ -290,6 +339,10 @@ impl Reader {
                 '\n' => {
                     self.finish(&mut cmd, &list);
                     self.skip(1);
+                    if heredocs > 0 && !self.waiting.is_empty() {
+                        self.unread("a heredoc whose line goes on in a substitution");
+                        return;
+                    }
                     self.bodies();
                     // After `&&`, `||` or `|` the list goes on.
                     if !self.continues(&list) {
@@ -322,6 +375,7 @@ impl Reader {
                     for c in self.out.cmds.iter_mut().skip(list.first) {
                         c.background = true;
                     }
+                    self.apart(list.first);
                     list = self.new_list();
                 }
                 '|' if self.starts("||") => {
@@ -336,9 +390,11 @@ impl Reader {
                     self.finish(&mut cmd, &list);
                     self.skip(1);
                     self.eat("&");
-                    for c in self.out.cmds.iter_mut().skip(list.pipe_first) {
+                    let level = self.scope.len();
+                    for c in self.out.cmds.iter_mut().skip(list.pipe_first).filter(|c| c.scope.len() == level) {
                         c.piped_out = true;
                     }
+                    self.apart(list.pipe_first);
                     list.piped_in = true;
                     list.pipe_first = self.out.cmds.len();
                 }
@@ -349,18 +405,18 @@ impl Reader {
                 }
                 '(' if starting && cmd.assigns.is_empty() && cmd.redirects.is_empty() => {
                     self.skip(1);
-                    self.push_scope(true);
-                    let (cond, piped) = (list.cond, list.piped_in);
+                    self.push_scope(true, Runs::Here);
+                    let cond = list.cond;
                     let from = self.out.cmds.len();
                     self.list(Some(')'));
                     if self.stopped {
                         return;
                     }
-                    self.scope.pop();
+                    cmd.closes = self.scope.last().map(|s| s.id);
+                    self.pop_scope();
                     self.skip(1);
                     for c in self.out.cmds.iter_mut().skip(from) {
                         c.cond |= cond;
-                        c.piped_in |= piped;
                     }
                 }
                 ')' if end == Some(')') => break,
@@ -431,19 +487,37 @@ impl Reader {
         // `name() {`: the body is read as commands that may run.
         if self.starts("()") {
             self.skip(2);
-            while self.peek().is_some_and(char::is_whitespace) {
+            while matches!(self.peek(), Some(' ' | '\t' | '\n')) {
                 self.skip(1);
             }
-            if self.peek() != Some('{') {
+            if self.peek() != Some('{') || !self.waiting.is_empty() {
                 self.unread("a function without a { body");
             }
+            self.body = true;
+            self.out.functions.push((text, 0));
             return false;
         }
         if !cmd.assigns.is_empty() || !cmd.redirects.is_empty() {
             return true;
         }
         match text.as_str() {
-            "if" | "while" | "until" | "{" => self.push_scope(false),
+            "if" | "while" | "until" | "{" => {
+                let body = std::mem::take(&mut self.body);
+                self.groups.push(*list);
+                // What calls a function may send it a pipe.
+                self.fed |= body;
+                self.push_scope(
+                    false,
+                    match text.as_str() {
+                        _ if body => Runs::Called,
+                        "while" | "until" => Runs::Again,
+                        _ => Runs::Here,
+                    },
+                );
+                if body && let Some((_, id)) = self.out.functions.last_mut() {
+                    *id = self.next_scope;
+                }
+            }
             "then" | "elif" | "else" | "do" | "!" => {}
             "time" => {
                 // A keyword here, with its one option; `time -o F` is the program and stays a word.
@@ -454,7 +528,12 @@ impl Reader {
             }
             "fi" | "done" | "}" => match self.scope.last() {
                 Some(s) if !s.sub => {
-                    self.scope.pop();
+                    cmd.closes = Some(s.id);
+                    self.pop_scope();
+                    // A `|` or `&` after it takes the whole group.
+                    if let Some(open) = self.groups.pop() {
+                        *list = open;
+                    }
                 }
                 _ => self.unread("an end with no beginning"),
             },
@@ -488,7 +567,11 @@ impl Reader {
                         self.skip(1);
                         return Some((name.to_owned(), None));
                     }
-                    c if c.is_whitespace() => self.skip(1),
+                    '\n' if !self.waiting.is_empty() => {
+                        self.unread("a heredoc whose line goes on in an array");
+                        return None;
+                    }
+                    ' ' | '\t' | '\n' => self.skip(1),
                     '#' => {
                         self.unread("a comment in an array");
                         return None;
@@ -508,7 +591,7 @@ impl Reader {
             self.unread("an unfinished array");
             return None;
         }
-        let mut value = Word::default();
+        let mut value = Word { splits: word.splits, ..Word::default() };
         if !right.is_empty() {
             value.pieces.push(Piece::Plain(right.to_owned()));
         }
@@ -518,7 +601,8 @@ impl Reader {
 
     /// The rest of `for NAME [in WORD...]`, up to its separator.
     fn for_loop(&mut self, cmd: &mut Cmd, list: &List) {
-        self.push_scope(false);
+        self.groups.push(*list);
+        self.push_scope(false, Runs::Again);
         self.blanks();
         let name = self.word(false);
         let Some(name) = name.plain().filter(|n| is_name(n)).map(str::to_owned) else {
@@ -546,7 +630,7 @@ impl Reader {
                 }
             }
         } else {
-            words.push(Word { pieces: vec![Piece::Special('@')] });
+            words.push(Word { pieces: vec![Piece::Special('@')], splits: true });
         }
         cmd.loop_var = Some((name, words));
         self.finish(cmd, list);
@@ -561,10 +645,10 @@ impl Reader {
     /// The words of `[[ ... ]]`: operators in it are data, substitutions are read.
     fn test_words(&mut self, cmd: &mut Cmd) {
         loop {
-            while self.peek().is_some_and(char::is_whitespace) {
+            while matches!(self.peek(), Some(' ' | '\t' | '\n')) {
                 self.skip(1);
             }
-            if self.peek().is_none() {
+            if self.peek().is_none() || !self.waiting.is_empty() {
                 self.unread("an unfinished [[");
                 return;
             }
@@ -577,7 +661,7 @@ impl Reader {
             }
         }
         // A test runs nothing, but a redirect or operator may follow it.
-        cmd.words.push(Word { pieces: vec![Piece::Quoted("true".to_owned())] });
+        cmd.words.push(Word { pieces: vec![Piece::Quoted("true".to_owned())], splits: false });
     }
 
     /// `((...))` or the inside of `$((...))`, `open` parentheses to skip first. Names it sets are kept.
@@ -678,11 +762,14 @@ impl Reader {
         self.skip(2);
         let tabs = self.eat("-");
         self.blanks();
+        let from = self.at;
         let word = self.word(false);
         if self.stopped {
             return;
         }
-        let Some(delim) = word.literal().filter(|d| !d.is_empty() && !d.contains('\n')) else {
+        // A lone `$` is text in a word, but the delimiter it is in is not a quoted one.
+        let odd = self.src.get(from..self.at).is_none_or(|t| t.contains(&'$') || t.contains(&'`'));
+        let Some(delim) = word.literal().filter(|d| !odd && !d.is_empty() && !d.contains('\n')) else {
             self.unread("a heredoc delimiter with an expansion");
             return;
         };
@@ -735,7 +822,8 @@ impl Reader {
                 }
             }
             if let Some(doc) = self.out.heredocs.get_mut(w.doc) {
-                doc.literal = !live;
+                // A backslash is taken out of an unquoted one, which is not followed.
+                doc.literal = !live && (w.quoted || !text.contains('\\'));
                 doc.text = text;
             }
         }
@@ -747,10 +835,12 @@ impl Reader {
         let at = std::mem::take(&mut self.at);
         let waiting = std::mem::take(&mut self.waiting);
         let from = self.out.cmds.len();
-        self.push_scope(true);
+        let fed = self.fed;
+        self.push_scope(true, Runs::Here);
         f(self);
+        self.fed = fed;
         if !self.stopped {
-            self.scope.pop();
+            self.pop_scope();
             if !self.waiting.is_empty() {
                 self.unread("a heredoc with no body");
             }
@@ -765,22 +855,36 @@ impl Reader {
     fn word(&mut self, test: bool) -> Word {
         let mut pieces: Vec<Piece> = Vec::new();
         let mut plain = String::new();
+        let mut splits = false;
         let mut first = true;
         while let Some(c) = self.peek() {
             if self.stopped {
                 break;
             }
+            // `]]` alone ends the test, whatever operator stands right after it.
+            if test && first && self.starts("]]") && self.ahead(2).is_none_or(|c| " \t\n;&|<>()".contains(c)) {
+                self.skip(2);
+                return Word { pieces: vec![Piece::Plain("]]".to_owned())], splits };
+            }
             match c {
                 '<' | '>' if first && self.ahead(1) == Some('(') && !test => {
                     self.skip(2);
+                    // What `>(...)` holds reads what is written to it.
+                    let fed = self.fed;
+                    self.fed |= c == '>';
                     self.substitution();
+                    self.fed = fed;
                     pieces.push(Piece::ProcSub);
                 }
+                '<' | '>' | '=' if test && self.ahead(1) == Some('(') => {
+                    self.unread("a command or a glob in a test");
+                }
+                '\r' => self.unread("a carriage return"),
                 ';' | '&' | '|' | '<' | '>' | '(' | ')' if test => {
                     plain.push(c);
                     self.skip(1);
                 }
-                ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '<' | '>' | ')' => break,
+                ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | ')' => break,
                 '(' => {
                     // `name()` and `name=(`: the caller reads on. Anything else is a zsh glob.
                     if self.ahead(1) == Some(')') || (plain.ends_with('=') && plain.len() > 1 && pieces.is_empty()) {
@@ -821,11 +925,15 @@ impl Reader {
                 '"' => {
                     self.skip(1);
                     flush(&mut plain, &mut pieces);
-                    pieces.extend(self.double_quoted(Some('"')));
+                    let quoted = self.double_quoted(Some('"'));
+                    splits |= quoted.iter().any(|p| matches!(p, Piece::Unknown | Piece::Special('@' | '*')));
+                    pieces.extend(quoted);
                 }
                 '$' | '`' => {
                     flush(&mut plain, &mut pieces);
-                    pieces.push(self.dollar(false));
+                    let p = self.dollar(false);
+                    splits |= !matches!(p, Piece::Quoted(_));
+                    pieces.push(p);
                 }
                 '=' if first && !test && self.ahead(1).is_some_and(|c| name_start(c) || c == '(') => {
                     // zsh's `=cmd` and `=(...)`; `[ a = b ]` and `==` are text.
@@ -839,7 +947,7 @@ impl Reader {
             first = false;
         }
         flush(&mut plain, &mut pieces);
-        Word { pieces }
+        Word { pieces, splits }
     }
 
     /// The inside of a double-quoted string up to `end`, or a heredoc body (`None`: to the end).
@@ -958,10 +1066,12 @@ impl Reader {
     /// Commands up to the `)` of a substitution.
     fn substitution(&mut self) -> (usize, usize) {
         let from = self.out.cmds.len();
-        self.push_scope(true);
+        let fed = self.fed;
+        self.push_scope(true, Runs::Here);
         self.list(Some(')'));
+        self.fed = fed;
         if !self.stopped {
-            self.scope.pop();
+            self.pop_scope();
             self.skip(1);
         }
         (from, self.out.cmds.len())
@@ -1031,6 +1141,10 @@ impl Reader {
                 }
                 '\'' | '"' | '\\' => {
                     self.unread("quotes in ${...}");
+                    return Piece::Unknown;
+                }
+                '<' | '>' | '=' if self.ahead(1) == Some('(') => {
+                    self.unread("a command in ${...}");
                     return Piece::Unknown;
                 }
                 '=' if indirect => {

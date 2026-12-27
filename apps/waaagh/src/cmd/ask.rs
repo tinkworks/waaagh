@@ -23,14 +23,14 @@ pub(super) fn shape(input: &Value, id: &str, sentence: &str, home: &str) -> Opti
     let command = input.get("command")?.as_str()?;
     let mut out = input.clone();
     let fields = out.as_object_mut()?;
-    let (line, details) = if command.chars().count() <= PLAIN && !command.contains(char::is_control) {
+    let (line, details) = if command.chars().count() <= PLAIN && !command.contains(hides) {
         (command.to_owned(), sentence.to_owned())
     } else {
         let name = put(&stash(home), id, command)?;
         let words: Vec<&str> = command.split_whitespace().collect();
         let words = words.join(" ");
         let peek: String = words.chars().take(PEEK).map(|c| if hides(c) { '?' } else { c }).collect();
-        let dots = if peek.chars().count() < words.chars().count() { "…" } else { "" };
+        let dots = if peek.chars().count() < words.chars().count() { "… (it goes on)" } else { "" };
         (format!("eval \"$({} lane take {name})\"", me()?), format!("The command: {peek}{dots}"))
     };
     fields.insert("command".to_owned(), json!(format!("# {sentence}\n{line}")));

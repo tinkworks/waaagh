@@ -87,6 +87,7 @@ pub fn places(cwd: &str, agent: bool, env: Env<'_>) -> Places {
         agent,
         forbidden,
         allowed,
+        records: Some(format!("{}/lane-safety", path::norm(&state, cwd))),
         cdpath: set("CDPATH").is_some(),
         siblings: set("WAAAGH_OWNER_SIBLING_WORKTREES").as_deref() == Some("allow"),
         home,

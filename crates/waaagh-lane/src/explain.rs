@@ -4,7 +4,7 @@
 //! unread, and then it protects nothing. So: one sentence, the worst thing first, no rule names, no
 //! advice for the agent. The rules' own words go to the log.
 
-use crate::judge::{Finding, Places};
+use crate::judge::{Finding, Places, Weight};
 use crate::path;
 use std::path::Path;
 
@@ -17,11 +17,14 @@ const MAX_COUNT: usize = 5000;
 
 /// The question for `findings`, which are not empty.
 pub fn sentence(findings: &[Finding], places: &Places) -> String {
-    let Some(worst) = findings.iter().max_by_key(|f| rank(f, places)) else {
+    // The first of the most serious.
+    let Some(worst) = findings.iter().rev().max_by_key(|f| rank(f, places)) else {
         return "Runs a command that the safety rules ask about.".to_owned();
     };
     let mut s = clause(worst, places);
-    let mut others: Vec<String> = findings.iter().filter(|f| *f != worst).map(|f| clause(f, places)).filter(|c| *c != s).collect();
+    let unread = |f: &Finding| f.weight == Weight::Unread;
+    let mut others: Vec<String> =
+        findings.iter().filter(|f| *f != worst && !unread(f)).map(|f| clause(f, places)).filter(|c| *c != s).collect();
     others.sort();
     others.dedup();
     match others.len() {
@@ -29,22 +32,27 @@ pub fn sentence(findings: &[Finding], places: &Places) -> String {
         1 => s.push_str(", and one more risky step"),
         n => s.push_str(&format!(", and {n} more risky steps")),
     }
+    if !unread(worst) && findings.iter().any(unread) {
+        s.push_str("; part of it can't be checked");
+    }
     s.push('.');
     s
 }
 
 /// The more serious, the higher.
-fn rank(f: &Finding, places: &Places) -> (u8, u8) {
+fn rank(f: &Finding, places: &Places) -> (u8, u8, u8) {
     let kind = match f.rule {
         "ls-rm-lane-root" => 9,
         "ls-delete-outside" => 8,
-        "ls-stdin-pipe" | "ls-stdin-procsub" | "ls-eval-subst" | "ls-xargs-code" => 7,
+        "ls-stdin-pipe" | "ls-stdin-procsub" | "ls-eval-subst" | "ls-xargs-code" | "ls-guard-changed" => 7,
         "ls-silenced" | "ls-backgrounded" => 6,
         "ls-write-outside" => 5,
-        "ls-gradle-stop" => 4,
+        "ls-gradle-stop" | "ls-alert-mark" => 4,
         _ => 1,
     };
-    (kind, f.path.as_deref().map_or(0, |p| u8::from(!place(p, places).is_empty())))
+    // A folder before a file.
+    let folder = f.path.as_deref().is_some_and(|p| Path::new(p.trim_end_matches("/.match")).is_dir());
+    (kind, f.path.as_deref().map_or(0, |p| u8::from(!place(p, places).is_empty())), u8::from(folder))
 }
 
 fn clause(f: &Finding, places: &Places) -> String {
@@ -67,6 +75,8 @@ fn clause(f: &Finding, places: &Places) -> String {
         "ls-silenced" => "Deletes something with its error messages hidden".to_owned(),
         "ls-backgrounded" if kills => "Stops a program in the background, where a failure won't show".to_owned(),
         "ls-backgrounded" => "Deletes something in the background, where a failure won't show".to_owned(),
+        "ls-guard-changed" => "Runs a command with its deletion guard loosened".to_owned(),
+        "ls-alert-mark" => "Records an answer to an earlier question in your name".to_owned(),
         "ls-gradle-stop" => "Stops every Gradle build on this Mac".to_owned(),
         _ => "Runs a command that couldn't be fully checked".to_owned(),
     }

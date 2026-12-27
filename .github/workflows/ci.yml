@@ -86,6 +86,9 @@ jobs:
         env:
           PBT_SEED: "20261212"
           PBT_FAILURE_DIR: none
+      - name: The Rust lane hook on the corpus
+        if: steps.changes.outputs.rust == 'true'
+        run: dev/lane-safety-rust.sh target/ci/waaagh
       - name: Data layer on real Postgres and Valkey
         if: steps.changes.outputs.rust == 'true'
         run: |

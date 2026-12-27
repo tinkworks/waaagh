@@ -466,8 +466,10 @@ scripts.
 
 `WAAAGH_LANE_HOOK=rust` makes `lane-safety-hook.sh` ask the `waaagh` binary (`waaagh lane hook`, from
 `$WAAAGH_LANE_BIN` or `PATH`) in place of `lane-safety.sh`, with the same self-check, limits and
-fail-closed answer. Without a binary the script judges. The rules and their ids are the same; what
-differs is what happens to a command that cannot be read.
+fail-closed answer. Without a binary the script judges. The rules are the same but not every answer:
+`testdata/lane-safety/rust-differs.txt` lists each row of the corpus it decides otherwise, and CI fails
+on one that is not there (`dev/lane-safety-rust.sh`). Most are variables the script refuses to follow
+and the binary follows; the rest are commands that cannot be read.
 
 - **The reader is strict** (`crates/waaagh-lane/src/shell.rs`): it reads the shell that agents write
   and reports everything else as unread. It never guesses.
@@ -484,10 +486,17 @@ differs is what happens to a command that cannot be read.
 - **A question is one sentence**, first in the box, such as "Deletes ~/photos (312 files)." A command over 60 characters
   or one line waits in a private file, and `eval "$(waaagh lane take CODE)"` stands for it; `waaagh lane show CODE` prints it
   ([alert-model.md](../../docs/alert-model.md)).
+- **A command that names the guard itself** (`waaagh lane guard 'COMMAND'`) is judged by the command in it. After
+  a `cd` out of the worktree or a change to a variable the guard reads (`$HOME`, `$PATH`, `$WAAAGH_*`) it is asked about.
+- **The hook's own records** (`<state root>/lane-safety`: questions, answers, the model) are the owner's: a shell
+  write or deletion there asks, an edit tool is refused, and so asks `waaagh lane alerts mark`.
 - **Still asked:** a deletion or write outside the worktree the hook can name, a silenced or
   backgrounded deletion or kill, code from a pipe or a command's output, and an unread command that
   names a device, Simulator, `curl`, `wget` or a tool with a sandbox of its own (`swift build`,
   `xcodebuild`, `bazel`): sandboxes do not nest.
+
+Not seen: a write to a path from a variable the command never sets (`echo x >> "$F"`), which passes as it
+does in the script; every text the command itself gives the variable is judged.
 
 What the guard does not do: it knows deletion tools by their file, so a copy of `rm` under another
 name, or a program that deletes with its own code (`python -c`), is not held to the worktree, only

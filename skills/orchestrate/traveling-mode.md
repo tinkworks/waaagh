@@ -474,7 +474,8 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
 4. **Merge.** Ask the App broker to merge each PR that meets the rule above. Journal each request,
    and journal the merge once the next read confirms it.
 5. **Review.** Add `cloud-review` to READY PRs that have no verdict at their head, with a cap per
-   pass.
+   pass. So too a PR that is READY but for a repair's review-ship hold, or but for a ship verdict
+   its head has moved past (`review:stale`), as after a `cloud-repair` label added by hand.
 6. **Repair.** Add `cloud-repair` to PRs with a failing required check or a conflict, at most once
    an hour per PR and at most 2 per stack. A fix-first verdict (the App's `orchestrate/review` is
    `failure` at the head) counts too, even with every check green: once per head (#647). So do,

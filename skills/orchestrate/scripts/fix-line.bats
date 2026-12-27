@@ -14,7 +14,7 @@ fl() { "$SCRIPTS/fix-line.sh" "$@"; }
 parse() { printf '%s' "$1" | fl parse; }
 
 @test "a pull request is OWNER/REPO#N, and format and parse agree on it" {
-  for i in 'o/r#7' 'tink-works/a.b_c-d#850'; do
+  for i in 'o/r#7' 'tink-works/a.b_c-d#850' 'jo_acme/app#7'; do
     [ "$(fl format fixes "$i")" = "Fixes-PR: $i" ]
     [ "$(fl format reverts "$i")" = "Reverts: $i" ]
     [ "$(parse "$(fl format fixes "$i")")" = "fixes $i" ]

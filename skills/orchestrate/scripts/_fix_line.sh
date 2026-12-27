@@ -20,7 +20,7 @@
 # fix_refs: a text -> [{kind: "fixes" or "reverts", ref: "OWNER/REPO#N"}], each once, in order.
 # shellcheck disable=SC2034,SC2154  # read by the scripts that source this file; set in _decision_line.sh
 ORCH_FIX_JQ=$ORCH_BODY_LINES_JQ'def fix_refs: reduce (body_lines
-      | capture("^(?<w>Fixes-PR:|Reverts:?) (?<ref>[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+#[1-9][0-9]*)$")
+      | capture("^(?<w>Fixes-PR:|Reverts:?) (?<ref>[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+#[1-9][0-9]*)$")
       | {kind: (if .w == "Fixes-PR:" then "fixes" else "reverts" end), ref}) as $r
     ([]; if index([$r]) then . else . + [$r] end);'
 
@@ -34,7 +34,7 @@ fix_lines() {
   esac
   shift
   for i in "$@"; do
-    [[ "$i" != *$'\n'* && "$i" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+#[1-9][0-9]*$ ]] ||
+    [[ "$i" != *$'\n'* && "$i" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+#[1-9][0-9]*$ ]] ||
       { echo "${0##*/}: not a pull request (OWNER/REPO#N): $i" >&2; return 2; }
   done
   printf '%s\n' "${@/#/$word: }"

@@ -2574,7 +2574,8 @@ git_env_note() {
 # $N, $@, $(...), a backquote; not $HOME, $PWD, $TMPDIR or $#, $?, $$, $!, $-), else 0 (#594): a
 # shell that reads such a word as code runs what the hook cannot see. A "paren\036(\036\036" or
 # "paren\036)\036\036" line marks a ( or ) (subshell, function, array, case pattern), its last field
-# a or e at the ( that opens the arithmetic of a (( )) or $(( )) (amatch); a "pat\036c\036\036" or
+# a or e at the ( that opens the arithmetic of a (( )) or $(( )) (amatch), p at the ) of a case pattern
+# that no ( opened; a "pat\036c\036\036" or
 # "pat\036w\036\036" line, that the next command is the rest of a pattern (wkind); an
 # "op\036<operator>\036\036" line, an operator that ends no command (after a `)`); a
 # "bad\036<why>\036\036" line, an ANSI-C string the hook cannot decode as the shells do; a
@@ -3292,12 +3293,16 @@ tokenize() {
         g = (hw || ct) && n !~ /^[ \t\n)\\]?$/
         # cb: the ) that ends a case pattern: its branch starts after it. Without a ( it closes nothing.
         cb = c == ")" && cn && ((cst[cn] == 4 && pd == cdp[cn] + 1) || (cst[cn] < 3 && pd == cdp[cn]))
-        gk = gk || kp == 1
+        # Said only where commands run (gcm): an array or a glob may hold the words `case x in y` too.
+        if (cb && cst[cn] < 3 && (!pd || gcm[pd])) am = "p"
+        gc = kp == 1; gk = gk || gc
         k = pd
         if (c == "(") pd++; else if (pd && !(cb && cst[cn] < 3)) pd--
         if (pa && pd < pa) { pa = 0; if (!sb && !sbr) sh = 0 }
         emit("sub"); put("paren\036" c "\036\036" am)
         if (c == "(") {
+          # gcm: this ( holds commands: a subshell where a command starts, or a <( ) or >( ); not arithmetic.
+          gcm[pd] = (i > 1 && index("<>", substr(s, i - 1, 1))) || (gc && !pa && am != "e" && (pd == 1 || gcm[pd - 1]))
           gct[pd] = g; gps[pd] = i > 1 && index("<>=", substr(s, i - 1, 1)); gdb[pd] = db; gdp[pd] = dbp
           if (gps[pd]) db = 0
           gfn[pd] = fn; gkp[pd] = gk
@@ -3420,8 +3425,8 @@ analyze() {
   # A bash -c or eval body starts where its caller stands: a lost cwd stays lost in it.
   local cwd_lost=$cwd_lost
   # sin_up: the stdin the commands here start with (analyze_simple's sin forms, or pipe); line_sil: yes
-  # after `exec 2>/dev/null`; grp: what rd_sh and dest held when each open group started; grp_rd,
-  # grp_ds: that of the group just closed (group_end); arr_at: the subshell level of an open array
+  # after `exec 2>/dev/null`; grp: KIND:RD:DS for each open group, its opening word and what rd_sh and
+  # dest held when it started (grp_open); grp_rd, grp_ds: that of the group just closed (group_end); arr_at: the subshell level of an open array
   # `NAME=(`, whose words are no commands; arr_sv: LEVEL:arr_at for each open `<( )` in an array, which
   # runs commands; ari_at: that of an open (( )) or $(( )), whose words are
   # none either; pat_at: yes for a command that is the rest of a pattern (tokenize's "pat");
@@ -3563,7 +3568,7 @@ analyze() {
         cursub=$free was[free]=x
       fi
       pc=${at[cursub]} subn[cursub]=0
-      dstack=() cdepth=0 fs_calm=no prev_paren="" ch_cd="" ch_any="" ch_or=no ch_exit=no ch_pipe=no
+      grp=() dstack=() cdepth=0 fs_calm=no prev_paren="" ch_cd="" ch_any="" ch_or=no ch_exit=no ch_pipe=no
       continue
     fi
     if [[ "$term" == paren ]]; then
@@ -3573,11 +3578,14 @@ analyze() {
       if [[ "$rest" == "(" ]]; then
         scope_push; prev_paren="("
         # A `<(...)` starts before the redirections after it: they are not its own.
-        if [[ "$last_words" =~ ${OP}[0-9]*[\<\>]$US?$ ]]; then grp+=("999999:999999"); else grp+=("${#rd_sh[@]}:${#dest[@]}"); fi
+        if [[ "$last_words" =~ ${OP}[0-9]*[\<\>]$US?$ ]]; then grp+=("(:999999:999999"); else grp_open "("; fi
         if ((arr_at >= 0)) && [[ "$last_words" =~ (${OP}[0-9]*[\<\>]$US?|(^|$US)=)$ ]]; then arr_sv+=("${#sv_cur[@]}:$arr_at") arr_at=-1; fi
         if ((arr_at < 0)) && [[ "$last_words" =~ (^|$US)[A-Za-z_][A-Za-z0-9_]*\+?=$ ]]; then arr_at=${#sv_cur[@]}; fi
         case "$ari_sh:$tok_x" in yes:[ae] | exp:e) ((ari_at >= 0)) || ari_at=${#sv_cur[@]} ;; esac
         last_words=""
+      elif [[ "$tok_x" == p && $ari_sh != no ]]; then
+        # The ) of a case pattern closes nothing: a branch starts.
+        grp_none; prev_paren=")"
       else
         if ((arr_at == ${#sv_cur[@]})); then arr_at=-1; fi
         if ((${#arr_sv[@]})); then
@@ -3585,13 +3593,14 @@ analyze() {
           if [[ "${hold%%:*}" == "${#sv_cur[@]}" ]]; then arr_at=${hold#*:}; unset "arr_sv[${#arr_sv[@]} - 1]"; fi
         fi
         if ((ari_at == ${#sv_cur[@]})); then ari_at=-1; fi
-        grp_pop
+        grp_pop "("
         # `name()`: a function definition, whose body runs only when it is called.
         [[ "$prev_paren" != "(" ]] || func_seen=yes
         scope_pop; prev_paren=")"
       fi
       continue
     fi
+    [[ "$prev_paren" == ")" ]] || grp_none
     prev_paren=""
     if [[ "$term" == op ]]; then
       list_end "$rest" ""
@@ -3614,19 +3623,18 @@ analyze() {
     [[ $lo_on == yes ]] || lo_at=-1
     hold=${#may_n[@]}
     note_loop "${toks[@]}"
+    ((arr_at >= 0)) || [[ $pat_at == yes ]] || grp_words "${toks[@]}"
     # Compound commands: a cd in a body (after then, do, else, a case pattern) may not run.
     cd_ctx=$cdepth
     for t in "${toks[@]}"; do
       case "$t" in
-        if | while | until) grp+=("${#rd_sh[@]}:${#dest[@]}"); cdepth=$((cdepth + 1)); [[ $t == if ]] || loops=$((loops + 1)) ;;
+        if | while | until) cdepth=$((cdepth + 1)); [[ $t == if ]] || loops=$((loops + 1)) ;;
         else | elif) ((cursub > 0)) || mk_drop $((cdepth - 1)) ;;
         then | do | '!') ;;
-        '{' | '}')
-          ((cursub > 0)) || loose=no
-          if [[ "$t" == '{' ]]; then grp+=("${#rd_sh[@]}:${#dest[@]}"); else grp_pop; fi ;;
+        '{' | '}') ((cursub > 0)) || loose=no ;;
         # zsh's repeat N do ... done may run its body no times: nothing after it is straight.
         repeat | foreach | coproc | always) ((cursub > 0)) || loose=no straight=no; break ;;
-        fi | done | 'esac') grp_pop; ((cdepth == 0)) || cdepth=$((cdepth - 1)); [[ "$t" != "done" || $loops == 0 ]] || loops=$((loops - 1))
+        fi | done | 'esac') ((cdepth == 0)) || cdepth=$((cdepth - 1)); [[ "$t" != "done" || $loops == 0 ]] || loops=$((loops - 1))
           ((cdepth > lo_at)) || loop_end ;;
         for | select | case)
           # Only a loop whose every word the hook recorded (note_loop, may_set).
@@ -3634,7 +3642,6 @@ analyze() {
           if [[ $t == for && $lo_on == no ]] && ((hold > 0 && ${#toks[@]} >= hold + 3)) && [[ "${toks[${#toks[@]}-hold-3]}" == for ]]; then
             lo_at=$cdepth lo_n=$((${#may_n[@]} - hold)) lo_nm=${may_n[${#may_n[@]}-1]}
           fi
-          grp+=("${#rd_sh[@]}:${#dest[@]}")
           cdepth=$((cdepth + 1)); [[ $t == case ]] || loops=$((loops + 1)); break ;;
         *) break ;;
       esac
@@ -3801,14 +3808,50 @@ mk_dir() {
   done
   return 1
 }
-# grp_pop: a group closed (analyze's grp): what it started with goes to grp_rd and grp_ds; all of the
-# line when the hook lost count.
+# grp_open KIND: a group opens (analyze's grp): KIND is (, {, if, case, or do for any loop.
+grp_open() { grp+=("$1:${#rd_sh[@]}:${#dest[@]}"); }
+# grp_none: no group closed just now, so a redirection here covers no earlier command (grp_rd, grp_ds).
+grp_none() { grp_rd=${#rd_sh[@]} grp_ds=${#dest[@]}; }
+# grp_pop KIND: the innermost open KIND closed: what it started with goes to grp_rd and grp_ds; all of
+# the line when the hook lost count. Groups in it that no word closed (zsh's short forms) go with it.
+# Only a ) closes a (: another closing word looks no further out than its own subshell.
 grp_pop() {
-  local k=$((${#grp[@]} - 1))
+  local k t
   grp_rd=0 grp_ds=0
-  ((k >= 0)) || return 0
-  grp_rd=${grp[k]%%:*} grp_ds=${grp[k]#*:}
-  unset "grp[k]"
+  for ((k = ${#grp[@]} - 1; k >= 0; k--)); do
+    if [[ "${grp[k]%%:*}" == "$1" ]]; then
+      t=${grp[k]#*:} grp_rd=${t%%:*} grp_ds=${t#*:}
+      for ((t = ${#grp[@]} - 1; t >= k; t--)); do unset "grp[t]"; done
+      return 0
+    fi
+    [[ "${grp[k]}" != "("* ]] || return 0
+  done
+}
+# grp_words WORD...: opens and closes the groups a command's leading keywords do.
+grp_words() {
+  local t
+  while (($#)); do
+    t=$1; shift
+    case "$t" in
+      if | '{') grp_open "$t" ;;
+      while | until) grp_open 'do' ;;
+      for | select | foreach) grp_open 'do'; return 0 ;;
+      # zsh's repeat COUNT do ... done.
+      repeat) grp_open 'do'; (($# == 0)) || shift ;;
+      case) grp_open case; return 0 ;;
+      then | do | else | elif | '!' | always) ;;
+      time) [[ "${1:-}" != -p ]] || shift ;;
+      function) (($# == 0)) || shift ;;
+      coproc)
+        # `coproc NAME {`: a name may come first.
+        if [[ ! "${1:-}" =~ ^(\{|if|while|until|for|select|case)$ && "${2:-}" =~ ^(\{|if|while|until|for|select|case)$ ]]; then shift; fi ;;
+      '}') grp_pop '{' ;;
+      fi) grp_pop if ;;
+      'done') grp_pop 'do' ;;
+      'esac') grp_pop case ;;
+      *) return 0 ;;
+    esac
+  done
 }
 # pipe_mark TERM: a `|` starts feeding the commands after it (pipe_at, analyze's dynamic scope); a
 # list operator at or above that nesting level ends it (#594).
@@ -4518,6 +4561,7 @@ fish_cidx() {
   done
 }
 # setup_form TOOL WORD...: TOOL WORD... is the form that prints environment settings (eval_sub, #768).
+# A tool's own option may take the next word as its value, before the subcommand: skipped by name.
 setup_form() {
   local c=$1 t sub="" next=""; shift
   [[ $c != mise && $c != rtx ]] || { mise_pre "$@" || true; shift "$wn"; }
@@ -4525,7 +4569,19 @@ setup_form() {
     t=$1; shift
     case "$c:$t" in
       *:"$OP"*) (($# == 0)) || shift ;;
-      ssh-agent:-[atEOP] | gpg-agent:--homedir | gpg-agent:--options | gpg-agent:--log-file | gpg-agent:--*-ttl) (($# == 0)) || shift ;;
+      ssh-agent:-*)
+        # A cluster (`-st 3600`) whose last letter is the first that takes a value.
+        [[ ! "$t" =~ ^-[^-atEOP]*[atEOP]$ ]] || (($# == 0)) || shift ;;
+      gpg-agent:--homedir | gpg-agent:--options | gpg-agent:--log-file | gpg-agent:--*-ttl | gpg-agent:--*-ttl-ssh | gpg-agent:--debug | gpg-agent:--debug-level | \
+        gpg-agent:--debug-wait | gpg-agent:--faked-system-time | gpg-agent:--pinentry-timeout | gpg-agent:--min-passphrase-* | gpg-agent:--check-*passphrase-pattern | \
+        gpg-agent:--max-passphrase-days | gpg-agent:--extra-socket | gpg-agent:--browser-socket | gpg-agent:--listen-backlog | gpg-agent:--ssh-fingerprint-digest | \
+        gpg-agent:--display | gpg-agent:--ttyname | gpg-agent:--ttytype | gpg-agent:--lc-ctype | gpg-agent:--lc-messages | gpg-agent:--xauthority | \
+        luarocks:--lua-version | luarocks:--lua-dir | luarocks:--tree | luarocks:--to | luarocks:--project-tree | luarocks:--server | luarocks:--from | \
+        luarocks:--only-server | luarocks:--only-from | luarocks:--only-sources | luarocks:--only-sources-from | luarocks:--namespace | luarocks:--timeout | \
+        fnm:--log-level | fnm:--fnm-dir | fnm:--arch | fnm:--node-dist-mirror | fnm:--multishell-path | fnm:--version-file-strategy | \
+        opam:--root | opam:--switch | opam:--cli | opam:--color | opam:--confirm-level) (($# == 0)) || shift ;;
+      # Its value may be left out.
+      fnm:--resolve-engines) [[ "${1:-}" != true && "${1:-}" != false ]] || shift ;;
       gpg-agent:--*-program*) return 1 ;;
       *:-?*) ;;
       *) sub=$t next=${1:-}; break ;;

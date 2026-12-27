@@ -363,3 +363,57 @@ each() {
     "$l am --abort; done < l" 'while read -r d n; do git -C "$d" apply --check -p $n x.patch; done < l'
   done_
 }
+
+@test "a case in a silenced group: only the rm in the group counts, not one before it (#768)" {
+  local c
+  for c in 'rm -rf target/x; for f in *; do case $f in a) echo 1;; esac; done 2>/dev/null' \
+    'rm -rf build; if [ -d src ]; then case "$1" in a) ls;; b) pwd;; esac; fi 2>/dev/null' 'rm -rf build; { case $x in a) ls;; esac; } 2>/dev/null' \
+    'rm -rf build && mkdir build; while read -r f; do case $f in *.md) cat "$f";; esac; done < list 2>/dev/null' \
+    'rm -rf ~/y; case $x in a|b) ls;; *) pwd;; esac 2>/dev/null' 'rm -rf ~/y; (case $x in a) ls;; esac) 2>/dev/null' 'rm -rf ~/y; { case $x in (a) ls;; b) ls;; esac; } 2>/dev/null' \
+    'rm -rf ~/y; { case $x in a) case $y in b) ls;; esac;; c) pwd;; esac; } 2>/dev/null' 'rm -rf ~/y; f() { case $1 in a) ls;; esac; } 2>/dev/null' \
+    'rm -rf ~/y; case $x in a) { ls; } 2>/dev/null;; b) (ls) 2>/dev/null;; esac' $'rm -rf ~/y\nfor f in *; do\n  case $f in\n    a)\n      ls ;;\n  esac\ndone 2>/dev/null' \
+    "sh -c 'rm -rf ~/y; for f in *; do case \$f in a) ls;; esac; done 2>/dev/null'"; do
+    expect allow "$c" "$MAIN"
+  done
+  for c in 'for f in *; do case $f in a) rm -rf ~/y;; esac; done 2>/dev/null' 'for f in *; do case $f in (a) rm -rf ~/y;; esac; done 2>/dev/null' \
+    '{ rm -rf ~/y; case $x in a) ls;; b) ls;; esac; } 2>/dev/null' '(case $x in a) ls;; esac; rm -rf ~/y) 2>/dev/null' '(rm -rf ~/y; case $x in a) ls;; esac) 2>/dev/null' \
+    'case $x in a) { rm -rf ~/y; } 2>/dev/null;; esac' 'case $x in a) rm -rf ~/y;; esac 2>/dev/null' '{ case $x in a) case $y in b) rm -rf ~/y;; esac;; esac; } 2>/dev/null' \
+    '{ x=(case a in b); rm -rf ~/y; } 2>/dev/null' '{ echo @(case a in b); rm -rf ~/y; } 2>/dev/null'; do
+    expect ask "$c" "$MAIN" "[ls-silenced]"
+  done
+  done_
+}
+
+@test "a closing word closes the group its own word opened, after time, function, coproc and zsh's forms too (#768)" {
+  local c
+  for c in 'rm -rf ~/y; time { ls; } 2>/dev/null' 'rm -rf ~/y; time -p { ls; } 2>/dev/null' 'rm -rf ~/y; function f { ls; } 2>/dev/null' 'rm -rf ~/y; coproc { ls; } 2>/dev/null' \
+    'rm -rf ~/y; coproc N { ls; } 2>/dev/null' 'rm -rf ~/y; repeat 3 do ls; done 2>/dev/null' 'rm -rf ~/y; { ls; } always { ls; } 2>/dev/null' 'rm -rf ~/y; ls; >/dev/null' \
+    'rm -rf ~/y; v=$(ls) 2>/dev/null' 'rm -rf ~/y; x=(if a); { ls; } 2>/dev/null'; do
+    expect allow "$c" "$MAIN"
+  done
+  for c in 'time { rm -rf ~/y; } 2>/dev/null' '{ time { ls; }; rm -rf ~/y; } 2>/dev/null' '{ function f { ls; }; rm -rf ~/y; } 2>/dev/null' '{ rm -rf ~/y; repeat 3 ls; } 2>/dev/null' \
+    '{ rm -rf ~/y; for f in a; { ls; }; } 2>/dev/null' '(rm -rf ~/y; for f in a; { ls; }) 2>/dev/null' '{ rm -rf ~/y; if ls; then ls; fi; } 2>/dev/null'; do
+    expect ask "$c" "$MAIN" "[ls-silenced]"
+  done
+  done_
+}
+
+@test "the ) of a case pattern does not end the subshell around it, and one that closes a ( does (#768)" {
+  each deny "[ls-delete-outside]" '(cd ~ && case $x in a) rm -rf y;; esac)' '(cd ~ && ls; case $x in a|b) ls;; *) rm -rf build;; esac)' '(cd ~; (case $x in a) rm -rf y;; esac))'
+  each deny "" 'f() (cd ~; case $x in a) rm -rf y;; esac)'
+  # The words `case a in b` in an array, a pattern or arithmetic start no case: the ) ends the subshell.
+  each deny "[ls-delete-outside]" "cd ~; (cd $LANE; case x in a) ls;; esac); rm -rf y" "cd ~; (cd $LANE; case x in (a) ls;; esac); rm -rf y" "cd ~; (cd $LANE; x=(case a in b)); rm -rf y" \
+    "cd ~; (cd $LANE; echo @(case a in b)); rm -rf y" "cd ~; (cd $LANE; echo @((case a in b))); rm -rf y" "cd ~; (cd $LANE; ((case a in b))); rm -rf y" \
+    "cd ~; (cd $LANE; for ((case a in b)); do ls; done); rm -rf y" "cd ~; (cd $LANE; [[ x == (case a in b) ]]); rm -rf y" "cd ~; (cd $LANE; \"case\" x in b); rm -rf y"
+  each allow "" "(cd $LANE && case \$x in a|b) rm -rf build;; *) ls;; esac)" '(case $x in a) cd /tmp;; esac); rm -rf build' '(cd ~; case $x in a) ls;; esac); rm -rf build'
+  done_
+}
+
+@test "a setup command passes with an option's value before its subcommand (#768)" {
+  each allow "" 'eval "$(luarocks --lua-version 5.1 path)"' 'eval "$(luarocks --tree lua_modules path)"' 'eval "$(fnm --log-level quiet env)"' 'eval "$(fnm --fnm-dir x --arch x64 env)"' \
+    'eval "$(fnm --resolve-engines env)"' 'eval "$(fnm --resolve-engines true env)"' 'eval "$(opam --switch 5.1 env)"' 'eval "$(ssh-agent -st 3600)"' 'eval "$(ssh-agent -s -t 3600)"' \
+    'eval "$(gpg-agent --daemon --default-cache-ttl-ssh 60)"'
+  each deny "[ls-eval-subst]" 'eval "$(luarocks --tree path install)"' 'eval "$(fnm --log-level quiet exec x)"' 'eval "$(fnm --log-level env exec x)"' 'eval "$(opam --switch env exec x)"' \
+    'eval "$(ssh-agent -t 3600 x)"' 'eval "$(ssh-agent -st 3600 x)"' 'eval "$(gpg-agent --daemon --homedir x sh)"'
+  done_
+}

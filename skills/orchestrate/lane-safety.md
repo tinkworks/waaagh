@@ -162,7 +162,21 @@ is the owner's own session (the Claude desktop app runs every session in one), s
 with `lane-claim.sh add` before it starts, or its out-of-worktree writes reach the owner as prompts
 rather than denials. A write to `~/.claude/skills/`, `~/.claude/commands/` or `~/.claude/agents/`
 (user-level skills, commands, agents; #453) is **allowed** in the owner's own session and
-**denied** in a known lane; `rm` there is judged as before. Temp dirs are `/tmp`, `/private/tmp`,
+**denied** in a known lane; `rm` there is judged as before.
+
+**The owner's shell writes are judged by what is at the path**, not by whether it is in the worktree:
+a write to a plain place gets no decision, so the permission mode you chose decides (in auto mode its
+classifier, which an `ask` from a hook skips). It still **asks** for a path outside `$HOME`; a hidden
+entry of `$HOME` (`~/.ssh`, `~/.zshrc`, `~/.config`) but `~/.cache`; `~/Library` but `Caches`, `Logs`
+and Claude's `side-session-notes`; a file directly in `~/.claude` and the folders Claude Code itself
+reads there (`plugins`, `hooks`, `rules`, `projects`, ...), so a triage folder there is plain; every
+other protected root; any `.git` directory; and this repository's other checkouts, the main one and
+the lanes' worktrees. A link is judged by where it leads. Another repository's checkout is plain.
+Deletions are unchanged. Why: from 2026-12-20 to 27 on the owner's Mac, 1,032 of the hook's 1,548 asks were
+these writes, most of them lines added to a worklog. So many questions are approved unread, and then the
+ones that matter are too (`lane-safety-owner.bats`).
+
+Temp dirs are `/tmp`, `/private/tmp`,
 `/var/folders` and
 `$TMPDIR` (`WAAAGH_LANE_TEMP` overrides); `WAAAGH_LANE_ALLOW` adds roots (colon-separated).
 The hook follows `cd` the way the shell does: `..` in a `cd` argument is applied by text against

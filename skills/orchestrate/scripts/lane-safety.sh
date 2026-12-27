@@ -1169,7 +1169,8 @@ claude_memory() {
 claude_memory_p() { claude_memory "$1" || claude_memory "$1" "$(phys "$home")"; }
 # claude_user_dir PATH [HOME]: PATH is ~/.claude/skills, commands or agents (below HOME, default
 # $HOME) or anything under one: user-level skills, commands and agents (#453). Only the owner's
-# session may write there (judge_write and real_ok check known_lane).
+# session may write there (judge_write and real_ok check known_lane). Its other shell writes are
+# judged by what is at the path (owner_place).
 claude_user_dir() {
   local rest=${1#"${2:-$home}/.claude/"}
   [[ "$rest" != "$1" && "$rest" =~ ^(skills|commands|agents)(/|$) ]]
@@ -1216,6 +1217,73 @@ owner_sibling() {
   local w
   [[ "${WAAAGH_OWNER_SIBLING_WORKTREES:-ask}" == allow ]] && ! is_known || return 1
   w=$(sibling_worktree "$1") && [[ "$1" != "$w" ]]
+}
+# owner_place PATH: PATH, absolute and normalized, is a place the owner's own session may write from a
+# shell without a question: a file that is neither configuration, nor a secret, nor part of this
+# repository. A session in the main checkout was never asked about any write; the desktop app puts
+# every session in a linked worktree, and there each line added to a worklog was asked about: 1,032
+# of 1,548 asks in a week, too many to read. No decision here leaves the call to the permission mode the
+# owner chose. False, so still asked, for:
+#   - anything not below $HOME;
+#   - a hidden entry of $HOME (~/.ssh, ~/.zshrc, ~/.config), but ~/.cache and the folders of ~/.claude
+#     that Claude Code does not read as settings (owner_claude);
+#   - ~/Library but Caches, Logs and the notes the app's side sessions share;
+#   - every other protected root (trees: the SDK, $WAAAGH_PROTECTED_PATHS), in any case;
+#   - a git directory (a hook or config there runs code), in any case;
+#   - this repository's other checkouts: the main one, or another lane's worktree (own_repo).
+# A deletion is never judged here. HOME is matched exactly: another spelling is asked.
+owner_place() {
+  local p=$1 h r rest="" seg
+  [[ -n "${g2:-}" ]] || return 1
+  for h in "$home" "$(phys "$home")"; do
+    if [[ "$h" != / && "$p" == "$h"/?* ]]; then rest=${p#"$h"/}; break; fi
+  done
+  [[ -n "$rest" ]] || return 1
+  seg=/$rest/
+  case "$seg" in */.[Gg][Ii][Tt]/*) return 1 ;; esac
+  case "$rest" in
+    .cache/?* | Library/Caches/?* | Library/Logs/?*) ;;
+    "Library/Application Support/Claude/side-session-notes/"?*) ;;
+    .claude/?*) owner_claude "${rest#.claude/}" || return 1 ;;
+    .*) return 1 ;;
+    [Ll][Ii][Bb][Rr][Aa][Rr][Yy] | [Ll][Ii][Bb][Rr][Aa][Rr][Yy]/*) return 1 ;;
+  esac
+  phys_roots
+  fold_on
+  for r in "${trees_p[@]}"; do
+    case "$r" in "$home/Library" | "$h/Library") continue ;; esac
+    if inside "$p" "$r"; then fold_off; return 1; fi
+  done
+  fold_off
+  ! own_repo "$p"
+}
+# owner_claude REST: REST, a path below ~/.claude, is in a folder of the owner's own (a triage or
+# campaign folder), not a file there or a folder Claude Code reads or keeps its records in.
+owner_claude() {
+  local top=${1%%/*}
+  [[ "$1" == */?* ]] || return 1
+  case "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$top")" in
+    .* | plugins | hooks | rules | output-styles | workflows | scheduled-tasks | routines | mods | themes | \
+      projects | sessions | file-history | shell-snapshots | session-env | todos | tasks | teams | ide | \
+      skills | commands | agents) return 1 ;;
+  esac
+}
+# own_repo PATH: PATH is inside a checkout of this session's repository: a directory above it (or
+# itself) whose .git is the common git dir, or a gitfile naming a git dir of it (a linked worktree, a
+# submodule). Every directory up is looked at, so a clone inside the checkout counts. No process.
+own_repo() {
+  local d=$1 l
+  while [[ "$d" == /?* ]]; do
+    if [[ -d "$d/.git" ]]; then [[ ! "$d/.git" -ef "$g2" ]] || return 0
+    elif [[ -f "$d/.git" ]]; then
+      l=""; IFS= read -r l 2>/dev/null <"$d/.git" || true
+      l=${l#gitdir: }
+      [[ "$l" == /* ]] || l=$d/$l
+      while [[ "$l" == /?* ]]; do [[ ! "$l" -ef "$g2" ]] || return 0; l=${l%/*}; done
+    fi
+    d=${d%/*}
+  done
+  return 1
 }
 # local_props TARGET BASE SRC...: the documented Android worktree setup step in the owner's session,
 # `cp <checkout>/android/local.properties <worktree>/android/` (the file is gitignored and every
@@ -1864,7 +1932,7 @@ judge_write() {
   if [[ "$t" == "$xin"* ]]; then [[ -z "$lane" ]] || more=${xmore:-no} lane_deny ls-xargs-write "$3: it writes the paths read from xargs's input, which the hook cannot see; name literal paths"; return 0; fi
   if f=$(forbidden "$t"); then deny ls-forbidden "$3: $(forbid_why "$t" "$f")"; return 0; fi
   [[ -n "$lane" ]] || return 0
-  if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t" || { claude_user_dir "$t" && ! is_known; }; }; then lane_deny ls-write-outside "$3: $why"; return 0; fi
+  if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t" || { claude_user_dir "$t" && ! is_known; } || { owner_place "$t" && ! is_known; }; }; then lane_deny ls-write-outside "$3: $why"; return 0; fi
   rt=$(real "$t")
   [[ "$rt" != "$t" ]] || return 0
   case "$rt" in /dev | /dev/*) return 0 ;; esac
@@ -1875,7 +1943,7 @@ real_ok() {
   local a
   ! in_allowed "$1" || return 0
   for a in ${allowed_p[@]+"${allowed_p[@]}"}; do ! inside "$1" "$a" || return 0; done
-  claude_memory_p "$1" || owner_sibling "$1" || { claude_user_dir_p "$1" && ! is_known; }
+  claude_memory_p "$1" || owner_sibling "$1" || { claude_user_dir_p "$1" && ! is_known; } || { owner_place "$1" && ! is_known; }
 }
 # lname SRC: the name a link to SRC gets in a directory, SRC's last part; a literal variable's value
 # (`X=up/README; ln -s "$X" ../d` makes ../d/README, #490).

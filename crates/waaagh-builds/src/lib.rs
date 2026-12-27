@@ -11,6 +11,8 @@
 //! - [`adapter`]: tool, kind, serial key and the environment caps of a command.
 //! - [`history`]: learned time and peak per key.
 //! - [`sched`]: the state, the claim rule, [`sched::admit`], [`sched::rebalance`] and the ledger.
+//! - [`waits`]: how long each cause held a waiter.
+//! - [`summary`]: what a daemon's log of events says: waits, how busy the cores were, builds without a grant.
 //! - [`sample`]: process groups, live CPU and tree RSS from the process table.
 
 pub mod adapter;
@@ -20,6 +22,8 @@ pub mod protocol;
 pub mod sample;
 pub mod sched;
 mod script;
+pub mod summary;
+pub mod waits;
 
 #[cfg(test)]
 mod model;

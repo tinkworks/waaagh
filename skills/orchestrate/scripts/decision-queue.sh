@@ -285,6 +285,7 @@ ask() {
     printf '%s asked here; ask the owner this, then record their words with:\n' "$r"
     printf '%q ' decision.sh record --repo "$rp" --issue "$n" --question "$q" --queue "$qfile" --text
     printf '"<the owner'"'"'s words>"\n'
+    echo 'When the answer holds the work back ("not yet"), add --keep-blocked.'
     printf '%s\n' "${out#*$'\n'}"
     return 0
   fi

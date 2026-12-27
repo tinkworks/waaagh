@@ -6,6 +6,7 @@
 # Usage: decision.sh record (--issue N | --new-issue) --text TEXT [--step TEXT]... [--date YYYY-MM-DD]
 #                           [--id rN | --question Q | --all | --none] [--blocks REFS]
 #                           [--label L] [--repo OWNER/REPO] [--dry-run] [--kind scope] [--queue FILE]...
+#                           [--keep-blocked | --lift-hold]
 #        decision.sh batch [--here] [--file PATH] [--repo OWNER/REPO]
 #        decision.sh default [--issue N] --question Q --default D [--date YYYY-MM-DD] [--file PATH]
 #        decision.sh defaults [--file PATH]
@@ -15,7 +16,7 @@
 #        decision.sh sent
 #        decision.sh answer --id rN --from SESSION (--said WORDS | --chose NAME) --covers SCOPE
 #                           [--open TEXT] [--date YYYY-MM-DD] [--step TEXT]... [--label L] [--dry-run]
-#                           [--queue FILE]...
+#                           [--queue FILE]... [--keep-blocked | --lift-hold]
 #        decision.sh withdraw (--id rN | --issue N --question Q) --why TEXT
 #        decision.sh gone
 #        decision.sh ack --id N --item prompts|hooks|memory [--unchanged] [--note TEXT] [--repo OWNER/REPO]
@@ -111,6 +112,12 @@
 #           - Else a blocked-by link to the decision's issue goes, when that issue is only the decision
 #             ("decision: ..." or labelled `decided`) or this script made the link; and `blocked` goes when
 #             no other open question names it and open-blockers.sh finds no other blocker.
+#           --keep-blocked: the answer holds the work back ("not yet"). Each issue that waited keeps `blocked` and
+#           its links, and gets the label when it has none. That is kept in decisions.log: neither a rerun
+#           without the flag nor another decision takes `blocked` off, until a later decision on the same
+#           issue says --lift-hold. That one frees the issues it names, or without any all that are held there.
+#           `blocked` also stays while the issue's text says "blocked by" something that is no issue of its
+#           repository (open-blockers.sh --unnamed), such as an upstream release: the line quotes it.
 #           Open questions are read from the decisions.md of every repository in the state root, since one may
 #           block another repository's issue. Those that decision-queue.sh still holds, asked or not, count
 #           too: in FILE (--queue), and in <state root>/triage/*/decisions-queue.md and
@@ -159,7 +166,7 @@ if [[ -n "$cmd" ]]; then shift; fi
 repo="" issue="" issues="" text="" date="" label=needs-decision file="" dry=no question="" dflt=""
 kind="" id="" item="" note="" unchanged=no
 blocks="" meanwhile="" irreversible=no another=no said="" chose="" covers="" still_open="" why="" ask_here=no
-from="" all=no none=no undated=no new_issue=no
+from="" all=no none=no undated=no new_issue=no keep=no lift=no
 steps=() options=() queues=()
 while (($#)); do
   case "$1" in
@@ -195,6 +202,8 @@ while (($#)); do
     --none) none=yes; shift ;;
     --new-issue) new_issue=yes; shift ;;
     --queue) queues+=("$2"); shift 2 ;;
+    --keep-blocked) keep=yes; shift ;;
+    --lift-hold) lift=yes; shift ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "decision.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -206,6 +215,7 @@ field_ok() {
 }
 case "$cmd" in
   record) [[ -n "$text" ]] || usage
+    [[ -z "$still_open" ]] || { echo "decision.sh: --open is for answer; when the decision holds the work back, record takes --keep-blocked" >&2; exit 2; }
     if [[ "$new_issue" == yes ]]; then [[ -z "$issue$id${all%no}${none%no}" ]] || usage
     else [[ "$issue" =~ ^[0-9]+$ ]] || usage; fi
     [[ -z "$date" || "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || usage
@@ -237,6 +247,7 @@ for o in ${queues[@]+"${queues[@]}"}; do
   [[ "$cmd" == record || "$cmd" == answer ]] || usage
   [[ -f "$o" ]] || { echo "decision.sh: --queue: no such file: $o" >&2; exit 2; }
 done
+case "$keep$lift" in nono) ;; yesyes) usage ;; *) [[ "$cmd" == record || "$cmd" == answer ]] || usage ;; esac
 repo=$(orch_repo "$repo")
 state=$(orch_state_dir "$repo")
 
@@ -439,6 +450,7 @@ record() {
   [[ "$new_issue" == no ]] || close_own
   printf '%s\tdecision\tissue=%s\tsteps=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$issue" "${#steps[@]}" "$text" >>"$state/decisions.log"
   echo "recorded decision on $issue"
+  hold_key=$decision_key
   link_waiting "$(logged_waiting)"
   if [[ "$kind" == scope ]]; then scope_checklist; fi
 }
@@ -613,6 +625,8 @@ answer_question() {
   words="\"$said\""
   [[ -z "$chose" ]] || words="chose $chose (wording theirs, choice the owner's)"
   now_said=$(printf '%s; covers: %s' "$words" "$covers" | tr '\t\r\n' '   ')
+  read -r r _ <<<"$ids" # the first id: a question sent again has two
+  hold_key=$(printf '%s %s' "$r" "$now_said" | cksum | cut -d' ' -f1)
   touch "$log"
   # Logged as soon as its comment was sent, so also when a later step failed and the line is open.
   IFS=$'\t' read -r earlier_date earlier < <(awk -F'\t' -v ids="$ids" '
@@ -741,15 +755,52 @@ logged_waiting() {
     $2 == "waiting" && $3 == i && $4 == k { n = split($5, r, " "); for (j = 1; j <= n; j++) if (!seen[r[j]]++) print r[j] }' "$state/decisions.log"
 }
 
+# held_rows LOG: "REF<TAB>#ISSUE" for each issue that a decision on ISSUE holds back (--keep-blocked) and no
+# later one there let go (--lift-hold), by the "held" and "released" lines of LOG.
+held_rows() {
+  [[ -f "$1" ]] || return 0
+  awk -F'\t' '$2 == "held" || $2 == "released" {
+      n = split($5, r, " ")
+      for (j = 1; j <= n; j++) { k = r[j] "\t#" substr($3, 7); if ($2 == "held") on[k] = 1; else delete on[k] }
+    } END { for (k in on) print k }' "$1" | sort
+}
+
+# hold_logged KIND: the issues that this decision (hold_key) has a "held" or "released" line for.
+hold_key=""
+hold_logged() {
+  awk -F'\t' -v k="$1" -v i="issue=$issue" -v key="key=$hold_key" '
+    $2 == k && $3 == i && $4 == key { n = split($5, r, " "); for (j = 1; j <= n; j++) print r[j] }' "$state/decisions.log"
+}
+
+# hold_step: link_waiting's first step: logs what --keep-blocked holds or --lift-hold frees, each once
+# for a decision, so that a rerun of an older one changes nothing. Adds to refs the issues this decision freed.
+hold_step() {
+  local new="" kind=held had
+  if [[ "$lift" == yes ]]; then
+    kind=released had=$(hold_logged released)
+    new=$(held_rows "$state/decisions.log" | awk -F'\t' -v i="#$issue" '$2 == i { print $1 }')
+    if [[ -n "$refs" ]]; then new=$(grep -xF -e "$refs" <<<"$new" || true)
+    elif [[ -n "$had" ]]; then new=""; fi
+    [[ -n "$new$had" ]] || echo "--lift-hold frees nothing: no decision on #$issue holds back what this one names"
+  elif [[ "$keep" == yes ]]; then
+    had=$(hold_logged held) new=$refs
+    [[ -n "$refs" ]] || echo "--keep-blocked holds nothing: no issue waits on this decision (record --blocks names them)"
+  fi
+  [[ -z "${had:-}" || -z "$new" ]] || new=$(grep -vxF -e "$had" <<<"$new" || true)
+  [[ -z "$new" ]] || printf '%s\t%s\tissue=%s\tkey=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$kind" "$issue" "$hold_key" "${new//$'\n'/ }" >>"$state/decisions.log"
+  refs=$( (printf '%s\n' "$refs"; hold_logged released) | awk 'NF && !seen[$0]++')
+}
+
 # open_waits: "REF ISSUE" for each issue in the "blocks" field of a question that is still open, or whose
 # answer has an open part, in the decisions.md of every repository in the state root: a question of one
 # may block an issue of another. ISSUE is the one the question is on, "-" (or OWNER/REPO#-) for a question
-# without one. Then the same for what decision-queue.sh holds, and "! FILE" for a file that can't be read.
+# without one. "REF ISSUE held" for each one that held_rows gives there. Then the same for what
+# decision-queue.sh holds, and "! FILE" for a file that can't be read.
 open_waits() {
   { all_waits; queue_waits; } | R="$repo#" awk '
     $1 == "!" { print; next }
     NF { for (i = 1; i <= 2; i++) if (index($i, ENVIRON["R"]) == 1) $i = substr($i, length(ENVIRON["R"]) + ($i ~ /#-$/ ? 1 : 0))
-      print $1, $2 }'
+      print $1, $2 ($3 == "held" ? " held" : "") }'
 }
 
 all_waits() {
@@ -769,10 +820,15 @@ all_waits() {
 repo_waits() {
   local state=$1 repo=$2 f l r on lines partial
   if [[ ! -r "$state" || ! -x "$state" ]]; then echo "! $state"; return 0; fi
-  [[ -e "$state/decisions.md" ]] || return 0
   for f in "$state/decisions.md" "$state/decisions.log"; do
     [[ ! -e "$f" || ( -f "$f" && -r "$f" ) ]] || { echo "! $f"; return 0; }
   done
+  while IFS=$'\t' read -r r on; do
+    [[ -n "$r" ]] || continue
+    [[ "$r" != \#* ]] || r=$repo$r
+    echo "$r $repo$on held"
+  done < <(held_rows "$state/decisions.log")
+  [[ -e "$state/decisions.md" ]] || return 0
   lines=$(awk '/^- \[ \] .* — blocks /' "$state/decisions.md") && partial=$(partial_lines) ||
     { echo "! $state/decisions.md"; return 0; }
   while IFS= read -r l; do
@@ -811,11 +867,12 @@ read_decision() {
 #   said also names what is left for a person: this never replaces a parent, and never drops a
 #   blocked-by link that may mean more than the answer.
 link_decision() {
-  local r=$1 d="#$issue" id parent deps='[]' dep=no closed_dep=no on others="" own=no list rc=0 kept="" unread
+  local r=$1 d="#$issue" id parent deps='[]' dep=no closed_dep=no on others="" own=no list rc=0 kept="" unread held texts
   [[ "$wrp" == "$repo" ]] || d="$repo#$issue"
   if [[ "$wrp#$wn" == "$repo#$issue" ]]; then own=yes said="the decision is on it"; fi
   if jq -e 'has("pull_request")' <<<"$info" >/dev/null; then said="a pull request, which takes no link"; return 0; fi
-  on=$(awk -v r="$r" '$1 == r { print $2 }' <<<"$waits")
+  on=$(awk -v r="$r" '$1 == r && $3 == "" { print $2 }' <<<"$waits")
+  held=$(awk -v r="$r" '$1 == r && $3 == "held" && !seen[$2]++ { printf "%s%s", (n++ ? ", " : ""), $2 }' <<<"$waits")
   unread=$(sed -n 's/^! //p' <<<"$waits" | awk '!seen[$0]++ { printf "%s%s", (n++ ? ", " : ""), $0 }')
   if [[ "$own" == no ]]; then
     if [[ -z "$d_info" ]]; then said="not linked: #$issue could not be read; run this again"; return 0; fi
@@ -842,7 +899,7 @@ link_decision() {
       fi
       said+="; blocked by $d"
       [[ "$d_state" != closed ]] || said+=", which is closed"
-    elif [[ "$dep" == yes && "$d_state" != closed && -n "$unread" ]]; then
+    elif [[ "$dep" == yes && "$d_state" != closed && -n "$unread$held" ]]; then
       said+="; still blocked by $d"
     elif [[ "$dep" == yes && "$d_state" != closed ]]; then
       if [[ "$d_own" == yes ]] || grep -qE "^[^"$'\t'"]+"$'\t'"blocked-by"$'\t'"issue=$issue"$'\t'"$r\$" "$state/decisions.log"; then
@@ -854,18 +911,28 @@ link_decision() {
       fi
     fi
   fi
+  if [[ -n "$held" ]]; then
+    said+="; held back by the decision on $held: when the owner lets it start, record that there with --lift-hold"
+    if [[ "$keep" == yes ]] && ! jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null; then
+      if gh issue edit "$wn" --repo "$wrp" --add-label blocked >/dev/null 2>&1 8>&-; then said+="; labelled \`blocked\`"
+      else said+="; \`blocked\` could not be added; run this again"; fi
+    fi
+  fi
   others=$(awk 'NF && !seen[$0]++ { r = $0
     print ($0 == "-" ? "a question without an issue" : sub(/#-$/, "", r) ? "a question without an issue in " r : $0) }' <<<"$on" | tr '\n' ' ')
   if [[ -n "$others" ]]; then
     said+="; still waits for an answer on ${others% }"
     return 0
   fi
+  [[ -z "$held" ]] || return 0
   if [[ -n "$unread" ]]; then
     said+="; what else it waits for could not be read, so nothing is unblocked: fix $unread and run this again"
     return 0
   fi
   jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null || return 0
-  list=$(orch_run open-blockers.sh --repo "$wrp" "$wn" 2>/dev/null 8>&-) || rc=$?
+  list=$(orch_run open-blockers.sh --repo "$wrp" --unnamed "$wn" 2>/dev/null 8>&-) || rc=$?
+  texts=$(sed -n "s/^$wn names no issue: //p" <<<"$list" | awk '{ printf "%s\"%s\"", (NR > 1 ? ", " : ""), $0 }')
+  list=${list%%$'\n'*}
   if ((rc == 3)); then
     list=${list#*BLOCKED by }
     # The answer is here, so a "Blocked by" line for it in the text blocks nothing any more.
@@ -877,6 +944,10 @@ link_decision() {
   elif ((rc != 0)); then
     said+="; keeps \`blocked\`: what blocks it could not be read; run this again"; return 0
   fi
+  if [[ -n "$texts" ]]; then
+    said+="; keeps \`blocked\`: its text says it is blocked by $texts, which is no issue of $wrp; when that is over, edit the text and run this again$kept"
+    return 0
+  fi
   if gh issue edit "$wn" --repo "$wrp" --remove-label blocked >/dev/null 2>&1 8>&-; then said+="; \`blocked\` removed$kept"
   else said+="; \`blocked\` could not be removed; run this again"; fi
 }
@@ -887,8 +958,9 @@ link_decision() {
 link_waiting() {
   local refs r wrp wn info said out="" l done_="" failed="" lined="" unlined="" public="" waits
   refs=$(printf '%s\n' "$1" | awk 'NF && !seen[$0]++')
-  [[ -n "$refs" ]] || return 0
   touch "$state/decisions.log"
+  hold_step
+  [[ -n "$refs" ]] || return 0
   waits=$(open_waits)
   [[ -n "$d_info" ]] || read_decision || true
   for r in $refs; do

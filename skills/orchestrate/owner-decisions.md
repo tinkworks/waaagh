@@ -77,12 +77,17 @@ other repositories too (#848), and print what holds now for each:
 - It is marked blocked by the decision's issue while another open question there names it, or while
   part of an answer there is open (`--open`). That part stays open, and `needs-decision` with it, until the
   rest is recorded under the same id: `answer --id rN` with the new words, or `record --id rN`.
+- An answer that holds the work back ("not yet, after the release") needs `--keep-blocked`, on `record` or
+  `answer`: the script can't tell it from a "go". The issue keeps `blocked`, or gets it, and stays held whatever
+  else is answered. When the owner lets it start, record that on the same issue with `--lift-hold`.
 - Otherwise the answer unblocks it. `blocked` comes off when no open question names it and
   `open-blockers.sh` finds nothing else. A `blocked_by` link to the decision's issue comes off when that
   issue is only the decision (titled "decision: …", or labelled `decided`) or the script made the link.
   Questions of every repository in the state folder count, because one may block another repository's issue.
   A question that `decision-queue.sh` holds and nobody has asked yet counts as open: `--queue FILE` names the
   queue, and the ones issue-triage keeps in the state folder are read without it.
+  `blocked` also stays when the issue's body, or a comment that counts, says "Blocked by" something that is no
+  issue of its repository, such as an upstream release. The line quotes it: edit the text when it is over.
   A link to an issue with work of its own stays, and `blocked` with it: the line says so, for you to judge.
 
 Run the same command again when a line says so: it changes only what is missing. A link that GitHub refused
@@ -135,7 +140,7 @@ see it.
 
 The record is what `issue-close.sh --as completed` accepts as the owner's yes under `owner-only`, so
 record only an actual yes-to-close as a closing decision; a "not yet" is recorded too, with the
-condition, and the issue stays open.
+condition and `--keep-blocked`, and the issue stays open.
 
 `decisions.md` keeps one line per open question, with the recommendation in its own field:
 
@@ -199,7 +204,7 @@ the name you expect; `answer` refuses any other:
 
 ```bash
 "$SCRIPTS/decision.sh" answer --id rN --from "<session>" --said "<owner's exact words>" \
-  --covers "<scope>" [--open "<what is still open>"] [--date YYYY-MM-DD]
+  --covers "<scope>" [--open "<what is still open>"] [--keep-blocked] [--date YYYY-MM-DD]
 "$SCRIPTS/decision.sh" answer --id rN --from "<session>" --chose "<option>" --covers "<scope>"   # no exact words
 ```
 

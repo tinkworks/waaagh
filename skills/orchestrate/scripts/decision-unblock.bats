@@ -5,7 +5,7 @@
 # decision-queue.sh add, ask through the decision session, decision.sh answer --said, mark.
 # The fake gh keeps its state in $FX, per issue N of o/r (other repositories: N prefixed with the
 # repository's name and "."): labels-N, title-N, body-N, parent-N ("OWNER/REPO/issues/M"), deps-N (database ids
-# that block it), closed-N, pr-N, comments-N. An issue's database id is N + 1000 (N + 5000 in another repository).
+# that block it), closed-N, pr-N, comments-N, rest-comments-N (its comments as REST gives them). An issue's database id is N + 1000 (N + 5000 in another repository).
 # unreadable-N and broken-N fail its read (404, 502), no-label-N every label it is given, no-comment-N every comment, and a file fail-WRITE (sub, dep, undep,
 # close) fails that write, with its text for the error (default: a 502). $FX/private makes o/r private. Every write is a line of $FX/writes. Run: bats scripts/decision-unblock.bats
 
@@ -34,8 +34,8 @@ issue() {
   [ ! -e "$FX/closed-$1" ] || st=closed
   [ ! -s "$FX/deps-$1" ] || deps=$(grep -c . "$FX/deps-$1")
   jq -n --argjson n "$n" --argjson id "$((base + n))" --argjson l "$(labels "$1")" --arg st "$st" --arg t "$(text "title-$1" "issue $n")" \
-    --arg b "$(text "body-$1")" --arg p "$(text "parent-$1")" --argjson d "$deps" --arg pr "$(ls "$FX/pr-$1" 2>/dev/null)" '
-    {id: $id, number: $n, title: $t, body: $b, state: $st, labels: $l, comments: 0,
+    --argjson rc "$(text "rest-comments-$1" '[]' | jq length)" --arg b "$(text "body-$1")" --arg p "$(text "parent-$1")" --argjson d "$deps" --arg pr "$(ls "$FX/pr-$1" 2>/dev/null)" '
+    {id: $id, number: $n, title: $t, body: $b, state: $st, labels: $l, comments: $rc,
      parent_issue_url: (if $p == "" then null else "https://api.github.com/repos/" + $p end),
      issue_dependencies_summary: {total_blocked_by: $d}} + (if $pr == "" then {} else {pull_request: {}} end)'
 }
@@ -76,6 +76,7 @@ case "$*" in
       jq -s --arg l "$(sed 's/.*labels=//; s/&.*//' <<<"$2")" '[.[] | select(any(.labels[]; .name == $l))]' ;;
   "api repos/"*/dependencies/blocked_by*) k=$(key "$2")
     while read -r id; do if [ "$id" -ge 5000 ]; then issue "x.$((id - 5000))"; else issue "$((id - 1000))"; fi; done < <(text "deps-$k" | grep . || true) | jq -s . ;;
+  "api repos/"*/issues/*/comments*) text "rest-comments-$(key "$2")" '[]' ;;
   "api repos/"*/issues/*) k=$(key "$2"); [ ! -e "$FX/unreadable-$k" ] || fail "Not Found (HTTP 404)"
     [ ! -e "$FX/broken-$k" ] || fail "Server Error (HTTP 502)"; issue "$k" ;;
   "issue view"*)
@@ -462,6 +463,99 @@ held() { grep -q '"blocked"' "$FX/labels-$1" && [ -s "$FX/deps-$1" ]; }
   echo "You have exceeded a secondary rate limit (HTTP 403)" >"$FX/fail-sub"
   rec
   [[ "$output" == *"- #31: could not be made a sub-issue of #12; run this again"* ]]
+}
+
+# on N: issue N has the label blocked.
+on() { grep -q '"blocked"' "$FX/labels-$1"; }
+
+@test "an answer that holds the work back keeps blocked, on a rerun and after other answers, until it is lifted (#848)" {
+  line "#31 #32"
+  echo "- [ ] #12 which log level? — info / debug — recommend: info — blocks #31 — meanwhile: info" >>"$ST/decisions.md"
+  no() { run d record --issue 12 --question "which retry cap?" --text "not yet, after the release" "$@"; }
+  no --keep-blocked
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"- #31: sub-issue of #12; blocked by #12; held back by the decision on #12: "*"--lift-hold; still waits for an answer on #12"* ]]
+  # One without the label gets it.
+  [[ "$output" == *$'--lift-hold; labelled `blocked`\n'* ]]
+  on 31; on 32
+  before=$(writes)
+  no
+  [[ "$output" == *"- #32: sub-issue of #12; held back by the decision on #12"* ]]
+  no --keep-blocked
+  [ "$(writes)" = "$before" ]
+  [ "$(grep -c $'\theld\t' "$ST/decisions.log")" -eq 1 ]
+  # Neither the other question there nor a decision elsewhere frees it.
+  run d record --issue 12 --question "which log level?" --text info
+  [[ "$output" == *"- #31: sub-issue of #12; still blocked by #12; held back by the decision on #12"* ]]
+  run d record --issue 13 --text yes --blocks "#31"
+  [[ "$output" == *"held back by the decision on #12"* ]]
+  run "$SCRIPTS/decision.sh" record --repo o/x --issue 5 --text yes --blocks "o/r#31"
+  [[ "$output" == *"- o/r#31: "*"held back by the decision on o/r#12"* ]]
+  on 31
+  # The go, for one issue and then for the rest.
+  run d record --issue 12 --text "go for 31" --blocks "#31" --lift-hold
+  [[ "$output" == *'- #31: sub-issue of #12; no longer blocked by #12; `blocked` removed'* ]]
+  on 32
+  run d record --issue 12 --text "go" --lift-hold
+  [[ "$output" == *'- #32: sub-issue of #12; `blocked` removed'* ]]
+  before=$(writes)
+  run d record --issue 12 --text "go" --lift-hold
+  [[ "$output" == *$'\n- #32: sub-issue of #12\n'* ]]
+  no --keep-blocked # the old one again: it holds nothing any more
+  [[ "$output" != *"held back"* ]]
+  [ "$(writes)" = "$before" ]
+}
+
+@test "a relayed not yet holds the work back, and the go to a later question lifts it (#848)" {
+  name_it
+  echo '[{"name":"blocked"}]' >"$FX/labels-32"
+  ask() { d send --issue 14 --question "$1" --option "yes: x" --option "no: y" --blocks "#32" --meanwhile m >/dev/null; }
+  ask "start the migration?"
+  run ans r1 "not yet" all --keep-blocked
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"- #32: sub-issue of #14; held back by the decision on #14"* ]]
+  run ans r1 "not yet" all
+  [[ "$output" == "already recorded: r1"*"held back by the decision on #14"* ]]
+  on 32
+  ask "start the migration now?"
+  run ans r2 "go" all
+  [[ "$output" == *"held back by the decision on #14"* ]]
+  on 32
+  run ans r2 "go" all --lift-hold
+  [[ "$output" == "already recorded: r2"*'- #32: sub-issue of #14; `blocked` removed'* ]]
+  run ans r1 "not yet" all
+  [[ "$output" != *"held back"* ]]
+}
+
+@test "--keep-blocked and --lift-hold: what they can't do is said or refused, and record takes no --open (#848)" {
+  run d record --issue 12 --text three --keep-blocked
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"--keep-blocked holds nothing"* ]]
+  run d record --issue 12 --text three --lift-hold --blocks "#31"
+  [[ "$output" == *"--lift-hold frees nothing"* ]]
+  run d record --issue 12 --text three --keep-blocked --lift-hold
+  [ "$status" -eq 2 ]
+  run d sent --keep-blocked
+  [ "$status" -eq 2 ]
+  run d record --issue 12 --text three --open more
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--keep-blocked"* ]]
+}
+
+@test "blocked stays on an issue whose text says it is blocked by something without an issue (#848)" {
+  line "#31 #32"
+  echo '[{"name":"blocked"}]' >"$FX/labels-32"
+  echo '[{"body":"Blocked by the upstream 2.0 release\r\n","author_association":"OWNER","user":{"login":"o"}}]' >"$FX/rest-comments-31"
+  echo "Blocked by: none" >"$FX/body-32"
+  rec
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'- #31: sub-issue of #12; keeps `blocked`: its text says it is blocked by "the upstream 2.0 release", which is no issue of o/r'* ]]
+  [[ "$output" == *$'\n- #32: sub-issue of #12; `blocked` removed\n'* ]]
+  on 31
+  # A stranger's comment holds nothing.
+  sed -i.bak 's/OWNER/NONE/' "$FX/rest-comments-31"
+  rec
+  [[ "$output" == *'- #31: sub-issue of #12; `blocked` removed'* ]]
 }
 
 @test "--new-issue: a decision without an issue gets one, closed as decided, once (#848)" {

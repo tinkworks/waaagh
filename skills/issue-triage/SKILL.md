@@ -89,7 +89,8 @@ first, both sides of a link included, and skips what a person has changed since 
   issue: `needs-decision`. If the question has no issue, propose one, "decision: …", with the recommended
   default.
 - **Evidence.** A claim about speed, size, cost or flakiness without a number, command or commit:
-  `needs-evidence`, with a comment that names the one measurement that would settle it.
+  `needs-evidence`, with a comment that names the one measurement that would settle it. "Research" makes
+  measurements that no issue asks for yet.
 - **Plan.** A clear goal and no `Done when`: `needs-plan`, unless the fix is obvious.
 
 ## Finished and duplicate issues
@@ -120,6 +121,48 @@ and closed issues first. None is a good answer.
 
 Write short, plain sentences, the result first: `## What`, `## Why`, `## Done when` (checkboxes),
 `## Relations`. A bug has the steps, what was expected, what happened, and the commit.
+
+## Research
+
+Only when the user asks for it, or has it in their schedule. Each pass measures one repository's tool on
+that repository's own commit, and drafts an issue only when the number shows a gap. It files nothing.
+
+`STATE/research.md` has the rotation. Its table is the end of the file, and a result is a new row:
+
+```text
+| Repository | Tool | Commit | Date | Result |
+| --- | --- | --- | --- | --- |
+| OWNER/REPO | its tool | - | - | - |
+| OWNER/REPO | its tool | <40 characters> | 2026-01-31 | no gap: 1.2 s, median of 5, limit 2 s (README.md); <command>; <machine> |
+```
+
+A row with three `-` puts a repository in the rotation. Write those yourself, with the repositories and
+tools the user names; `research --record` writes the rest. In a cell, `|` is `\|`.
+
+1. **What is next.** `python3 -I "$T" research "$OUT" --rotation "$STATE/research.md"`, on a fresh snapshot.
+   It names the repository measured longest ago and prints its earlier results. It skips one with an open
+   issue about speed (a label in `speed_labels`, or a title that says so), and says which issue.
+   Exit 75: `host-load.sh` holds. Measure nothing, and try at the next pass. Exit 4: the load couldn't be
+   read. Measure nothing, and tell the user.
+2. **Choose the measure and its limit before you measure.** Read the earlier results, and what the
+   repository promises: a budget, a benchmark's floor, a number in its docs. The limit is one of those,
+   or an earlier result on the same machine. With neither, use this first result as the limit: it is the baseline.
+   Smaller is better: seconds, bytes, calls.
+3. **Measure.** In a worktree of the default branch's commit, build first, through orchestrate's
+   `gate-slot.sh`. Run `../orchestrate/scripts/host-load.sh` again after the build: on anything but
+   `ADMIT`, stop. Then time the command at least 3 times, one after the other. Run only
+   repositories the user trusts: this runs their code.
+4. **Record.** Write the result as JSON:
+   ```json
+   {"repo": "OWNER/REPO", "commit": "<40 characters>", "command": "tool check .", "runs": [3.1, 3.0, 3.2],
+    "unit": "s", "limit": 2, "limit_from": "README.md, \"Speed\"", "machine": "Apple M4, 10 CPUs, 32 GB, macOS 26.1"}
+   ```
+   `python3 -I "$T" research "$OUT" --rotation "$STATE/research.md" --record result.json --draft "$OUT/research.json"`
+   adds the row, and refuses a draft file that exists. It writes that plan fragment only when the median is above the limit, with
+   the command, commit, machine and numbers in the issue. These become public: no host name, user name
+   or home path in them.
+5. **Propose.** Give the fragment to `merge` with the others ("The loop", step 6), and ask as always. Don't
+   propose again what `state.md` says was rejected. No gap: the row is the result, and nothing is filed.
 
 ## Decisions nobody asked
 
@@ -243,6 +286,7 @@ Optional, as JSON. `repos` overrides the rest for one repository. The defaults a
   "epic_labels": ["epic", "tracking"],
   "bot_labels": ["main-red", "dependencies"],
   "skip_labels": ["main-red"],
+  "speed_labels": ["performance", "bench-regression"],
   "repos": {"OWNER/REPO": {"types": ["bug", "feature"]}}
 }
 ```

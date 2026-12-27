@@ -15,11 +15,14 @@ mod fifo;
 mod sys;
 mod wrapper;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use waaagh_builds::protocol::{ClientMsg, Entry, GrantId, ServerMsg, Target};
+use waaagh_builds::summary::Summary;
 use waaagh_builds::{EXIT_UNAVAILABLE, EXIT_USAGE};
 
+use anyhow::Context as _;
 use client::Conn;
 
 #[derive(clap::Args, Debug)]
@@ -64,6 +67,16 @@ enum Command {
         json: bool,
         #[command(subcommand)]
         edit: Option<HistoryEdit>,
+    },
+    /// What the daemon's log says: grants, how long they waited and for what, how busy the cores were,
+    /// and how many builds ran without a grant. Reads the files, so it needs no daemon.
+    Summary {
+        /// Only what happened in the last T (`24h`, `30m`); default: all of the log.
+        #[arg(long, value_name = "T", value_parser = crate::cmd::duration)]
+        since: Option<Duration>,
+        /// The numbers as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Stop the daemon.
     Shutdown {
@@ -121,6 +134,8 @@ pub(super) struct Paths {
     sock: PathBuf,
     js: PathBuf,
     history: PathBuf,
+    /// What happened, a JSON line each: the daemon appends to it, and the scripts their `ungranted`.
+    events: PathBuf,
 }
 
 impl Paths {
@@ -129,7 +144,15 @@ impl Paths {
             std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from).join(".claude").join("orchestrate")
         });
         let dir = root.join("build-daemon");
-        Paths { lock: dir.join("lock"), sock: dir.join("sock"), js: dir.join("js"), history: dir.join("history.jsonl"), dir, state: root }
+        Paths {
+            lock: dir.join("lock"),
+            sock: dir.join("sock"),
+            js: dir.join("js"),
+            history: dir.join("history.jsonl"),
+            events: dir.join("events.jsonl"),
+            dir,
+            state: root,
+        }
     }
 }
 
@@ -146,6 +169,10 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<i32> {
             Ok(one(&paths, &ClientMsg::Forget { key, over_mb }, json).await)
         }
         Command::History { repo, key, json, edit: None } => Ok(one(&paths, &ClientMsg::History { repo, key }, json).await),
+        Command::Summary { since, json } => {
+            print!("{}", summary(&paths.events, since, waaagh_core::clock::Clock::unix(&waaagh_core::clock::System), json)?);
+            Ok(0)
+        }
         Command::Shutdown { when_idle } => Ok(one(&paths, &ClientMsg::Shutdown { when_idle }, false).await),
         Command::Uninstall => Ok(agent::uninstall()),
     }
@@ -227,6 +254,17 @@ async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
     0
 }
 
+/// The summary of `events` and of the file it was before it was last cut, over the last `since` before `now`.
+fn summary(events: &Path, since: Option<Duration>, now: Duration, json: bool) -> anyhow::Result<String> {
+    let read = |file: &Path| match std::fs::read_to_string(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        got => got.with_context(|| file.display().to_string()),
+    };
+    let (older, newer) = (read(&daemon::events_before(events))?, read(events)?);
+    let s = Summary::of(older.lines().chain(newer.lines()), since.map(|d| now.saturating_sub(d).as_secs_f64()));
+    Ok(if json { format!("{}\n", serde_json::to_string(&s)?) } else { s.to_string() })
+}
+
 fn print_entry(e: &Entry) {
     let pos = e.position.map_or_else(String::new, |p| format!(" #{p}"));
     let why = e.reason.as_deref().map_or_else(String::new, |r| format!(": {r}"));
@@ -254,6 +292,21 @@ mod tests {
         want.sort();
         want.dedup();
         assert_eq!(have, want);
+    }
+
+    #[test]
+    fn a_summary_reads_the_cut_log_too_and_needs_none() {
+        let dir = waaagh_testkit::Scratch::new("build-summary");
+        let events = dir.join("events.jsonl");
+        let at = Duration::from_secs(1000);
+        let said = |since: Option<u64>, json| summary(&events, since.map(Duration::from_secs), at, json).expect("summary");
+        assert_eq!(said(None, false), "no builds recorded\n");
+        let grant = |at: u32| format!("{{\"at\":{at},\"event\":\"granted\",\"id\":\"a-{at}\",\"waited_s\":{at}}}\n");
+        std::fs::write(dir.join("events.1.jsonl"), grant(100)).expect("write");
+        std::fs::write(&events, grant(900)).expect("write");
+        assert!(said(None, false).starts_with("2 grants in 0.2 h; 0 gave up waiting\n"), "{}", said(None, false));
+        let v: serde_json::Value = serde_json::from_str(&said(Some(200), true)).expect("json");
+        assert_eq!((v["grants"].as_u64(), v["wait_p50_s"].as_f64()), (Some(1), Some(900.0)), "{v}");
     }
 
     #[test]

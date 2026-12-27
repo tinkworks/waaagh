@@ -129,8 +129,8 @@ the queue's head, and never starts an `alone` drain: there is no one to start th
 
 One table in `waaagh-builds`, served to the CLI and, from milestone 5, to MCP (stdio, the
 template's method table). **MCP is read-only plus `cancel` and `uninstall`**: an agent can't hold a
-connection open or know a PID, so it asks through `waaagh build run` in its shell. `uninstall` is
-the one row the CLI does itself, without the daemon (`ops::LOCAL`).
+connection open or know a PID, so it asks through `waaagh build run` in its shell. `summary` and
+`uninstall` are the rows the CLI does itself, without the daemon (`ops::LOCAL`).
 
 | Op | CLI | MCP tool | In | Out |
 |---|---|---|---|---|
@@ -142,6 +142,7 @@ the one row the CLI does itself, without the daemon (`ops::LOCAL`).
 | `queue` | `waaagh build queue [--json]` | `build_queue` | | every grant and waiter; the cores promised, granted and used; who crowds the host; the daemon's own cost |
 | `history` | `waaagh build history [--repo R]` | `build_history` | `repo`, `key` | learned time and peak per key, in as many lines as it takes |
 | `forget` | `waaagh build history forget KEY [--over-mb N]` | (none) | `key`, `over_mb` | how many runs went; what waits or runs under the key gets its peak anew |
+| `summary` | `waaagh build summary [--since T]` | `build_summary` | `since` | grants, their waits and what they waited for, how busy the cores were, builds without a grant |
 | `shutdown` | `waaagh build shutdown [--when-idle]` | (none) | `when_idle` | `ok` |
 | `uninstall` | `waaagh build uninstall` | `build_uninstall` | | the launchd agent booted out and its plist deleted, or "nothing to remove"; exit 0 |
 
@@ -324,11 +325,30 @@ the limit and a grant runs; it is off by default because it saves few threads an
 
 **To compare with the simulation**, the daemon appends what happens to `build-daemon/events.jsonl`, in the state
 directory so that it outlives a restart of the host, a JSON line each with `at` in Unix seconds: `started`, `granted`
-(lane, cores, seconds waited), `ended` (cores, wall, wait, CPU, core-seconds held, peaks), `expired`, `gave_back`, `grew`,
-`crowded`, `crowded_named`, `crowded_over`, `unread`, `left_running`, `forgot`, and every 30 s while builds run or wait `load`: cores promised, granted, used, busy and used outside, the
+(lane, key, cores, and the wait as below), `ended` (lane, key, cores, wall, wait, CPU, core-seconds held, peaks, exit status), `expired` (lane, key, wait, last reason), `gave_back`, `grew`,
+`crowded`, `crowded_named`, `crowded_over`, `unread`, `left_running`, `forgot`, and every 30 s while builds run or wait `load`: the host's cores, and the cores promised, granted, used, busy and used outside, the
 load, and how many run and wait. Past 10 MB it becomes `events.1.jsonl`. `replay live EVENTS` prints them in the
 simulation's numbers. `history.jsonl` has each run's end time, wait, lane and core-seconds held too. "Used" reads low
 for short builds, by about half for builds of 3 s.
+
+**How long builds waited, and for what** (waaagh#856): a `granted` line has `waited_s`; `waited_for_s`, its
+seconds by cause, which add up to it; and the `cause` that held it longest, with the last `reason` that
+said so (both null for a build that didn't wait). The causes are `cores`, `memory`, `disk`, `serial`,
+`resource`, `alone` (an alone run holds, drains or came first), `outside-load`, `halted`, `start-gap`,
+`measuring` (the daemon's first 10 s), `disconnected` and `retry` (the cores couldn't be handed over). Every grant's end is an `ended` line. Its
+`exit_code` is null when nobody saw it: the wrapper was killed, or the command never started (then
+`"started": false`). An adopted build's line has `"adopted": true` and counts from the adoption.
+
+A build that asked and got no grant leaves nothing with the daemon, so the scripts write it: with the flag on, one
+that goes to their own slots appends `ungranted` with `by` (the script) and `why`: `unavailable`, `silent`
+(stopped answering), `late` (the client outlived its `--wait`), `no-run` (the client ended without running it), `no-binary`,
+`no-temp`, or `no-adapter` (Gradle, Xcode and fastlane, which the daemon doesn't schedule yet). A build
+outside the scripts, or with the flag off, is not counted.
+
+`waaagh build summary [--since 24h] [--json]` adds the log up, the file before the last cut included: grants, median and
+95th percentile wait, what builds waited for, ends and errors, how busy the cores were while builds ran or waited (the mean of
+the `load` lines), and how many builds ran without a grant. It reads the files, so it needs no daemon. The wait numbers are of
+granted builds; those that gave up are counted beside them.
 
 A waiter memory holds is passed by at most 3 grants (`mem_pass_max`, waaagh#830 and #852). Every
 grant that starts while memory holds a waiting build counts, whatever its place in the order: a

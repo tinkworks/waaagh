@@ -242,7 +242,7 @@ to the hosted service.
 | `waaagh devup up\|down\|ps\|logs\|restart\|env` | the local stack in [docker-compose.yml](docker-compose.yml) |
 | `waaagh scaffold crate\|command <name>` | generate a new crate or subcommand (`--dry-run`; never overwrites) |
 | `waaagh inspect --scenario steady\|bursty\|noisy` | the event bus under load, as a streaming report |
-| `waaagh build serve\|run\|status\|queue\|cancel\|history\|shutdown\|uninstall` | the local build scheduler: its daemon, commands run in its grants, and removing its launchd agent ([docs/build-scheduler.md](docs/build-scheduler.md)) |
+| `waaagh build serve\|run\|status\|queue\|cancel\|history\|summary\|shutdown\|uninstall` | the local build scheduler: its daemon, commands run in its grants, and removing its launchd agent ([docs/build-scheduler.md](docs/build-scheduler.md)) |
 
 ### API
 

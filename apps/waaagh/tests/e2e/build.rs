@@ -288,6 +288,65 @@ fn callers_that_name_no_cores_share_1_2_times_the_host() {
     assert!(run["ended_unix"].is_u64() && run["waited_s"].is_number() && run["held_core_s"].is_number(), "{run}");
 }
 
+/// waaagh#856: the log says of each build what it waited for and how it ended, and `summary` adds it up
+/// with the scripts' `ungranted` lines, whether or not a daemon runs.
+#[test]
+fn the_log_says_why_builds_waited_and_how_they_ended_and_summary_adds_it_up() {
+    let mut h = Host::new("build-summary");
+    let all = ["--tool", "generic", "--cores-min", "8", "--cores-max", "8"];
+    let a = h.run("a", &all, &child("a"));
+    h.env_of("a");
+    let b = h.run("b", &all, &format!("{}; exit 3", child("b")));
+    h.queue_until("b to wait for cores", |q| entry(q, "b").and_then(|e| e["reason"].as_str()).is_some_and(|r| r.contains("cores busy")));
+    let late = h.run("late", &[&all[..], &["--wait", "1s"]].concat(), "true");
+    assert_eq!(exit_code(late), Some(75));
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
+    h.env_of("b");
+    h.stop("b");
+    assert_eq!(exit_code(b), Some(3));
+    // c's wrapper is killed: its end is logged once its group is empty, with no exit status.
+    let c = h.run("c", &all, &child("c"));
+    h.env_of("c");
+    h.queue_until("c to run", |q| entry(q, "c").is_some_and(|e| e["state"] == "running"));
+    c.kill().expect("kill the wrapper");
+    kill_group(h.read("c.pid").and_then(|s| s.trim().parse().ok()).expect("c's pid"));
+    // Not an empty queue: `late` keeps its place for the grace.
+    h.queue_until("c's grant to end", |q| entry(q, "c").is_none());
+
+    let text = h.read("build-daemon/events.jsonl").expect("events");
+    let events: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).expect("a JSON line")).collect();
+    let of = |event: &str, lane: &str| {
+        events.iter().find(|e| e["event"] == event && e["lane"] == lane).unwrap_or_else(|| panic!("{event} of {lane}: {text}")).clone()
+    };
+    let (first, second) = (of("granted", "a"), of("granted", "b"));
+    assert_ne!(first["cause"], "cores", "a found every core free: {first}");
+    assert_eq!(second["cause"], "cores", "{second}");
+    assert!(second["reason"].as_str().is_some_and(|r| r.contains("8 of 8 cores busy, needs 8")), "{second}");
+    assert!(second["key"].as_str().is_some_and(|k| k.contains("generic")), "{second}");
+    let (waited, held) = (second["waited_s"].as_f64().expect("a wait"), second["waited_for_s"].as_object().expect("causes"));
+    let sum: f64 = held.values().filter_map(Value::as_f64).sum();
+    assert!((sum - waited).abs() < 0.01 && waited > 1.0, "the causes add up to the wait: {second}");
+    let expired = of("expired", "late");
+    assert!(expired["waited_s"].as_f64().is_some_and(|w| w >= 1.0) && expired["reason"].is_string(), "{expired}");
+    let ends = ["a", "b", "c"].map(|l| of("ended", l)["exit_code"].as_i64());
+    assert_eq!(ends, [Some(0), Some(3), None], "{text}");
+
+    h.stop_daemon();
+    let mut log = std::fs::OpenOptions::new().append(true).open(h.path("build-daemon/events.jsonl")).expect("events");
+    std::io::Write::write_all(&mut log, b"{\"at\":1800000000,\"event\":\"ungranted\",\"by\":\"gate-slot.sh\",\"why\":\"unavailable\"}\n")
+        .expect("append");
+    let out = h.build(&["summary", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let s: Value = serde_json::from_slice(&out.stdout).expect("json");
+    let n = |k: &str| s[k].as_u64();
+    assert_eq!((n("grants"), n("expired"), n("ungranted"), s["ungranted_pct"].as_f64()), (Some(3), Some(1), Some(1), Some(25.0)), "{s}");
+    assert_eq!((n("ended"), n("failed"), n("exit_unknown"), n("not_ended")), (Some(3), Some(1), Some(1), Some(0)), "{s}");
+    assert_eq!((s["cores"].as_f64(), s["busy_pct"].as_f64()), (Some(8.0), Some(0.0)), "the busy file says 0: {s}");
+    let said = String::from_utf8(h.build(&["summary"]).stdout).expect("utf-8");
+    assert!(said.contains("wait: median ") && said.contains("ran without a grant: 1 (25.0%): unavailable 1"), "{said}");
+}
+
 /// A script that holds cores and uses none gives them to a build that waits, in the daemon's count
 /// and in the FIFO of one that has it, and keeps one.
 #[test]

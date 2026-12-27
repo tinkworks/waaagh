@@ -246,6 +246,7 @@ load travel-cycle-common
   # A verdict at the head: no second review, and a stale PR never merges.
   : >"$FX/calls"; app_status "$H40" success
   echo "x	43	ship	$B40	-" >"$FX/ledger-43"
+  jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-43.json"
   run cyc
   [ "$status" -eq 0 ]
   [ "$(calls 'labels[]=cloud-review')" -eq 0 ]

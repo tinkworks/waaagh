@@ -68,8 +68,8 @@
 #               green), App status success at the head (newer than any answered thread the row
 #               counts: pr-ready.sh answered:<time>), latest ledger verdict ship, no repair in
 #               flight, not held: app-broker.sh merge
-#   5 review    READY PRs, and PRs otherwise READY but held until review-ship (a repair's hold),
-#               with no App status at the head (or none newer than an answered thread), no
+#   5 review    READY PRs, and PRs otherwise READY but held until review-ship (a repair's hold)
+#               or SKIP review:stale (the head moved past its ship verdict), with no App status at the head (or none newer than an answered thread), no
 #               worker's label or mark and no review asked for at that head in the last hour: add
 #               cloud-review
 #   6 repair    BLOCK PRs with a failing check or a conflict; PRs SKIP review:stale or

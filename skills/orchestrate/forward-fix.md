@@ -39,6 +39,31 @@ is the whole gate. The state of the default branch is not part of it:
 - A known flake re-runs once (`main-health.sh --auto-rerun`, `triage-tick.sh rerun`); a second
   failure is a real red and goes to the fix lane.
 
+## The line that names what a fix is for
+
+A pull request that fixes or reverts merged work names that work's pull request (#850), so that how
+often a change needed a fix afterwards can be counted, not guessed from titles:
+
+```text
+Fixes-PR: OWNER/REPO#N
+Reverts: OWNER/REPO#N
+```
+
+It is alone on its line, with the repository always written out; several pull requests are several
+lines. The exact form is in `scripts/_fix_line.sh`, beside the `Decision:` line's (`owner-decisions.md`);
+`fix-line.sh format` prints it and `fix-line.sh parse` reads it. A revert made with GitHub's button
+says `Reverts OWNER/REPO#N` in its body, which counts as it is. Who writes it:
+
+- **A review's follow-up issue** names the reviewed pull request: `review-followup.sh file` writes the
+  line, and the shepherd does for a pull request that merged with findings open.
+- **The red-main report**, the comment that says which change broke main, names that change's pull
+  request. No line when the cause is not one pull request, or is not known.
+- **The lane that fixes it** copies the line from the issue into its pull request's body, or writes it
+  when the issue has none. Only a line by a trusted author counts there, as for a decision.
+- **A repair** adds it to a pull request that lacks it. Fixing a pull request that is still open needs no line.
+
+Never name a private repository's pull request in a public one.
+
 ## Verify the fix on its branch, one job at a time
 
 Every post-merge job also has its own `workflow_dispatch` workflow that runs only that job, so the

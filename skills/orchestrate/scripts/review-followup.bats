@@ -189,6 +189,7 @@ JSON
   [[ "$body" == *$'> P2: the loop drops the last page\n> second line'* ]]
   [[ "$body" == *"Root cause: cursor off by one"* ]]
   [[ "$body" == *"<!-- waaagh:followup pr=7 thread=PRRT_later -->" ]]
+  [ "$("$SCRIPTS/fix-line.sh" parse "$FX/created-body")" = "fixes o/r#7" ]   # #850
   [[ "$(jq -r '.[0]' "$FX/replies.json")" == "follow-up #101"* ]]
   [ -f "$FX/resolved" ]
   [ "$(cat "$FX/labels")" = cloud-ready ]
@@ -198,6 +199,12 @@ JSON
   [[ "$output" == *"already-filed #101"* ]]
   [ "$(grep -c create "$FX/writes")" -eq 1 ]
   [ "$(grep -c reply "$FX/writes")" -eq 1 ]
+}
+
+@test "file --title: a note that opens a code block does not hide the Fixes-PR line (#850)" {
+  run rf file --pr 7 --thread PRRT_later --title "Last page dropped" --note '```'
+  [ "$status" -eq 0 ]
+  [ "$("$SCRIPTS/fix-line.sh" parse "$FX/created-body")" = "fixes o/r#7" ]
 }
 
 @test "file --title: without a journal the marker on a recent issue prevents a second filing" {
@@ -216,6 +223,7 @@ JSON
   [[ "$output" == *"appended #40"* ]]
   [[ "$output" == *"route=needs-local:research (kept)" ]]
   [[ "$(jq -r '.[0]' "$FX/icomments.json")" == "Same root cause, from a later-round review thread on #7 (Add a)."*"<!-- waaagh:followup pr=7 thread=PRRT_later -->" ]]
+  [ "$(jq -r '.[0]' "$FX/icomments.json" | "$SCRIPTS/fix-line.sh" parse)" = "fixes o/r#7" ]
   [[ "$(jq -r '.[0]' "$FX/replies.json")" == "follow-up #40"* ]]
   run ! grep -q edit "$FX/writes"
   run rf file --pr 7 --thread PRRT_later --append 40

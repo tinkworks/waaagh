@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use waaagh_builds::adapter::{self, Context};
 use waaagh_builds::history::{self, History, Key, Peak, Run};
 use waaagh_builds::protocol::{self, Adopt, ClientMsg, GrantId, Kind, LineBuf, Request, ServerMsg, Target, Tool};
-use waaagh_builds::sample::GroupSampler;
+use waaagh_builds::sample::{self, GroupSampler};
 use waaagh_builds::sched::{self, Cancelled, Cause, Config, GrantObservation, Holder, Observation, Reason, Spec, State, TokenMove, Why};
 use waaagh_builds::waits::Waits;
 use waaagh_core::clock::{Clock, SharedClock};
@@ -768,6 +768,13 @@ impl Daemon {
         self.deadlines.insert(id.clone(), now + wait);
         self.admit(now);
         if self.state.waiters().iter().any(|w| w.id == id) {
+            // An idle daemon reads no process table, and this answer is the one the client prints: it
+            // must name who holds the memory. Not given to the sampler, whose tables are a tick apart.
+            if self.state.mem_holders().is_empty()
+                && let Ok(table) = kae_spectra_proc::snapshot()
+            {
+                self.state.set_mem_holders(sample::mem_holders(&table));
+            }
             let entries = self.state.entries(now);
             let e = entries.iter().find(|e| e.id == id);
             self.send(
@@ -1006,6 +1013,7 @@ impl Daemon {
                 Err(e) => tracing::debug!(error = %e, "build.sample.process_table"),
             }
         }
+        self.state.set_mem_holders(self.sampler.mem_holders());
         let mut obs = Observation { mem_available_mb: self.memory.available_mb(), load1: self.load1(), ..Observation::default() };
         for g in self.state.grants() {
             let fifo_bytes = self.fifos.get(&g.id).map(Fifo::len);

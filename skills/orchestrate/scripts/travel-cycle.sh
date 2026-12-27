@@ -599,6 +599,8 @@ done <<<"$rows"
 # A repair holds its PR until a review says ship (review-ledger.sh repair: hold until review-ship),
 # and pr-ready.sh shows a held PR as SKIP. Such a PR, otherwise READY, is exactly what this step
 # must review: skipping it would leave the hold waiting on a review that is never asked for.
+# So is a PR whose head moved past its ship verdict (SKIP review:stale), otherwise READY: a repair
+# whose cloud-repair label a person added sets no hold, and nor does any other push after a ship.
 review_held=$(orch_run hold.sh list --repo "$repo" 2>/dev/null | awk -F'\t' '$2 == "review-ship" { print $1 }' || true)
 # review_asked N HEAD STATUS_TIME: asked for at HEAD in the last hour, with no App status since. A worker
 # takes cloud-review off before it puts cloud-reviewing on, so for a moment (for good, if it died there)
@@ -612,6 +614,7 @@ while IFS=$'\t' read -r n verdict head _ _ detail judged; do
   ((reviews < review_cap)) || break
   [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
   if [[ "$verdict" == SKIP && "$detail" == "hold ready-but-skipped"* ]] && grep -qx "$n" <<<"$review_held"; then :
+  elif [[ "$verdict" == SKIP && "$detail" == "review:stale ready-but-skipped"* ]]; then :
   elif [[ "$verdict" != READY ]]; then continue; fi
   pr_worker "$n" && continue
   # No App verdict at the head, or (an answered thread) none newer than the newest answer: a reply

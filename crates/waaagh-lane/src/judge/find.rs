@@ -6,6 +6,7 @@ use super::{At, Judge, Val, Weight, tools};
 const MATCH: &str = ".match";
 
 impl Judge<'_> {
+    #[expect(clippy::too_many_lines, reason = "find's arguments in the order it reads them: starts, tests, actions")]
     pub(crate) fn find_command(&mut self, args: &[Val], at: &At, git_env: bool) {
         let mut i = 0;
         let mut follow = false;
@@ -173,6 +174,7 @@ impl Judge<'_> {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "xargs's options, then one arm per command it may run")]
     pub(crate) fn xargs(&mut self, args: &[Val], at: &At, git_env: bool) {
         let mut i = 0;
         let mut replace: Option<String> = None;
@@ -223,7 +225,7 @@ impl Judge<'_> {
                 self.find("ls-xargs-kill", Weight::Deny, "xargs kill: kill only the PIDs you recorded, by number");
             }
             "rm" if rec => {
-                self.find("ls-xargs-rm-r", Weight::Deny, "xargs rm -r: the paths come from its input; list them and delete literal paths")
+                self.find("ls-xargs-rm-r", Weight::Deny, "xargs rm -r: the paths come from its input; list them and delete literal paths");
             }
             "mv" => self.find("ls-xargs-move", Weight::Unread, "xargs mv: the paths come from its input"),
             "rm" | "unlink" | "rmdir" | "shred" => {
@@ -272,8 +274,10 @@ impl Judge<'_> {
             "tar" | "bsdtar" | "gtar" if inner.last().is_some_and(|v| input(v) || v.is("-C")) => {
                 self.find("ls-xargs-tar", Weight::Lane, "xargs tar: it unpacks into the folders its input names");
             }
-            // `..` in the input leads out of the folder that is named.
-            "cp" | "install" | "ln" | "ditto" if !self.places.known_lane && !self.places.agent && inner.last().is_some_and(input) => {
+            // The input is the last path, where it writes, and `..` in it leads out of a folder that is named.
+            "cp" | "install" | "ln" | "ditto"
+                if !self.places.known_lane && !self.places.agent && (replace.is_none() || inner.last().is_some_and(input)) =>
+            {
                 self.find("ls-xargs-write", Weight::Unread, format!("xargs {name}: it writes the paths read from its input"));
             }
             _ => {

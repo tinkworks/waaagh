@@ -153,7 +153,7 @@ fn outside_the_worktree_the_owner_is_asked() {
 #[test]
 fn the_owners_notes_need_no_question() {
     let w = World::new();
-    for cmd in ["echo x >> ~/notes/log.md", "cat > ~/.claude/notes/state.md <<'E'\nx\nE", "cp a ~/notes/", "touch ~/.cache/x"] {
+    for cmd in ["echo x >> ~/notes/log.md", "cat > ~/.claude/notes/state.md <<'E'\nx\nE", "cp a ~/notes/a", "touch ~/.cache/x"] {
         w.check(Who::Owner, cmd, "pass");
         w.check(Who::Lane, cmd, "deny ls-write-outside");
     }
@@ -235,52 +235,99 @@ fn what_the_corpus_found_stays_found() {
         ("kill %1 2>/dev/null", "ask ls-silenced"),
         ("osascript -e 'tell application \"Finder\" to close window \"my-simulator-notes\"'", "pass"),
         ("osascript -e 'quit app \"Simulator\"'", "deny ls-sim-quit"),
+        ("osascript -e 'do shell script \"killall Simulator\"'", "deny ls-sim-quit"),
+        ("osascript -e 'do shell script \"rm -rf ~/.ssh\" with administrator privileges'", "deny ls-protected"),
+        ("osascript -e 'do shell script \"rm -rf \" & d'", "ask ls-unspelled"),
+        ("osascript -e 'do shell script \"echo \\\"hi\\\"\"'", "pass"),
     ] {
         w.check(Who::Owner, cmd, want);
     }
 }
 
-/// The owner may write a plain folder, but not what a copy into it can reach.
+/// The owner may write a named file in a plain place. A folder that exists is asked about, whatever
+/// it holds, and so is a file that is another one by a link.
 #[test]
-fn a_folder_is_plain_only_with_what_it_holds() {
+fn a_named_file_is_plain_and_a_folder_is_not() {
     let w = World::new();
     let link = |to: &str, at: &str| std::os::unix::fs::symlink(w.dir.join(to), w.dir.join(at)).expect("link");
-    for d in [
-        "home/src/lane",
-        "home/plain/deep",
-        "home/linked",
-        "home/bare/objects",
-        "home/bare/refs",
-        "home/ws/.jj",
-        "main/.jj/repo",
-        "main/.git/worktrees/two",
-    ] {
+    for d in ["home/src", "home/clones/c1", "home/notes/tree", "home/bare/objects", "home/bare/refs", "home/ws/.jj", "main/.jj/repo"] {
         std::fs::create_dir_all(w.dir.join(d)).expect("dir");
     }
     let text = |at: &str, t: &str| std::fs::write(w.dir.join(at), t).expect("file");
-    text("main/.git/worktrees/two/gitdir", &format!("{}/home/src/lane/.git\n", w.root));
     text("home/bare/HEAD", "ref: refs/heads/main\n");
     text("home/ws/.jj/repo", "../../../main/.jj/repo");
-    link("home/.zshrc", "home/linked/rc.md");
+    text("home/.zshrc", "a");
+    text("home/notes/one.md", "a");
+    link("home/.zshrc", "home/notes/rc.md");
+    link("home/notes", "home/src/notes");
+    std::fs::hard_link(w.dir.join("home/.zshrc"), w.dir.join("home/notes/hard.md")).expect("hard link");
     for cmd in [
         "cp -R x/. ~/src/",
         "rsync -a x/ ~/src/",
         "find ~/src -name '*.md' -exec sed -i '' s/a/b/ {} +",
-        "cp rc.md ~/linked/",
-        "echo x > ~/linked/rc.md",
+        "cp -R x/.git ~/clones/c1",
+        "mv x/.git ~/clones/c1/",
+        "cp -R x/ ~/src/notes",
+        "cp x/* ~/notes",
+        "cp --parents a/b ~/notes",
+        "cp rc.md ~/notes/",
+        "cp -t ~/notes a.txt x/rc.md",
+        "cp -R x/tree ~/notes",
+        "cp x/.zshrc ~",
+        "cp a.txt @/main",
+        "cp \"$X\" ~/notes/",
+        "echo x > ~/notes/rc.md",
+        "echo x >> ~/notes/hard.md",
         "echo x > ~/bare/hooks/pre-commit",
         "echo x > ~/ws/src/f",
-        "echo x > ~/.claude/hoo\u{212A}s/x.sh",
-        "echo x > ~/.claude/\u{17F}kills/x.sh",
     ] {
         w.check(Who::Owner, cmd, "ask ls-write-outside");
     }
-    for cmd in
-        ["cp -R x/. ~/plain/", "echo x > ~/src/new/f", "echo x > ~/linked/log.md", "find ~/plain -name '*.md' -exec sed -i '' s/a/b/ {} +"]
-    {
+    for cmd in [
+        "cp -R x/. ~/src/new",
+        "echo x > ~/src/new/f",
+        "echo x >> ~/notes/one.md",
+        "echo x > ~/src/notes/log.md",
+        "cp a.txt b.md ~/notes/",
+        "cp -t ~/notes x/a.txt",
+        "cp -R x/new ~/notes",
+        "cp \"$X/a.md\" ~/notes",
+        "mv sub/a.md ~/src/notes",
+    ] {
         w.check(Who::Owner, cmd, "pass");
     }
-    w.check(Who::Owner, "echo ../.zshrc | xargs -I% cp x ~/plain/%", "guard ls-xargs-write");
+    for cmd in [
+        "echo ../.zshrc | xargs -I% cp x ~/notes/%",
+        "cd ~/notes && echo ../.zshrc | xargs -J% cp a.txt %",
+        "cd ~/notes && echo ../.zshrc | xargs cp a.txt",
+    ] {
+        assert_ne!(w.judge(Who::Owner, "wt", cmd), Verdict::Pass, "{cmd}");
+    }
+}
+
+/// Notes in a folder of the owner's in `~/.claude` are plain; Claude Code's folders and programs are not.
+#[test]
+fn claude_codes_own_files_are_not_plain() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let w = World::new();
+    let run = w.dir.join("home/.claude/notes/run.sh");
+    std::fs::write(&run, "a").expect("file");
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    for cmd in [
+        "echo x > ~/.claude/hoo\u{212A}s/x.sh",
+        "echo x > ~/.claude/\u{17F}kills/x.sh",
+        "echo x > ~/.claude/settings.json",
+        "echo x > ~/.claude/agent-memory-local/a.md",
+        "echo x > ~/.claude/rm-guard/ab/direct/rm.sh",
+        "echo x > ~/.claude/chrome/a.json",
+        "cp a.txt ~/.claude/newguard/direct/rm",
+        "echo x > ~/.claude/notes/run.sh",
+    ] {
+        w.check(Who::Owner, cmd, "ask ls-write-outside");
+    }
+    for cmd in ["echo x > ~/.claude/notes/new.sh", "echo x > ~/.claude/notes/deep/a.md", "echo x > ~/.claude/skills/s/run"] {
+        w.check(Who::Owner, cmd, "pass");
+    }
 }
 
 /// The guard's line sent again by the agent is judged by the command in it.

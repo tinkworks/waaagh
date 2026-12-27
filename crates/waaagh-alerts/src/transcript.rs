@@ -2,7 +2,7 @@
 //! JSON object per line. A line that is not one is skipped: the logs are Claude Code's, and it changes them.
 
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::io::BufRead;
 
 /// The longest line that is read. A longer one holds a file's content, not a command.
@@ -40,7 +40,7 @@ pub struct Call {
 }
 
 /// The calls in one log, in its order; `recorded` holds the ids of the recorded questions.
-pub fn calls(mut log: impl BufRead, recorded: &HashSet<String>) -> std::io::Result<Vec<Call>> {
+pub fn calls(mut log: impl BufRead, recorded: &BTreeSet<String>) -> std::io::Result<Vec<Call>> {
     let mut found: Vec<Call> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
     let mut line = Vec::new();
@@ -145,7 +145,7 @@ mod tests {
 
     fn log(lines: &[Value]) -> Vec<Call> {
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        calls(text.as_bytes(), &HashSet::from(["s".to_owned()])).expect("read")
+        calls(text.as_bytes(), &BTreeSet::from(["s".to_owned()])).expect("read")
     }
     fn call(id: &str, cmd: &str) -> Value {
         json!({"cwd": "/w", "timestamp": "2026-12-01T00:00:00Z", "message": {"content": [{"type": "tool_use", "name": "Bash", "id": id, "input": {"command": cmd}}]}})
@@ -210,6 +210,6 @@ mod tests {
     #[test]
     fn a_broken_line_is_skipped() {
         let text = format!("{{\"tool_use\n{}\nnull tool_use\n{}\n{}\n", call("a", "x"), asked("a"), result("a", false, ""));
-        assert_eq!(calls(text.as_bytes(), &HashSet::new()).expect("read").len(), 1);
+        assert_eq!(calls(text.as_bytes(), &BTreeSet::new()).expect("read").len(), 1);
     }
 }

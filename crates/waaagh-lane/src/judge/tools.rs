@@ -362,6 +362,14 @@ impl Judge<'_> {
                 {
                     self.find("ls-sim-quit", Weight::Deny, "osascript: never quit Simulator.app");
                 }
+                for v in args.iter().chain(&at.stdin) {
+                    for script in shell_scripts(v.text.as_deref().unwrap_or_default()) {
+                        match script {
+                            Some(s) => self.script(&s, at.cwds.clone()),
+                            None => self.find("ls-unspelled", Weight::Unread, "osascript: a shell script it puts together from parts"),
+                        }
+                    }
+                }
             }
             "xcrun" => {
                 let skip = args.iter().position(|v| !v.starts("-")).unwrap_or(args.len());
@@ -482,7 +490,7 @@ impl Judge<'_> {
                 }
             }
             "direnv" if has("exec") => {
-                self.find("ls-direnv", Weight::Unread, "direnv exec: what it runs is not followed; run the command itself")
+                self.find("ls-direnv", Weight::Unread, "direnv exec: what it runs is not followed; run the command itself");
             }
             "mise" | "rtx" if has("exec") || has("x") => match args.iter().position(|v| v.is("--")) {
                 Some(p) if !args.iter().take(p).any(|v| v.starts("-C") || v.starts("--cd") || v.starts("-c")) => {
@@ -620,7 +628,19 @@ impl Judge<'_> {
             if self.setup_copy(cmd, &sources, d, at) {
                 return;
             }
+            let before = self.findings.len();
             self.write(d, at, cmd);
+            if self.findings.len() > before
+                && let Some(files) = self.copied(&sources, d, args, at)
+            {
+                self.findings.truncate(before);
+                for f in files {
+                    self.write(&f, at, cmd);
+                    if self.findings.len() > before {
+                        break;
+                    }
+                }
+            }
         }
         for s in &sources {
             if cmd == "mv" {
@@ -634,6 +654,31 @@ impl Judge<'_> {
                 self.link_target(s, dest.as_ref(), args, at, cmd);
             }
         }
+    }
+
+    /// The files a copy of `sources` makes in the folder `dest`, in the owner's session, which is asked
+    /// about a file and not the folder. None when one name is not known (`cp -R x/. d`, a glob).
+    fn copied(&self, sources: &[&Val], dest: &Val, args: &[Val], at: &At) -> Option<Vec<Val>> {
+        let whole = |v: &Val| {
+            v.text.as_deref().is_none_or(|t| {
+                t.starts_with("--p") || t.starts_with("--no-t") || !t.starts_with("--") && t.starts_with('-') && t.contains('T')
+            })
+        };
+        let dir = dest.text.as_deref()?;
+        let is_dir = |c: &String| path::walk(dir, c).is_some_and(|p| std::path::Path::new(&p).is_dir());
+        if self.places.known_lane
+            || self.places.agent
+            || args.iter().any(|v| v.starts("-") && whole(v))
+            || at.cwds.is_empty()
+            || !at.cwds.iter().all(is_dir)
+        {
+            return None;
+        }
+        let name = |s: &&Val| {
+            let name = s.text.as_deref().map_or(s.tail.as_deref(), |t| t.rsplit('/').next())?;
+            (!s.glob && !matches!(name, "" | "." | "..")).then(|| Val::known(&format!("{}/{name}", dir.trim_end_matches('/'))))
+        };
+        sources.iter().map(name).collect()
     }
 
     /// A link's target counts as written: what follows can write through the link.
@@ -900,4 +945,29 @@ impl Judge<'_> {
             None => {}
         }
     }
+}
+
+/// The commands `AppleScript` gives to `do shell script`; `None` for one that is not a single literal.
+fn shell_scripts(text: &str) -> Vec<Option<String>> {
+    let lower = text.to_ascii_lowercase();
+    let after = lower.match_indices("do shell script").filter_map(|(i, w)| text.get(i.saturating_add(w.len())..));
+    after
+        .map(|rest| {
+            let mut chars = rest.trim_start().strip_prefix('"')?.chars();
+            let mut out = String::new();
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => out.push(match chars.next()? {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        c => c,
+                    }),
+                    c => out.push(c),
+                }
+            }
+            (!chars.as_str().trim_start().starts_with('&')).then_some(out)
+        })
+        .collect()
 }

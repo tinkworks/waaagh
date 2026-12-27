@@ -481,7 +481,7 @@ differs is what happens to a command that cannot be read.
   - `pkill` and `killall` reach only what the command started.
 
   The hook gives no decision then, so the permission mode still judges the changed command.
-- **A question is one sentence**, first in the box: `# Deletes ~/photos (312 files).` A command over 60 characters
+- **A question is one sentence**, first in the box, such as "Deletes ~/photos (312 files)." A command over 60 characters
   or one line waits in a private file, and `eval "$(waaagh lane take CODE)"` stands for it; `waaagh lane show CODE` prints it
   ([alert-model.md](../../docs/alert-model.md)).
 - **Still asked:** a deletion or write outside the worktree the hook can name, a silenced or

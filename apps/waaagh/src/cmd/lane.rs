@@ -1,4 +1,4 @@
-//! `waaagh lane`: the PreToolUse hook and the deletion guard (skills/orchestrate/lane-safety.md).
+//! `waaagh lane`: the `PreToolUse` hook and the deletion guard (skills/orchestrate/lane-safety.md).
 
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ const SANDBOX: &str = "/usr/bin/sandbox-exec";
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    /// Judge the tool call in a PreToolUse payload on stdin. No output: no rule objects.
+    /// Judge the tool call in a `PreToolUse` payload on stdin. No output: no rule objects.
     Hook,
     /// Run a shell command under the guard: it deletes only in this worktree and the temp dirs.
     Guard {

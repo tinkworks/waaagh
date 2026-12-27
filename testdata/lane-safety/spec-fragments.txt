@@ -176,3 +176,11 @@ for NAME in
 { ...; }
 [ ]
 [[ ]]
+waaagh lane hook
+waaagh lane guard 'COMMAND'
+waaagh lane guard --profile
+Operation not permitted
+eval "$(waaagh lane take CODE)"
+waaagh lane show CODE
+swift build
+python -c

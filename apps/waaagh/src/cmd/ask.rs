@@ -15,7 +15,7 @@ const PLAIN: usize = 60;
 const PEEK: usize = 160;
 /// Characters of a hash that name a file: 64 bits.
 const NAME: usize = 16;
-const KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
+const KEEP: std::time::Duration = std::time::Duration::from_hours(7 * 24);
 
 /// The input to show and the text under it, for a question about `input`'s command. None when the
 /// command could not be put aside: it is shown whole then.

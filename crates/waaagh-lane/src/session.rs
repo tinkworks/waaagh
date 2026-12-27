@@ -24,7 +24,11 @@ fn checkout(dir: &str) -> Option<Checkout> {
         if let Ok(text) = std::fs::read_to_string(&git) {
             let git_dir = d.join(text.lines().next()?.strip_prefix("gitdir: ")?);
             let common = match std::fs::read_to_string(git_dir.join("commondir")) {
-                Ok(c) => git_dir.join(c.trim()),
+                // Resolved: git writes `../..`, and the parent of such a path is no folder of the repository.
+                Ok(c) => {
+                    let p = git_dir.join(c.trim());
+                    p.canonicalize().unwrap_or(p)
+                }
                 Err(_) => git_dir.clone(),
             };
             return Some(Checkout { top: d.to_owned(), git_dir, common });

@@ -2,6 +2,7 @@
 
 use super::{At, Finding, Judge, Val, Weight};
 use crate::{path, session};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 /// The session and the paths that matter to it.
@@ -32,17 +33,27 @@ pub struct Places {
     pub cdpath: bool,
 }
 
-/// The parts of `~/.claude` that Claude Code reads as settings or keeps its records in.
+/// The folders of `~/.claude` that Claude Code reads as settings or keeps its records and programs in.
 pub(crate) const CLAUDE_OWN: &[&str] = &[
+    "agent-memory",
     "agents",
+    "backups",
+    "cache",
+    "chrome",
     "commands",
+    "debug",
+    "downloads",
     "file-history",
     "hooks",
     "ide",
+    "local",
     "mods",
     "output-styles",
+    "paste-cache",
+    "plans",
     "plugins",
     "projects",
+    "rm-guard",
     "routines",
     "rules",
     "scheduled-tasks",
@@ -50,19 +61,20 @@ pub(crate) const CLAUDE_OWN: &[&str] = &[
     "sessions",
     "shell-snapshots",
     "skills",
+    "state",
+    "statsig",
     "tasks",
     "teams",
+    "telemetry",
     "themes",
     "todos",
+    "uploads",
     "workflows",
 ];
 
 /// `$HOME`'s hidden entries and `~/Library` a shell may write in the owner's session all the same.
 pub(crate) const PLAIN_BELOW_HOME: &[&str] =
     &[".cache", "Library/Caches", "Library/Logs", "Library/Application Support/Claude/side-session-notes"];
-
-/// Entries of a folder looked at for links; a larger one counts as having one.
-const MAX_ENTRIES: usize = 5000;
 
 /// The folders as they are named and as they really are.
 fn roots(of: &[String]) -> impl Iterator<Item = String> + '_ {
@@ -123,10 +135,16 @@ impl Places {
     }
 
     /// A place the owner's own session may write from a shell without a question (`lane-safety.md`,
-    /// "The owner's shell writes"): no configuration, no secret, not this repository.
+    /// "The owner's shell writes"): a named file that is no configuration, no secret and not in this
+    /// repository. A folder that exists is none: what is written in it is not named.
     fn owner_place(&self, p: &str) -> bool {
         let Some(rest) = self.under_home(p) else { return false };
         if rest.split('/').any(|part| part.eq_ignore_ascii_case(".git")) {
+            return false;
+        }
+        let meta = std::fs::metadata(p).ok();
+        // A second name of a file can be a dotfile.
+        if meta.as_ref().is_some_and(|m| m.is_dir() || m.nlink() > 1) {
             return false;
         }
         let plain = PLAIN_BELOW_HOME.iter().any(|r| path::below(&format!("/{rest}"), &format!("/{r}")));
@@ -137,8 +155,13 @@ impl Places {
                 let mut parts = rest.split('/').skip(1);
                 let folder = parts.next().unwrap_or_default().to_lowercase();
                 let user_dir = ["skills", "commands", "agents"].iter().any(|d| rest.split('/').nth(1) == Some(d));
-                let file = parts.next().is_none() && !Path::new(p).is_dir();
-                if !user_dir && (file || folder.starts_with('.') || !folder.is_ascii() || CLAUDE_OWN.contains(&folder.as_str())) {
+                let own = !folder.is_ascii()
+                    || folder.starts_with('.')
+                    || folder.starts_with("agent-memory")
+                    || CLAUDE_OWN.contains(&folder.as_str());
+                // Not all of its folders are known, so a program is told by the file too.
+                let program = Path::new(p).extension().is_none() || meta.is_some_and(|m| m.permissions().mode() & 0o111 != 0);
+                if parts.next().is_none() || !user_dir && (own || program) {
                     return false;
                 }
             } else if first.starts_with('.') || first.eq_ignore_ascii_case("library") {
@@ -148,40 +171,13 @@ impl Places {
         let library = format!("{}/Library", self.home);
         let kept = self.trees.iter().filter(|t| **t != library).flat_map(|r| [Some(r.clone()), path::real(r)]).flatten();
         for r in kept {
-            // In one, holding one, or the same folder in a spelling lower case does not know.
+            // In one, or the same folder in a spelling lower case does not know.
             let named = || Path::new(p).ancestors().any(|a| path::same_file(a, Path::new(&r)));
-            if path::inside_nocase(p, &r) || path::inside_nocase(&r, p) || named() {
+            if path::inside_nocase(p, &r) || named() {
                 return false;
             }
         }
-        !self.own_repo(p) && !self.holds_own_repo(p)
-    }
-
-    /// `p`, a folder that exists, holds a checkout of this session's repository, or a link out of the
-    /// plain places: a copy into it can write there.
-    fn holds_own_repo(&self, p: &str) -> bool {
-        let Some(common) = self.common_dir.as_deref().filter(|_| Path::new(p).is_dir()) else { return false };
-        let Some(real) = path::real(p) else { return true };
-        let below = |q: &Path| q.canonicalize().is_ok_and(|q| q.starts_with(&real));
-        let lanes = std::fs::read_dir(common.join("worktrees")).into_iter().flatten().flatten();
-        let mut tops = lanes.filter_map(|d| std::fs::read_to_string(d.path().join("gitdir")).ok());
-        below(common) || tops.any(|t| Path::new(t.trim_end()).parent().is_some_and(below))
-    }
-
-    /// A folder that exists has, among its first entries, a link out of the plain places.
-    fn links_out(&self, p: &str) -> bool {
-        let Ok(entries) = std::fs::read_dir(p) else { return false };
-        for (i, e) in entries.flatten().enumerate() {
-            if i >= MAX_ENTRIES {
-                return true;
-            }
-            if e.file_type().is_ok_and(|t| t.is_symlink())
-                && !e.path().to_str().and_then(path::real).is_some_and(|to| self.in_bounds(&to, false) || self.owner_place(&to))
-            {
-                return true;
-            }
-        }
-        false
+        !self.own_repo(p)
     }
 
     /// `p` is inside a checkout of this session's repository: a directory above it whose `.git` is
@@ -287,10 +283,9 @@ impl Judge<'_> {
             {
                 continue;
             }
-            // For a match of find, the folder it is under can hold more than the match shows.
-            let from = if v.deep { real.rsplit_once('/').map_or("/", |(d, _)| d) } else { real.as_str() };
             let plain = |q: &str| self.places.owner_place(q);
-            if !self.places.known_lane && !self.places.agent && plain(&p) && plain(&real) && plain(from) && !self.places.links_out(from) {
+            // A match of find is a file nobody named.
+            if !self.places.known_lane && !self.places.agent && !v.deep && plain(&p) && plain(&real) {
                 continue;
             }
             let through = if real == p { String::new() } else { format!(" (through a link: {real})") };

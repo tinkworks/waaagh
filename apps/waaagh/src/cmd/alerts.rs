@@ -4,7 +4,7 @@
 use super::lane::{append, env, folder, home, utc};
 use anyhow::{Context, bail, ensure};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tot_core::record::Value;
 use waaagh_alerts::advisor::Advisor;
@@ -147,7 +147,7 @@ fn export(home: &str, dir: &str, older: bool, out: &Path, logs: &Path) -> anyhow
     let mut files = Vec::new();
     logs_in(logs, &mut files).with_context(|| format!("session logs {}", logs.display()))?;
     let recorded = questions(dir);
-    let ids: HashSet<String> = recorded.iter().map(|q| q.id.clone()).collect();
+    let ids: BTreeSet<String> = recorded.iter().map(|q| q.id.clone()).collect();
     // A resumed session's log repeats the calls of the first one.
     let mut calls: HashMap<String, transcript::Call> = HashMap::new();
     let mut unread = 0_usize;
@@ -257,7 +257,7 @@ fn read_answers(
 /// The answers to the old, long questions, yes and no alike, judged by today's rules.
 fn old_answers(
     home: &str,
-    recorded: &HashSet<String>,
+    recorded: &BTreeSet<String>,
     calls: &HashMap<String, transcript::Call>,
     left: &mut BTreeMap<&'static str, usize>,
 ) -> Vec<Answered> {

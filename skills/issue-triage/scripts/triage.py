@@ -42,7 +42,8 @@ Usage: triage.py snapshot OUT REPO... [--checkout OWNER/REPO=DIR]... [--settings
             SNAPSHOT); "next", repository, tool; "earlier", date, commit, result. It names one only
             when host-load.sh admits, else exit 75. --record adds the measurement in RESULT (JSON) to
             FILE, under a lock, and writes the plan fragment FRAGMENT, one new issue, only when the
-            median of the runs is above the limit. It measures nothing itself and asks GitHub nothing.
+            median of the runs is above the limit. FRAGMENT must not exist yet. It
+            measures nothing itself and asks GitHub nothing.
 
 Finished writes go to PLAN.applied.jsonl, so a rerun doesn't repeat them; only one run at a time can
 hold that file. What can be found on GitHub (a comment, a new issue, a link) is looked for before it is
@@ -908,13 +909,24 @@ def read_result(name):
     return x
 
 
+def exact(v):
+    """A number with all its digits: a size in bytes has more than the 6 that :g keeps."""
+    return str(int(v)) if v == int(v) else repr(v)
+
+
+def middle(runs):
+    """The median. Between two runs it is computed, so without the last digits that a float adds."""
+    m = statistics.median(runs)
+    return m if m in runs else float(f"{m:.15g}")
+
+
 def draft(s, repo, tool, x, median):
     """The plan fragment for a gap."""
-    unit, runs = x["unit"], ", ".join(f"{v:g}" for v in x["runs"])
+    unit, runs = x["unit"], ", ".join(map(exact, x["runs"]))
     fence = "`" * max(3, 1 + max(map(len, re.findall("`+", x["command"])), default=0))
     body = f"""## What
 
-{tool}: {median:g} {unit}, the median of {len(x['runs'])} runs. The limit is {x['limit']:g} {unit} ({x['limit_from']}).
+{tool}: {exact(median)} {unit}, the median of {len(x['runs'])} runs. The limit is {exact(x['limit'])} {unit} ({x['limit_from']}).
 
 {fence}text
 {x['command']}
@@ -930,15 +942,15 @@ It is {median / x['limit']:.2f} times its limit.
 
 ## Done when
 
-- [ ] The command's median is at most {x['limit']:g} {unit} on the same machine, over {len(x['runs'])} runs or more
+- [ ] The command's median is at most {exact(x['limit'])} {unit} on the same machine, over {len(x['runs'])} runs or more
 """
     labels = [n for n in s.setting(repo, "speed_labels") if n in s.repos[repo]["labels"] and not s.bot_label(repo, n)]
     return {"new_issues": [{
         "key": f"research-{repo.replace('/', '-').lower()}", "repo": repo,
         # "performance" is what speed_issue finds it by, in a repository without such a label.
-        "title": f"performance: {tool} measures {median:g} {unit}, above its limit of {x['limit']:g} {unit}",
+        "title": f"performance: {tool} measures {exact(median)} {unit}, above its limit of {exact(x['limit'])} {unit}",
         "body": body, "labels": labels[:1],
-        "why": f"Measured {median:g} {unit} at {x['commit'][:12]}, against {x['limit']:g} {unit} ({x['limit_from']})"}]}
+        "why": f"Measured {exact(median)} {unit} at {x['commit'][:12]}, against {exact(x['limit'])} {unit} ({x['limit_from']})"}]}
 
 
 def research(a):
@@ -980,16 +992,18 @@ def research(a):
         issue = speed_issue(s, repo)
         if issue:
             stop(3, f"{issue['ref']} is open for this already; nothing recorded")
-        median, tool = statistics.median(x["runs"]), rows[-1]["tool"]
+        if os.path.lexists(a.draft):  # else a result without a gap would leave an old gap for merge
+            stop(3, f"{a.draft} exists, from an earlier result; use another name, nothing recorded")
+        median, tool = middle(x["runs"]), rows[-1]["tool"]
         gap = median > x["limit"]
         if gap:  # first: a row without its draft would hide the gap
             pathlib.Path(a.draft).write_text(json.dumps(draft(s, repo, tool, x, median), indent=2) + "\n")
-        said = (f"{'gap' if gap else 'no gap'}: {median:g} {x['unit']}, median of {len(x['runs'])}, limit {x['limit']:g} "
+        said = (f"{'gap' if gap else 'no gap'}: {exact(median)} {x['unit']}, median of {len(x['runs'])}, limit {exact(x['limit'])} "
                 f"{x['unit']} ({x['limit_from']}); {x['command']}; {x['machine']}")
         cells = [repo, tool, x["commit"], now().date().isoformat(), said]
         f.seek(0, os.SEEK_END)
         f.write("| " + " | ".join(c.replace("|", "\\|") for c in cells) + " |\n")
-    line("gap" if gap else "no gap", repo, f"{median:g} {x['unit']}", f"limit {x['limit']:g} {x['unit']}",
+    line("gap" if gap else "no gap", repo, f"{exact(median)} {x['unit']}", f"limit {exact(x['limit'])} {x['unit']}",
          *([a.draft] if gap else []))
 
 

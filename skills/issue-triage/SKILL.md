@@ -157,8 +157,8 @@ tools the user names; `research --record` writes the rest. In a cell, `|` is `\|
    {"repo": "OWNER/REPO", "commit": "<40 characters>", "command": "tool check .", "runs": [3.1, 3.0, 3.2],
     "unit": "s", "limit": 2, "limit_from": "README.md, \"Speed\"", "machine": "Apple M4, 10 CPUs, 32 GB, macOS 26.1"}
    ```
-   `python3 -I "$T" research "$OUT" --rotation "$STATE/research.md" --record result.json --draft research.json`
-   adds the row. It writes the plan fragment `research.json` only when the median is above the limit, with
+   `python3 -I "$T" research "$OUT" --rotation "$STATE/research.md" --record result.json --draft "$OUT/research.json"`
+   adds the row, and refuses a draft file that exists. It writes that plan fragment only when the median is above the limit, with
    the command, commit, machine and numbers in the issue. These become public: no host name, user name
    or home path in them.
 5. **Propose.** Give the fragment to `merge` with the others ("The loop", step 6), and ask as always. Don't

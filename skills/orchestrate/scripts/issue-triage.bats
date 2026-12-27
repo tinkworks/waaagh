@@ -1537,8 +1537,42 @@ research() { "$PY" -I "$T" research out --rotation research.md "$@"; }
   # The speed label when the repository has it, never one that a bot owns.
   snap
   edit '.repos["o/web"].labels += {"bench-regression": null, "performance": null}'
+  research --record result.json --draft second.json
+  [ "$(jq -c '.new_issues[0].labels' second.json)" = '["performance"]' ]
+}
+
+@test "research: numbers keep every digit in the record and the draft (#826)" {
+  research_state
+  jq '.runs = [12345678, 12345679, 12345677] | .limit = 12345600 | .unit = "bytes"' result.json >r.json
+  run research --record r.json --draft draft.json
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'gap\to/web\t12345678 bytes\tlimit 12345600 bytes\tdraft.json')" ]
+  [[ "$(tail -n 1 research.md)" == *"| gap: 12345678 bytes, median of 3, limit 12345600 bytes ("* ]]
+  [ "$(jq -r '.new_issues[0].title' draft.json)" = "performance: web build measures 12345678 bytes, above its limit of 12345600 bytes" ]
+  local body
+  body=$(jq -r '.new_issues[0].body' draft.json)
+  [[ "$body" == *"Runs: 12345678, 12345679, 12345677 bytes"* ]]
+  [[ "$body" == *"median is at most 12345600 bytes on"* ]]
+  # Between two runs too, without the noise of a float: 0.1 and 0.2 are not above 0.15.
+  jq '.runs = [12345678, 12345679, 1, 99999999] | .limit = 1234567.125' result.json >r.json
+  run research --record r.json --draft d2.json
+  [ "$output" = "$(printf 'gap\to/web\t12345678.5 s\tlimit 1234567.125 s\td2.json')" ]
+  jq '.runs = [0.1, 0.1, 0.2, 0.2] | .limit = 0.15' result.json >r.json
+  run research --record r.json --draft d3.json
+  [ "$output" = "$(printf 'no gap\to/web\t0.15 s\tlimit 0.15 s')" ]
+}
+
+@test "research: a draft of an earlier result is refused, not kept for a result without a gap (#826)" {
+  research_state
   research --record result.json --draft draft.json
-  [ "$(jq -c '.new_issues[0].labels' draft.json)" = '["performance"]' ]
+  cp research.md before
+  cp draft.json old.json
+  jq '.limit = 9' result.json >r.json
+  run research --record r.json --draft draft.json
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"draft.json exists"*"nothing recorded"* ]]
+  cmp research.md before
+  cmp draft.json old.json
 }
 
 @test "research: a result with no gap is recorded and not drafted (#826)" {

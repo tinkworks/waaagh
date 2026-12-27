@@ -15,7 +15,10 @@
 #          (in a word, a double-quoted string, an assignment, ${NAME op ...}), not as a whole -X option
 #          word. NAME is expandable when that count is 1 (the assignment alone); the hook's v row
 #          (recorded, uses 1) must agree. A false ask (#646's `(` and NAME in quoted text) and a
-#          looser hook are both findings.
+#          looser hook are both findings. The hook counts more on purpose where data may become a name
+#          (pinned in lane-safety-litvar.bats): NAME in an assignment's single-quoted value, or in any
+#          such data beside $_ or a quoted command word. A higher count there is no false ask:
+#          skipped, and counted (strict-count). A hook that did not record NAME is still a finding.
 # Skipped, and counted: compound commands (subshells, groups, if/for/while/case, functions,
 # arithmetic, [[ ]], declare/export/local, time, !, coproc), heredocs, $'...' and $"...", process
 # substitution, ${...} the hook splits, extglobs, text shfmt cannot parse, and non-ASCII text.
@@ -23,6 +26,8 @@
 # Usage: dev/lane-safety-ast-diff.sh [--hook FILE | --rev REV] [--shfmt PATH] [FILE...]
 #   FILE        commands, one per line, the command in the first tab-separated column (the corpus
 #               rows of #639 and dev/lane-safety-oracle.sh); # lines and a `cmd` header are skipped.
+#               <lane>, <checkout> and <nl> are read as the corpus replay reads them (`judge` in
+#               dev/lane-safety-sandbox.bash): two paths and a newline; a finding shows the row as written.
 #               Default: testdata/lane-safety/corpus.tsv when it exists, and testdata/lane-safety/ast-cases.tsv
 #   --hook FILE the lane-safety.sh to check (default this checkout's). One without the dump gets it:
 #               a copy is run with lane-safety-dump.sh sourced after its top-level analyze
@@ -87,7 +92,7 @@ mkdir -p "$work/cwd"
 special=$(sed -n "s/^re_special='\\(.*\\)'\$/\\1/p" "$hook" | head -n 1)
 
 # The AST side: shfmt's JSON to the dump's rows (w ROLE Q TEXT per command, with a K; v NAME
-# expandable count), or one "skip REASON" row. Words are rendered as the hook's tokenizer spells
+# yes|no|strict count), or one "skip REASON" row. Words are rendered as the hook's tokenizer spells
 # them: quotes and escapes removed, $NAME and ${...} as written, $(...) and `...` as $(...).
 # shellcheck disable=SC2016 # a jq program
 ast_jq='
@@ -122,6 +127,15 @@ def namecount($n):
       ((.Exp != null) or (.Repl != null) or (.Slice != null) or (.Index != null) or (.Length // false) or (.Excl // false) or (.Width // false) or (.Names // null) != null))] | length)
   + ([.. | objects | select(.Type == "Lit") | .Value | select(test("^-[A-Za-z]+$") | not)
       | [match("(?<![A-Za-z0-9_$])" + $n + "(?![A-Za-z0-9_])"; "g")] | length] | add // 0);
+# The hook counts NAME in data too where an assignment takes the data, $_ may hold it, or a command
+# word is quoted.
+def strict($n):
+  ("(?<![A-Za-z0-9_$])" + $n + "(?![A-Za-z0-9_])") as $re
+  | def indata: any(.. | objects | select(.Type == "SglQuoted" or (.Type == "Lit" and (.Value | test("^-[A-Za-z]+$")))) | .Value // ""; test($re));
+  any(.. | objects | (.Assigns? // [])[] | .Value | select(. != null); indata)
+  or (indata and (any(.. | objects | select(.Type == "ParamExp"); .Param.Value == "_")
+    or any(.. | objects | select(.Type == "CallExpr") | (.Args // [])[0] | select(. != null); quoted)));
+def heredoc: src(.OpPos.Offset; .Word.Pos.Offset) | test("^<<([^<]|$)");
 def plaincmds: ["echo","cat","ls","rm","mkdir","touch","cp","mv","head","tail","wc","sort","grep","true"];
 def vars:
   . as $f
@@ -133,7 +147,7 @@ def vars:
       elif (($s.Cmd.Args // []) | length) == 0 then
         .c += [($s.Cmd.Assigns // [])[] | select((.Append // false) | not) | select(.Value != null and (.Value.Parts | length) == 1 and .Value.Parts[0].Type == "Lit" and (.Value.Parts[0].Value | test("^/[A-Za-z0-9_./-]*$"))) | .Name.Value]
       else . end)
-    | .c | unique[] | . as $n | ($f | namecount($n)) as $k | "v\t\($n)\t\(if $k == 1 then "yes" else "no" end)\t\($k)"
+    | .c | unique[] | . as $n | ($f | namecount($n)) as $k | "v\t\($n)\t\(if $k != 1 then "no" elif ($f | strict($n)) then "strict" else "yes" end)\t\($k)"
   end;
 (try [
   if ($text | explode | any(. > 127)) then "skip\tnon-ascii"
@@ -142,7 +156,8 @@ def vars:
   # Two bash 5.3 forms the tokenizer does not split.
   elif ([.. | objects | select(.Type? == "CmdSubst" and ((.TempFile // false) or (.ReplyVar // false)))] | length) > 0 then "skip\tunsupported"
   elif ([stmts | select((.Negated // false) or (.Coprocess // false))] | length) > 0 then "skip\tcompound"
-  elif ([.. | objects | select(.Hdoc? != null)] | length) > 0 then "skip\theredoc"
+  # By operator: shfmt leaves Hdoc out for an empty body.
+  elif ([.. | objects | (.Redirs? // [])[] | select(heredoc)] | length) > 0 then "skip\theredoc"
   elif ([stmts | select(.Cmd == null)] | length) > 0 then "skip\tunsupported"
   elif ([.. | objects | (.Assigns? // [])[] | select(.Index != null or .Array != null or (.Naked // false))] | length) > 0 then "skip\tunsupported"
   else
@@ -165,7 +180,10 @@ for f in "${files[@]}"; do
     n=$((n + 1))
     cmd=${line%%$'\t'*}
     [[ -n "$cmd" && "$cmd" != '#'* && "$cmd" != cmd ]] || continue
-    at="${f#"$root"/}:$n"
+    at="${f#"$root"/}:$n" row=$cmd
+    cmd=${cmd//<lane>/$work/lane}
+    cmd=${cmd//<checkout>/$work/main}
+    cmd=${cmd//<nl>/$'\n'}
     if ! json=$("$shfmt" -ln bash --to-json <<<"$cmd" 2>/dev/null); then skips+="shfmt-error"$'\n'; continue; fi
     ast=$(jq -r --arg text "$cmd" "$ast_jq" <<<"$json")
     if [[ "$ast" == skip$'\t'* ]]; then skips+="${ast#skip$'\t'}"$'\n'; continue; fi
@@ -183,9 +201,9 @@ for f in "${files[@]}"; do
     fi
     if [[ "$h" != "$a" ]]; then
       d=$(diff <(printf '%s\n' "$a") <(printf '%s\n' "$h") | grep '^[<>]' | sed 's/^</shfmt:/; s/^>/hook:/' | paste -sd '\t' - | sed 's/\t/  /g') || true
-      report "$at" words "$cmd  =>  $d"
+      report "$at" words "$row  =>  $d"
     fi
-    if grep -q $'^p\t' <<<"$got"; then report "$at" paren "$cmd  =>  the hook reads a ( or ) that shfmt parses as no subshell, function or array"; fi
+    if grep -q $'^p\t' <<<"$got"; then report "$at" paren "$row  =>  the hook reads a ( or ) that shfmt parses as no subshell, function or array"; fi
     while IFS=$'\t' read -r _ name ok k; do
       hv=$(awk -F'\t' -v n="$name" '$1 == "v" && $2 == n { print $3 "\t" $4; exit }' <<<"$got")
       hrec=${hv%%$'\t'*} huse=${hv#*$'\t'}
@@ -193,9 +211,14 @@ for f in "${files[@]}"; do
       hok=no
       [[ "$hrec" != yes || "$huse" != 1 ]] || hok=yes
       [[ "$hok" == "$ok" ]] && continue
+      if [[ $ok == strict ]]; then
+        [[ $hok == no ]] || continue
+        if [[ "$hrec" == yes ]]; then skips+="strict-count"$'\n'; continue; fi
+        ok=yes
+      fi
       if [[ $ok == yes ]]; then why="a false ask: shfmt finds $name only in its assignment; the hook recorded=${hrec:-no} uses=${huse:-?}"
       else why="the hook expands \$$name, but shfmt counts it $k times (read, a second assignment, \${$name op})"; fi
-      report "$at" vars "$cmd  =>  $why"
+      report "$at" vars "$row  =>  $why"
     done < <(grep $'^v\t' <<<"$ast" || true)
   done <"$f"
 done

@@ -480,7 +480,8 @@ and the binary follows; the rest are commands that cannot be read.
     `$WAAAGH_LANE_ALLOW`. A refused deletion says `Operation not permitted`. Other programs still replace their own files.
   - Nothing removes or renames a protected root, a folder on the way to one, or the worktree itself.
   - Shells and their writing tools write no hidden entry of `$HOME`, no protected root and not the main checkout.
-  - `pkill` and `killall` reach only what the command started.
+  - `pkill` and `killall` reach only what the command started. It does not hold `kill`, `git clean` or a disk device,
+    so an unread command that names one is asked about.
 
   The hook gives no decision then, so the permission mode still judges the changed command.
 - **A question is one sentence**, first in the box, such as "Deletes ~/photos (312 files)." A command over 60 characters
@@ -489,14 +490,18 @@ and the binary follows; the rest are commands that cannot be read.
 - **A command that names the guard itself** (`waaagh lane guard 'COMMAND'`) is judged by the command in it. After
   a `cd` out of the worktree or a change to a variable the guard reads (`$HOME`, `$PATH`, `$WAAAGH_*`) it is asked about.
 - **The hook's own records** (the `lane-safety` folder of the state root: questions, answers, the model) are the owner's: a shell
-  write or deletion there asks, an edit tool is refused, and marking an answer from a shell asks too.
+  write or deletion there asks (from a worktree also of a folder that holds it), an edit tool is refused, and marking an answer from a shell asks too.
 - **Still asked:** a deletion or write outside the worktree the hook can name, a silenced or
   backgrounded deletion or kill, code from a pipe or a command's output, and an unread command that
   names a device, Simulator, `curl`, `wget` or a tool with a sandbox of its own (`swift build`,
   `xcodebuild`, `bazel`): sandboxes do not nest.
 
-Not seen: a write to a path from a variable the command never sets, which passes as it
-does in the script; every text the command itself gives the variable is judged.
+- **A kill beside a process search** in one command needs a number, `$!` or the content of a file: by an array, a function
+  or an expansion the hook does not follow what the search found.
+
+Not seen: a write to a path the hook cannot spell out, which passes as it does in the script. That is a variable the
+command never sets, an array, a function's operand, `$(...)` in the path, or an expansion that changes a value. What a plain
+assignment or a `for` list gives a variable is judged, up to 32 texts.
 
 What the guard does not do: it knows deletion tools by their file, so a copy of `rm` under another
 name, or a program that deletes with its own code (`python -c`), is not held to the worktree, only

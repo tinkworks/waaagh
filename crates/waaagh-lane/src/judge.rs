@@ -12,7 +12,7 @@ pub use places::{Places, edit, reasons};
 
 use crate::path;
 use crate::shell::{self, Cmd, Piece, RedirKind, Runs, Scope, Script, Word};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How far `sh -c` and `eval` scripts are followed.
 const MAX_SCRIPTS: usize = 4;
@@ -20,6 +20,8 @@ const MAX_SCRIPTS: usize = 4;
 const MAX_CWDS: usize = 8;
 /// Texts a word may have that are judged.
 const MAX_GIVEN: usize = 32;
+/// The longest text followed: `A=$A$A` doubles one each time.
+const MAX_TEXT: usize = 1 << 20;
 
 /// What a rule's finding means for the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +61,18 @@ pub enum Verdict {
 
 /// Judges `text`, a Bash call's command run in `cwd`.
 pub fn judge(text: &str, cwd: &str, places: &Places) -> Verdict {
-    let mut j = Judge { places, findings: Vec::new(), scripts: 0, git_env: false, guard_env: false, fed: false, start: cwd.to_owned() };
+    let mut j = Judge {
+        places,
+        findings: Vec::new(),
+        scripts: 0,
+        git_env: false,
+        guard_env: false,
+        fed: false,
+        listed: false,
+        listed_file: false,
+        seen: HashSet::new(),
+        start: cwd.to_owned(),
+    };
     j.script(text, vec![cwd.to_owned()]);
     verdict(j.findings, text, places)
 }
@@ -98,6 +111,11 @@ fn verdict(findings: Vec<Finding>, text: &str, places: &Places) -> Verdict {
 /// guard.
 fn guardable(text: &str) -> bool {
     let t = text.to_lowercase();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    // The profile stops a signal from pkill and killall, not from kill, which is a shell's own too.
+    if t.split(|c| !word(c)).any(|w| w == "kill") || t.split([';', '&', '|', '\n']).any(git_clean) {
+        return false;
+    }
     ![
         "kill-server",
         "emu kill",
@@ -114,9 +132,26 @@ fn guardable(text: &str) -> bool {
         "swift run",
         "bazel",
         "lane guard",
+        "/dev/disk",
+        "/dev/rdisk",
     ]
     .iter()
     .any(|w| t.contains(w))
+}
+
+/// `line` runs `git clean`, which deletes with git's own code: the guard does not hold it.
+fn git_clean(line: &str) -> bool {
+    let mut words = line.split_whitespace().skip_while(|w| w.rsplit(|c: char| !c.is_ascii_alphanumeric()).next() != Some("git")).skip(1);
+    while let Some(w) = words.next() {
+        match w {
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                words.next();
+            }
+            w if w.starts_with('-') => {}
+            w => return w.trim_matches(|c: char| !c.is_ascii_alphanumeric()) == "clean",
+        }
+    }
+    false
 }
 
 /// A word's value as far as it is known.
@@ -139,6 +174,12 @@ pub(crate) struct Val {
     literal: bool,
     /// What follows its last `/` when that part is written out: `$S/run.sh` runs `run.sh`.
     tail: Option<String>,
+    /// It is one of several names nobody wrote out: what `read` reads, an array's.
+    many: bool,
+    /// It holds `$PWD` after a `cd` that cannot be followed.
+    lost: bool,
+    /// It is what a file held, `$(cat FILE)`, also by way of a variable.
+    kept: bool,
     /// It is `$(cat FILE)` for this file.
     cat: Option<String>,
     /// It is `$(NAME ...)`, the output of this one command, which runs no other.
@@ -194,6 +235,11 @@ pub(crate) struct Judge<'a> {
     guard_env: bool,
     /// The script being read may have a pipe as its stdin.
     fed: bool,
+    /// The command lists processes, and also writes a file: what a PID it does not name may be.
+    listed: bool,
+    listed_file: bool,
+    /// What was judged as a text some variable may have, with where: once is enough.
+    seen: HashSet<String>,
     /// The directory of the call.
     start: String,
 }
@@ -396,6 +442,10 @@ struct Run<'s> {
     /// The scopes entered, each with the directories at its start.
     stack: Vec<(Scope, Vec<String>)>,
     list: usize,
+    /// Where the script changes directory.
+    cds: Vec<usize>,
+    /// The subshells that call a function of the script.
+    callers: HashSet<usize>,
     /// The directories before a `cd` of this list that may not have happened.
     before_cd: Option<Vec<String>>,
     /// What `pushd` left, for `popd`.
@@ -426,9 +476,23 @@ impl Judge<'_> {
         for what in &script.unread {
             self.find("ls-subst", Weight::Unread, format!("the command holds {what}, which the hook does not read"));
         }
+        self.listed |= script.cmds.iter().any(tools::lists);
+        self.listed_file |= script.cmds.iter().any(|c| {
+            tools::program(c).as_deref() == Some("tee")
+                || c.redirects.iter().any(|r| r.kind == RedirKind::Write && r.target.literal().as_deref() != Some("/dev/null"))
+        });
         let names = Names::of(&script);
         self.guard_env |= names.blind || names.count.keys().any(|n| guard_reads(n));
+        let calls = |c: &Cmd| tools::program(c).is_some_and(|n| script.functions.iter().any(|(f, _)| f.eq_ignore_ascii_case(&n)));
         let mut run = Run {
+            cds: (0..).zip(&script.cmds).filter(|(_, c)| tools::program(c).is_some_and(|n| changes_dir(&n))).map(|(i, _)| i).collect(),
+            callers: script
+                .cmds
+                .iter()
+                .filter(|c| c.scope.iter().any(|s| s.sub) && calls(c))
+                .flat_map(|c| &c.scope)
+                .map(|s| s.id)
+                .collect(),
             names,
             script: &script,
             vars: HashMap::new(),
@@ -569,10 +633,11 @@ impl Judge<'_> {
             {
                 run.cwds.clear();
             }
-            "read" | "mapfile" | "readarray" if run.search => {
+            "read" | "mapfile" | "readarray" => {
                 let names = vals.iter().skip(1).filter_map(|v| v.text.clone()).chain(["REPLY".to_owned()]);
                 for name in names.filter(|n| shell::is_name(n)) {
-                    run.vars.insert(name, Var { val: Val { search: true, output: true, ..Val::default() }, scope: cmd.scope.clone() });
+                    let val = Val { search: run.search, output: run.search, many: true, ..Val::default() };
+                    run.vars.insert(name, Var { val, scope: cmd.scope.clone() });
                 }
             }
             "popd" => {
@@ -651,21 +716,19 @@ impl Run<'_> {
         let mut out = Vec::new();
         let mut relative = false;
         let called = body.filter(|b| b.runs == Runs::Called);
-        let name = called.and_then(|b| self.script.functions.iter().find(|(_, id)| *id == b.id)).map(|(n, _)| n.as_str());
-        for (at, c) in self.script.cmds.iter().enumerate().skip(from) {
+        for &at in self.cds.iter().filter(|at| **at >= from) {
+            let Some(c) = self.script.cmds.get(at) else { continue };
             let within = body.is_some_and(|b| c.scope.contains(&b));
             if !within && (body.is_some() && called.is_none() || !c.scope.starts_with(around)) {
                 continue;
             }
-            let Some(n) = tools::program(c).filter(|n| matches!(n.as_str(), "cd" | "chdir" | "pushd" | "popd")) else { continue };
+            let Some(n) = tools::program(c) else { continue };
             let past = if within { around.len().saturating_add(1) } else { around.len() };
             let inner = c.scope.get(past..).unwrap_or_default();
-            // A subshell keeps its `cd` to itself, but it can call the function after it.
-            if let Some(sub) = inner.iter().find(|s| s.sub) {
-                let calls = self.script.cmds.iter().skip(at).any(|c| c.scope.contains(sub) && tools::program(c).as_deref() == name);
-                if name.is_none() || !calls {
-                    continue;
-                }
+            // A subshell keeps its `cd` to itself, but it can call the function after it, or another
+            // that does.
+            if inner.iter().any(|s| s.sub) && !(called.is_some() && inner.iter().any(|s| s.sub && self.callers.contains(&s.id))) {
+                continue;
             }
             let mut to = c.words.iter().skip(1).filter(|w| !w.literal().is_some_and(|t| t.starts_with('-') && t.len() > 1));
             let text = match (n.as_str(), to.next(), to.next()) {
@@ -684,6 +747,11 @@ impl Run<'_> {
                 relative = true;
                 let starts: Vec<String> = self.cwds.iter().chain(&out).cloned().collect();
                 out.extend(starts.iter().map(|b| path::norm(&text, b)));
+            }
+            out.sort();
+            out.dedup();
+            if out.len() > MAX_CWDS {
+                return None;
             }
         }
         Some(out)
@@ -751,8 +819,13 @@ impl Run<'_> {
         let sure = !cmd.cond && !cmd.piped_in && !cmd.piped_out && !cmd.background;
         let mut val = value.map_or_else(Val::default, |w| self.value(w, places));
         let given = self.given.entry(name.to_owned()).or_default();
-        given.extend(val.text.iter().chain(&val.maybe).cloned());
-        given.dedup();
+        for t in val.text.iter().chain(&val.maybe) {
+            // One more than are judged says that there are more.
+            if given.len() <= MAX_GIVEN && !given.contains(t) {
+                given.push(t.clone());
+            }
+        }
+        val.many |= value.is_none();
         if !once || !sure {
             val.text = None;
             val.own_pid = false;
@@ -771,7 +844,7 @@ impl Run<'_> {
             if v.scope.iter().copied().filter(|s| s.sub).all(|s| here.clone().any(|h| h == s)) {
                 return v.val.clone();
             }
-            return Val { search: v.val.search, output: v.val.output, ..Val::default() };
+            return Val { search: v.val.search, output: v.val.output, many: v.val.many, ..Val::default() };
         }
         if self.names.blind || self.names.count.contains_key(name) {
             return Val::default();
@@ -785,7 +858,7 @@ impl Run<'_> {
             "TMPDIR" => places.tmpdir.clone(),
             _ => None,
         };
-        Val { text, ..Val::default() }
+        Val { text, lost: name == "PWD" && self.cwds.is_empty(), ..Val::default() }
     }
 
     /// The words of a command, brace expansions written out.
@@ -813,10 +886,10 @@ impl Run<'_> {
                 }
                 (true, Some(text)) => match braces(&text) {
                     Some(all) => out.extend(all.into_iter().map(|t| self.value(&brace_word(&t), places))),
-                    None => out.push(Val { show: w.show(), ..Val::default() }),
+                    None => out.push(Val { show: w.show(), many: true, ..Val::default() }),
                 },
                 // A variable beside the braces.
-                _ => out.push(Val { show: w.show(), ..Val::default() }),
+                _ => out.push(Val { show: w.show(), ..self.value(w, places) }),
             }
         }
         out
@@ -865,10 +938,13 @@ impl Run<'_> {
                     let v = self.lookup(n, places);
                     val.moved |= v.moved;
                     if word.only().is_some() && self.names.count.get(n) == Some(&1) {
+                        val.kept = v.kept;
                         val.tail.clone_from(&v.tail);
                     }
                     val.search |= v.search;
                     val.output |= v.output;
+                    val.many |= v.many;
+                    val.lost |= v.lost;
                     val.own_pid |=
                         v.own_pid && word.pieces.iter().all(|p| matches!(p, Piece::Var(_)) || *p == Piece::Quoted(String::new()));
                     // The shell acts on these in an unquoted value: bash splits and globs it.
@@ -889,7 +965,10 @@ impl Run<'_> {
                             .filter(|w| !w.iter().any(|t| matches!(t.as_str(), "exec" | "x" | "run" | "--")))
                             .and_then(|w| w.into_iter().next());
                         val.cat = match (one.words.as_slice(), one.redirects.as_slice()) {
-                            ([cat, file], []) if cat.literal().as_deref() == Some("cat") => self.value(file, places).text,
+                            ([cat, file], _) if cat.literal().as_deref() == Some("cat") => {
+                                val.kept = true;
+                                if one.redirects.is_empty() { self.value(file, places).text } else { None }
+                            }
                             ([], [r]) if r.kind == RedirKind::Read => self.value(&r.target, places).text,
                             _ => None,
                         };
@@ -901,10 +980,17 @@ impl Run<'_> {
                     val.output = true;
                     add(None);
                 }
+                Piece::Part(n) => {
+                    let v = self.lookup(n, places);
+                    val.search |= v.search;
+                    val.output |= v.output;
+                    val.many |= v.many;
+                    add(None);
+                }
                 Piece::Unknown => add(None),
             }
         }
-        val.text = text;
+        val.text = text.filter(|t| t.len() <= MAX_TEXT);
         if val.text.is_none() {
             val.maybe = self.maybe(word, places);
         }
@@ -923,11 +1009,15 @@ impl Run<'_> {
                 Piece::Plain(t) | Piece::Quoted(t) => vec![t.clone()],
                 Piece::Var(n) => match self.lookup(n, places).text {
                     Some(t) => vec![t],
+                    None if n == "PWD" && !self.names.blind && !self.names.count.contains_key("PWD") => self.cwds.clone(),
                     None => self.given.get(n).cloned().unwrap_or_default(),
                 },
                 _ => return Vec::new(),
             };
-            out = out.iter().flat_map(|o| parts.iter().map(move |p| format!("{o}{p}"))).take(MAX_GIVEN).collect();
+            out = out.iter().flat_map(|o| parts.iter().map(move |p| format!("{o}{p}"))).take(MAX_GIVEN.saturating_add(1)).collect();
+            if out.iter().any(|t| t.len() > MAX_TEXT) {
+                return Vec::new();
+            }
         }
         out
     }
@@ -937,9 +1027,13 @@ impl Run<'_> {
     }
 }
 
+fn changes_dir(program: &str) -> bool {
+    matches!(program, "cd" | "chdir" | "pushd" | "popd")
+}
+
 /// The command lists processes.
 fn searches(c: &Cmd) -> bool {
-    tools::program(c).is_some_and(|n| matches!(n.as_str(), "pgrep" | "pidof" | "lsof" | "ps"))
+    tools::runs(c).is_some_and(|(n, _)| matches!(n.as_str(), "pgrep" | "pidof" | "lsof" | "ps"))
 }
 
 /// Quoted letters that would mean something unquoted, while a word's braces are written out.
@@ -991,7 +1085,16 @@ fn has_brace(t: &str) -> bool {
     t.contains('{') && t.contains('}') && (t.contains(',') || t.contains("..")) && !t.starts_with("{}")
 }
 
-/// The words of a brace expansion; `None` for a range, one too large, or one not surely read.
+/// The numbers of `1..20`; `None` for another range, or one of over 100.
+fn range(t: &str) -> Option<Vec<String>> {
+    let (a, b) = t.split_once("..")?;
+    // `01..10` pads.
+    let number = |t: &str| t.parse::<i64>().ok().filter(|n| n.to_string() == t);
+    let (a, b) = (number(a)?, number(b)?);
+    (a.abs_diff(b) < 100).then(|| (a.min(b)..=a.max(b)).map(|n| n.to_string()).collect())
+}
+
+/// The words of a brace expansion; `None` for one too large, or one not surely read.
 fn braces(t: &str) -> Option<Vec<String>> {
     let mut done = vec![String::new()];
     let mut rest = t;
@@ -999,12 +1102,14 @@ fn braces(t: &str) -> Option<Vec<String>> {
         let (before, after) = (rest.get(..open)?, rest.get(open.checked_add(1)?..)?);
         let close = after.find('}')?;
         let inner = after.get(..close)?;
-        if inner.contains('{') || !inner.contains(',') || before.contains('}') {
+        let range = range(inner);
+        if inner.contains('{') || range.is_none() && !inner.contains(',') || before.contains('}') {
             return None;
         }
+        let alts = range.unwrap_or_else(|| inner.split(',').map(str::to_owned).collect());
         let mut next = Vec::new();
         for d in &done {
-            for alt in inner.split(',') {
+            for alt in &alts {
                 next.push(format!("{d}{before}{alt}"));
             }
         }

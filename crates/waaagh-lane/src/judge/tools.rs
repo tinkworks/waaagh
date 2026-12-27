@@ -61,6 +61,12 @@ pub(super) fn is_shell(name: &str) -> bool {
     matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
 }
 
+/// Languages whose program reads code from its stdin or a file: `python3.12`, `perl`.
+fn interprets(name: &str) -> bool {
+    matches!(name, "node" | "ruby" | "php" | "perl")
+        || name.strip_prefix("python").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
 /// Commands with a second name on a Mac: Homebrew puts GNU's under a `g`.
 const GNU: &[&str] = &[
     "awk", "cat", "chgrp", "chmod", "chown", "cp", "cut", "date", "dd", "df", "du", "echo", "env", "find", "grep", "head", "install",
@@ -89,6 +95,32 @@ pub(super) fn name(v: &Val) -> Option<String> {
 pub(super) fn program(c: &shell::Cmd) -> Option<String> {
     let mut words = c.words.iter().map(shell::Word::literal);
     words.find(|w| !matches!(w.as_deref(), Some("command" | "builtin")))?.map(|t| known(&t))
+}
+
+/// The program `c` runs past its wrappers (`sudo`, `timeout 5`), with its operands.
+pub(super) fn runs(c: &shell::Cmd) -> Option<(String, Vec<Val>)> {
+    let vals: Vec<Val> = c.words.iter().map(|w| Val { text: w.literal(), show: w.show(), ..Val::default() }).collect();
+    let rest = unwrap_simple(&vals);
+    Some((name(rest.first()?)?, rest.get(1..).unwrap_or_default().to_vec()))
+}
+
+/// `c` lists processes nobody named: `pgrep`, `lsof`, `ps` but for `ps -p PID`.
+pub(super) fn lists(c: &shell::Cmd) -> bool {
+    let Some((n, args)) = runs(c) else { return false };
+    match n.as_str() {
+        "pgrep" | "pidof" | "lsof" => true,
+        "ps" => {
+            let one = |v: &Val| v.starts("-p") || v.is("--pid") || v.starts("--pid=");
+            let mut past = false;
+            !args.iter().any(one)
+                || args.iter().any(|v| {
+                    // An option's value, a PID, and options that only shape the output.
+                    let value = std::mem::replace(&mut past, v.is("-p") || v.is("--pid") || v.is("-o"));
+                    !(value || one(v) || v.starts("-o") || v.starts("-w") || v.text.is_none())
+                })
+        }
+        _ => false,
+    }
 }
 
 /// `-r`, `-rf`, `--recursive`, or a word that may be one.
@@ -295,9 +327,11 @@ fn operands<'v>(args: &'v [Val], valued: &[&str]) -> Vec<&'v Val> {
         match v.text.as_deref() {
             Some("--") if !ended => ended = true,
             Some(t) if !ended && t.starts_with('-') && t.len() > 1 => {
-                // A cluster whose last letter takes a value: `-ft DIR`.
-                let last = t.chars().last().map_or_else(String::new, |c| format!("-{c}"));
-                if valued.contains(&t) || (!t.starts_with("--") && valued.contains(&last.as_str())) {
+                // The first letter that takes a value takes the rest of the cluster, or the next word
+                // when it is the last: `-ft DIR`, `-lh`.
+                let takes = |c: char| valued.contains(&format!("-{c}").as_str());
+                let next = !t.starts_with("--") && t.find(takes).is_some_and(|at| t.get(at..).is_some_and(|r| r.chars().count() == 1));
+                if valued.contains(&t) || next {
                     i = i.saturating_add(1);
                 }
             }
@@ -341,6 +375,8 @@ impl Judge<'_> {
         let git_env = git_env || un.git_env;
         self.guard_env |= un.guard_env;
         let vals = un.rest;
+        // Root's environment is not the one the guard reads.
+        self.guard_env |= un.sudo && vals.first().is_some_and(|v| name(v).as_deref() == Some("waaagh"));
         // What another user deletes is nobody's to lose quietly.
         let mut own = at.clone();
         own.errors_only &= !un.sudo;
@@ -483,7 +519,7 @@ impl Judge<'_> {
                 }
             }
             "rsync" => self.rsync(args, at),
-            "sed" | "perl" => self.in_place(&cmd, args, at),
+            "sed" => self.in_place(&cmd, args, at),
             "find" | "bfs" => self.find_command(args, at, git_env),
             "fd" if args
                 .iter()
@@ -536,11 +572,17 @@ impl Judge<'_> {
             },
             "fish" => self.find("ls-unspelled", Weight::Unread, "fish: its script is not read; use sh"),
             n if is_shell(n) => self.shell(n, args, at),
-            "python" | "python3" | "node" | "ruby" | "php" => {
+            n if interprets(n) => {
+                if n == "perl" {
+                    self.in_place(n, args, at);
+                }
                 let bare = args.iter().all(|v| v.starts("-"))
                     && !args.iter().any(|v| ["-c", "-e", "-m", "-p", "-V", "-v", "-l", "-h", "--"].iter().any(|f| v.starts(f)));
                 if bare && at.stdin.as_ref().is_none_or(|s| s.output) && (at.piped_in || at.stdin.is_some()) {
                     self.find("ls-stdin-pipe", Weight::Code, format!("{cmd} runs what it reads from another command as code"));
+                }
+                if let Some(v) = args.iter().find(|v| !v.starts("-")).filter(|v| v.show.starts_with("<(")) {
+                    self.find("ls-stdin-procsub", Weight::Code, format!("{cmd} {}: it runs a command's output as code", v.show));
                 }
             }
             _ => {}
@@ -646,6 +688,13 @@ impl Judge<'_> {
         }
         if pids.iter().any(|v| v.search) {
             self.find("ls-kill-search", Weight::Deny, "kill of what a process search found: kill only the PIDs you recorded, by number");
+        } else if self.listed && pids.iter().any(|v| v.text.is_none() && !v.own_pid && (!v.kept || self.listed_file)) {
+            // By an array, a function's operand or a file, what the search found is not followed.
+            self.find(
+                "ls-kill-search",
+                Weight::Deny,
+                "kill of a PID that may be one a process search in this command found: kill only the PIDs you recorded, by number",
+            );
         }
         // Silence hides only "already stopped" for a process this command started or a recorded PID.
         let recorded = |v: &&Val| {
@@ -878,6 +927,7 @@ impl Judge<'_> {
         let mut dirs = at.clone();
         let mut i = 0;
         let mut elsewhere = git_env;
+        let mut named = Vec::new();
         while let Some(v) = args.get(i) {
             let next = args.get(i.saturating_add(1));
             match v.text.as_deref() {
@@ -902,6 +952,7 @@ impl Judge<'_> {
                 }
                 Some(t) if t.starts_with("--git-dir") || t.starts_with("--work-tree") || t.starts_with("--namespace") => {
                     elsewhere = true;
+                    named.extend(t.split_once('=').map(|(_, d)| d).or_else(|| next.and_then(|n| n.text.as_deref())).map(str::to_owned));
                     i = i.saturating_add(if t.contains('=') { 1 } else { 2 });
                 }
                 Some(t) if t.starts_with('-') => i = i.saturating_add(1),
@@ -918,8 +969,9 @@ impl Judge<'_> {
                     .any(|v| ["-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force"].iter().any(|f| v.is(f)))
             || sub == "worktree" && has(&["remove", "move"]);
         if mutates && !(sub == "stash" && has(&["list", "show"])) && !self.places.forbidden.is_empty() {
-            for c in &dirs.cwds {
-                if let Some(f) = self.places.forbidden(c) {
+            let named = named.iter().flat_map(|n| dirs.cwds.iter().filter_map(|c| path::walk(n, c)));
+            for c in dirs.cwds.iter().cloned().chain(named).collect::<Vec<_>>() {
+                if let Some(f) = self.places.forbidden(&c) {
                     self.find(
                         "ls-forbidden",
                         Weight::Deny,

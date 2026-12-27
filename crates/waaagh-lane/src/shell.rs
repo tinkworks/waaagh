@@ -25,7 +25,9 @@ pub enum Piece {
     Sub { from: usize, to: usize },
     /// `<(...)` or `>(...)`: a file name the shell makes.
     ProcSub,
-    /// Any other expansion: `${NAME%x}`, `$((...))`.
+    /// `${NAME%x}`, `${NAME[@]}`: something made from what NAME holds.
+    Part(String),
+    /// Any other expansion: `${!NAME}`, `$((...))`.
     Unknown,
 }
 
@@ -73,7 +75,7 @@ impl Word {
                 Piece::Special(c) => format!("${c}"),
                 Piece::Sub { .. } => "$(...)".to_owned(),
                 Piece::ProcSub => "<(...)".to_owned(),
-                Piece::Unknown => "${...}".to_owned(),
+                Piece::Part(_) | Piece::Unknown => "${...}".to_owned(),
             })
             .collect()
     }
@@ -926,7 +928,7 @@ impl Reader {
                     self.skip(1);
                     flush(&mut plain, &mut pieces);
                     let quoted = self.double_quoted(Some('"'));
-                    splits |= quoted.iter().any(|p| matches!(p, Piece::Unknown | Piece::Special('@' | '*')));
+                    splits |= quoted.iter().any(|p| matches!(p, Piece::Part(_) | Piece::Unknown | Piece::Special('@' | '*')));
                     pieces.extend(quoted);
                 }
                 '$' | '`' => {
@@ -1129,7 +1131,7 @@ impl Reader {
                     self.skip(1);
                     level = level.saturating_sub(1);
                     if level == 0 {
-                        return Piece::Unknown;
+                        return if is_name(&name) { Piece::Part(name) } else { Piece::Unknown };
                     }
                 }
                 '$' if self.ahead(1) == Some('{') => {

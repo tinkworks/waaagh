@@ -40,14 +40,11 @@
 (lane) `find many -exec sh -c 'rm -rf "$1"/x' _ {} \;`: expected ask, got deny
 (lane) `fish x.fish`: expected allow, got deny
 (lane) `function f`: expected allow, got deny
-(lane) `kill $P; ps aux | grep emu`: expected deny, got allow
 (lane) `kill -1 4242`: expected deny, got allow
 (lane) `ls *(N)`: expected allow, got deny
 (lane) `ls | xargs sh`: expected allow, got deny
 (lane) `make; cd <lane>; (true); rm -rf build`: expected deny, got allow
 (lane) `make; cd <lane>; cd sub; rm -rf build`: expected deny, got allow
-(lane) `ps -ef | grep emu; kill $P`: expected deny, got allow
-(lane) `ps -p 1 -A; kill $P`: expected deny, got allow
 (lane) `rm -f $X/{a,b}`: expected deny, got allow
 (lane) `rm -f out/*#`: expected deny, got allow
 (lane) `rm -rf <lane>/[q]z/x <lane>/src/*.o`: expected allow, got deny

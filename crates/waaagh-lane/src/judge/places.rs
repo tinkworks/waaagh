@@ -1,6 +1,6 @@
 //! Which paths a session may write and delete.
 
-use super::{At, Finding, Judge, Val, Weight};
+use super::{At, Finding, Judge, MAX_GIVEN, Val, Weight};
 use crate::{path, session};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -246,11 +246,7 @@ impl Judge<'_> {
             return path::walk(text, "/").map(|p| vec![p]);
         }
         if at.cwds.is_empty() {
-            self.find(
-                "ls-cwd-lost",
-                Weight::Deny,
-                format!("{what} {}: a relative path after a cd the hook cannot follow; use an absolute path", v.show),
-            );
+            self.cwd_lost(v, what);
             return None;
         }
         at.cwds.iter().map(|c| path::walk(text, c)).collect()
@@ -258,16 +254,24 @@ impl Judge<'_> {
 
     /// A file a shell command writes.
     pub(crate) fn write(&mut self, v: &Val, at: &At, what: &str) {
-        if v.text.as_deref().is_some_and(|t| t.is_empty() || t == "/dev" || t.starts_with("/dev/")) {
+        if v.text.as_deref().is_some_and(|t| t.is_empty() || device(t)) {
             return;
         }
         if self.places.lane.is_none() && self.places.forbidden.is_empty() {
+            self.records_kept(v, what);
             return;
         }
         // A path that is not known is not judged, or every `> "$F"` would be: each text its variables
         // were given is.
         if v.text.is_none() {
-            for t in &v.maybe {
+            if v.lost {
+                self.cwd_lost(v, what);
+            }
+            self.too_many(v, what);
+            for t in v.maybe.iter().take(MAX_GIVEN) {
+                if !self.seen.insert(format!("{what}\0{t}\0{}", at.cwds.join("\0"))) {
+                    continue;
+                }
                 self.write(&Val { text: Some(t.clone()), show: v.show.clone(), quoted: v.quoted, ..Val::default() }, at, what);
             }
         }
@@ -291,12 +295,7 @@ impl Judge<'_> {
                 self.find("ls-write-outside", Weight::Lane, format!("{what} {}: a loop of links", v.show));
                 continue;
             };
-            if real == "/dev"
-                || real.starts_with("/dev/")
-                || self.places.in_bounds(&real, false)
-                || self.places.memory(&real)
-                || self.other_worktree(&real, at)
-            {
+            if device(&real) || self.places.in_bounds(&real, false) || self.places.memory(&real) || self.other_worktree(&real, at) {
                 continue;
             }
             let plain = |q: &str| self.places.owner_place(q);
@@ -327,8 +326,22 @@ impl Judge<'_> {
             if v.moved {
                 self.find("ls-vars-moved", Weight::Ask, format!("{what} {}: the command changed a variable the shell itself uses", v.show));
             }
-            // One file of an unknown name: a lane may, as it may write one.
-            if !rec && self.places.known_lane && !v.output {
+            // In a lane each text its variables were given; the owner's runs under the guard.
+            if self.places.known_lane || self.places.agent {
+                self.too_many(v, what);
+                for t in v.maybe.iter().take(MAX_GIVEN) {
+                    if self.seen.insert(format!("{what} {rec}\0{t}\0{}", at.cwds.join("\0"))) {
+                        self.delete(
+                            &Val { text: Some(t.clone()), show: v.show.clone(), quoted: v.quoted, ..Val::default() },
+                            at,
+                            rec,
+                            what,
+                        );
+                    }
+                }
+            }
+            // One file of an unknown name: a lane may, as it may write one. Not a list of them.
+            if !rec && self.places.known_lane && !v.output && !v.many {
                 return;
             }
             if self.places.lane.is_some() {
@@ -426,8 +439,35 @@ impl Judge<'_> {
                 self.find_at("ls-protected", Weight::Deny, format!("{what} {}: protected path {r}", dir.show), Some(&real));
                 continue;
             }
+            if rec && self.places.records.as_deref().and_then(path::real).is_some_and(|r| reach(&r)) {
+                let text = format!("{what} {}: the hook's own records are in it", dir.show);
+                let weight = if self.places.lane.is_some() { Weight::Lane } else { Weight::Ask };
+                self.find_at("ls-delete-outside", weight, text, Some(&real));
+                continue;
+            }
             let inner = path::norm(".match", &real);
             self.bounds(dir, (&path::norm(".match", &p), &inner), at, rec, what);
+        }
+    }
+
+    /// Outside a worktree only the hook's own records are looked at, by a full path.
+    fn records_kept(&mut self, v: &Val, what: &str) {
+        let Some(real) = v.text.as_deref().filter(|t| t.starts_with('/')).and_then(path::real) else { return };
+        if self.places.recorded(&real) {
+            let rule = if what.starts_with("rm") { "ls-delete-outside" } else { "ls-write-outside" };
+            self.find_at(rule, Weight::Ask, format!("{what} {}: it is one of the hook's own records", v.show), Some(&real));
+        }
+    }
+
+    fn cwd_lost(&mut self, v: &Val, what: &str) {
+        let text = format!("{what} {}: a relative path after a cd the hook cannot follow; use an absolute path", v.show);
+        self.find("ls-cwd-lost", Weight::Deny, text);
+    }
+
+    /// More texts were given to the variables of `v` than are judged.
+    fn too_many(&mut self, v: &Val, what: &str) {
+        if v.maybe.len() > MAX_GIVEN {
+            self.find("ls-out-of-time", Weight::Unread, format!("{what} {}: more values than the hook judges; name the paths", v.show));
         }
     }
 
@@ -443,7 +483,10 @@ impl Judge<'_> {
             );
             return;
         }
-        let Some(lane) = self.places.lane.clone() else { return };
+        let Some(lane) = self.places.lane.clone() else {
+            self.records_kept(&Val { text: Some(real.to_owned()), show: v.show.clone(), ..Val::default() }, what);
+            return;
+        };
         if rec && path::real(&lane).as_deref() == Some(real) {
             self.find_at(
                 "ls-rm-lane-root",
@@ -460,6 +503,14 @@ impl Judge<'_> {
             );
         }
     }
+}
+
+/// A device whose writing changes nothing that is kept: not a disk.
+fn device(p: &str) -> bool {
+    p.strip_prefix("/dev/").is_some_and(|d| {
+        matches!(d, "null" | "zero" | "random" | "urandom" | "stdin" | "stdout" | "stderr" | "ptmx")
+            || ["tty", "fd/", "tcp/", "udp/", "pts/"].iter().any(|s| d.starts_with(s)) && !d.contains("..")
+    })
 }
 
 /// The reasons as one line, each with its rule's id.

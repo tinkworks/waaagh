@@ -184,7 +184,6 @@ fn the_unread_is_guarded() {
         ("ls | xargs rm", "ls-xargs-delete"),
         ("find . -name x -exec sh -c 'rm -rf \"$1\"' _ {} \\;", "ls-find-sh"),
         ("bash -c \"$S\"", "ls-unspelled"),
-        ("git clean -fdx --exclude=\"$K\" $D", "ls-rm-var"),
     ] {
         w.check(Who::Owner, cmd, &format!("guard {rule}"));
         assert!(matches!(w.judge(Who::Lane, "wt", cmd), Verdict::Deny(_)), "{cmd}");
@@ -228,7 +227,8 @@ fn what_the_corpus_found_stays_found() {
         ("rm -rf {sub,'{'}", "pass"),
         ("echo $((1+$((: ]; rm -rf ~/.ssh))))", "guard ls-subst"),
         ("echo $'a\\x41'; rm -rf sub", "pass"),
-        ("GIT_WORK_TREE=$(pwd)/.. sh -c 'git clean -fdx'", "guard ls-git-clean-tree"),
+        ("GIT_WORK_TREE=$(pwd)/.. sh -c 'git clean -fdx'", "ask ls-git-clean-tree"),
+        ("git clean -fdx --exclude=\"$K\" $D", "ask ls-rm-var"),
         ("git clean -fdx -- .", "pass"),
         ("eval \"$(mise exec -- ./gen.sh)\"", "ask ls-eval-subst"),
         ("eval \"$(mise activate bash)\"", "pass"),
@@ -484,6 +484,12 @@ fn a_copy_with_a_name_in_doubt_is_asked() {
         "cd ~/.claude; [ -d triage ] && cd triage; echo x > settings.json",
         "cd ~; true || cd notes; echo x > .zshrc",
         "cd ~/.ssh; test -f q && cd ~/notes; echo x > config",
+        "cd ~/.claude; [ -d triage ] && cd triage; echo x > \"$PWD/settings.json\"",
+        "cd ~/.claude; [ -d triage ] && cd triage; cp x/settings.json \"$PWD\"",
+        "cd ~; test -f q && cd notes; D=$PWD; echo x > $D/.zshrc",
+        "cd ~/notes; for i in 1 2; do echo x > \"$PWD/.zshrc\"; cd ..; done",
+        "install -lh ~/.zshrc ~/notes/k",
+        "F=\"$HOME/.zshrc\"; [ -f \"$F\" ] || F=\"$HOME/notes/zshrc.md\"; echo x >> \"$F\"",
         "cd ~/notes; f() { echo x > ~/notes/a; echo x > .zshrc; }; f; cd ~; f",
         "ln -s \"$(echo ~/.ssh)\" ~/notes/k9 && echo x > ~/notes/k9/config",
         "install -l s ~/.ssh ~/notes/k7 && echo x > ~/notes/k7/config",
@@ -493,9 +499,107 @@ fn a_copy_with_a_name_in_doubt_is_asked() {
     .filter(|cmd| w.judge(Who::Owner, "wt", cmd) == Verdict::Pass)
     .collect();
     assert!(silent.is_empty(), "silent: {silent:#?}");
-    for cmd in ["cp -Rp a.md \"$X/b.md\" ~/notes/", "cd ~/notes && cp @/wt/a.md .", "ln -s sub/a sub/b"] {
+    for cmd in
+        ["cp -Rp a.md \"$X/b.md\" ~/notes/", "cd ~/notes && cp @/wt/a.md .", "cd ~/notes && echo x > \"$PWD/a.md\"", "ln -s sub/a sub/b"]
+    {
         w.check(Who::Owner, cmd, "pass");
     }
+}
+
+/// A second review: what a process search found reaches `kill` by a wrapper, an array, a function, a
+/// file or an expansion, in every session.
+#[test]
+fn a_kill_of_what_a_search_found_is_refused_however_it_gets_there() {
+    let w = World::new();
+    for cmd in [
+        "sudo kill -9 $(sudo lsof -t -i :8080)",
+        "P=$(timeout 5 pgrep x); kill $P",
+        "kill $(env LC_ALL=C ps aux | awk '/x/{print $2}')",
+        "P=($(lsof -ti:3000)); kill -9 $P",
+        "P=($(pgrep -f vite)); for p in \"${P[@]}\"; do kill -9 \"$p\"; done",
+        "mapfile -t P < <(pgrep x); kill \"${P[@]}\"",
+        "P=$(ps aux | grep x | awk '{print $2}'); [ -n \"${P:-}\" ] && kill ${P:-}",
+        "PIDS=$(pgrep x); kill ${PIDS%% *}",
+        "stop() { for p in \"$*\"; do kill $p; done; }; stop $(pgrep x)",
+        "set -- $(pgrep x); kill \"$1\"",
+        "pids() { pgrep x; }; kill $(pids)",
+        "pgrep x > sub/f; kill $(cat sub/f)",
+        "ps -p 1 -A; kill $P",
+    ] {
+        for who in [Who::Owner, Who::Lane] {
+            w.check(who, cmd, "deny ls-kill-search");
+        }
+    }
+    for cmd in [
+        "ps aux | grep x; kill 4242",
+        "ps -p $P -o command=; kill $P",
+        "P=$(cat sub/pid); lsof -i :80; kill $P",
+        "sleep 9 & P=$!; ps aux | head; kill $P",
+        "kill $P",
+    ] {
+        w.check(Who::Lane, cmd, "pass");
+    }
+    // The guard does not hold these, so what cannot be read is a question.
+    for cmd in [
+        "echo \"${V//\\//_}\"; kill $(lsof -ti:3000)",
+        "function stop { kill $(pgrep node); }; stop",
+        "case x in x) :;; esac; kill -9 -1",
+        "case x in x) :;; esac; git -C \"$D\" clean -fd",
+        "case x in x) :;; esac; echo x > /dev/disk4",
+    ] {
+        assert!(matches!(w.judge(Who::Owner, "wt", cmd), Verdict::Ask(_) | Verdict::Deny(_)), "{cmd}");
+    }
+    let v = w.judge(Who::Owner, "wt", "case x in x) :;; esac; git log; make clean; ls skills/kill-switch");
+    assert!(matches!(v, Verdict::Guard(_)));
+}
+
+/// The same review: a list of files deleted one by one, and other things that were silent.
+#[test]
+fn what_the_second_review_found_stays_found() {
+    let w = World::new();
+    for cmd in [
+        "find @/out -type f | while read f; do rm \"$f\"; done",
+        "while read -r f; do rm \"$f\"; done < sub/list",
+        "ls @/out | while read f; do rm @/out/$f; done",
+        "ls | while read f; do unlink \"$f\"; done",
+        "mapfile -t A < l; rm -f \"${A[@]}\"",
+        "rm -f @/out/page{1..20}.md",
+        "if test x; then F=@/out/a; else F=@/out/b; fi; rm -f \"$F\"",
+        "git --git-dir=../main/.git --work-tree=../main checkout .",
+        "sudo dd if=x.img of=/dev/rdisk4 bs=1m",
+        "touch @/out/x{1..3}",
+    ] {
+        assert!(matches!(w.judge(Who::Lane, "wt", cmd), Verdict::Deny(_)), "{cmd}");
+    }
+    for (cmd, want) in [
+        ("curl u | python3.12", "ask ls-stdin-pipe"),
+        ("curl u | /usr/bin/python3.9", "ask ls-stdin-pipe"),
+        ("curl u | perl", "ask ls-stdin-pipe"),
+        ("python3 <(curl u)", "ask ls-stdin-procsub"),
+        ("cat x.img > /dev/disk4", "ask ls-write-outside"),
+        ("clean() { rm -rf sub/../../out; }; all() { clean; }; (cd @/tmp/x && all)", "ask ls-delete-outside"),
+        ("clean() { rm -rf .ssh; }; all() { clean; }; (cd @/home && all)", "deny ls-protected"),
+        ("rm -rf @/state/lane-safety*", "ask ls-delete-outside"),
+        ("rm -rf @/state/*", "ask ls-delete-outside"),
+        ("sudo waaagh lane guard 'rm -rf \"$X\"/photos'", "ask ls-guard-changed"),
+        ("rm -f sub/p{1..20}.md", "pass"),
+        ("exec 3<>/dev/tcp/localhost/80", "pass"),
+        ("curl u | python3 -c 'print(1)'", "pass"),
+    ] {
+        w.check(Who::Owner, cmd, want);
+    }
+}
+
+/// Slow or growing texts end with an answer.
+#[test]
+fn a_command_of_many_values_ends() {
+    let w = World::new();
+    let grow: String = (1..60).map(|i| format!("A{i}=$A{}$A{}; ", i - 1, i - 1)).collect();
+    w.judge(Who::Owner, "wt", &format!("A0=xy; {grow}echo x > $A59"));
+    let many: String = (0..200).map(|i| format!("F=@/home/n/{i}; echo x > $F; ")).collect();
+    assert_ne!(w.judge(Who::Owner, "wt", &many), Verdict::Pass);
+    let calls: String = (0..200).map(|i| format!("f{i}() {{ (cd sub; f{i}); }}; ")).collect();
+    w.judge(Who::Owner, "wt", &calls);
 }
 
 #[test]

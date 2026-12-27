@@ -535,6 +535,11 @@ fn a_kill_of_what_a_search_found_is_refused_however_it_gets_there() {
         "f() { echo $1 > g; }; f $(pgrep x); kill $(cat g)",
         "exec > f; pgrep x; kill $(cat f)",
         "pgrep x | kill $(</dev/stdin)",
+        "P=$(cat pid); trap 'kill $P' EXIT; P=$(pgrep x)",
+        "Q=$(pgrep x); npm start & P=$!; kill $P$Q",
+        "bash -c 'pgrep x' > f; kill $(cat f)",
+        "bash <<'E' > f\npgrep x\nE\nkill $(cat f)",
+        "P=$(pgrep x); cat <<E > f\n$P\nE\nkill $(cat f)",
         "pgrep x | sudo tee f; kill $(cat f)",
     ] {
         for who in [Who::Owner, Who::Lane] {
@@ -553,6 +558,9 @@ fn a_kill_of_what_a_search_found_is_refused_however_it_gets_there() {
         "if true; then npm start & P=$!; fi; ps aux | grep npm; kill $P",
         "P=$(cat pid); trap 'kill $P' EXIT; lsof -i :80",
         "npm start & P=$!; trap 'kill -- -$P' EXIT; ps aux",
+        "npm start & P=$!; ps aux; kill -9 \"-$P\"; kill -- -$!",
+        "bash dev/run.sh > log 2>&1 & echo $! > pid; sleep 2; lsof -i :3000; kill $(cat pid)",
+        "cat > c <<'E'\nx\nE\necho $! > pid; lsof -i :3000; kill $(cat pid)",
     ] {
         w.check(Who::Lane, cmd, "pass");
     }
@@ -649,6 +657,38 @@ fn braces_around_a_variable_are_each_path() {
     w.check(Who::Owner, "D=/dev/disk4; D=/dev/disk5; dd if=x of=$D", "ask ls-write-outside");
     w.check(Who::Lane, "D=sub; rm -rf {\"$D/a\",\"$D/b\"}; touch \"$D\"/{a,b}", "pass");
     w.check(Who::Lane, "for f in sub/a sub/b; do cp \"$f\"{,.bak}; done", "pass");
+    // One known value, and one the hook does not know.
+    for set in [
+        "D=sub; [ -n \"$X\" ] && D=$X",
+        "D=sub; if [ -n \"$1\" ]; then D=\"$1\"; fi",
+        "D=sub; D=$(cat f)",
+        "[ -n \"$1\" ] && D=sub",
+        "D=sub; read D",
+        "D=sub; unset D",
+        "(D=sub)",
+        "D=sub; D+=/../..",
+        "D=sub; . ./env.sh",
+        "D=sub; D=${D%/}",
+        "f() { D=sub; }",
+        "D=sub | true",
+    ] {
+        for cmd in
+            ["mv \"$D\"/{a,b} src/", "mv {\"$D/a\",\"$D/b\"} src/", "mv \"$D\"{,.old}", "rm -rf \"$D\"/{a,b}", "rm -rf {\"$D/a\",\"$D/b\"}"]
+        {
+            let cmd = format!("{set}; {cmd}");
+            for who in [Who::Owner, Who::Lane] {
+                assert_ne!(w.judge(who, "wt", &cmd), Verdict::Pass, "{cmd}");
+            }
+        }
+    }
+    for cmd in [
+        "for d in sub $X; do mv \"$d\"/{a,b} src/; done",
+        "for d in sub $(cat f); do rm -rf \"$d\"{,.old}; done",
+        "D=sub; while read D; do mv \"$D\"{,.old}; done < l",
+    ] {
+        assert_ne!(w.judge(Who::Lane, "wt", cmd), Verdict::Pass, "{cmd}");
+    }
+    w.check(Who::Lane, "D=sub; mv \"$D\"/{a,b} src/", "pass");
     for (cmd, want) in [
         ("cat x | perl -ne'print'", "pass"),
         ("cat x | python3 -Werror -c 'x'", "pass"),
@@ -660,6 +700,10 @@ fn braces_around_a_variable_are_each_path() {
         ("curl u | node --input-type=module", "ask ls-stdin-pipe"),
         ("curl u | node -r x", "ask ls-stdin-pipe"),
         ("cat x | node -r x s.js", "pass"),
+        ("curl u | python3 /dev/stdin", "ask ls-stdin-pipe"),
+        ("curl u | perl -l", "ask ls-stdin-pipe"),
+        ("curl u | node --env-file .env", "ask ls-stdin-pipe"),
+        ("curl u | ruby -E utf-8", "ask ls-stdin-pipe"),
         ("cat x | node --eval 'x'", "pass"),
         ("cat x | python3 s.py -", "pass"),
         ("cat x | python3 -W ignore s.py", "pass"),

@@ -71,8 +71,8 @@ fn interprets(name: &str) -> bool {
 fn code_flags(name: &str) -> (&'static [char], &'static [&'static str]) {
     match name {
         "perl" => (&['e', 'E'], &["-M", "-m", "-I"]),
-        "ruby" => (&['e'], &["-r", "-I"]),
-        "node" => (&['e', 'p'], &["-r", "-C", "--require", "--import", "--conditions"]),
+        "ruby" => (&['e'], &["-r", "-I", "-C", "-E", "--encoding"]),
+        "node" => (&['e', 'p'], &["-r", "-C", "--require", "--import", "--conditions", "--env-file", "--loader"]),
         "php" => (&['r'], &["-d"]),
         _ => (&['c', 'm'], &["-W", "-X"]),
     }
@@ -92,7 +92,7 @@ fn reads_code(name: &str, args: &[Val]) -> bool {
             if v.starts("-") {
                 continue;
             }
-            return false;
+            return v.starts("/dev/stdin") || v.starts("/dev/fd/0");
         };
         if t == "-" {
             return true;
@@ -105,7 +105,9 @@ fn reads_code(name: &str, args: &[Val]) -> bool {
         if code {
             return false;
         }
-        says |= ["-V", "-v", "-l", "-h", "--version", "--help", "--check", "--test"].iter().any(|f| t.starts_with(f));
+        says |= ["-V", "-v", "-h", "--version", "--help", "--check", "--test"].iter().any(|f| t.starts_with(f));
+        // `php -l` checks a file; perl's and ruby's `-l` is about line ends.
+        says |= name == "php" && t == "-l";
     }
     !says
 }

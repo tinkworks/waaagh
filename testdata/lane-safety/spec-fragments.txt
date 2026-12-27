@@ -114,6 +114,7 @@ adb -s SERIAL emu kill
 simctl shutdown UDID
 rm PATH... 2>/dev/null
 kill $(cat PIDFILE) 2>/dev/null
+$(cat FILE)
 kill [-SIG] PID...
 ps -p
 rm -r "$VAR"

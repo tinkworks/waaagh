@@ -20,6 +20,8 @@ const MAX_SCRIPTS: usize = 4;
 const MAX_CWDS: usize = 8;
 /// Texts a word may have that are judged.
 const MAX_GIVEN: usize = 32;
+/// Of a word with braces, the texts judged: its variable's values times its words.
+const MAX_BRACED: usize = 1024;
 /// The longest text followed: `A=$A$A` doubles one each time.
 const MAX_TEXT: usize = 1 << 20;
 
@@ -487,11 +489,14 @@ impl Judge<'_> {
             let part = |w: &Word| w.pieces.iter().any(|p| matches!(p, Piece::Sub { .. } | Piece::Part(_)));
             // `f() { echo $1 >g; }`: a function's operand.
             let given = |w: &Word| w.pieces.iter().any(|p| matches!(p, Piece::Special(s) if s.is_ascii_digit() || "@*".contains(*s)));
-            let runs = tools::program(c).is_some_and(|n| tools::is_shell(&n) || matches!(n.as_str(), "exec" | "eval" | "source" | "."));
+            // `bash run.sh`: a script, as any program.
+            let file = c.words.get(1).and_then(Word::literal).is_some_and(|t| !t.starts_with('-'));
+            let runs =
+                tools::program(c).is_some_and(|n| tools::is_shell(&n) && !file || matches!(n.as_str(), "exec" | "eval" | "source" | "."));
             tools::lists(c)
                 || c.piped_in
                 || c.closes.is_some()
-                || c.heredoc.is_some()
+                || c.heredoc.and_then(|h| script.heredocs.get(h)).is_some_and(|doc| !doc.literal)
                 || c.herestring.is_some()
                 || calls(c)
                 || runs
@@ -587,7 +592,13 @@ impl Judge<'_> {
             // The handler runs later, wherever the shell is then.
             at.cwds = Run::also(at.cwds, run.moves(i, &cmd.scope, None, self.places));
             let own = |v: &Var| Var { val: Val { own_pid: v.val.own_pid, kept: v.val.kept, ..Val::default() }, scope: Vec::new() };
-            self.inherit = run.vars.iter().filter(|(_, v)| v.val.own_pid || v.val.kept).map(|(n, v)| (n.clone(), own(v))).collect();
+            self.inherit = run
+                .vars
+                .iter()
+                // Set once: a later `P=$(pgrep x)` is there before the handler runs.
+                .filter(|(n, v)| v.val.own_pid || v.val.kept && run.names.count.get(*n) == Some(&1))
+                .map(|(n, v)| (n.clone(), own(v)))
+                .collect();
         }
         let git_env = self.git_env || run.names.blind || run.names.count.keys().any(|n| n.starts_with("GIT_"));
         self.command(&vals, &at, git_env);
@@ -887,7 +898,8 @@ impl Run<'_> {
     fn values(&self, words: &[Word], places: &Places) -> Vec<Val> {
         let mut out = Vec::new();
         for w in words {
-            match (word_braced(w), self.brace_texts(w, places).as_deref()) {
+            let texts = if word_braced(w) { self.brace_texts(w, places) } else { None };
+            match (word_braced(w), texts.as_ref().map(|(t, sure)| (t.as_slice(), *sure))) {
                 (false, _) => {
                     let v = self.value(w, places);
                     // An unquoted value with spaces is several words in bash and one in zsh: both are
@@ -906,17 +918,18 @@ impl Run<'_> {
                     }
                     out.push(v);
                 }
-                (true, Some([text])) => match braces(text) {
+                (true, Some(([text], true))) => match braces(text) {
                     Some(all) => {
                         let literal = w.literal().is_some();
                         out.extend(all.into_iter().map(|t| Val { literal, ..self.value(&brace_word(&t), places) }));
                     }
                     None => out.extend(self.unknown_braces(w, places)),
                 },
-                // Each word may be what one of the variable's values makes it.
-                (true, Some(texts)) => match texts.iter().map(|t| braces(t)).collect::<Option<Vec<_>>>() {
+                // Each word may be what one of the variable's values makes it, or what none of them does.
+                (true, Some((texts, _))) => match texts.iter().map(|t| braces(t)).collect::<Option<Vec<_>>>() {
                     Some(all) => {
-                        for i in 0..all.iter().map(Vec::len).max().unwrap_or_default() {
+                        let most = MAX_BRACED.checked_div(all.len()).unwrap_or_default();
+                        for i in 0..all.iter().map(Vec::len).max().unwrap_or_default().min(most).max(2) {
                             let maybe = all.iter().filter_map(|words| self.value(&brace_word(words.get(i)?), places).text).collect();
                             out.push(Val { many: true, maybe, ..self.value(w, places) });
                         }
@@ -938,8 +951,10 @@ impl Run<'_> {
     }
 
     /// The texts `w` may be, its quoted letters and its variables' values set apart, which the shell
-    /// puts in after the braces: one when it is known, `None` when a part of it is not.
-    fn brace_texts(&self, w: &Word, places: &Places) -> Option<Vec<String>> {
+    /// puts in after the braces, and whether it surely is one of them: a variable may also have a value
+    /// the hook does not know. `None` when no text is known.
+    fn brace_texts(&self, w: &Word, places: &Places) -> Option<(Vec<String>, bool)> {
+        let mut sure = true;
         let marked = |t: &str| t.chars().map(|c| QUOTED.iter().find(|(q, _)| *q == c).map_or(c, |(_, m)| *m)).collect::<String>();
         let mut out = vec![String::new()];
         for p in &w.pieces {
@@ -947,10 +962,9 @@ impl Run<'_> {
                 Piece::Plain(t) => vec![t.clone()],
                 Piece::Quoted(t) => vec![marked(t)],
                 Piece::Var(n) => {
-                    let values = match self.lookup(n, places).text {
-                        Some(t) => vec![t],
-                        None => self.given.get(n).cloned()?,
-                    };
+                    let known = self.lookup(n, places).text;
+                    sure &= known.is_some();
+                    let values = known.map_or_else(|| self.given.get(n).cloned(), |t| Some(vec![t]))?;
                     // An unquoted value's blanks and globs would count.
                     if w.splits && values.iter().any(|t| t.contains([' ', '\t', '\n', '*', '?', '['])) {
                         return None;
@@ -959,12 +973,12 @@ impl Run<'_> {
                 }
                 _ => return None,
             };
-            out = out.iter().flat_map(|o| parts.iter().map(move |p| format!("{o}{p}"))).take(MAX_GIVEN).collect();
+            out = out.iter().flat_map(|o| parts.iter().map(move |p| format!("{o}{p}"))).take(MAX_GIVEN.saturating_add(1)).collect();
             if out.iter().any(|t| t.len() > MAX_TEXT) {
                 return None;
             }
         }
-        Some(out).filter(|o| !o.is_empty())
+        Some((out, sure)).filter(|(o, _)| !o.is_empty())
     }
 
     fn value(&self, word: &Word, places: &Places) -> Val {
@@ -1024,7 +1038,7 @@ impl Run<'_> {
                     add(v.text.as_deref());
                 }
                 Piece::Special(c) => {
-                    val.own_pid |= *c == '!' && word.only().is_some();
+                    val.own_pid |= *c == '!' && names_process(word);
                     add(None);
                 }
                 Piece::Sub { from, to } => {
@@ -1109,12 +1123,12 @@ impl Run<'_> {
 
 /// `$PID` alone, or `-$PID`, its group.
 fn names_process(w: &Word) -> bool {
-    w.pieces.iter().enumerate().all(|(i, p)| match p {
-        Piece::Var(_) => true,
-        Piece::Quoted(t) => t.is_empty(),
-        Piece::Plain(t) => i == 0 && t == "-",
+    let parts: Vec<&Piece> = w.pieces.iter().filter(|p| !matches!(p, Piece::Quoted(t) if t.is_empty())).collect();
+    match parts.as_slice() {
+        [Piece::Var(_) | Piece::Special(_)] => true,
+        [Piece::Plain(t) | Piece::Quoted(t), Piece::Var(_) | Piece::Special(_)] => t == "-",
         _ => false,
-    })
+    }
 }
 
 /// `-` or `/dev/stdin`: what is piped in, and no file.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Triage the open issues of one or more GitHub repositories: snapshot, audit, merge, apply; and
-between two passes, diff and ready.
+between two passes, diff and ready; and research, one measurement per pass.
 
 Usage: triage.py snapshot OUT REPO... [--checkout OWNER/REPO=DIR]... [--settings FILE]
        triage.py audit OUT [--since YYYY-MM-DD] [--all] [--shard-size N]
@@ -8,6 +8,7 @@ Usage: triage.py snapshot OUT REPO... [--checkout OWNER/REPO=DIR]... [--settings
        triage.py apply PLAN --snapshot OUT [--only PARTS] [--yes PLAN_ID]
        triage.py diff OLD NEW
        triage.py ready SNAPSHOT [--sent FILE [--record SESSION]]
+       triage.py research SNAPSHOT --rotation FILE [--record RESULT --draft FRAGMENT]
 
   snapshot  read every open issue, label and milestone of each REPO (OWNER/NAME, or OWNER/* for all
             its repositories that aren't archived) into OUT/snapshot.json. --checkout names a local
@@ -36,13 +37,20 @@ Usage: triage.py snapshot OUT REPO... [--checkout OWNER/REPO=DIR]... [--settings
             --sent FILE also leaves out each issue that FILE has and whose title, body and comments are
             the same since (a label or link alone is no change). --record SESSION adds the issues it
             prints to FILE as sent to SESSION, under a lock: run it after they were delivered.
+  research  which repository of the rotation FILE (SKILL.md, "Research") to measure next: the one
+            measured longest ago. Tab-separated: "skip", repository, why (an open speed issue, or not in
+            SNAPSHOT); "next", repository, tool; "earlier", date, commit, result. It names one only
+            when host-load.sh admits, else exit 75. --record adds the measurement in RESULT (JSON) to
+            FILE, under a lock, and writes the plan fragment FRAGMENT, one new issue, only when the
+            median of the runs is above the limit. It measures nothing itself and asks GitHub nothing.
 
 Finished writes go to PLAN.applied.jsonl, so a rerun doesn't repeat them; only one run at a time can
 hold that file. What can be found on GitHub (a comment, a new issue, a link) is looked for before it is
 written, so a copy of a plan without that file doesn't post it twice. A finished write that a newer
 snapshot shows undone is printed as GONE, and isn't written again. Each issue is read again before it is
 changed, and both issues of a link before the link is written. Exit: 0 ok | 1 a write failed | 2 usage | 3 the plan has problems, or merge
-found conflicts | 4 GitHub couldn't be read completely | 75 rate limit: run the same command later.
+found conflicts | 4 GitHub, or the host's load, couldn't be read | 75 rate limit, or the host is too
+loaded to measure: run the same command later.
 """
 import argparse
 import collections
@@ -54,10 +62,12 @@ import hashlib
 import io
 import itertools
 import json
+import math
 import os
 import pathlib
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -84,6 +94,8 @@ DEFAULTS = {
                    "verify-on-main"],
     # Issues a workflow opens and closes.
     "skip_labels": ["main-red"],
+    # An open issue with one of these is about speed or size, so research leaves its repository alone.
+    "speed_labels": ["performance", "bench-regression"],
 }
 # Labels that scripts and lanes count on in every repository (taxonomy.md): audit puts each one that a
 # repository lacks in mechanical.json, so apply makes it once the user said yes to the plan.
@@ -813,6 +825,172 @@ def ready(a):
         if a.record is not None:
             at = now().isoformat(timespec="seconds")
             f.write("".join(f"{at}\t{i['ref']}\t{fingerprint(i)}\t{a.record}\n" for i in rows))
+
+
+# ---- research: one measurement per pass
+
+SPEED = re.compile(r"(?i)\b(?:slow(?:er|ly|ness)?|speed|faster|latency|perf|performance)\b")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+ROTATION = ["Repository", "Tool", "Commit", "Date", "Result"]
+RESULT = ("repo", "commit", "command", "machine", "unit", "limit_from")  # strings; and runs, limit
+
+
+def day(text):
+    try:
+        return datetime.date.fromisoformat(text).isoformat() == text
+    except ValueError:
+        return False
+
+
+def read_rotation(f, name):
+    """{repository, in lower case: its rows, in order}. The table is the end of the file, because a result
+    is added there. A line that can't be read stops the pass: to skip it would measure its repository again."""
+    text, out, table = f.read(), {}, 0
+    if text and not text.endswith("\n"):
+        stop(3, f"{name}: the last line is cut off; complete or remove it")
+    for n, row in enumerate(text.split("\n")[:-1], 1):
+        if not table and not row.startswith("|"):
+            continue
+        table += 1
+        x = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", row)]
+        x = x[1:-1] if len(x) == 7 and not x[0] and not x[-1] else []
+        if table == 1 and x == ROTATION or table == 2 and x and all(re.fullmatch(":?-+:?", c) for c in x):
+            continue
+        measured = x and COMMIT.fullmatch(x[2]) and day(x[3]) and x[4] not in ("", "-")
+        if table < 3 or not x or not REPO.match(x[0]) or not x[1] or not (measured or x[2:] == ["-"] * 3):
+            stop(3, f"{name}:{n}: not a row of | {' | '.join(ROTATION)} | (SKILL.md, \"Research\")")
+        out.setdefault(x[0].lower(), []).append({**dict(zip(("repo", "tool", "commit", "date", "result"), x)), "line": n})
+    if not out:
+        stop(3, f"{name}: no repository in the rotation (SKILL.md, \"Research\")")
+    return out
+
+
+def speed_issue(s, repo):
+    """The first open issue of a repository that is about speed: by its label, or by its title."""
+    for i in sorted(s.issues.values(), key=by_number):
+        if i["repo"] == repo and (set(i["labels"]) & set(s.setting(repo, "speed_labels")) or SPEED.search(i["title"])):
+            return i
+    return None
+
+
+def admitted():
+    """Stops unless host-load.sh admits. Without --lag-admit: a number taken on a busy host is no number."""
+    try:
+        r = subprocess.run([str(ORCHESTRATE / "host-load.sh"), "--top", "0"], capture_output=True, text=True)
+    except OSError as e:
+        stop(4, f"host-load.sh can't run, so nothing is measured: {e}")
+    if r.returncode in (3, 4):
+        stop(75, "host-load.sh holds, so nothing is measured: " + " ".join(r.stdout.partition("\n")[0].split()[1:]))
+    if r.returncode:
+        stop(4, f"host-load.sh failed (exit {r.returncode}), so nothing is measured: {r.stderr.strip()[-300:]}")
+
+
+def read_result(name):
+    """A measurement, whole: an issue without its command, commit, machine or numbers can't be checked."""
+    x = json.loads(pathlib.Path(name).read_text())
+    if not isinstance(x, dict):
+        stop(3, f"{name}: it isn't a JSON object")
+
+    def number(v):
+        return type(v) in (int, float) and math.isfinite(v) and v > 0
+
+    bad = [f"unknown field {k!r}" for k in sorted(set(x) - {*RESULT, "runs", "limit"})]
+    bad += [f"{k} needs one line of text" for k in RESULT
+            if not isinstance(x.get(k), str) or not x[k].strip() or len(x[k].splitlines()) != 1]
+    if not COMMIT.fullmatch(str(x.get("commit"))):
+        bad.append("commit needs all 40 characters")
+    if not isinstance(x.get("runs"), list) or len(x["runs"]) < 3 or not all(map(number, x["runs"])):
+        bad.append("runs needs 3 numbers above 0, or more")
+    if not number(x.get("limit")):
+        bad.append("limit needs a number above 0")
+    if bad:
+        stop(3, f"{name}: nothing recorded:", *bad)
+    return x
+
+
+def draft(s, repo, tool, x, median):
+    """The plan fragment for a gap."""
+    unit, runs = x["unit"], ", ".join(f"{v:g}" for v in x["runs"])
+    fence = "`" * max(3, 1 + max(map(len, re.findall("`+", x["command"])), default=0))
+    body = f"""## What
+
+{tool}: {median:g} {unit}, the median of {len(x['runs'])} runs. The limit is {x['limit']:g} {unit} ({x['limit_from']}).
+
+{fence}text
+{x['command']}
+{fence}
+
+- Runs: {runs} {unit}
+- Commit: {x['commit']}
+- Machine: {x['machine']}
+
+## Why
+
+It is {median / x['limit']:.2f} times its limit.
+
+## Done when
+
+- [ ] The command's median is at most {x['limit']:g} {unit} on the same machine, over {len(x['runs'])} runs or more
+"""
+    labels = [n for n in s.setting(repo, "speed_labels") if n in s.repos[repo]["labels"] and not s.bot_label(repo, n)]
+    return {"new_issues": [{
+        "key": f"research-{repo.replace('/', '-').lower()}", "repo": repo,
+        # "performance" is what speed_issue finds it by, in a repository without such a label.
+        "title": f"performance: {tool} measures {median:g} {unit}, above its limit of {x['limit']:g} {unit}",
+        "body": body, "labels": labels[:1],
+        "why": f"Measured {median:g} {unit} at {x['commit'][:12]}, against {x['limit']:g} {unit} ({x['limit_from']})"}]}
+
+
+def research(a):
+    if (a.record is None) != (a.draft is None):
+        stop(2, "--record and --draft go together")
+    s = Snap(a.snapshot)
+    if a.record is None:
+        with open(a.rotation, encoding="utf-8", newline="") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            rotation = read_rotation(f, a.rotation)
+        # Longest ago first: the "-" of one never measured sorts before a date. On one day, the order of the rows.
+        for rows in sorted(rotation.values(), key=lambda rows: max((r["date"], r["line"]) for r in rows)):
+            name, tool = rows[-1]["repo"], rows[-1]["tool"]
+            repo = s.repo(name)
+            if not repo:
+                line("skip", name, "not in the snapshot, so its open issues are unknown")
+                continue
+            issue = speed_issue(s, repo)
+            if issue:
+                line("skip", repo, f"{issue['ref']} is open: {issue['title']}")
+                continue
+            sys.stdout.flush()
+            admitted()
+            line("next", repo, tool)
+            for r in rows:
+                if r["commit"] != "-":
+                    line("earlier", r["date"], r["commit"], r["result"])
+            return
+        sys.stdout.flush()
+        print("nothing to measure", file=sys.stderr)
+        return
+    x = read_result(a.record)
+    with open(a.rotation, "r+", encoding="utf-8", newline="") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        rows = read_rotation(f, a.rotation).get(x["repo"].lower())
+        repo = s.repo(x["repo"])
+        if not rows or not repo:
+            stop(3, f"{x['repo']} isn't in {a.rotation if not rows else 'the snapshot'}; nothing recorded")
+        issue = speed_issue(s, repo)
+        if issue:
+            stop(3, f"{issue['ref']} is open for this already; nothing recorded")
+        median, tool = statistics.median(x["runs"]), rows[-1]["tool"]
+        gap = median > x["limit"]
+        if gap:  # first: a row without its draft would hide the gap
+            pathlib.Path(a.draft).write_text(json.dumps(draft(s, repo, tool, x, median), indent=2) + "\n")
+        said = (f"{'gap' if gap else 'no gap'}: {median:g} {x['unit']}, median of {len(x['runs'])}, limit {x['limit']:g} "
+                f"{x['unit']} ({x['limit_from']}); {x['command']}; {x['machine']}")
+        cells = [repo, tool, x["commit"], now().date().isoformat(), said]
+        f.seek(0, os.SEEK_END)
+        f.write("| " + " | ".join(c.replace("|", "\\|") for c in cells) + " |\n")
+    line("gap" if gap else "no gap", repo, f"{median:g} {x['unit']}", f"limit {x['limit']:g} {x['unit']}",
+         *([a.draft] if gap else []))
 
 
 # ---- merge
@@ -1564,7 +1742,7 @@ def main():
     if sys.argv[1:] in (["-h"], ["--help"]):
         print(__doc__.strip())
         return
-    p = argparse.ArgumentParser(prog="triage.py", usage="triage.py snapshot|audit|merge|apply|diff|ready ... (--help)", add_help=False)
+    p = argparse.ArgumentParser(prog="triage.py", usage="triage.py snapshot|audit|merge|apply|diff|ready|research ... (--help)", add_help=False)
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("snapshot", add_help=False)
     c.add_argument("out")
@@ -1591,6 +1769,11 @@ def main():
     c.add_argument("snapshot")
     c.add_argument("--sent")
     c.add_argument("--record")
+    c = sub.add_parser("research", add_help=False)
+    c.add_argument("snapshot")
+    c.add_argument("--rotation", required=True)
+    c.add_argument("--record")
+    c.add_argument("--draft")
     a = p.parse_args()
     if a.cmd == "audit" and a.shard_size < 1:
         stop(2, "--shard-size takes a number above 0")
@@ -1599,7 +1782,7 @@ def main():
         os.environ["PATH"] = f"{ORCHESTRATE / 'gh-shim'}:{os.environ['PATH']}"
     try:
         {"snapshot": snapshot, "audit": audit, "merge": merge, "apply": apply,
-         "diff": diff, "ready": ready}[a.cmd](a)
+         "diff": diff, "ready": ready, "research": research}[a.cmd](a)
     except Limited as e:
         stop(75, f"rate limit: {e}")
     except Failed as e:

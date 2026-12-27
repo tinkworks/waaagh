@@ -1421,3 +1421,202 @@ PY
   [ "$(ls state/passes | tr '\n' ' ')" = "20260101T000002Z 20260101T000003Z " ]
   [ "$(grep -c -- "-X \(POST\|PATCH\|DELETE\)" "$GH_LOG" || true)" -eq 0 ]
 }
+
+# research_state: a rotation of o/api and o/web, and a host whose load the real host-load.sh reads from a
+# build daemon (load LOAD1 on 4 CPUs: its limit is 6) instead of from spectra.
+research_state() {
+  snap
+  edit 'del(.settings.speed_labels)'
+  printf '#!/bin/sh\necho "{\\"load1\\":${LOAD1:-1},\\"cpus\\":4,\\"mem_available_mb\\":${MEM:-32768},\\"host_busy\\":0.5}"\n' >bin/waaagh
+  chmod +x bin/waaagh
+  export ORCHESTRATE_BUILD_DAEMON=1 ORCHESTRATE_WAAAGH="$PWD/bin/waaagh" ORCHESTRATE_DISK_FLOOR_GB=0 ORCHESTRATE_DISK_BACKOFF_GB=0
+  C1=$(printf 'a%.0s' {1..40}) C2=$(printf 'b%.0s' {1..40})
+  cat >research.md <<MD
+# Notes above the table are the user's
+
+| Repository | Tool | Commit | Date | Result |
+| --- | --- | --- | --- | --- |
+| o/api | api check | - | - | - |
+| o/web | web build | - | - | - |
+| o/api | api check | $C1 | 2026-01-02 | no gap: 1 s |
+MD
+  jq -n --arg c "$C2" '{repo: "o/web", commit: $c, command: "web build | tail -n 1", runs: [3.5, 3, 3.25],
+    unit: "s", limit: 2, limit_from: "README.md", machine: "Example CPU, 4 CPUs, Linux"}' >result.json
+}
+research() { "$PY" -I "$T" research out --rotation research.md "$@"; }
+
+@test "research: names the repository measured longest ago, with its earlier results (#826)" {
+  research_state
+  run research
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'next\to/web\tweb build')" ]
+  echo "| o/web | web build | $C2 | 2026-01-03 | gap: 3 s; a \\| b |" >>research.md
+  run research
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'next\to/api\tapi check\nearlier\t2026-01-02\t%s\tno gap: 1 s' "$C1")" ]
+  echo "| o/api | api check | $C1 | 2026-01-03 | no gap: 1 s |" >>research.md
+  run research
+  [ "$output" = "$(printf 'next\to/web\tweb build\nearlier\t2026-01-03\t%s\tgap: 3 s; a | b' "$C2")" ]
+  [ ! -s "$GH_LOG" ]
+}
+
+@test "research: a pass skips a tool with an open speed issue (#826)" {
+  research_state
+  local change
+  for change in '.issues["o/web#7"].labels += ["performance"]' '.issues["o/web#7"].title = "The build is slow"' \
+    '.settings.repos["o/web"].speed_labels = ["bug"]'; do
+    snap
+    edit "$change"
+    run research
+    [ "$status" -eq 0 ]
+    [ "${#lines[@]}" -eq 3 ]
+    [[ "${lines[0]}" == "$(printf 'skip\to/web\to/web#7 is open: ')"* ]]
+    [ "${lines[1]}" = "$(printf 'next\to/api\tapi check')" ]
+    cp research.md before
+    run research --record result.json --draft draft.json
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"o/web#7 is open for this already"* ]]
+    cmp research.md before
+    [ ! -e draft.json ]
+  done
+  # Both have one: nothing to measure, and the host isn't asked. A repository whose issues weren't read is skipped too.
+  edit '.issues["o/api#2"].labels += ["bench-regression"] | del(.repos["o/web"], .issues["o/web#7"])'
+  LOAD1=50 run research
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not in the snapshot"*"o/api#2 is open"*"nothing to measure"* ]]
+  [[ "$output" != *next* ]]
+}
+
+@test "research: holds back when host-load.sh doesn't admit (#826)" {
+  research_state
+  LOAD1=6.5 run research
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"host-load.sh holds, so nothing is measured: HOLD "* ]]
+  [[ "$output" != *next* ]]
+  MEM=1024 run research
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"nothing is measured: BACKOFF "* ]]
+  # A load that can't be read is not a yes, and neither is a missing script.
+  mkdir none
+  TRIAGE_ORCHESTRATE="$PWD/none" run research
+  [ "$status" -eq 4 ]
+  [[ "$output" != *next* ]]
+  printf '#!/bin/sh\necho no spectra >&2\nexit 5\n' >none/host-load.sh
+  chmod +x none/host-load.sh
+  TRIAGE_ORCHESTRATE="$PWD/none" run research
+  [ "$status" -eq 4 ]
+  [[ "$output" == *"exit 5"*"no spectra"* ]]
+  [[ "$output" != *next* ]]
+}
+
+@test "research: a gap is drafted with command, commit, machine and numbers, and apply takes the draft (#826)" {
+  research_state
+  run research --record result.json --draft draft.json
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'gap\to/web\t3.25 s\tlimit 2 s\tdraft.json')" ]
+  local body part
+  body=$(jq -r '.new_issues[0].body' draft.json)
+  for part in "web build | tail -n 1" "Commit: $C2" "Machine: Example CPU, 4 CPUs, Linux" "Runs: 3.5, 3, 3.25 s" \
+    "3.25 s, the median of 3 runs" "limit is 2 s (README.md)" "## Done when"; do
+    [[ "$body" == *"$part"* ]]
+  done
+  [ "$(jq -c '[.new_issues[] | .repo, .labels]' draft.json)" = '["o/web",[]]' ]
+  [[ "$(tail -n 1 research.md)" == "| o/web | web build | $C2 | "*" | gap: 3.25 s, median of 3, limit 2 s (README.md); web build \\| tail -n 1; Example CPU, 4 CPUs, Linux |" ]]
+  # Into the plan, which writes nothing without a yes.
+  "$PY" -I "$T" merge plan.json draft.json
+  run "$PY" -I "$T" apply plan.json --snapshot out
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"nothing written. Plan id:"* ]]
+  [ ! -s "$GH_LOG" ]
+  # Once it is filed, the tool's turn is skipped, by the title alone.
+  snap
+  edit ".issues[\"o/web#7\"].title = $(jq '.new_issues[0].title' draft.json)"
+  sed '$d' research.md >x && mv x research.md
+  run research
+  [[ "${lines[0]}" == "$(printf 'skip\to/web\to/web#7')"* ]]
+  # The speed label when the repository has it, never one that a bot owns.
+  snap
+  edit '.repos["o/web"].labels += {"bench-regression": null, "performance": null}'
+  research --record result.json --draft draft.json
+  [ "$(jq -c '.new_issues[0].labels' draft.json)" = '["performance"]' ]
+}
+
+@test "research: a result with no gap is recorded and not drafted (#826)" {
+  research_state
+  jq '.limit = 3.25' result.json >r.json
+  run research --record r.json --draft draft.json
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'no gap\to/web\t3.25 s\tlimit 3.25 s')" ]
+  [ ! -e draft.json ]
+  [[ "$(tail -n 1 research.md)" == *"| no gap: 3.25 s, median of 3, "* ]]
+  # The next pass is the other repository's.
+  run research
+  [ "${lines[0]}" = "$(printf 'next\to/api\tapi check')" ]
+}
+
+@test "research: refuses a result that lacks something, and a rotation it can't read (#826)" {
+  research_state
+  cp research.md good
+  local change row
+  for change in 'del(.command)' 'del(.machine)' '.machine = "a\nb"' '.commit = "abc1234"' '.runs = [1, 2]' '.runs = [1, 2, true]' \
+    '.runs = [1, 2, 0]' 'del(.limit)' '.limit = "2"' '.limit_from = " "' '.host = "x"' '.repo = "o/other"' '[.]'; do
+    jq "$change" result.json >r.json
+    run research --record r.json --draft draft.json
+    [ "$status" -eq 3 ]
+    cmp research.md good
+    [ ! -e draft.json ]
+  done
+  run research --record result.json
+  [ "$status" -eq 2 ]
+  for row in "| o/web | web build | - | - |" "| o/web | web build | abc | 2026-01-03 | gap |" "| o/web | web build | $C2 | yesterday | gap |" \
+    "| o/web | web build | $C2 | 2026-01-03 | - |" "| web | web build | - | - | - |" "a note"; do
+    { cat good; echo "$row"; } >research.md
+    run research
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"research.md:8: "* ]]
+  done
+  printf '%s' "$(cat good)" >research.md
+  run research
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"cut off"* ]]
+  rm research.md
+  run research
+  [ "$status" -eq 2 ]
+}
+
+@test "research: two results recorded at once are both kept (#826)" {
+  research_state
+  jq '.repo = "o/api"' result.json >api.json
+  "$PY" - research.md <<'PY' &
+import fcntl, pathlib, sys, time
+with open(sys.argv[1], "a") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    pathlib.Path("held").touch()
+    while not pathlib.Path("go").exists():
+        time.sleep(0.01)
+PY
+  local holder=$! one two
+  until [ -e held ]; do sleep 0.01; done
+  research --record result.json --draft d1.json >one &
+  one=$!
+  research --record api.json --draft d2.json >two &
+  two=$!
+  touch go
+  wait "$holder" "$one" "$two"
+  [ "$(wc -l <research.md)" -eq 9 ]
+  [ "$(grep -c '| gap: ' research.md)" -eq 2 ]
+}
+
+@test "research: SKILL.md's rotation and result are what the script takes (#826)" {
+  research_state
+  sed -n '/^## Research/,/^## Decisions/p' "$BATS_TEST_DIRNAME/../../issue-triage/SKILL.md" |
+    sed -e 's|OWNER/REPO|o/web|g' -e "s/<40 characters>/$C2/g" >section
+  sed -n '/^```text$/,/^```$/p' section | sed '/^```/d' >research.md
+  sed -n '/^ *```json$/,/^ *```$/p' section | sed '/^ *```/d' >result.json
+  run research
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == "$(printf 'next\to/web\tits tool')" ]]
+  run research --record result.json --draft draft.json
+  [ "$status" -eq 0 ]
+  [[ "$output" == "gap"* ]]
+}

@@ -507,6 +507,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    last day in `cloud-sessions.tsv`), no PR that counts and no open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
    by an owner, a member or the App), up to the
    workers in flight (above).
+   Order: `main-red` first, then by `priority:p1`, `p2`, `p3` label (an issue with none comes last), then the oldest.
    A PR counts when its branch is in this repository (only someone with write access can push one;
    Dependabot's never counts) or its author is an `OWNER`, a `MEMBER`,
    the App or the login the scripts run as (unreadable: a `CONTRIBUTOR`'s counts too, as it may be the owner's). Anyone can open

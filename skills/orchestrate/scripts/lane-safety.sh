@@ -1930,10 +1930,13 @@ del_ok() {
 # judged word by word, a zsh glob refused (pre_words); the literal word is judged first and, when it
 # passes, a glob anywhere in it is expanded within bounds and every match judged as well (#384).
 own_seen=""
+# by_pwd WORD: WORD is spelled out from a variable that may hold the working directory (own_there).
+by_pwd() { [[ "$1" == *'$'* && "$1" != '$HOME'* && "$1" != '${HOME}'* && "$whole_cmd" == *[Pp][Ww][Dd]* ]]; }
 check_write() {
   [[ "$1" == /dev/* || -z "$1" ]] || line_dw=yes
   [[ -n "$lane" || ${#forbid[@]} -gt 0 ]] || return 0
-  local w=$1 base=$2 what=$3 m mk rc=0
+  local w=$1 base=$2 what=$3 m mk rc=0 own_pwd=${own_pwd:-no}
+  ! by_pwd "$w" || own_pwd=yes
   case "$w" in /dev/null | /dev/stdout | /dev/stderr | /dev/tty | /dev/fd/* | "") return 0 ;; esac
   if lost_rel "$w"; then deny ls-cwd-lost "$what $w: $(lost_why)"; return 0; fi
   pre_words "$w" "$base" "$what $w" || rc=$?
@@ -1950,8 +1953,7 @@ check_write() {
   fi
   # A variable the hook cannot spell out is no path it can judge; one a literal assignment set is
   # judged by its value, as check_delete judges it (`X=../x; echo y > "$X"`, #490).
-  local ww s own_pwd=${own_pwd:-no}
-  if [[ "$w" == *'$'* && "$w" != '$HOME'* && "$w" != '${HOME}'* && "$whole_cmd" == *[Pp][Ww][Dd]* ]]; then own_pwd=yes; fi
+  local ww s
   if subst_word "$w" "$base"; then ww=$sw
   elif s=$(subst_var "$w"); then ww=$s
   else
@@ -1960,19 +1962,23 @@ check_write() {
     local loop_v=yes glob_left
     for m in ${maw[@]+"${maw[@]}"}; do glob_left=$glob_max; more=yes check_write "$m" "$base" "$what $w, which may be"; done
     # Given more than one literal value: judged by each.
-    [[ "${depth:-0}" == 0 && "$w" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?([/.-].*)?$ ]] || return 0
+    # `"${F}"`: quoted braces are marked; in a lane that form stays unjudged, as it was.
+    um=$w; is_known || unmark "$w"
+    [[ "${depth:-0}" == 0 && "$um" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?([/.-].*)?$ ]] || return 0
     local name=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]} k
     local vals=()
     for ((k = 0; k < ${#var_names[@]}; k++)); do [[ "${var_names[k]}" != "$name" ]] || vals+=("${var_vals[k]}"); done
     ((${#vals[@]} < 2)) || for k in "${vals[@]}"; do judge_write "$k$rest" "$base" "$what $w"; done
     # In the owner's session every value the text gives it, also one a condition may skip: up to the
     # first quote or blank, and with its quoted parts whole (a quote may also end a sh -c script). One
-    # that names a variable is judged by that one's value (`F=$B/x`), one step deep. Each once.
+    # that names a variable is judged by that one's value (`F=$B/x`), one step deep. Each once. One
+    # with a command's output in it cannot be read (`T="$(mktemp -d)"`), nor its first part alone.
     if [[ -n "$lane" && "${own_deep:-no}" == no ]] && ! is_known; then
       local own_deep=yes plain="[^][:space:];&|()\"'\`]"
       mk="${#denies}.${#asks}"
       while IFS= read -r k; do
-        k=${k#*=}; k=${k//[\"\'\\]/}; k=${k%\$}
+        k=${k#*=}; k=${k//[\"\'\\]/}
+        case "$k" in *'$' | *'$('* | *'`'*) continue ;; esac
         [[ -n "$k" && "$own_seen" != *$'\n'"$base $k$rest"$'\n'* ]] || continue
         own_seen+=$'\n'"$base $k$rest"$'\n' glob_left=$glob_max
         more=yes check_write "$k$rest" "$base" "$what $w, which may be"
@@ -2165,6 +2171,8 @@ check_ln() {
       ld=${ld:-/}
     fi
     case "$tw" in /dev | /dev/*) continue ;; esac
+    local own_pwd=no
+    ! by_pwd "$s" || own_pwd=yes
     judge_write "$tw" "$ld" "ln $s (target of the link ${links[k]})" \
       "links outside the lane worktree $lane and temp dirs; a link created and used in one command is not checked when used"
   done
@@ -6774,9 +6782,9 @@ analyze_simple() {
                     if [[ -n "$o" ]]; then amb+=("$o")
                     elif [[ "${a[j+1]:-}" != -* ]]; then amb+=("${a[j+1]:-}"); ((j += 1)); fi ;;
                   installl)
-                    # BSD: a link instead of a copy (-l s, -l h; r a relative one, m either kind).
+                    # BSD: a link instead of a copy (-l s, -l h; r a relative one, a an absolute one, m either kind).
                     [[ -n "$o" ]] || { o=${a[j+1]:-}; ((j += 1)); }
-                    case "$o" in *[hm]*) lk=hard ;; *r*) lk=rel ;; *) lk=sym ;; esac
+                    case "$o" in *[hm]*) lk=hard ;; *[ar]*) lk=rel ;; *) lk=sym ;; esac
                     o="" ;;
                   *S | install[BfghMmNo]) [[ -n "$o" ]] || ((j += 1)); o="" ;;
                   installd) idir=yes ;;

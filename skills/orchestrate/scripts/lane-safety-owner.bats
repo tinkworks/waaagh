@@ -195,7 +195,8 @@ EOF" \
     'cd ~/.claude; [ -d triage ] && cd triage; echo x > "$PWD/settings.json"' \
     'cd ~/.claude; [ -d triage ] && cd triage; cp x/settings.json "$PWD"' \
     'cd ~; test -f q && cd notes; D=$PWD; echo x > $D/.zshrc' 'cd ~; test -f q && cd notes; echo x > ~+/.zshrc' \
-    'cd ~/notes; for i in 1 2; do echo x > "$PWD/.zshrc"; cd ..; done'
+    'cd ~/notes; for i in 1 2; do echo x > "$PWD/.zshrc"; cd ..; done' \
+    'cd ~; test -f q && cd notes; echo x | tee "$PWD"/{.zshrc,b}'
   mkdir -p "$OWN/x"
   each allow "" "cd ~/notes && echo x > log.md && cat log.md" "cd ~/notes; for i in 1 2; do echo x > ~/notes/log.md; done" \
     "cd x; echo x > log.md" 'cd ~/notes && echo x > "$PWD/log.md"'
@@ -208,13 +209,20 @@ EOF" \
     'F="$HOME/.zshrc"; [ -f "$F" ] || F="$HOME/notes/zshrc.md"; echo x >> "$F"' \
     'F=${HOME}/.zshrc; [ -f "$F" ] || F=${HOME}/notes/zshrc.md; echo x | tee "$F"' \
     'F="$HOME"/.zshrc; [ -f "$F" ] || F="$HOME"/notes/zshrc.md; sed -i "" s/a/b/ "$F"' \
+    'F="$HOME/.zshrc"; [ -f "$F" ] || F="$HOME/notes/a.md"; echo x > "${F}"' \
+    'F="${HOME}/.zshrc"; [ -f "${F}" ] || F="${HOME}/notes/a.md"; cp a.txt "${F}"' \
+    'D="${HOME}/.ssh"; [ -d "${D}" ] || D="${HOME}/notes"; echo x > "${D}/config"' \
     'R="$HOME/src/main"; [ -d "$R" ] || R="$HOME/notes"; echo x > "$R/f"' \
     'D="$HOME/.claude/hooks/x.sh"; if [ ! -d q ]; then D="$HOME/notes/x.sh"; fi; cp a.sh "$D"' \
     'B=$HOME; F=$B/.zshrc; [ -f "$F" ] || F=$B/notes/a.md; echo x > "$F"' \
     'F="$HOME/a b/../.zshrc"; [ -f "$F" ] || F="$HOME/notes/a.md"; echo x > "$F"' \
     "bash -c 'F=\"\$HOME/.zshrc\"; [ -f q ] || F=\"\$HOME/notes/a.md\"; echo x > \"\$F\"'"
   each allow "" 'D=~/notes; test -f q && D=~/notes/sub; echo x > $D/a.md' \
-    'F="$HOME/notes/a.md"; [ -f "$F" ] || F="$HOME/notes/b c.md"; echo x > "$F"'
+    'F="$HOME/notes/a.md"; [ -f "$F" ] || F="$HOME/notes/b c.md"; echo x > "$F"' \
+    'T="$(mktemp -d)"; echo x > "$T/b"' 'T=$(mktemp -d); cp a.txt "${T}/b"' 'O="$(mktemp)"; echo x > "$O" 2>&1' \
+    'F="$HOME/notes/$(date +%F).md"; echo x > "$F"' 'F=/tmp/out-$(date +%s).log; echo x > "$F"' \
+    'D="$(cd "$(dirname "$0")" && pwd)"; echo x > "$D/a.txt"' \
+    'for f in x/*.md; do out="out/$(basename "$f" .md).txt"; cat "$f" > "$out"; done'
 }
 
 @test "a link made in the command to a place that is asked, or not known, asks" {
@@ -223,6 +231,7 @@ EOF" \
     'ln -s "$(echo ~/.ssh)" ~/notes/k9 && echo x > ~/notes/k9/config' 'ln -s "$X" ~/notes/k9 && echo x > ~/notes/k9/config' \
     "install -l s ~/.ssh ~/notes/k7 && echo x > ~/notes/k7/config" "install -l h ~/.zshrc ~/notes/k7 && echo x > ~/notes/k7" \
     "install -l h ../main/f ~/notes/k7" "install -l rs ../main/f ~/notes/k7" "install -lh ../main/f ~/notes/k7" \
+    "install -l a ../main/f ~/notes/k7" 'cd ~; test -f q && cd notes; ln -s "$PWD/.ssh" ~/notes/k8 && echo x > ~/notes/k8/config' \
     "link ~/.zshrc ~/notes/k7 && echo x > ~/notes/k7"
   each allow "" 'ln -s "$X" sub/k' "ln -s ~/notes/a.md ~/notes/b.md"
 }

@@ -188,7 +188,8 @@ A link is judged by where it leads. Another repository's checkout is plain. **Le
 mode**, so not caught here: files that run or are read later and lie in a plain place, such as a
 dotfiles folder that `~/.zshrc` links to, `~/bin`, or another repository's `.env`, `.envrc` and
 `.claude/settings.json`; a link the same command copied there first; a repository or worktree the same
-command made there; a script it makes executable, as with a mode given to install; and the campaign files below
+command made there; a script it makes executable, as with a mode given to install; a path the hook cannot spell out, such as
+one from a variable set to a command's output or to `${X:-Y}`; and the campaign files below
 `~/.claude/orchestrate`, `lanes.tsv` among them, which orchestrators write. Deletions are judged as before, but what overwrites a file is a write: `truncate`,
 `shred` without `-u`, and a move or a forced link onto one. Why: from 2026-12-20 to 27 on the owner's Mac,
 1,032 of the hook's 1,548 asks were these writes, most of them lines added to a worklog and few to a whole folder. So many

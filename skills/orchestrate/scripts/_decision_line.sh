@@ -17,18 +17,24 @@
 # decision, and in a comment on each issue that waited for it. Anyone can write the same words, so in a
 # comment it counts only when its author does (ORCH_BY_OWNER_JQ: by_owner).
 
-# decision_ids: a text -> its ids, each once, in order.
+# body_lines: a text -> its lines that count, without trailing blanks: none of a fenced code block or an
+# HTML comment. The one reader of such lines: _fix_line.sh uses it too.
 # shellcheck disable=SC2034  # read by the scripts that source this file
-ORCH_DECISION_JQ='def decision_id: test("^(r[1-9][0-9]*|([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+)?#[1-9][0-9]*)$");
-  def decision_ids: reduce ((. // "") | split("\n")[] | sub("[ \t\r]+$"; "")) as $l ({fence: "", html: false, ids: []};
-      if .fence != "" then
+ORCH_BODY_LINES_JQ='def body_lines: foreach ((. // "") | split("\n")[] | sub("[ \t\r]+$"; "")) as $l ({fence: "", html: false, line: null};
+      .line = null
+      | if .fence != "" then
         .fence as $f | (if ($l | test("^ {0,3}(`{3,}|~{3,})$")) and ($l | ltrimstr(" ") | ltrimstr(" ") | ltrimstr(" ") | startswith($f)) then .fence = "" else . end)
       elif .html then .html = ($l | contains("-->") | not)
       elif $l | test("^ {0,3}(`{3,}[^`]*|~{3,}.*)$") then .fence = ($l | capture("^ *(?<f>`+|~+)").f)
       elif $l | test("^ {0,3}<!--") then .html = ($l | contains("-->") | not)
-      elif ($l | startswith("Decision: ")) and ($l[10:] | decision_id) then .ids += [$l[10:]]
-      else . end)
-    | reduce .ids[] as $i ([]; if index([$i]) then . else . + [$i] end);'
+      else .line = $l end;
+      .line // empty);'
+
+# decision_ids: a text -> its ids, each once, in order.
+# shellcheck disable=SC2034  # read by the scripts that source this file
+ORCH_DECISION_JQ=$ORCH_BODY_LINES_JQ'def decision_id: test("^(r[1-9][0-9]*|([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+)?#[1-9][0-9]*)$");
+  def decision_ids: reduce (body_lines | select(startswith("Decision: ")) | .[10:] | select(decision_id)) as $i
+    ([]; if index([$i]) then . else . + [$i] end);'
 
 # decision_id_ok ID: ID has one of the forms above.
 decision_id_ok() { [[ "$1" != *$'\n'* && "$1" =~ ^(r[1-9][0-9]*|([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+)?#[1-9][0-9]*)$ ]]; }

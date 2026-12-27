@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::history::{Estimate, default_time_s};
 use crate::protocol::{Adopt, Entry, GrantId, Kind, Priority};
+use crate::sample::MemHolder;
 
 /// The rules' settings. [`Config::new`] gives the doc's values for a host of `cpus` cores.
 #[derive(Debug, Clone, PartialEq)]
@@ -531,6 +532,8 @@ pub struct State {
     crowded: bool,
     last_start: Option<Instant>,
     mem_available_mb: Option<u64>,
+    /// Who holds the most memory, for the reasons alone: no rule reads it.
+    mem_holders: Vec<MemHolder>,
     /// RSS of the grants freed since the last sample: it has left the grants but the sample's
     /// `available` doesn't have it back yet, so it still counts in `mem_room` until the next one.
     freed_rss_mb: u64,
@@ -563,6 +566,7 @@ impl State {
             crowded: false,
             last_start: None,
             mem_available_mb: None,
+            mem_holders: Vec::new(),
             freed_rss_mb: 0,
             disk: BTreeMap::new(),
         }
@@ -650,6 +654,22 @@ impl State {
     /// Available memory at the last sample, in MB; `None` when unknown or before any sample.
     pub fn mem_available_mb(&self) -> Option<u64> {
         self.mem_available_mb
+    }
+
+    /// The processes that hold the most memory, as last set; empty when no process table was read.
+    pub fn mem_holders(&self) -> &[MemHolder] {
+        &self.mem_holders
+    }
+
+    /// Sets who the reasons of waiters that memory holds name (waaagh#885).
+    pub fn set_mem_holders(&mut self, holders: Vec<MemHolder>) {
+        self.mem_holders = holders;
+    }
+
+    /// `; most held by e2e (pid 13, 40000 MB), ...`, or nothing where no one is known.
+    fn held_by(&self) -> String {
+        let who: Vec<String> = self.mem_holders.iter().map(|h| format!("{} (pid {}, {} MB)", h.command, h.pid, h.rss_mb)).collect();
+        if who.is_empty() { String::new() } else { format!("; most held by {}", who.join(", ")) }
     }
 
     /// A request: a new waiter at the back, or, when a disconnected waiter of the same `(lane, key)`
@@ -1310,7 +1330,7 @@ pub fn admit_reasoned(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gran
             && d.id != w.id
             && !state.beside(d, since, w)
         {
-            say(w, Cause::Memory, format!("behind {}, which memory holds and {} builds passed", d.id, d.mem_passed));
+            say(w, Cause::Memory, format!("behind {}, which memory holds and {} builds passed{}", d.id, d.mem_passed, state.held_by()));
             continue;
         }
         if alone_held {
@@ -1390,7 +1410,7 @@ pub fn admit_reasoned(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gran
             && !fits(w)
         {
             let from = if w.spec.learned_peak { " as its earlier runs did" } else { "" };
-            let short = format!("memory: {} MB free beside the floor, needs {}{from}", mem_free.max(0), w.spec.peak_mb);
+            let short = format!("memory: {} MB free beside the floor, needs {}{from}{}", mem_free.max(0), w.spec.peak_mb, state.held_by());
             let room = room.unwrap_or(0).max(0);
             if room < i128::from(w.spec.peak_mb) {
                 let what = if w.spec.learned_peak {
@@ -2157,6 +2177,25 @@ mod tests {
         s.observe(clock.now(), &o);
         let (_, why) = admit_explained(&s, clock.now());
         assert!(why[&id].starts_with("disk"), "{}", why[&id]);
+    }
+
+    /// waaagh#885: one orphan held the memory for hours, and no reason said which process it was.
+    #[test]
+    fn a_reason_for_memory_names_who_holds_it() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let mut w = spec("a", "k");
+        w.peak_mb = 60_000;
+        let id = s.request(w, clock.now());
+        let why = |s: &State| admit_explained(s, clock.now()).1.get(&id).cloned().unwrap_or_default();
+        assert!(!why(&s).contains("held by"), "no process table: {}", why(&s));
+        let holder = |pid, rss_mb, command: &str| MemHolder { pid, rss_mb, command: command.into() };
+        s.set_mem_holders(vec![holder(4242, 40_000, "e2e"), holder(77, 900, "rustc")]);
+        let said = why(&s);
+        assert!(said.contains("needs 60000; most held by e2e (pid 4242, 40000 MB), rustc (pid 77, 900 MB); with every"), "{said}");
+        assert_eq!(s.entries(clock.now()).first().and_then(|e| e.reason.clone()), Some(said), "`queue` and `status` say it too");
+        s.set_mem_holders(Vec::new());
+        assert!(!why(&s).contains("held by"), "{}", why(&s));
     }
 
     /// Memory the host could not read is unknown, not zero: the waiter goes on CPU alone. Known

@@ -50,6 +50,27 @@ pub struct Outside {
     pub pgid: u32,
 }
 
+/// A process and the memory it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemHolder {
+    pub pid: u32,
+    /// Resident size, in MB.
+    pub rss_mb: u64,
+    /// The program's name, without its arguments.
+    pub command: String,
+}
+
+/// How many processes a memory reason names.
+const HOLDERS: usize = 3;
+
+/// The processes of `table` that hold the most memory, the largest first, whoever started them. One
+/// whose memory the system doesn't give, or that holds under 1 MB, isn't among them.
+pub fn mem_holders(table: &[Process]) -> Vec<MemHolder> {
+    let mut all: Vec<(u64, &Process)> = table.iter().filter_map(|p| Some((p.rss_bytes? >> 20, p))).filter(|(mb, _)| *mb > 0).collect();
+    all.sort_by_key(|(mb, p)| (std::cmp::Reverse(*mb), p.pid));
+    all.into_iter().take(HOLDERS).map(|(rss_mb, p)| MemHolder { pid: p.pid, rss_mb, command: p.command.clone() }).collect()
+}
+
 /// The last few process tables, enough for live CPU over [`LIVE_WINDOW`].
 #[derive(Debug, Clone, Default)]
 pub struct GroupSampler {
@@ -125,6 +146,11 @@ impl GroupSampler {
             _ => 0.0,
         };
         GroupReading { members, live, rss_bytes, unread }
+    }
+
+    /// [`mem_holders`] of the newest table; empty before the first.
+    pub fn mem_holders(&self) -> Vec<MemHolder> {
+        self.snaps.back().map_or_default(|s| mem_holders(&s.table))
     }
 
     /// Who runs outside the groups `held` and their descendants, by program name: the two that use the
@@ -303,6 +329,30 @@ mod tests {
         }
         assert!(s.snaps.len() <= 5, "{}", s.snaps.len());
         assert!((s.group(10).live - 1.0).abs() < 1e-9);
+    }
+
+    /// waaagh#885: an orphan, a child of pid 1 in no grant, is named like any other process.
+    #[test]
+    fn the_largest_holders_of_memory_are_named_largest_first() {
+        let holds =
+            |pid: u32, rss_bytes: Option<u64>, command: &str| Process { rss_bytes, command: command.into(), ..p(pid, 1, pid, 1, 0) };
+        let mb = |n: u64| Some(n << 20);
+        let mut s = GroupSampler::default();
+        assert_eq!(s.mem_holders(), [], "no table yet");
+        let t0 = Fake::default().now();
+        s.observe(t0, vec![holds(9, mb(90_000), "gone")]);
+        let table = vec![
+            holds(10, mb(5), "sh"),
+            holds(11, mb(700), "rustc"),
+            holds(12, None, "sudo"),
+            holds(13, mb(40_000), "e2e"),
+            holds(14, mb(700), "ld"),
+        ];
+        s.observe(t0 + Duration::from_secs(1), table);
+        let got = s.mem_holders();
+        let short: Vec<(u32, u64, &str)> = got.iter().map(|h| (h.pid, h.rss_mb, h.command.as_str())).collect();
+        assert_eq!(short, [(13, 40_000, "e2e"), (11, 700, "rustc"), (14, 700, "ld")], "of the newest table");
+        assert_eq!(mem_holders(&[holds(10, Some(1000), "sh"), holds(12, None, "sudo")]), [], "nothing to name");
     }
 
     #[test]

@@ -661,6 +661,28 @@ fn memory_admission_holds_on_a_known_shortfall_and_admits_on_cpu_alone_when_unkn
     assert_eq!(exit_code(b), Some(0));
 }
 
+/// waaagh#885: what the client prints when it starts to wait, and when its wait ends, names who holds
+/// the memory, though the daemon was idle, reading no process table, until the request.
+#[test]
+fn a_build_held_for_memory_is_told_which_processes_hold_it() {
+    let h = Host::new("build-mem-who");
+    let a = h.run("a", &["--tool", "generic"], "true");
+    assert_eq!(exit_code(a), Some(0), "granted, so the daemon has measured outside load");
+    std::fs::write(h.path("memory"), "10000").expect("memory");
+    h.queue_until("an idle tick to read 10000 MB", |q| q["mem_available_mb"] == 10000 && entries(q).is_empty());
+    let b = h.run("b", &["--tool", "generic", "--mem-peak-mb", "4000", "--wait", "1s"], "true");
+    assert_eq!(exit_code(b), Some(75));
+    let said = h.read("b.log").expect("b's log");
+    for start in ["waaagh build: waiting as", "waaagh build: not granted within"] {
+        let line = said.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start}: {said}"));
+        let (_, holders) = line.split_once("needs 4000; most held by ").unwrap_or_else(|| panic!("no one named: {said}"));
+        let first =
+            holders.split_once(" MB)").and_then(|(f, _)| f.rsplit_once(" (pid ")).and_then(|(name, n)| Some((name, n.split_once(", ")?)));
+        let (name, (pid, mb)) = first.unwrap_or_else(|| panic!("not `program (pid N, N MB)`: {holders}"));
+        assert!(!name.is_empty() && pid.parse::<u32>().is_ok() && mb.parse::<u64>().is_ok_and(|n| n > 0), "{holders}");
+    }
+}
+
 /// waaagh#871: a run recorded with far more memory than the host has keeps its key waiting. `history`
 /// prints 4,700 runs (it was one line over the protocol's limit), and `forget` starts the waiting build
 /// without a restart, leaving every other line of the file as it was.

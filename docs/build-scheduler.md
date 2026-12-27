@@ -429,7 +429,9 @@ every number of passes it tried brought the median to about 130 s.
 - A stream of higher-priority work, or a series of alone runs of a higher priority: there is no aging
   across priorities.
 - Memory: what other programs hold, or a peak over what this host can give. Or a volume below the
-  disk floor.
+  disk floor. A reason for memory names the three processes that hold the most, whoever started them, each with
+  its program, pid and resident size (waaagh#885). The daemon stops none of them. One whose memory the system
+  doesn't give isn't named, and memory that was swapped out or compressed isn't in the size.
 - A peak learned from a wrong record. The reason says that it was learned, and how to forget it (`waaagh build
   history forget`) or to say another (`--mem-peak-mb`).
 - What runs already, for as long as it runs: the grant on its serial key or resource, an alone run, or

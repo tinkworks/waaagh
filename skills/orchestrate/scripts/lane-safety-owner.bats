@@ -171,3 +171,37 @@ EOF" \
   printf '%s\twork/1-x\t1\tsrc/\ta1\tactive\n' "$OWN" >"$T/state/o__r/lanes.tsv"
   each "deny " "" "echo x >> ~/notes/log.md" "echo x > n/log.md" "echo x > ~/.claude/triage/state.md" "echo x > ~/.cache/x"
 }
+
+# The review of cace053: each of these wrote an asked place without a question.
+@test "a copy with a name in doubt asks for the folder" {
+  mkdir -p "$OWN/x"
+  # shellcheck disable=SC2016 # the commands hold their own expansions
+  each "ask " "" \
+    "cp -S x/.zshrc a.txt ~/" "cp -fS x/.zshrc a.txt ~/" "install -S x/.zshrc a.txt ~/" "install -D x/.zshrc a.txt ~/" \
+    'cp $(echo .zshrc x)/a.md ~/' 'cp `echo .zshrc x`/a.md ~/' 'cp "${F[@]}"/a.md ~/' 'cp $X/a.md ~/' \
+    "bash -c 'S=\".zshrc x\"; cp \$S/a.md ~/'" "rsync -aR .ssh/config ~/"
+  each allow "" "cp -Rp x/a.md b.md ~/notes" "cp -t ~/notes x/a.md" 'S=x; cp "$S/a.md" ~/notes'
+}
+
+@test "a relative path asks when the directory it is in is not sure" {
+  # shellcheck disable=SC2016 # the commands hold their own expansions
+  each "ask " "" \
+    "cd ~/.claude; [ -d triage ] && cd triage; echo x > settings.json" "cd ~; test -f q && cd notes; echo x > .zshrc" \
+    "cd ~; true || cd notes; echo x > .zshrc" "cd ~/.ssh; test -f q && cd ~/notes; echo x > config" \
+    "cd ~/src/main; test -f q && cd ~/notes; echo x > f" \
+    "cd ~/notes; for i in 1 2; do echo x > .zshrc; cd ..; done" "cd ~/notes; while read -r i; do echo x > .zshrc; cd ..; done" \
+    "cd ~/notes/sub; for d in 1 2; do echo x > config; cd ../../.ssh; done" \
+    "cd ~/notes; f() { echo x > .zshrc; }; f; cd ..; f" 'D=~/.ssh; test -f q && D=~/notes; echo x > $D/config'
+  mkdir -p "$OWN/x"
+  each allow "" "cd ~/notes && echo x > log.md && cat log.md" "cd ~/notes; for i in 1 2; do echo x > ~/notes/log.md; done" \
+    'D=~/notes; test -f q && D=~/notes/sub; echo x > $D/a.md' "cd x; echo x > log.md"
+}
+
+@test "a link made in the command to a place that is asked, or not known, asks" {
+  # shellcheck disable=SC2016 # the commands hold their own expansions
+  each "ask " "" \
+    'ln -s "$(echo ~/.ssh)" ~/notes/k9 && echo x > ~/notes/k9/config' 'ln -s "$X" ~/notes/k9 && echo x > ~/notes/k9/config' \
+    "install -l s ~/.ssh ~/notes/k7 && echo x > ~/notes/k7/config" "install -l h ~/.zshrc ~/notes/k7 && echo x > ~/notes/k7" \
+    "link ~/.zshrc ~/notes/k7 && echo x > ~/notes/k7"
+  each allow "" 'ln -s "$X" sub/k' "ln -s ~/notes/a.md ~/notes/b.md"
+}

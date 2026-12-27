@@ -281,7 +281,7 @@ dev/coverage.sh --changed   # only the suites naming scripts changed vs origin/m
 dev/coverage.sh --check dev/coverage-floor.tsv   # floors vs the last run; CI runs them on main and on PRs that change scripts (coverage.yml)
 dev/coverage.sh --shard 2/4  # one shard of the suites, balanced by dev/coverage-weights.tsv; CI deals the shards itself (dev/coverage-plan.sh) and merges them
 dev/coverage.sh --merge DIR...   # add up shard resultsets into coverage/ and print the table; the weights are refreshed from the shards' timings.tsv with `dev/shard.sh merge`
-dev/shard.sh deal 4 --timings dev/test-timings.tsv   # how N shards split the suites by measured seconds (plan: the CI matrix; merge, missing: how a run refreshes and checks them)
+dev/shard.sh deal 4 --timings dev/test-timings.tsv   # how N shards split the suites by measured seconds (plan: the CI matrix; newest, merge, missing: how a run picks, refreshes and checks them)
 claude --plugin-dir .
 ```
 

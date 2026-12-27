@@ -80,6 +80,7 @@ other repositories too (#848), and print what holds now for each:
 - Otherwise the answer unblocks it. `blocked` comes off when no open question names it and
   `open-blockers.sh` finds nothing else. A `blocked_by` link to the decision's issue comes off when that
   issue is only the decision (titled "decision: …", or labelled `decided`) or the script made the link.
+  Questions of every repository in the state folder count, because one may block another repository's issue.
   A question that `decision-queue.sh` holds and nobody has asked yet counts as open: `--queue FILE` names the
   queue, and the ones issue-triage keeps in the state folder are read without it.
   A link to an issue with work of its own stays, and `blocked` with it: the line says so, for you to judge.

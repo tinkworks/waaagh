@@ -212,6 +212,48 @@ issue edit 35 --repo o/r --add-label from-decision" ]
   [[ "$output" == *'- #32: sub-issue of #14; blocked by #14; still waits for an answer on #14'* ]]
 }
 
+@test "a question open in another repository's decisions.md keeps blocked on the issue it names (#848)" {
+  local a="$ORCHESTRATE_STATE_DIR/o__a_b"
+  mkdir -p "$a" "$ORCHESTRATE_STATE_DIR/o__x"
+  name_it
+  "$SCRIPTS/tick.sh" set decisions-go-to "Owner questions" --quote "send all decisions to Owner questions" --repo o/a_b >/dev/null
+  "$SCRIPTS/decision.sh" send --repo o/a_b --issue 5 --question "which host?" --option "a: x" --option "b: y" --blocks "o/r#31" --meanwhile m >/dev/null
+  # A bare #N is an issue of the repository whose file has it: #31 here is o/x#31.
+  echo "- [ ] #7 which name? — a / b — recommend: a — blocks #31 — meanwhile: a" >"$ORCHESTRATE_STATE_DIR/o__x/decisions.md"
+  line "#31"
+  rec
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\n- #31: sub-issue of #12; still waits for an answer on o/a_b#5\n'* ]]
+  grep -q '"blocked"' "$FX/labels-31"
+  # Answered in part there: it still holds the work.
+  run "$SCRIPTS/decision.sh" answer --repo o/a_b --id r1 --from "Owner questions" --said "a, for now" --covers staging --open production
+  [ "$status" -eq 0 ]
+  rec
+  [[ "$output" == *'- #31: sub-issue of #12; still waits for an answer on o/a_b#5'* ]]
+  # A question without an issue, too.
+  echo "- [ ] pause? — default taken (2026-11-01): no — recommend: no — overridable — blocks o/r#31" >"$a/decisions.md"
+  rec
+  [[ "$output" == *'still waits for an answer on a question without an issue in o/a_b'* ]]
+  grep -q '"blocked"' "$FX/labels-31"
+  sed -i.bak 's/^- \[ \]/- [x]/' "$a/decisions.md"
+  rm "$FX/deps-31" # the link that the answer in part made
+  rec
+  [[ "$output" == *$'\n- #31: sub-issue of #12; `blocked` removed\n'* ]]
+}
+
+@test "another repository's decisions.md that can't be read unblocks nothing (#848)" {
+  local f="$ORCHESTRATE_STATE_DIR/o__a/decisions.md"
+  mkdir -p "$f"
+  line "#31"
+  rec
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"what else it waits for could not be read, so nothing is unblocked: fix $f and run this again"* ]]
+  grep -q '"blocked"' "$FX/labels-31"
+  rmdir "$f"
+  rec
+  [[ "$output" == *'- #31: sub-issue of #12; `blocked` removed'* ]]
+}
+
 @test "a parent is never replaced; a closed decision issue is linked by blocked-by instead (#848)" {
   line "#31"
   echo "o/r/issues/7" >"$FX/parent-31"

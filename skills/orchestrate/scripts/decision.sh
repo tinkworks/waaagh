@@ -111,9 +111,11 @@
 #           - Else a blocked-by link to the decision's issue goes, when that issue is only the decision
 #             ("decision: ..." or labelled `decided`) or this script made the link; and `blocked` goes when
 #             no other open question names it and open-blockers.sh finds no other blocker.
-#           An open question is also one that decision-queue.sh still holds, asked or not: in FILE (--queue), and
-#           in <state root>/triage/*/decisions-queue.md and <state root>/*/triage/decisions-queue.md, where
-#           issue-triage keeps it. While one of these can't be read, no `blocked` and no link comes off.
+#           Open questions are read from the decisions.md of every repository in the state root, since one may
+#           block another repository's issue. Those that decision-queue.sh still holds, asked or not, count
+#           too: in FILE (--queue), and in <state root>/triage/*/decisions-queue.md and
+#           <state root>/*/triage/decisions-queue.md, where issue-triage keeps it. While one of these can't be
+#           read, no `blocked` and no link comes off.
 #           Closed ones are left alone, and pull requests take no link. Each open one also gets the label
 #           `from-decision` (#847): its work implements a recorded decision. A repository's own name for it
 #           (or for `decided`) is the line "from-decision<TAB>NAME" of labels.tsv in that repository's state
@@ -740,17 +742,48 @@ logged_waiting() {
 }
 
 # open_waits: "REF ISSUE" for each issue in the "blocks" field of a question that is still open, or whose
-# answer has an open part; ISSUE is the one the question is on, "-" for a question without one. Then
-# the same for what decision-queue.sh holds, and "! FILE" for a queue that can't be read.
+# answer has an open part, in the decisions.md of every repository in the state root: a question of one
+# may block an issue of another. ISSUE is the one the question is on, "-" (or OWNER/REPO#-) for a question
+# without one. Then the same for what decision-queue.sh holds, and "! FILE" for a file that can't be read.
 open_waits() {
-  queue_waits
-  [[ -f "$state/decisions.md" ]] || return 0
-  local l r on
+  { all_waits; queue_waits; } | R="$repo#" awk '
+    $1 == "!" { print; next }
+    NF { for (i = 1; i <= 2; i++) if (index($i, ENVIRON["R"]) == 1) $i = substr($i, length(ENVIRON["R"]) + ($i ~ /#-$/ ? 1 : 0))
+      print $1, $2 }'
+}
+
+all_waits() {
+  local root d name
+  orch_state_root_into root
+  repo_waits "$state" "$repo"
+  for d in "$root"/*__*; do
+    # A renamed repository has a link to its dir, and each name may be in a reference: only our own is skipped.
+    [[ -d "$d" && ! "$d" -ef "$state" ]] || continue
+    name=${d##*/}
+    repo_waits "$d" "${name%%__*}/${name#*__}" # no owner has "__" in its name
+  done
+}
+
+# repo_waits DIR OWNER/REPO: open_waits for the decisions.md in that state dir, every reference with its
+# repository. state and repo are that repository's here, for partial_lines and waiting_refs.
+repo_waits() {
+  local state=$1 repo=$2 f l r on lines partial
+  if [[ ! -r "$state" || ! -x "$state" ]]; then echo "! $state"; return 0; fi
+  [[ -e "$state/decisions.md" ]] || return 0
+  for f in "$state/decisions.md" "$state/decisions.log"; do
+    [[ ! -e "$f" || ( -f "$f" && -r "$f" ) ]] || { echo "! $f"; return 0; }
+  done
+  lines=$(awk '/^- \[ \] .* — blocks /' "$state/decisions.md") && partial=$(partial_lines) ||
+    { echo "! $state/decisions.md"; return 0; }
   while IFS= read -r l; do
-    on=-
-    if [[ "${l:6}" =~ ^(#[0-9]+)\  ]]; then on=${BASH_REMATCH[1]}; fi
-    for r in $(waiting_refs "$l"); do echo "$r $on"; done
-  done < <(grep -E '^- \[ \] .* — blocks ' "$state/decisions.md" || true; partial_lines)
+    [[ -n "$l" ]] || continue
+    on=$repo#-
+    if [[ "${l:6}" =~ ^(#[0-9]+)\  ]]; then on=$repo${BASH_REMATCH[1]}; fi
+    for r in $(waiting_refs "$l"); do
+      [[ "$r" != \#* ]] || r=$repo$r
+      echo "$r $on"
+    done
+  done <<<"$lines"$'\n'"$partial"
 }
 
 queue_waits() {
@@ -758,11 +791,8 @@ queue_waits() {
   orch_state_root_into root
   for f in ${queues[@]+"${queues[@]}"} "$root"/triage/*/decisions-queue.md "$root"/*/triage/decisions-queue.md; do
     [[ -f "$f" ]] || continue
-    if out=$(orch_run decision-queue.sh waits --file "$f" 8>&-); then
-      R="$repo#" awk 'NF { for (i = 1; i <= 2; i++) if (index($i, ENVIRON["R"]) == 1) $i = substr($i, length(ENVIRON["R"])); print $1, $2 }' <<<"$out"
-    else
-      echo "! $f"
-    fi
+    if out=$(orch_run decision-queue.sh waits --file "$f" 8>&-); then printf '%s\n' "$out"
+    else echo "! $f"; fi
   done
 }
 
@@ -824,7 +854,8 @@ link_decision() {
       fi
     fi
   fi
-  others=$(awk 'NF && !seen[$0]++ { print ($0 == "-" ? "a question without an issue" : $0) }' <<<"$on" | tr '\n' ' ')
+  others=$(awk 'NF && !seen[$0]++ { r = $0
+    print ($0 == "-" ? "a question without an issue" : sub(/#-$/, "", r) ? "a question without an issue in " r : $0) }' <<<"$on" | tr '\n' ' ')
   if [[ -n "$others" ]]; then
     said+="; still waits for an answer on ${others% }"
     return 0

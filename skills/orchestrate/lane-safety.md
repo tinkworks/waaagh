@@ -496,7 +496,7 @@ and the binary follows; the rest are commands that cannot be read.
   names a device, Simulator, `curl`, `wget` or a tool with a sandbox of its own (`swift build`,
   `xcodebuild`, `bazel`): sandboxes do not nest.
 
-- **A kill beside a process search** in one command needs a number, `$!`, or `$(cat FILE)` of a file the search is not written to: by an array, a function
+- **A kill beside a process search** in one command needs a number, `$!`, or `$(cat FILE)` when nothing the command writes may hold the search: by an array, a function
   or an expansion the hook does not follow what the search found.
 
 Not seen: a write to a path the hook cannot spell out, which passes as it does in the script. That is a variable the

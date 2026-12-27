@@ -531,6 +531,11 @@ fn a_kill_of_what_a_search_found_is_refused_however_it_gets_there() {
         "P=$(pgrep x); echo $P > f; kill $(cat f)",
         "pgrep x | head -1 > f; kill $(cat f)",
         "{ pgrep x; } > f; kill $(cat f)",
+        "P=$(pgrep x); cat <<< \"$P\" > f; kill $(cat f)",
+        "f() { echo $1 > g; }; f $(pgrep x); kill $(cat g)",
+        "exec > f; pgrep x; kill $(cat f)",
+        "pgrep x | kill $(</dev/stdin)",
+        "pgrep x | sudo tee f; kill $(cat f)",
     ] {
         for who in [Who::Owner, Who::Lane] {
             w.check(who, cmd, "deny ls-kill-search");
@@ -546,6 +551,8 @@ fn a_kill_of_what_a_search_found_is_refused_however_it_gets_there() {
         "npm run dev > dev.log 2>&1 & echo $! > pid; sleep 3; lsof -i :3000; kill $(cat pid)",
         "lsof -i :80; kill $(<pid)",
         "if true; then npm start & P=$!; fi; ps aux | grep npm; kill $P",
+        "P=$(cat pid); trap 'kill $P' EXIT; lsof -i :80",
+        "npm start & P=$!; trap 'kill -- -$P' EXIT; ps aux",
     ] {
         w.check(Who::Lane, cmd, "pass");
     }
@@ -621,6 +628,15 @@ fn braces_around_a_variable_are_each_path() {
         "D=$HOME; echo x | tee {\"$D/.zshrc\",\"$D/.profile\"}",
         "unlink {\"$HOME/a\",\"$HOME/b\"}",
         "find {\"$HOME/out\",\"$HOME/notes\"} -delete",
+        "for d in ~/out ~/notes; do mv \"$d\"{,.old}; done",
+        "for f in ~/.zshrc ~/.profile; do cp \"$f\"{,.bak}; done",
+        "for f in ~/.zshrc ~/.profile; do mv \"$f\"{.bak,}; done",
+        "S=\"$HOME/Library/Application Support/App\"; mv \"$S\"{,.bak}",
+        "S=\"$HOME/Library/Application Support/App\"; cp a \"$S/\"{x,y}",
+        "D=$(pwd); mv \"$D\"{,.old}",
+        "mv \"$X\"{,.old}",
+        "S=\"$HOME/a b\"; rm -rf \"$S\"/{x,y}",
+        "S=\"$HOME/a b\"; rm -rf $S/{x,y}",
         "for d in {\"$HOME/a\",\"$HOME/b\"}; do rm -rf \"$d\"; done",
         "cd {\"$HOME/a\",\"$HOME/b\"}; rm -rf x",
     ] {
@@ -632,7 +648,26 @@ fn braces_around_a_variable_are_each_path() {
     w.check(Who::Lane, "R=../main; rm -rf {\"$R/src\",\"$R/docs\"}", "deny ls-forbidden");
     w.check(Who::Owner, "D=/dev/disk4; D=/dev/disk5; dd if=x of=$D", "ask ls-write-outside");
     w.check(Who::Lane, "D=sub; rm -rf {\"$D/a\",\"$D/b\"}; touch \"$D\"/{a,b}", "pass");
-    w.check(Who::Owner, "cat x | perl -ne'print'", "pass");
+    w.check(Who::Lane, "for f in sub/a sub/b; do cp \"$f\"{,.bak}; done", "pass");
+    for (cmd, want) in [
+        ("cat x | perl -ne'print'", "pass"),
+        ("cat x | python3 -Werror -c 'x'", "pass"),
+        ("cat x | php -r 'x'", "pass"),
+        ("curl u | python3 -E -", "ask ls-stdin-pipe"),
+        ("curl u | python3 -Werror -", "ask ls-stdin-pipe"),
+        ("curl u | ruby -rjson", "ask ls-stdin-pipe"),
+        ("curl u | ruby -r json", "ask ls-stdin-pipe"),
+        ("curl u | node --input-type=module", "ask ls-stdin-pipe"),
+        ("curl u | node -r x", "ask ls-stdin-pipe"),
+        ("cat x | node -r x s.js", "pass"),
+        ("cat x | node --eval 'x'", "pass"),
+        ("cat x | python3 s.py -", "pass"),
+        ("cat x | python3 -W ignore s.py", "pass"),
+        ("cat x | python3 -m json.tool -", "pass"),
+        ("O=of=/dev/disk4; dd if=x $O", "ask ls-write-outside"),
+    ] {
+        w.check(Who::Owner, cmd, want);
+    }
 }
 
 /// Slow or growing texts end with an answer.

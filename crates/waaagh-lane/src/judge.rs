@@ -485,10 +485,20 @@ impl Judge<'_> {
         let calls = |c: &Cmd| tools::program(c).is_some_and(|n| script.functions.iter().any(|(f, _)| f.eq_ignore_ascii_case(&n)));
         let made = |c: &Cmd| {
             let part = |w: &Word| w.pieces.iter().any(|p| matches!(p, Piece::Sub { .. } | Piece::Part(_)));
-            tools::lists(c) || c.piped_in || c.closes.is_some() || calls(c) || c.words.iter().any(part)
+            // `f() { echo $1 >g; }`: a function's operand.
+            let given = |w: &Word| w.pieces.iter().any(|p| matches!(p, Piece::Special(s) if s.is_ascii_digit() || "@*".contains(*s)));
+            let runs = tools::program(c).is_some_and(|n| tools::is_shell(&n) || matches!(n.as_str(), "exec" | "eval" | "source" | "."));
+            tools::lists(c)
+                || c.piped_in
+                || c.closes.is_some()
+                || c.heredoc.is_some()
+                || c.herestring.is_some()
+                || calls(c)
+                || runs
+                || c.words.iter().any(|w| part(w) || given(w))
         };
         self.listed_file |= script.cmds.iter().any(|c| {
-            matches!(tools::program(c).as_deref(), Some("tee" | "dd"))
+            tools::runs(c).is_some_and(|(n, _)| matches!(n.as_str(), "tee" | "dd"))
                 || made(c) && c.redirects.iter().any(|r| r.kind == RedirKind::Write && r.target.literal().as_deref() != Some("/dev/null"))
         });
         let mut run = Run {
@@ -877,7 +887,7 @@ impl Run<'_> {
     fn values(&self, words: &[Word], places: &Places) -> Vec<Val> {
         let mut out = Vec::new();
         for w in words {
-            match (word_braced(w), self.brace_text(w, places)) {
+            match (word_braced(w), self.brace_texts(w, places).as_deref()) {
                 (false, _) => {
                     let v = self.value(w, places);
                     // An unquoted value with spaces is several words in bash and one in zsh: both are
@@ -896,38 +906,65 @@ impl Run<'_> {
                     }
                     out.push(v);
                 }
-                (true, Some(text)) => match braces(&text) {
+                (true, Some([text])) => match braces(text) {
                     Some(all) => {
                         let literal = w.literal().is_some();
                         out.extend(all.into_iter().map(|t| Val { literal, ..self.value(&brace_word(&t), places) }));
                     }
-                    None => out.push(Val { many: true, ..self.value(w, places) }),
+                    None => out.extend(self.unknown_braces(w, places)),
+                },
+                // Each word may be what one of the variable's values makes it.
+                (true, Some(texts)) => match texts.iter().map(|t| braces(t)).collect::<Option<Vec<_>>>() {
+                    Some(all) => {
+                        for i in 0..all.iter().map(Vec::len).max().unwrap_or_default() {
+                            let maybe = all.iter().filter_map(|words| self.value(&brace_word(words.get(i)?), places).text).collect();
+                            out.push(Val { many: true, maybe, ..self.value(w, places) });
+                        }
+                    }
+                    None => out.extend(self.unknown_braces(w, places)),
                 },
                 // A part of it is not known.
-                _ => out.push(Val { many: true, ..self.value(w, places) }),
+                (true, None) => out.extend(self.unknown_braces(w, places)),
             }
         }
         out
     }
 
-    /// `w` as one text, its quoted letters and its variables' values set apart, which the shell puts in
-    /// after the braces; `None` when a part of it is not known.
-    fn brace_text(&self, w: &Word, places: &Places) -> Option<String> {
-        let mut out = String::new();
+    /// Braces the hook cannot write out: two words at least, so that `mv "$X"{,.old}` has a source and
+    /// a destination.
+    fn unknown_braces(&self, w: &Word, places: &Places) -> [Val; 2] {
+        let v = Val { many: true, ..self.value(w, places) };
+        [v.clone(), v]
+    }
+
+    /// The texts `w` may be, its quoted letters and its variables' values set apart, which the shell
+    /// puts in after the braces: one when it is known, `None` when a part of it is not.
+    fn brace_texts(&self, w: &Word, places: &Places) -> Option<Vec<String>> {
+        let marked = |t: &str| t.chars().map(|c| QUOTED.iter().find(|(q, _)| *q == c).map_or(c, |(_, m)| *m)).collect::<String>();
+        let mut out = vec![String::new()];
         for p in &w.pieces {
-            let value = match p {
-                Piece::Plain(t) => {
-                    out.push_str(t);
-                    continue;
+            let parts = match p {
+                Piece::Plain(t) => vec![t.clone()],
+                Piece::Quoted(t) => vec![marked(t)],
+                Piece::Var(n) => {
+                    let values = match self.lookup(n, places).text {
+                        Some(t) => vec![t],
+                        None => self.given.get(n).cloned()?,
+                    };
+                    // An unquoted value's blanks and globs would count.
+                    if w.splits && values.iter().any(|t| t.contains([' ', '\t', '\n', '*', '?', '['])) {
+                        return None;
+                    }
+                    values.iter().map(|t| marked(t)).collect()
                 }
-                Piece::Quoted(t) => t.clone(),
-                // An unquoted value's blanks and globs would count.
-                Piece::Var(n) => self.lookup(n, places).text.filter(|t| !t.contains([' ', '\t', '\n', '*', '?', '[']))?,
                 _ => return None,
             };
-            out.extend(value.chars().map(|c| QUOTED.iter().find(|(q, _)| *q == c).map_or(c, |(_, m)| *m)));
+            out = out.iter().flat_map(|o| parts.iter().map(move |p| format!("{o}{p}"))).take(MAX_GIVEN).collect();
+            if out.iter().any(|t| t.len() > MAX_TEXT) {
+                return None;
+            }
         }
-        Some(out)
+        Some(out).filter(|o| !o.is_empty())
     }
 
     fn value(&self, word: &Word, places: &Places) -> Val {
@@ -972,16 +1009,16 @@ impl Run<'_> {
                 Piece::Var(n) => {
                     let v = self.lookup(n, places);
                     val.moved |= v.moved;
+                    // A trap's handler does not set it itself.
+                    val.kept |= word.only().is_some() && v.kept && self.names.count.get(n).is_none_or(|c| *c == 1);
                     if word.only().is_some() && self.names.count.get(n) == Some(&1) {
-                        val.kept = v.kept;
                         val.tail.clone_from(&v.tail);
                     }
                     val.search |= v.search;
                     val.output |= v.output;
                     val.many |= v.many;
                     val.lost |= v.lost;
-                    val.own_pid |=
-                        v.own_pid && word.pieces.iter().all(|p| matches!(p, Piece::Var(_)) || *p == Piece::Quoted(String::new()));
+                    val.own_pid |= v.own_pid && names_process(word);
                     // The shell acts on these in an unquoted value: bash splits and globs it.
                     val.glob |= v.text.as_deref().is_some_and(|t| t.contains(['*', '?', '[']));
                     add(v.text.as_deref());
@@ -1002,11 +1039,11 @@ impl Run<'_> {
                         val.cat = match (one.words.as_slice(), one.redirects.as_slice()) {
                             ([cat, file], _) if cat.literal().as_deref() == Some("cat") => {
                                 // Not what is piped to it.
-                                val.kept = !file.literal().is_some_and(|f| f == "-" || f.starts_with("/dev/"));
+                                val.kept = !stdin_file(file);
                                 if one.redirects.is_empty() { self.value(file, places).text } else { None }
                             }
                             ([], [r]) if r.kind == RedirKind::Read => {
-                                val.kept = true;
+                                val.kept = !stdin_file(&r.target);
                                 self.value(&r.target, places).text
                             }
                             _ => None,
@@ -1070,6 +1107,21 @@ impl Run<'_> {
     }
 }
 
+/// `$PID` alone, or `-$PID`, its group.
+fn names_process(w: &Word) -> bool {
+    w.pieces.iter().enumerate().all(|(i, p)| match p {
+        Piece::Var(_) => true,
+        Piece::Quoted(t) => t.is_empty(),
+        Piece::Plain(t) => i == 0 && t == "-",
+        _ => false,
+    })
+}
+
+/// `-` or `/dev/stdin`: what is piped in, and no file.
+fn stdin_file(w: &Word) -> bool {
+    w.literal().is_some_and(|f| f == "-" || f.starts_with("/dev/"))
+}
+
 fn changes_dir(program: &str) -> bool {
     matches!(program, "cd" | "chdir" | "pushd" | "popd")
 }
@@ -1091,7 +1143,7 @@ const QUOTED: &[(char, char)] = &[
     ('.', '\u{E007}'),
 ];
 
-/// The word a text of [`Run::brace_text`] is.
+/// The word a text of [`Run::brace_texts`] is.
 fn brace_word(t: &str) -> Word {
     let mut pieces: Vec<Piece> = Vec::new();
     for c in t.chars() {

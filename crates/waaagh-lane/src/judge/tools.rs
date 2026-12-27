@@ -67,6 +67,49 @@ fn interprets(name: &str) -> bool {
         || name.strip_prefix("python").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
+/// The letters that give a language its code or name a module, and its options that take a value.
+fn code_flags(name: &str) -> (&'static [char], &'static [&'static str]) {
+    match name {
+        "perl" => (&['e', 'E'], &["-M", "-m", "-I"]),
+        "ruby" => (&['e'], &["-r", "-I"]),
+        "node" => (&['e', 'p'], &["-r", "-C", "--require", "--import", "--conditions"]),
+        "php" => (&['r'], &["-d"]),
+        _ => (&['c', 'm'], &["-W", "-X"]),
+    }
+}
+
+/// `args` leave the language `name` to read its code from its input: no script, no code (`-c`,
+/// `-ne'print'`, but not `-Werror` or `-rjson`), and nothing it would only say.
+fn reads_code(name: &str, args: &[Val]) -> bool {
+    let (letters, valued) = code_flags(name);
+    let mut value = false;
+    let mut says = false;
+    for v in args {
+        if std::mem::take(&mut value) {
+            continue;
+        }
+        let Some(t) = v.text.as_deref().filter(|t| t.starts_with('-')) else {
+            if v.starts("-") {
+                continue;
+            }
+            return false;
+        };
+        if t == "-" {
+            return true;
+        }
+        value = valued.contains(&t);
+        if value || valued.iter().any(|f| t.starts_with(f)) {
+            continue;
+        }
+        let code = if t.starts_with("--") { t.starts_with("--eval") || t.starts_with("--print") } else { t.contains(letters) };
+        if code {
+            return false;
+        }
+        says |= ["-V", "-v", "-l", "-h", "--version", "--help", "--check", "--test"].iter().any(|f| t.starts_with(f));
+    }
+    !says
+}
+
 /// Commands with a second name on a Mac: Homebrew puts GNU's under a `g`.
 const GNU: &[&str] = &[
     "awk", "cat", "chgrp", "chmod", "chown", "cp", "cut", "date", "dd", "df", "du", "echo", "env", "find", "grep", "head", "install",
@@ -506,7 +549,7 @@ impl Judge<'_> {
             "dd" => {
                 for v in args {
                     let file = |t: &String| t.strip_prefix("of=").map(str::to_owned);
-                    if v.show.starts_with("of=") {
+                    if v.show.starts_with("of=") || v.starts("of=") {
                         let maybe = v.maybe.iter().filter_map(file).collect();
                         self.write(&Val { text: v.text.as_ref().and_then(file), maybe, ..v.clone() }, at, "dd");
                     }
@@ -578,13 +621,7 @@ impl Judge<'_> {
                 if n == "perl" {
                     self.in_place(n, args, at);
                 }
-                let bare = args.iter().all(|v| v.starts("-"))
-                    && !args.iter().any(|v| {
-                        ["-V", "-v", "-l", "-h", "--"].iter().any(|f| v.starts(f))
-                            // Its code or module is an operand: `-c`, `-ne'print'`.
-                            || v.text.as_deref().is_some_and(|t| t.contains(['c', 'e', 'E', 'm', 'p', 'r']))
-                    });
-                if bare && at.stdin.as_ref().is_none_or(|s| s.output) && (at.piped_in || at.stdin.is_some()) {
+                if reads_code(n, args) && at.stdin.as_ref().is_none_or(|s| s.output) && (at.piped_in || at.stdin.is_some()) {
                     self.find("ls-stdin-pipe", Weight::Code, format!("{cmd} runs what it reads from another command as code"));
                 }
                 if let Some(v) = args.iter().find(|v| !v.starts("-")).filter(|v| v.show.starts_with("<(")) {

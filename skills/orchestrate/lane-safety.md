@@ -168,23 +168,24 @@ asked about, or left to the permission mode in a plain place. A write to `~/.cla
 a write to a plain place gets no decision, so the permission mode you chose decides (in auto mode its
 classifier, which an `ask` from a hook skips). It still **asks** for:
 
-- a path outside `$HOME`, and one with a part read from the input of `xargs`;
+- a path outside `$HOME`, and any path under `xargs`, whose input can be the path;
+- a folder that exists, when the files written in it are not named: a copy of `.` or of a glob, `rsync`, a
+  `find` that edits below it. Of a copy with a name, the file it makes there is judged;
+- a file with a second name (a hard link), which can be a dotfile;
 - a hidden entry of `$HOME` (`~/.ssh`, `~/.zshrc`, `~/.config`) but `~/.cache`; `~/Library` but `Caches`,
   `Logs` and Claude's `side-session-notes`; every other protected root;
-- a file directly in `~/.claude` and the folders Claude Code itself reads there (`plugins`, `hooks`,
-  `rules`, `projects`, ...), so a triage folder there is plain;
+- a file directly in `~/.claude`, the folders Claude Code itself keeps there (`plugins`, `hooks`,
+  `rules`, `projects`, ...), and in any other folder there a file that is executable or has no extension; so
+  notes in a triage folder there are plain;
 - any git directory, bare ones too, and this repository's other checkouts: the main one, the lanes'
-  worktrees and its jj workspaces;
-- a folder that holds one of those, or a link out of the plain places, when it is what is written: a
-  copy into it can reach them.
+  worktrees and its jj workspaces.
 
 A link is judged by where it leads. Another repository's checkout is plain. **Left to the permission
 mode**, so not caught here: files that run or are read later and lie in a plain place, such as a
 dotfiles folder that `~/.zshrc` links to, `~/bin`, or another repository's `.env`, `.envrc` and
-`.claude/settings.json`; a link deeper in a folder that is copied into; and a link the same command
-copied there first. Deletions are judged as before, but what overwrites a file is a write: `truncate`,
+`.claude/settings.json`; and a link the same command copied there first. Deletions are judged as before, but what overwrites a file is a write: `truncate`,
 `shred` without `-u`, and a move or a forced link onto one. Why: from 2026-12-20 to 27 on the owner's Mac,
-1,032 of the hook's 1,548 asks were these writes, most of them lines added to a worklog. So many
+1,032 of the hook's 1,548 asks were these writes, most of them lines added to a worklog and few to a whole folder. So many
 questions are approved unread, and then the ones that matter are too (`lane-safety-owner.bats`).
 
 Temp dirs are `/tmp`, `/private/tmp`,

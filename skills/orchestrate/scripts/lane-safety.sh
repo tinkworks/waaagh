@@ -1231,9 +1231,10 @@ owner_sibling() {
 #   - every other protected root (trees: the SDK, $WAAAGH_PROTECTED_PATHS), in any case;
 #   - a git directory (a hook or config there runs code), in any case;
 #   - this repository's other checkouts: the main one, or another lane's worktree (own_repo);
-#   - a directory that holds one of those, or a link out of the plain places: a copy into it can
-#     write there (owner_folder);
-#   - a path with a part read from xargs's input, which can be `..`.
+#   - a folder that exists: what a copy into it, or a find below it, writes is not named. 57 of the
+#     week's 1,049 write questions were one, too few to look for what each holds (#999 review);
+#   - a file with a second name (a hard link), which can be a dotfile;
+#   - anything under xargs, whose input can be the path, or `..` in it.
 # A deletion is never judged here. HOME is matched exactly: another spelling is asked.
 owner_place() {
   local p=$1 h r rest="" seg
@@ -1242,13 +1243,14 @@ owner_place() {
     if [[ "$h" != / && "$p" == "$h"/?* ]]; then rest=${p#"$h"/}; break; fi
   done
   [[ -n "$rest" && "$p" != *"$xin"* && "$p" != *'{}'* && "$p" != *$'\021\022'* ]] || return 1
-  [[ "${via_xargs:-no}" == no || -z "${xrepl:-}" || "$p" != *"$xrepl"* ]] || return 1
+  [[ "${via_xargs:-no}" == no && ! -d "$p" ]] || return 1
+  [[ ! -f "$p" || -z "$(find "$p" -maxdepth 0 -links +1 2>/dev/null)" ]] || return 1
   seg=/$rest/
   case "$seg" in */.[Gg][Ii][Tt]/*) return 1 ;; esac
   case "$rest" in
     .cache/?* | Library/Caches/?* | Library/Logs/?*) ;;
     "Library/Application Support/Claude/side-session-notes/"?*) ;;
-    .claude/?*) owner_claude "${rest#.claude/}" || return 1 ;;
+    .claude/?*) owner_claude "${rest#.claude/}" "$p" || return 1 ;;
     .*) return 1 ;;
     [Ll][Ii][Bb][Rr][Aa][Rr][Yy] | [Ll][Ii][Bb][Rr][Aa][Rr][Yy]/*) return 1 ;;
   esac
@@ -1256,7 +1258,7 @@ owner_place() {
   fold_on
   for r in "${trees_p[@]}"; do
     case "$r" in "$home/Library" | "$h/Library") continue ;; esac
-    if inside "$p" "$r" || inside "$r" "$p"; then fold_off; return 1; fi
+    if inside "$p" "$r"; then fold_off; return 1; fi
   done
   fold_off
   # The same folder in a spelling the folding does not know (Unicode case, composed letters).
@@ -1267,41 +1269,22 @@ owner_place() {
     done
     r=${r%/*}
   done
-  ! own_repo "$p" && { [[ -n "${2:-}" || ! -d "$p" ]] || owner_folder "$p"; }
+  ! own_repo "$p"
 }
-# owner_folder DIR: DIR, a plain place that exists, holds nothing a copy into it could write that is
-# not plain: no checkout of this repository below it, and no link in it to another place.
-owner_folder() {
-  local d f w n=0 nf=no entries
-  d=$(phys "$1")
-  ! inside "$(phys "$g2")" "$d" || return 1
-  [[ $- != *f* ]] || nf=yes
-  set +f
-  entries=("$g2"/worktrees/*/gitdir "$d"/* "$d"/.*)
-  [[ $nf == no ]] || set -f
-  for f in "${entries[@]}"; do
-    [[ "$f" == "$g2"/worktrees/*/gitdir ]] || continue
-    w=""; [[ ! -f "$f" ]] || IFS= read -r w <"$f" || true
-    [[ -z "$w" ]] || ! inside "$(phys "${w%/.git}")" "$d" || return 1
-  done
-  for f in "${entries[@]}"; do
-    ((n++ < 5000)) || return 1
-    [[ -L "$f" ]] || continue
-    w=$(real "$f")
-    in_allowed "$w" || owner_place "$w" link || return 1
-  done
-}
-# owner_claude REST: REST, a path below ~/.claude, is in a folder of the owner's own (a triage or
-# campaign folder), not a file there or a folder Claude Code reads or keeps its records in.
+# owner_claude REST PATH: REST, PATH below ~/.claude, is a file in a folder of the owner's own (a
+# triage or campaign folder): not a file directly there, nor in a folder Claude Code reads or keeps
+# its records and programs in. Its names are not all known, so a program is told by the file too:
+# one that is executable, or has no extension (rm-guard/*/direct/rm, chrome/chrome-native-host).
 owner_claude() {
-  local top=${1%%/*}
-  [[ "$1" == */?* || -d "$home/.claude/$1" ]] || return 1
+  local top=${1%%/*} f=${1##*/}
+  [[ "$1" == */?* && "$f" == ?*.?* && ! -x "$2" ]] || return 1
   # A letter outside ASCII can name one of these folders to the filesystem.
   [[ -z "$(LC_ALL=C tr -d '[:alnum:]._ -' <<<"$top")" ]] || return 1
   case "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$top")" in
-    .* | plugins | hooks | rules | output-styles | workflows | scheduled-tasks | routines | mods | themes | \
-      projects | sessions | file-history | shell-snapshots | session-env | todos | tasks | teams | ide | \
-      skills | commands | agents) return 1 ;;
+    .* | agent-memory* | agents | backups | cache | chrome | commands | debug | downloads | file-history | hooks | \
+      ide | local | mods | output-styles | paste-cache | plans | plugins | projects | rm-guard | routines | \
+      rules | scheduled-tasks | session-env | sessions | shell-snapshots | skills | state | statsig | tasks | \
+      teams | telemetry | themes | todos | uploads | workflows) return 1 ;;
   esac
 }
 # own_repo PATH: PATH is inside a checkout of this session's repository, or inside any git directory:
@@ -2005,6 +1988,23 @@ lname() {
 # symlink target resolves against the link's directory, a hard link's or ln -r's against BASE) is
 # judged as a write too, so a link created and used in one command (`ln -s <checkout> nl && echo x
 # > nl/f`) cannot lead out of bounds.
+# copy_names DEST BASE CMD NOTDIR PARENTS SRC...: sets cpn to the paths a cp, mv or install writes: DEST, or,
+# when the owner's own session copies into a folder that exists outside the worktree, DEST/NAME for
+# each source, so that owner_place judges the files and not the folder. DEST alone when one name is
+# not known (a variable, a glob, a trailing slash, `.`), with -T or --parents, and for rsync.
+cpn=()
+copy_names() {
+  local dest=$1 base=$2 d s names=(); cpn=("$1")
+  [[ -n "$lane" && $3 != rsync && $4 == no && $5 == no && "${via_xargs:-no}" == no ]] && ! is_known || return 0
+  shift 5
+  (($#)) && ! lost_rel "$dest" && subst_word "$dest" "$base" && d=$(expand "$sw" "$base") && [[ -d "$d" ]] && ! in_allowed "$d" || return 0
+  for s in "$@"; do
+    s=${s##*/}
+    [[ -n "$s" && "$s" =~ ^[A-Za-z0-9._+=@,-]+$ && "$s" != . && "$s" != .. ]] || return 0
+    names+=("${dest%/}/$s")
+  done
+  cpn=("${names[@]}")
+}
 # long_opt TOOL WORD: sets lo to WORD with a GNU long option of cp, mv, ln or install spelled out
 # (#515): getopt_long takes any prefix of one option (`--targ` is --target-directory, `--mo` is
 # --mode), an exact name first. A word that is no such option, or a prefix of several, stays as it
@@ -6677,7 +6677,7 @@ analyze_simple() {
       # directory: each is judged, and so is the value of -D, -S or -T, which GNU install reads as a
       # flag (#515). rsync has no -t DIR (it keeps times). cp -s and cp -l make links instead of
       # copies: judged as ln (#389).
-      local last="" tdir="" srcs=() lk="" notdir=no ends=no w o ch rsrm=no rsdel=no idir=no amb=()
+      local last="" tdir="" srcs=() lk="" notdir=no ends=no w o ch rsrm=no rsdel=no idir=no parents=no amb=()
       for ((j = 0; j < n; j++)); do
         w=${a[j]}
         if [[ $ends == no && "$w" == -?* ]]; then
@@ -6695,6 +6695,7 @@ analyze_simple() {
             --target-directory=*) tdir=${w#*=} ;;
             --target-directory) tdir=${a[j+1]:-}; ((j += 1)) ;;
             --no-target-directory) notdir=yes ;;
+            --parents) parents=yes ;;
             --symbolic-link) [[ $c != cp ]] || lk=sym ;;
             --link) [[ $c != cp || $lk == sym ]] || lk=hard ;;
             --directory) [[ $c != install ]] || idir=yes ;;
@@ -6763,7 +6764,8 @@ analyze_simple() {
           esac
         fi
         if [[ -n "$last" ]] && ! { [[ $c == cp ]] && local_props "$last" "$base" "${srcs[@]:-}"; }; then
-          check_write "$last" "$base" "$c"
+          copy_names "$last" "$base" "$c" "$notdir" "$parents" ${srcs[@]+"${srcs[@]}"}
+          for t in "${cpn[@]}"; do check_write "$t" "$base" "$c"; done
         fi
       fi ;;
     sed | gsed | perl)

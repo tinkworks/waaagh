@@ -46,7 +46,7 @@ each() {
     "cat > ~/.claude/triage/state.md <<'EOF'
 body
 EOF" \
-    "sed -i '' 's/a/b/' ~/notes/log.md" "cp a.txt ~/notes/" "tee ~/notes/sub/x < f" \
+    "sed -i '' 's/a/b/' ~/notes/log.md" "cp a.txt ~/notes/a.txt" "cp -R x ~/notes/new" "tee ~/notes/sub/x < f" \
     'D=~/notes; echo x > $D/pairs.txt' "cd ~/notes && echo x > log.md" "echo x > ~/.cache/qa/x" \
     "echo x > ~/Library/Caches/tool/x" "echo x > ~/Library/Logs/x.log" \
     "echo x > '$HOME/Library/Application Support/Claude/side-session-notes/s/n.md'"
@@ -61,7 +61,7 @@ EOF" \
     "echo x > ~/Library/LaunchAgents/a.plist" "echo x > ~/library/LaunchAgents/a.plist" \
     "echo x > ~/Library/Android/sdk/x" "echo x > ~/Android/sdk/x" "echo x > ~/.gradle/init.gradle" \
     "echo x > '$HOME/Library/Application Support/Claude/claude_desktop_config.json'" \
-    "echo x > /etc/hosts" "echo x > /opt/x" "echo x > $T/elsewhere" "cp a.txt ~" "echo x > ~/notes/../.zshrc"
+    "echo x > /etc/hosts" "echo x > /opt/x" "echo x > $T/elsewhere" "cp a.txt $T" "echo x > ~/notes/../.zshrc"
 }
 
 @test "this repository's other checkouts, and any git directory, still ask" {
@@ -91,23 +91,35 @@ EOF" \
   each allow "" "echo x > ~/notes/f"
 }
 
-@test "a copy into a folder that holds another checkout or a protected root still asks" {
+@test "a folder that exists is asked about, whatever it holds and however it is spelled" {
   export ANDROID_HOME="$HOME/tools/sdk"
   mkdir -p "$HOME/tools/sdk" "$HOME/lanes" "$HOME/plain/deep"
   git -C "$MAIN" worktree add -q "$HOME/lanes/two" -b two
-  each "ask " "" "cp -R x/. ~/src/" "rsync -a x/ ~/src/" "cp -R sdk ~/tools/" "cp -R x ~/lanes/" \
-    "find ~/src -name '*.md' -exec sed -i '' s/a/b/ {} +"
-  each allow "" "cp -R x/. ~/plain/" "cp a ~/plain/deep/" "echo x > ~/src/new/f" "cp a ~/.claude/triage/" \
-    "find ~/plain -name '*.md' -exec sed -i '' s/a/b/ {} +"
+  git init -q "$HOME/clones/c1"
+  ln -s "$HOME/plain" "$HOME/notes/ok"
+  each "ask " "" "cp -R x/. ~/src/" "rsync -a x/ ~/src/" "cp -R sdk ~/tools/" "cp x/* ~/plain/" "cp --parents a/b ~/plain" \
+    "find ~/src -name '*.md' -exec sed -i '' s/a/b/ {} +" \
+    "rsync -a x/ ~/notes" "cp -R x/ ~/notes/ok" "cp -R two ~/lanes" "cp -T a ~/plain" \
+    "cp -R x/.git ~/clones/c1" "mv x/.git ~/clones/c1/" "find ~/clones/c1 -type f -exec tee {} \\;" \
+    "find ~/clones -name config -exec sed -i '' s/a/b/ {} +"
+  [[ ! "$HOME/SRC" -ef "$HOME/src" ]] || each "ask " "" "cp -R x/. ~/SRC/" "rsync -a x/ ~/Src"
+  each allow "" "echo x > ~/src/new/f" "cp a ~/plain/deep/a" "cp -R x/. ~/plain/new/"
 }
 
-@test "a copy into a folder with a link out of the plain places still asks" {
+@test "a copy into a folder is judged by the file it makes there" {
   ln -s "$HOME/.zshrc" "$HOME/notes/rc.md"
-  each "ask " "" "cp rc.md ~/notes/" "cp -t ~/notes rc.md" "install rc.md ~/notes" "rsync -a x/ ~/notes"
-  each allow "" "echo x > ~/notes/log.md"
-  rm "$HOME/notes/rc.md"
-  ln -s "$HOME/notes/sub" "$HOME/notes/ok"
-  each allow "" "cp rc.md ~/notes/"
+  mkdir -p "$HOME/notes/tree"
+  each "ask " "" "cp rc.md ~/notes/" "cp -t ~/notes rc.md" "install rc.md ~/notes" "cp a.txt x/rc.md ~/notes" \
+    "cp -R x/tree ~/notes" "cp rm ~/.claude/triage/" "cp x/.zshrc ~/" "cp .zshrc ~" "cp a.txt $MAIN/" "cp \"\$X\" ~/notes/"
+  each allow "" "cp a.txt ~/notes/" "cp -t ~/notes x/a.txt" "cp a.txt b.md ~/notes" "install a.txt ~/notes" \
+    "cp -R x/new ~/notes" "cp a.md ~/.claude/triage/" 'S=/x; cp $S/a.md ~/notes/'
+}
+
+@test "a file with a second name still asks" {
+  echo a >"$HOME/.zshrc"; echo a >"$HOME/notes/one.md"
+  ln "$HOME/.zshrc" "$HOME/notes/rc.md"
+  each "ask " "" "echo x >> ~/notes/rc.md"
+  each allow "" "echo x >> ~/notes/one.md"
 }
 
 @test "a git directory of any name, a relative gitfile and a jj workspace of this repository still ask" {
@@ -126,16 +138,25 @@ EOF" \
 @test "a path with a part from xargs's input still asks" {
   # shellcheck disable=SC2016 # the commands hold their own expansions
   each "ask " "" "echo ../.zshrc | xargs -I{} cp x ~/notes/{}" "echo ../.zshrc | xargs -I% cp x ~/notes/%" \
-    "cat l | xargs -I{} sh -c 'cp x ~/notes/{}'"
+    "cat l | xargs -I{} sh -c 'cp x ~/notes/{}'" "cd ~/notes && echo ../.zshrc | xargs -J% cp a.txt %" \
+    "cd ~/notes && echo ../.zshrc | xargs cp a.txt"
 }
 
-@test "every folder of ~/.claude that Claude Code reads still asks, in any spelling" {
+@test "a folder of ~/.claude that Claude Code keeps still asks, in any spelling" {
   local d cmds=()
   for d in plugins hooks rules output-styles workflows scheduled-tasks routines mods themes projects sessions \
-    file-history shell-snapshots session-env todos tasks teams ide .hidden; do
-    cmds+=("echo x > ~/.claude/$d/f")
+    file-history shell-snapshots session-env todos tasks teams ide .hidden agent-memory plans cache backups local \
+    chrome rm-guard state; do
+    cmds+=("echo x > ~/.claude/$d/f.md")
   done
-  each "ask " "" "${cmds[@]}" "echo x > ~/.claude/hoo"$'\xe2\x84\xaa'"s/x.sh" "echo x > ~/.claude/"$'\xc5\xbf'"kills/x"
+  each "ask " "" "${cmds[@]}" "echo x > ~/.claude/hoo"$'\xe2\x84\xaa'"s/x.sh" "echo x > ~/.claude/"$'\xc5\xbf'"kills/x.md"
+}
+
+@test "a program in any other folder of ~/.claude still asks" {
+  mkdir -p "$HOME/.claude/newguard/ab"
+  echo a >"$HOME/.claude/newguard/run.sh"; chmod +x "$HOME/.claude/newguard/run.sh"
+  each "ask " "" "cp a.txt ~/.claude/newguard/ab/rm" "echo x > ~/.claude/newguard/run.sh" "echo x > ~/.claude/newguard/.env"
+  each allow "" "echo x > ~/.claude/triage/notes.md" "echo x > ~/.claude/triage/scratch/count.py"
 }
 
 @test "deletions outside the worktree still ask, a protected root is still denied" {

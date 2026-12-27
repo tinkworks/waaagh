@@ -50,6 +50,13 @@ pub const OPS: &[Op] = &[
         input: "key, over_mb",
         output: "how many runs went",
     },
+    Op {
+        name: "summary",
+        cli: "waaagh build summary [--since T]",
+        mcp: Some("build_summary"),
+        input: "since",
+        output: "grants, their waits and what they waited for, how busy the cores were, builds without a grant",
+    },
     Op { name: "shutdown", cli: "waaagh build shutdown [--when-idle]", mcp: None, input: "when_idle", output: "ok" },
     Op {
         name: "uninstall",
@@ -61,7 +68,7 @@ pub const OPS: &[Op] = &[
 ];
 
 /// The operations the CLI does itself, without the daemon: no message of the protocol.
-pub const LOCAL: &[&str] = &["uninstall"];
+pub const LOCAL: &[&str] = &["summary", "uninstall"];
 
 /// The operation named `name`.
 pub fn find(name: &str) -> Option<&'static Op> {
@@ -76,7 +83,7 @@ mod tests {
     #[test]
     fn mcp_is_read_only_plus_cancel_and_uninstall() {
         let mcp: Vec<&str> = OPS.iter().filter(|op| op.mcp.is_some()).map(|op| op.name).collect();
-        assert_eq!(mcp, ["cancel", "status", "queue", "history", "uninstall"]);
+        assert_eq!(mcp, ["cancel", "status", "queue", "history", "summary", "uninstall"]);
     }
 
     #[test]

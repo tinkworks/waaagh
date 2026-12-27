@@ -168,6 +168,62 @@ impl Spec {
     }
 }
 
+/// What holds a waiter, whatever the numbers and names in its [`Reason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Cause {
+    /// Too few cores are free, or a build before it reserves them.
+    Cores,
+    /// Too little memory is free, or a build that memory holds goes first.
+    Memory,
+    /// The disk is under its floor.
+    Disk,
+    /// A build with its serial key (the same target dir) runs or goes first.
+    Serial,
+    /// One of its exclusive resources is held or reserved.
+    Resource,
+    /// An alone run holds the host, drains it or came first.
+    Alone,
+    /// An alone run waits for other programs to stop using the host.
+    OutsideLoad,
+    /// Starts are halted by the 1-minute load ([`Config::halt`]).
+    Halted,
+    /// Two starts are a moment apart ([`Config::start_gap`]).
+    StartGap,
+    /// The daemon has just started and measures outside load.
+    Measuring,
+    /// Its connection is closed; it keeps its place for the grace.
+    Disconnected,
+    /// The rules let it start and the daemon couldn't give it its cores: no FIFO, or too few tokens read.
+    Retry,
+}
+
+impl Cause {
+    /// Its name in `events.jsonl`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Cause::Cores => "cores",
+            Cause::Memory => "memory",
+            Cause::Disk => "disk",
+            Cause::Serial => "serial",
+            Cause::Resource => "resource",
+            Cause::Alone => "alone",
+            Cause::OutsideLoad => "outside-load",
+            Cause::Halted => "halted",
+            Cause::StartGap => "start-gap",
+            Cause::Measuring => "measuring",
+            Cause::Disconnected => "disconnected",
+            Cause::Retry => "retry",
+        }
+    }
+}
+
+/// Why a waiter waits: the cause, and one line with its numbers and names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reason {
+    pub cause: Cause,
+    pub text: String,
+}
+
 /// A request waiting for cores.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Waiter {
@@ -1163,17 +1219,23 @@ pub fn admit(state: &State, now: Instant) -> Vec<Grant> {
     admit_explained(state, now).0
 }
 
+/// [`admit`], with one line for each waiter it passed over: why it waits.
+pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<GrantId, String>) {
+    let (grants, why) = admit_reasoned(state, now);
+    (grants, why.into_iter().map(|(id, r)| (id, r.text)).collect())
+}
+
 /// [`admit`], with the reason each waiter it passed over waits.
 #[expect(clippy::too_many_lines, reason = "the doc's admission loop in one piece, to read against it")]
-pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<GrantId, String>) {
+pub fn admit_reasoned(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<GrantId, Reason>) {
     let mut why = BTreeMap::new();
     let order: Vec<&Waiter> = state.order(now).into_iter().filter(|w| w.left_at.is_none()).collect();
-    let mut say = |w: &Waiter, r: String| {
-        why.insert(w.id.clone(), r);
+    let mut say = |w: &Waiter, cause: Cause, text: String| {
+        why.insert(w.id.clone(), Reason { cause, text });
     };
     if !state.e_ready {
         for &w in &order {
-            say(w, "the daemon is measuring external load (10 s after its start)".into());
+            say(w, Cause::Measuring, "the daemon is measuring external load (10 s after its start)".into());
         }
         return (Vec::new(), why);
     }
@@ -1219,7 +1281,7 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
     // when it came may still go first; they are finitely many.
     let alone_first = order.iter().filter(|w| w.spec.alone).min_by_key(|w| (w.spec.priority, w.arrival)).copied();
     let gap = format!("one start per {} s", state.cfg.start_gap.as_secs_f64());
-    let mut stop: Option<String> = None;
+    let mut stop: Option<(Cause, String)> = None;
     // A waiter before this one lacks only cores, or waits for the halt: this one, overdue or not, may
     // not start on terms that one was refused, or a higher priority would wait for its whole run.
     let mut outranked = false;
@@ -1231,8 +1293,8 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
     let mut reserved: BTreeMap<(bool, &str), &GrantId> = BTreeMap::new();
     let mut out = Vec::new();
     for &w in &order {
-        if let Some(r) = &stop {
-            say(w, r.clone());
+        if let Some((cause, r)) = &stop {
+            say(w, *cause, r.clone());
             continue;
         }
         let overdue = state.overdue(w, now);
@@ -1241,49 +1303,58 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
         let regardless = overdue && !outranked && state.grants.is_empty();
         if state.halted() && !regardless {
             outranked = true;
-            say(w, format!("1-minute load over {}: starts halted", state.cfg.crowded_load * f64::from(state.cfg.cpus)));
+            say(w, Cause::Halted, format!("1-minute load over {}: starts halted", state.cfg.crowded_load * f64::from(state.cfg.cpus)));
             continue;
         }
         if let Some((d, since)) = drain
             && d.id != w.id
             && !state.beside(d, since, w)
         {
-            say(w, format!("behind {}, which memory holds and {} builds passed", d.id, d.mem_passed));
+            say(w, Cause::Memory, format!("behind {}, which memory holds and {} builds passed", d.id, d.mem_passed));
             continue;
         }
         if alone_held {
-            stop = Some("an alone run holds the host".into());
-            say(w, stop.clone().unwrap_or_default());
+            let held = "an alone run holds the host";
+            stop = Some((Cause::Alone, held.into()));
+            say(w, Cause::Alone, held.into());
             continue;
         }
         if w.spec.alone {
             // Every token, so outside load must be under one core: `⌊E⌋ + B ≤ B` (invariant 1).
             if !state.grants.is_empty() || state.pool < b {
-                stop = Some("alone run draining".into());
-                say(w, format!("alone run draining: {} grants left", state.grants.len()));
+                stop = Some((Cause::Alone, "alone run draining".into()));
+                say(w, Cause::Alone, format!("alone run draining: {} grants left", state.grants.len()));
             } else if e >= state.cfg.alone_max_external && !state.quiet() {
-                stop = Some("behind an alone run waiting for a quiet host".into());
-                say(w, format!("alone run waiting for outside load to be read with no build running ({e:.1} cores now)"));
+                stop = Some((Cause::OutsideLoad, "behind an alone run waiting for a quiet host".into()));
+                say(
+                    w,
+                    Cause::OutsideLoad,
+                    format!("alone run waiting for outside load to be read with no build running ({e:.1} cores now)"),
+                );
             } else if e >= state.cfg.alone_max_external {
                 alone_outside = alone_outside.or(Some(w));
-                say(w, format!("alone run waiting for outside load under {} core ({e:.1} now)", state.cfg.alone_max_external));
+                say(
+                    w,
+                    Cause::OutsideLoad,
+                    format!("alone run waiting for outside load under {} core ({e:.1} now)", state.cfg.alone_max_external),
+                );
             } else {
                 out.push(Grant { waiter: w.id.clone(), from_pool: b, loans: Vec::new(), cores_min: b, short: false });
-                stop = Some("behind an alone run".into());
+                stop = Some((Cause::Alone, "behind an alone run".into()));
             }
             continue;
         }
         if let Some(a) = alone_outside
             && !(overdue && w.spec.priority <= a.spec.priority)
         {
-            say(w, format!("behind alone run {}, which waits for outside load ({e:.1} cores now)", a.id));
+            say(w, Cause::OutsideLoad, format!("behind alone run {}, which waits for outside load ({e:.1} cores now)", a.id));
             continue;
         }
         if let Some(a) = alone_first.filter(|_| alone_outside.is_none())
             && a.spec.priority <= w.spec.priority
             && w.arrival > a.arrival
         {
-            say(w, format!("behind alone run {}, which came first", a.id));
+            say(w, Cause::Alone, format!("behind alone run {}, which came first", a.id));
             continue;
         }
         let needs = || {
@@ -1293,23 +1364,26 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
         let taken = if let Some(k) = w.spec.serial_key.as_deref()
             && let Some(g) = held_keys.get(k)
         {
-            Some(format!("serial behind grant {g} on the same key"))
+            Some((Cause::Serial, format!("serial behind grant {g} on the same key")))
         } else if let Some(r) = w.spec.resources.iter().find(|r| held_res.contains(r.as_str())) {
-            Some(format!("resource {r} held"))
+            Some((Cause::Resource, format!("resource {r} held")))
         } else {
-            needs().find_map(|n| reserved.get(&n).map(|o| format!("behind {o}, which waited over 5 min and needs {}", n.1)))
+            needs().find_map(|n| {
+                let cause = if n.0 { Cause::Serial } else { Cause::Resource };
+                reserved.get(&n).map(|o| (cause, format!("behind {o}, which waited over 5 min and needs {}", n.1)))
+            })
         };
-        if let Some(r) = taken {
+        if let Some((cause, r)) = taken {
             if overdue {
                 for n in needs() {
                     reserved.entry(n).or_insert(&w.id);
                 }
             }
-            say(w, r);
+            say(w, cause, r);
             continue;
         }
         if !state.disk_ok(&w.spec) {
-            say(w, "disk: below the free-space floor".into());
+            say(w, Cause::Disk, "disk: below the free-space floor".into());
             continue;
         }
         if let Some(mem_free) = mem_free
@@ -1326,26 +1400,32 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
                 };
                 say(
                     w,
+                    Cause::Memory,
                     format!("{short}; with every running build ended {room} MB would be, so it holds nothing up; if it needs less: {what}"),
                 );
             } else if drain.is_some_and(|(d, _)| d.id == w.id) {
                 say(
                     w,
+                    Cause::Memory,
                     format!(
                         "{short}; passed {} times, so until running builds free it, only builds start that leave it room",
                         w.mem_passed
                     ),
                 );
             } else if paused == Some(&w.id) {
-                say(w, format!("{short}; passed {} times; what runs didn't end in time, so others start for a while", w.mem_passed));
+                say(
+                    w,
+                    Cause::Memory,
+                    format!("{short}; passed {} times; what runs didn't end in time, so others start for a while", w.mem_passed),
+                );
             } else {
-                say(w, short);
+                say(w, Cause::Memory, short);
             }
             continue;
         }
         if !state.grants.is_empty() && state.last_start.is_some_and(|t| now.saturating_duration_since(t) < state.cfg.start_gap) {
-            stop = Some(gap.clone());
-            say(w, stop.clone().unwrap_or_default());
+            stop = Some((Cause::StartGap, gap.clone()));
+            say(w, Cause::StartGap, gap.clone());
             continue;
         }
         // What outside load leaves of the budget, were every grant to end.
@@ -1385,16 +1465,16 @@ pub fn admit_explained(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gra
             let heads = head.as_ref() == Some(&w.id) && now.saturating_duration_since(w.arrival) >= state.cfg.head_reserve;
             outranked = true;
             if heads || overdue {
-                stop = Some(format!("behind {}, which reserves freed cores ({busy} of {b} busy)", w.id));
-                say(w, format!("{busy} of {b} cores busy, needs {}; reserving freed cores", w.spec.cores_min));
+                stop = Some((Cause::Cores, format!("behind {}, which reserves freed cores ({busy} of {b} busy)", w.id)));
+                say(w, Cause::Cores, format!("{busy} of {b} cores busy, needs {}; reserving freed cores", w.spec.cores_min));
                 continue;
             }
-            say(w, format!("{busy} of {b} cores busy, needs {}", w.spec.cores_min));
+            say(w, Cause::Cores, format!("{busy} of {b} cores busy, needs {}", w.spec.cores_min));
             continue;
         }
         let short = regardless || cores_min < w.spec.cores_min;
         out.push(Grant { waiter: w.id.clone(), from_pool, loans, cores_min, short });
-        stop = Some(gap.clone());
+        stop = Some((Cause::StartGap, gap.clone()));
     }
     (out, why)
 }

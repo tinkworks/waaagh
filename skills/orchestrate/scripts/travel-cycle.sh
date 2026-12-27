@@ -68,8 +68,8 @@
 #               green), App status success at the head (newer than any answered thread the row
 #               counts: pr-ready.sh answered:<time>), latest ledger verdict ship, no repair in
 #               flight, not held: app-broker.sh merge
-#   5 review    READY PRs, and PRs otherwise READY but held until review-ship (a repair's hold),
-#               with no App status at the head (or none newer than an answered thread), no
+#   5 review    READY PRs, and PRs otherwise READY but held until review-ship (a repair's hold)
+#               or SKIP review:stale (the head moved past its ship verdict), with no App status at the head (or none newer than an answered thread), no
 #               worker's label or mark and no review asked for at that head in the last hour: add
 #               cloud-review
 #   6 repair    BLOCK PRs with a failing check or a conflict; PRs SKIP review:stale or
@@ -81,7 +81,8 @@
 #               or mark (a review's too), no repair in flight and none added in the last hour (all but the first kind:
 #               none ever at that head): add it and record the repair (review-ledger.sh repair).
 #               A Dependabot PR is never labelled: a conflict gets `@dependabot rebase` once per head
-#   7 dispatch  open --ready-label issues, main-red first, with no worker or triage label, no open PR closing
+#   7 dispatch  open --ready-label issues, main-red first, then by priority:p<0-9> label (none: last), then
+#               the oldest, with no worker or triage label, no open PR closing
 #               them, no open blocker (open-blockers.sh), no `hold` label and not held by another engine
 #               (`hive: in progress`, hive-ready, an active lanes.tsv row, a cloud-sessions.tsv
 #               dispatch of the last 24 hours): add cloud-dispatched, then cloud-dispatch, until
@@ -599,6 +600,8 @@ done <<<"$rows"
 # A repair holds its PR until a review says ship (review-ledger.sh repair: hold until review-ship),
 # and pr-ready.sh shows a held PR as SKIP. Such a PR, otherwise READY, is exactly what this step
 # must review: skipping it would leave the hold waiting on a review that is never asked for.
+# So is a PR whose head moved past its ship verdict (SKIP review:stale), otherwise READY: a repair
+# whose cloud-repair label a person added sets no hold, and nor does any other push after a ship.
 review_held=$(orch_run hold.sh list --repo "$repo" 2>/dev/null | awk -F'\t' '$2 == "review-ship" { print $1 }' || true)
 # review_asked N HEAD STATUS_TIME: asked for at HEAD in the last hour, with no App status since. A worker
 # takes cloud-review off before it puts cloud-reviewing on, so for a moment (for good, if it died there)
@@ -612,6 +615,7 @@ while IFS=$'\t' read -r n verdict head _ _ detail judged; do
   ((reviews < review_cap)) || break
   [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
   if [[ "$verdict" == SKIP && "$detail" == "hold ready-but-skipped"* ]] && grep -qx "$n" <<<"$review_held"; then :
+  elif [[ "$verdict" == SKIP && "$detail" == "review:stale ready-but-skipped"* ]]; then :
   elif [[ "$verdict" != READY ]]; then continue; fi
   pr_worker "$n" && continue
   # No App verdict at the head, or (an answered thread) none newer than the newest answer: a reply
@@ -785,15 +789,19 @@ held_by=$({
     END { for (i in t) if (t[i] > since) print i "\tcloud:" w[i] }' "$sdir/cloud-sessions.tsv"
   jq -r '.[] | .number as $n | [.labels[]?.name | select(ascii_downcase | IN("hold", "hive: in progress", "hive-ready"))] | first // empty | "\($n)\tlabel \(.)"' <<<"$issues"
 } 2>/dev/null || true)
+# Order: main-red, then the priority:p<0-9> label (the highest of several; an issue with none after all
+# that have one), then the lowest number, which is the oldest.
 # An issue that triage works on waits: cloud-triage on it would start triage again with each label added.
 candidates=""
 while read -r n; do
   [[ "$n" =~ ^[0-9]+$ ]] || continue
   who=$(awk -F'\t' -v n="$n" '$1 == n && !f { print $2; f = 1 }' <<<"$held_by")
   if [[ -n "$who" ]]; then say "not dispatched #$n: held ($who)"; else candidates+=$n$'\n'; fi
-done < <(jq -r --arg l "$ready_label" --argjson t "$triage_asked" '[.[] | select(any(.labels[]?; .name == $l))
+done < <(jq -r --arg l "$ready_label" --argjson t "$triage_asked" '
+  def priority: [.labels[]?.name | ascii_downcase | capture("^priority:p(?<p>[0-9])$").p | tonumber] | min // 10;
+  [.[] | select(any(.labels[]?; .name == $l))
   | select(.number != $t and all(.labels[]?; .name | IN("cloud-dispatch", "cloud-dispatched", "cloud-triage", "cloud-triaging") | not))]
-  | sort_by([all(.labels[]; .name != "main-red"), .number]) | .[].number' <<<"$issues")
+  | sort_by([all(.labels[]; .name != "main-red"), priority, .number]) | .[].number' <<<"$issues")
 candidates=${candidates%$'\n'}
 for_owner < <(orch_ignored_prs "$prs" "$(jq -Rsc 'split("\n") | map(select(. != "") | tonumber)' <<<"$candidates")" | sed 's/^/pr-ignored /')
 unavailable=0   # candidates with an open PR closing them, given up on, answered, or found blocked

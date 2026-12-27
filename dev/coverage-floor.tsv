@@ -8,6 +8,7 @@ skills/orchestrate/scripts/_build_dirs.sh	94
 skills/orchestrate/scripts/_build_grant.sh	90
 skills/orchestrate/scripts/_decision_line.sh	99
 skills/orchestrate/scripts/_disk.sh	90
+skills/orchestrate/scripts/_fix_line.sh	99
 skills/orchestrate/scripts/_ledger_lock.sh	99
 skills/orchestrate/scripts/_lib.sh	94
 skills/orchestrate/scripts/_outgoing.sh	91
@@ -39,6 +40,7 @@ skills/orchestrate/scripts/excerpt.sh	99
 skills/orchestrate/scripts/external-lane.sh	85
 skills/orchestrate/scripts/failure-triage.sh	90
 skills/orchestrate/scripts/fingerprint.sh	95
+skills/orchestrate/scripts/fix-line.sh	99
 skills/orchestrate/scripts/freeze.sh	97
 skills/orchestrate/scripts/gate-slot.sh	96
 skills/orchestrate/scripts/gh-budget.sh	98

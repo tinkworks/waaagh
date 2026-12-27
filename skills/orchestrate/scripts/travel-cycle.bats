@@ -232,6 +232,27 @@ load travel-cycle-common
   [ "$(calls 'app-broker.sh merge')" -eq 0 ]
 }
 
+@test "a PR whose head moved past its ship verdict is labelled for review once it is otherwise ready" {
+  # tinkworks/pgmem#525: a cloud-repair label added by hand sets no review-ship hold, so the repaired
+  # PR shows as review:stale. 43 is otherwise ready; 44 still has a check running; 45 is review:rethink.
+  printf '43\tSKIP\t%s\tMERGEABLE\t8\treview:stale ready-but-skipped\tREADY\n44\tSKIP\t%s\tMERGEABLE\t2\treview:stale\tWAIT\n45\tSKIP\t%s\tMERGEABLE\t8\treview:rethink ready-but-skipped\tREADY\n' "$H40" "$B40" "$C40" >"$FX/rows"
+  pr 43; pr 44; pr 45
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -qxF 'gh api -X POST repos/o/r/issues/43/labels -f labels[]=cloud-review' "$FX/calls"
+  [ "$(calls 'issues/44/labels')" -eq 0 ]
+  [ "$(calls 'issues/45/labels')" -eq 0 ]
+  [[ "$output" == *"pass merged=0 reviews=1 repairs=0 "* ]]
+  # A verdict at the head: no second review, and a stale PR never merges.
+  : >"$FX/calls"; app_status "$H40" success
+  echo "x	43	ship	$B40	-" >"$FX/ledger-43"
+  jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-43.json"
+  run cyc
+  [ "$status" -eq 0 ]
+  [ "$(calls 'labels[]=cloud-review')" -eq 0 ]
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+}
+
 @test "main red: one main-red issue with cloud-triage per set of red runs; a new set comments and re-labels" {
   echo 1 >"$FX/main-rc"
   echo 'red abc1234 CI=failure(111) Lint=failure(222)' >"$FX/health"

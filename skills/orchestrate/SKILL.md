@@ -277,7 +277,9 @@ Plus the expected artifact and the stop sentence: *"If the premise is wrong or t
 decision it does not settle, STOP and report."* When the issue has the label `from-decision` (or the
 repository's own name for it), the brief says to put it on the pull request too (`owner-decisions.md`).
 When `"$SCRIPTS/decision-line.sh" of-issue --issue N` prints a line `Decision: <id>`, give the brief that line for
-the pull request's body, and put it there yourself when you open the pull request.
+the pull request's body, and put it there yourself when you open the pull request. The same goes for
+`Fixes-PR: OWNER/REPO#N` (or `Reverts: OWNER/REPO#N`) when the work fixes or reverts a merged pull
+request (`forward-fix.md`, "The line that names what a fix is for").
 **Merge authority:** a subagent
 refuses to push or merge on a coordinator's say-so. A brief that grants it must quote the user's
 grant verbatim; otherwise the role's contract is to hand back ready-to-run commands. A spec you cannot finish writing means
@@ -783,7 +785,7 @@ and MCP docs tables, the `AGENTS.md` map, the `lib.rs` module lists, CLI flag ta
 Many lanes on one machine stack their gates: load climbs past what the host can run, gates hit
 their wall caps, and lanes re-run them, which makes it worse.
 
-- **Spectra answers every host question** (required, v0.1.2 or newer, github.com/kaeawc/spectra; #329). It
+- **Spectra answers every host question** (required, v0.1.3 or newer, github.com/kaeawc/spectra; #329). It
   observes the machine: load and its cause, process attribution, leftover processes, booted
   devices, toolchain faults; waaagh decides and coordinates. Scripts that need it call
   `orch_spectra_require <capability>...` (`_lib.sh`) and stop with a named error when it is

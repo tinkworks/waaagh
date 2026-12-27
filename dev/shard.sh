@@ -6,6 +6,7 @@
 #        dev/shard.sh plan TARGET [--max N] [--timings FILE]... [SUITE.bats...]
 #        dev/shard.sh merge [--last FILE] BASE.tsv [NEW.tsv...]
 #        dev/shard.sh missing TIMINGS.tsv...
+#        dev/shard.sh newest N DIR
 #   deal   one line per suite, "K<TAB>seconds<TAB>suite" (suite repo-relative), dealt heaviest
 #          first to the lightest of N shards (ties: by name, then the lower shard), as dev/coverage.sh
 #          --shard has always done. Every suite lands in exactly one shard, a new one included.
@@ -22,11 +23,15 @@
 #   missing  the suites with no row in any of the files, one per line; exit 1 when there is one. A
 #          run's last step: a shard that did not run, or whose suite failed, leaves its suites without a
 #          row, so a skipped suite is never counted as run.
+#   newest   the timings file of each shard 1 to N, one path per line, from the artifacts a run's jobs
+#          uploaded, DIR/timings-K-ATTEMPT/timings-K.tsv: the one of its highest attempt, since a re-run
+#          of the failed shards leaves the others with an older attempt's file (#916). A shard with no
+#          file is named on stderr; exit 1 when there is one.
 #   SUITE  the suites to deal (a path, or a name in skills/orchestrate/scripts/); default: all of them.
 #   --timings FILE  suite<TAB>seconds rows (# comments and blank lines allowed); the first file with
 #          a row for a suite wins. A suite with no row weighs the mean of the rows of the suites
 #          that exist (its @test count when there are none): a count is not seconds (#796).
-# Exit: 0 | 2 usage, or a missing file
+# Exit: 0 | 1 missing, newest: something has no row or no file | 2 usage, or a missing file
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 sdir=skills/orchestrate/scripts
@@ -112,6 +117,20 @@ case "$mode" in
     gone=$(suites_of | sed 's|.*/||' | { if (($#)); then grep -vxF -f <(awk -F'\t' '/^[[:space:]]*(#|$)/ { next } { print $1 }' "$@") || true; else cat; fi; })
     [[ -z "$gone" ]] || { echo "$gone"; exit 1; }
     exit 0 ;;
+  newest)
+    [[ $# -eq 3 && "$2" =~ ^[1-9][0-9]*$ ]] || die "newest needs a positive number and a directory"
+    [[ -d "$3" ]] || die "no such directory: $3"
+    rc=0
+    for ((k = 1; k <= $2; k++)); do
+      best=0 file=""
+      for f in "$3/timings-$k"-*/"timings-$k.tsv"; do
+        a=${f%/*}; a=${a##*-}
+        [[ -f "$f" && "$a" =~ ^[1-9][0-9]*$ ]] || continue
+        if ((a > best)); then best=$a file=$f; fi
+      done
+      if [[ -n "$file" ]]; then echo "$file"; else echo "shard $k has no timings file" >&2; rc=1; fi
+    done
+    exit "$rc" ;;
   -h | --help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac

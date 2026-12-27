@@ -203,8 +203,10 @@ const KEYED_VALUE_FLAGS: &[&str] =
 
 /// The key's `argv` part: paths and test filters removed (section 4, History), so two runs of the
 /// same command in two worktrees, or with two filters, learn together. A shell's or an interpreter's
-/// command keeps its script's file name or its code's hash, so two different ones don't (waaagh#871).
+/// command keeps its script's file name or its code's hash, so two different ones don't (waaagh#871). What
+/// only starts another command, as `timeout 600` does, isn't in the key.
 pub fn key_argv(argv: &[String]) -> Vec<String> {
+    let argv = crate::script::launched(argv);
     let Some(prog) = argv.first().map(|a| base(a)) else { return Vec::new() };
     let script = crate::script::named(prog, argv);
     let is_script = script.is_some();

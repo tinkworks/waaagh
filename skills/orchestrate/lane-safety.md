@@ -471,6 +471,9 @@ count. `dev/lane-safety-ast-diff.sh` compares that with `shfmt --to-json` over
 `testdata/lane-safety/ast-cases.tsv` and the corpus (#639): a word split, joined or quoted
 differently, a parenthesis in quotes, or a `$NAME` the hook will not expand though shfmt finds `NAME`
 only in its assignment (the false asks #646 fixed; `--rev cd46b4f` shows them) is a finding.
+The corpus's `<lane>`, `<checkout>` and `<nl>` are read as its replay reads them. Where the hook
+counts `NAME` in quoted data on purpose (an assignment's value, `$_`, a quoted command word), the
+count is skipped and shown as `strict-count` in the summary.
 `dev-lane-safety-ast-diff.bats` runs it on every pull request with a pinned shfmt; locally shfmt is
 optional, and the check is skipped with a notice without it.
 

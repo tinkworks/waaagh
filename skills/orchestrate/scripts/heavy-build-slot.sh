@@ -118,6 +118,8 @@ if [[ "$pool" == cargo ]]; then
   [[ -z "$env_file" ]] || export ORCHESTRATE_GRANT_ENV_FILE="$env_file"
   build_daemon_run "$wait_s" -- "$@"
   unset ORCHESTRATE_GRANT_ENV_FILE
+elif [[ "${ORCHESTRATE_BUILD_DAEMON:-}" == 1 && -z "${WAAAGH_BUILD_GRANT:-}" ]] && ! slot_held >/dev/null 2>&1; then
+  build_daemon_note no-adapter # the daemon schedules no Gradle or Xcode build yet
 fi
 deadline=$(($(date +%s) + wait_s)) slot="" parked="" tokens=()
 

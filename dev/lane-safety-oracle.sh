@@ -346,10 +346,11 @@ snapshot() {
     } }, $root);' "$1" /lane /scratch /state
 }
 
-# The hook's environment: the sandbox's home, scratch and state, nothing from the caller's lanes.
+# The hook's environment: the sandbox's home, scratch and state, nothing from the caller's lanes, and no
+# decision log, which nothing reads (#796).
 hook_env() {
   local s=$1
-  export HOME="$s/home" WAAAGH_LANE_TEMP="$s/scratch" ORCHESTRATE_STATE_DIR="$s/state"
+  export HOME="$s/home" WAAAGH_LANE_TEMP="$s/scratch" ORCHESTRATE_STATE_DIR="$s/state" WAAAGH_LANE_SAFETY_LOG=off
   unset CDPATH ANDROID_HOME ANDROID_SDK_ROOT WAAAGH_LANE_ROOT WAAAGH_LANE_ALLOW WAAAGH_PROTECTED_PATHS \
     WAAAGH_LANE_SAFETY ANDROID_SERIAL TMPDIR WAAAGH_QUIET_RM_OK GIT_DIR GIT_WORK_TREE
 }

@@ -33,7 +33,7 @@ job() { awk -v j="  $1:" '$0 == j { f = 1; next } f && /^  [a-z]/ { exit } f' "$
 @test "a shard runs the suites it was dealt, with bashcov's SHELLOPTS, and hands its timings back" {
   s=$(job selftest)
   [[ "$s" == *'run: dev/test.sh -j "$(nproc)" --bashcov-shellopts --timings "$RUNNER_TEMP/timings-${{ matrix.shard }}.tsv" ${{ matrix.suites }}'* ]]
-  [[ "$s" == *"name: timings-\${{ matrix.shard }}"* ]]
+  [[ "$s" == *"name: timings-\${{ matrix.shard }}-\${{ github.run_attempt }}"* ]]
   # One test run line in the file: spectra-contract.bats finds bash 3.2's build before it.
   [ "$(grep -c 'run: dev/test.sh' "$WF")" -eq 1 ]
 }
@@ -49,7 +49,7 @@ job() { awk -v j="  $1:" '$0 == j { f = 1; next } f && /^  [a-z]/ { exit } f' "$
 @test "scripts fails on a suite with no passing row, and only main saves the timings" {
   s=$(job scripts)
   [[ "$s" == *'dev/shard.sh missing "${rows[@]}"'* ]]
-  [[ "$s" == *'[ "${#rows[@]}" != "$SHARDS" ]'* ]]
+  [[ "$s" == *'dev/shard.sh newest "$SHARDS" timings'* ]]
   [[ "$s" == *"if: \${{ github.event_name == 'push' && needs.plan.outputs.scripts != 'false' }}"* ]]
   # Saved after the checks above (a failed step ends the job before it).
   save=$(grep -n 'name: Save the timings for the next run' "$WF" | cut -d: -f1)
@@ -57,6 +57,52 @@ job() { awk -v j="  $1:" '$0 == j { f = 1; next } f && /^  [a-z]/ { exit } f' "$
   [ "$save" -gt "$rows" ]
   # No pull request writes a cache a later run reads.
   [ "$(grep -c "actions/cache/save" "$WF")" -eq 1 ]
+}
+
+# step NAME: the script of one step's `run: |` block.
+step() {
+  awk -v n="      - name: $1" '
+    $0 == n { f = 1; next }
+    f && /^      [-#]/ { exit }
+    r { sub(/^          /, ""); print }
+    f && /^        run: \|$/ { r = 1 }' "$WF"
+}
+
+@test "after a re-run of a failed shard, scripts reads its new timings and the other shards' old ones (#916)" {
+  R="$BATS_TEST_TMPDIR/root"
+  mkdir -p "$R/dev" "$R/skills/orchestrate/scripts" "$BATS_TEST_TMPDIR/tmp"
+  cp "$ROOT/dev/shard.sh" "$R/dev/"
+  for s in a b c; do printf '@test "x" { :; }\n' >"$R/skills/orchestrate/scripts/$s.bats"; done
+  printf 'a.bats\t1\n' >"$R/dev/test-timings.tsv"
+  cd "$R"
+  export SHARDS=2 RUNNER_TEMP="$BATS_TEST_TMPDIR/tmp" GITHUB_STEP_SUMMARY="$BATS_TEST_TMPDIR/summary.md"
+  step "Every suite has a passing row" >"$BATS_TEST_TMPDIR/rows.sh"
+  step "Merge the timings" >"$BATS_TEST_TMPDIR/merge.sh"
+  [ -s "$BATS_TEST_TMPDIR/rows.sh" ]
+  [ -s "$BATS_TEST_TMPDIR/merge.sh" ]
+  # Attempt 1: b.bats failed in shard 2, so it has no row.
+  mkdir -p timings/timings-1-1 timings/timings-2-1
+  printf 'a.bats\t10\n' >timings/timings-1-1/timings-1.tsv
+  printf 'c.bats\t5\n' >timings/timings-2-1/timings-2.tsv
+  run bash -eo pipefail "$BATS_TEST_TMPDIR/rows.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"b.bats"*"the suites above have no passing row"* ]]
+  # Attempt 2 runs shard 2 only, and it passes.
+  mkdir -p timings/timings-2-2
+  printf 'b.bats\t7\nc.bats\t6\n' >timings/timings-2-2/timings-2.tsv
+  run bash -eo pipefail "$BATS_TEST_TMPDIR/rows.sh"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  run bash -eo pipefail "$BATS_TEST_TMPDIR/merge.sh"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(cat "$RUNNER_TEMP/timings.tsv")" = "$(printf 'a.bats\t10\nb.bats\t7\nc.bats\t6')" ]
+  # One row per shard in the summary, the new attempt's for shard 2.
+  [ "$(grep -c '^| [0-9]' "$GITHUB_STEP_SUMMARY")" -eq 2 ]
+  grep -qxF '| 2 | 2 | 13 |' "$GITHUB_STEP_SUMMARY"
+  # A shard that wrote no timings in any attempt still fails it.
+  rm -r timings/timings-1-1
+  run bash -eo pipefail "$BATS_TEST_TMPDIR/rows.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"shard 1 has no timings file"*"a shard wrote no timings"* ]]
 }
 
 @test "both workflows average the new timings with the last ones main saved (#796)" {

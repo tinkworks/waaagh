@@ -107,6 +107,21 @@ fake_shfmt() {
   [[ "$output" == *"1 compared, 0 findings"* ]]
 }
 
+@test "stand-in shfmt: <nl> is read as a newline, and a finding shows the row as written" {
+  fake_shfmt
+  # A newline and a space take the two bytes of `; `, so the stand-in's offsets hold.
+  printf '%s\n' "X=/a<nl> echo 'X (b)' \"\$X\" 2>/dev/null" >"$T/cases.tsv"
+  run "$DIFF" --shfmt "$T/shfmt" "$T/cases.tsv"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1 compared, 0 findings"* ]]
+  sed 's/"Value":"X (b)"/"Value":"X(b)"/' "$T/ast.json" >"$T/ast2.json" && mv "$T/ast2.json" "$T/ast.json"
+  run "$DIFF" --shfmt "$T/shfmt" "$T/cases.tsv"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *$'\twords\tX=/a<nl> echo '*"shfmt:"* ]]
+}
+
 @test "stand-in shfmt: a hook that splits a word differently is a words finding" {
   fake_shfmt
   sed 's/"Value":"X (b)"/"Value":"X(b)"/' "$T/ast.json" >"$T/ast2.json" && mv "$T/ast2.json" "$T/ast.json"
@@ -150,4 +165,33 @@ fake_shfmt() {
   # Today's hook expands both.
   run "$DIFF" "$T/pre.tsv"
   [ "$status" -eq 0 ]
+}
+
+@test "shfmt: <lane>, <checkout> and <nl> are read as the replay reads them (#915)" {
+  need_shfmt
+  if ! git -C "$ROOT" cat-file -e "$PRE646^{commit}" 2>/dev/null; then
+    [ "${SHFMT_REQUIRED:-}" != 1 ] || { echo "$PRE646 is not in this clone (CI fetches it)"; false; }
+    skip "$PRE646 is not in this clone"
+  fi
+  # Read as redirections, these hold no literal variable, and the pre-#646 hook shows nothing.
+  printf '%s\n' "X=<lane>/x; echo 'a (b)'; rm -r \"\$X\"" "X=<checkout>/x<nl>echo 'a (b)'<nl>rm -r \"\$X\"" >"$T/ph.tsv"
+  run "$DIFF" --rev "$PRE646" "$T/ph.tsv"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [ "$(grep -c $'\tvars\tX=<.*a false ask' <<<"$output")" -eq 2 ]
+  run "$DIFF" "$T/ph.tsv"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"2 compared, 0 findings"* ]]
+}
+
+@test "shfmt: a count the hook keeps strict on purpose is skipped and counted, a heredoc with no body too (#915)" {
+  need_shfmt
+  printf '%s\n' "L=<lane>/x; n='L'; rm -rf \$L" "L=<lane>/x; echo 'L'; x=\$_; rm -rf \$L" \
+    "L=<lane>/x; e''cho 'L'; rm -rf \$L" 'L=<lane>/x; cat <<E\ F<nl>E F<nl>rm -rf $L' \
+    'L=<lane>/x; cat <<<x; rm -rf $L' >"$T/strict.tsv"
+  run "$DIFF" "$T/strict.tsv"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"4 compared, 0 findings"*"1 skipped (heredoc)"*"3 skipped (strict-count)"* ]]
 }

@@ -11,6 +11,8 @@ setup() {
   export HOME="$T/home" WAAAGH_LANE_TEMP="$T/scratch" ORCHESTRATE_STATE_DIR="$T/state"
   unset CDPATH ANDROID_HOME ANDROID_SDK_ROOT WAAAGH_LANE_ROOT WAAAGH_LANE_ALLOW WAAAGH_PROTECTED_PATHS \
     WAAAGH_LANE_SAFETY ANDROID_SERIAL WAAAGH_OWNER_SIBLING_WORKTREES
+  # No test here reads the decision log, a fifth of a call's cost (#796); one that does sets it on.
+  export WAAAGH_LANE_SAFETY_LOG=off
   mkdir -p "$HOME/Library" "$T/scratch" "$T/main"
   git -C "$T/main" init -q
   git -C "$T/main" commit -q --allow-empty -m init

@@ -527,6 +527,11 @@ own takes the median time of the last 20 runs of its shell with the same options
 (× 1.2, from 5 runs on), if that is over the default. Lines from before count there. The file's fields are
 the same, so an older daemon reads the new lines and a newer one the old.
 
+**A command behind a launcher** (`timeout`, `env`, `nice`, `nohup`, `time`, `stdbuf`, `setsid`, `caffeinate`) is keyed as if it ran
+alone: `timeout 600 bash all.sh` learns with `bash all.sh`, where `timeout 600` was one key for all it ran. The values that `env`
+sets aren't in the key either. Only the key looks past a launcher: such a command still gets the generic defaults and no serial
+key. Runs recorded under a launcher's key teach nothing now, so its commands start from the default once more.
+
 **A build's peak is its own:** the sample counts the processes of its group and what descends from them, no other
 command of the same agent. The wrong-looking record of waaagh#871, 55,861 MB for a `bash -c`, was real: the command started
 scripts with a time limit that stopped only the script, not its children, and four of those ran away. They outlived the

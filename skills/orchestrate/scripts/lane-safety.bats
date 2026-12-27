@@ -246,9 +246,11 @@ EOF"; denied "writes outside"
   ln -s "$T/home/.claude/skills" "$OWN/sk"
   HOME="$T/homelink" decide "echo x > sk/y" "$OWN"; allowed
   HOME="$T/homelink" decide_as agent-1 "echo x > sk/y" "$OWN"; denied "through a symlink"
-  # Pins: deletion, lookalike names and other .claude files are judged as before.
+  # Pins: deletion and other .claude files are judged as before.
   decide "rm -rf $HOME/.claude/skills" "$OWN"; asked "no registered lane"
-  decide "echo x > $HOME/.claude/skillsfoo/x" "$OWN"; asked "writes outside the lane worktree"
+  # A folder Claude Code doesn't read is the owner's own (lane-safety.md, "The owner's shell writes").
+  decide "echo x > $HOME/.claude/skillsfoo/x" "$OWN"; allowed
+  decide_as agent-1 "echo x > $HOME/.claude/skillsfoo/x" "$OWN"; denied "outside the lane worktree"
   decide "echo x > $HOME/.claude/settings.json" "$OWN"; asked "writes outside the lane worktree"
   # Pins (#464): a `..` out of skills/ is the settings.json decision, a symlink inside skills/ that
   # leaves bounds is no skills write, and a registered lane gets no user-level carve-out.

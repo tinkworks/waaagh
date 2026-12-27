@@ -1,6 +1,7 @@
 #!/usr/bin/env bats
 # test_helper.bash points ORCHESTRATE_STATE_DIR at a per-test directory, so no suite reads the
-# user's $HOME/.claude/orchestrate (#292); dev/test.sh fails fast when bats is missing.
+# user's $HOME/.claude/orchestrate (#292); a test's sort ignores the host's locale
+# (#883); dev/test.sh fails fast when bats is missing.
 
 setup() {
   load test_helper
@@ -37,6 +38,15 @@ gh_api_mode() {
   date +%s >"$ORCHESTRATE_STATE_DIR/gh-no-graphql"
   run gh_api_mode
   [ "$output" = rest ]
+}
+
+@test "a test's own sort is in byte order whatever the host's locale; a script's sort keeps the locale" {
+  # A stub that prints the locale it was given: the host may have no UTF-8 locale to sort by.
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\necho "$LC_ALL $*"\n' >"$BATS_TEST_TMPDIR/bin/sort"; chmod +x "$BATS_TEST_TMPDIR/bin/sort"
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH" LC_ALL=en_US.UTF-8
+  [ "$(sort -u f)" = "C -u f" ]
+  [ "$(bash -c 'sort -u f')" = "en_US.UTF-8 -u f" ]
 }
 
 @test "dev/test.sh exits 2 with a clear message when bats cannot be found" {

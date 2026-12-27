@@ -39,6 +39,10 @@ CFG
   unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
 }
 hermetic_git
+# A test's own `sort` is in byte order, so an expected list doesn't depend on the host's locale (#883):
+# under a UTF-8 one, sort ignores case and punctuation. Only the test process gets this: the scripts
+# it runs, and stubs, keep the host's locale, so one that depends on it still fails there.
+sort() { LC_ALL=C command sort "$@"; }
 # gh-read.sh in tests: log waits instead of sleeping, no jitter.
 export GH_READ_FAKE_SLEEP=1 GH_READ_JITTER=0
 # No suite reads or writes the user's real state directory (#292): _lib.sh falls back to

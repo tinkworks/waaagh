@@ -267,8 +267,8 @@ The rule from `roles/review.md` and `review-ledger.sh` still applies: the latest
 A PR merges only when all of these hold:
 
 - `pr-ready.sh` says READY, with the campaign's advisory-check list; the pass judges the owner's
-  PRs and Dependabot's (`--author <owner> --author app/dependabot`), by the same rule, with no
-  shortcut for either;
+  PRs, Dependabot's and the App's own, such as the version bump after a release (`--author <owner>
+  --author app/dependabot --author app/<the App>`), by the same rule, with no shortcut for any;
 - `orchestrate/review` is `success` at the head, and newer than any thread
   answer the PR's readiness counts (step 6);
 - the latest ledger verdict is `ship`, and no repair is in flight;

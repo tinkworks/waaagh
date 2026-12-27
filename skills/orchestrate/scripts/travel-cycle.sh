@@ -396,8 +396,10 @@ if [[ "$main" == red ]]; then
 fi
 
 # --- reads shared by every step ------------------------------------------------------------------
-# The owner's PRs and Dependabot's: both pass the same readiness, review and merge rules.
+# The owner's PRs, Dependabot's and the App's own (the version bump after a release): all pass the same
+# readiness, review and merge rules. gh names the App app/X where a commit status says X[bot].
 authors=(--author app/dependabot)
+[[ "$app" != *"[bot]" ]] || authors+=(--author "app/${app%"[bot]"}")
 if me=$(orch_author 2>/dev/null) && [[ -n "$me" ]]; then authors=(--author "$me" "${authors[@]}"); fi
 prs=$(orch_run gh-issues.sh prs-open --repo "$repo" --limit 1000 \
   --fields number,title,headRefName,labels,updatedAt,body,closingIssuesReferences,isDraft,counts,who 2>/dev/null) ||

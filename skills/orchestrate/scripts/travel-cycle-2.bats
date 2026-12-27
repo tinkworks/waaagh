@@ -99,6 +99,23 @@ load travel-cycle-common
   grep -qx "app-broker.sh merge --repo o/r --pr 95 --sha $H40" "$FX/calls"
 }
 
+@test "the App's own PRs get rows, and merge only after a review says ship" {
+  # tinkworks/release-plan#152: the bump after a release, opened by the App, reviewed and green, sat for hours.
+  stub pr-ready.sh 'case "$* " in *"--author app/waaagh-bot "*) cat "$FX/rows" ;; esac'
+  printf '97\tREADY\t%s\tMERGEABLE\t3\t-\n98\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" "${B40:0:9}" >"$FX/rows"
+  pr 97 "" release-bump; pr 98 "" release-bump-2
+  by 97 app/waaagh-bot NONE; by 98 app/waaagh-bot NONE
+  for p in 97:$H40 98:$B40; do jq -n --arg s "${p#*:}" '{head: {sha: $s}}' >"$FX/pull-${p%%:*}.json"; done
+  app_status "$H40" success; app_status "${H40:0:9}" success
+  printf 'x\t97\tship\t%s\t-\n' "$H40" >"$FX/ledger-97"
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -qx "app-broker.sh merge --repo o/r --pr 97 --sha $H40" "$FX/calls"
+  # 98 has no verdict: a review is asked for, and it does not merge.
+  grep -qxF 'gh api -X POST repos/o/r/issues/98/labels -f labels[]=cloud-review' "$FX/calls"
+  [ "$(calls 'app-broker.sh merge')" -eq 1 ]
+}
+
 @test "pin: a READY PR with App success and a ship verdict merges exactly as before" {
   printf '5\tREADY\t%s\tMERGEABLE\t3\t-\t-\n' "${H40:0:9}" >"$FX/rows"
   jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-5.json"

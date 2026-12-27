@@ -209,7 +209,7 @@ load travel-cycle-common
 @test "readiness ignores orchestrate/review, the status this pass requests and checks itself (#610)" {
   run cyc
   [ "$status" -eq 0 ]
-  grep -q -- '^pr-ready.sh --repo o/r --ignore-check orchestrate/review --judged --answered-threads --author me --author app/dependabot$' "$FX/calls"
+  grep -q -- '^pr-ready.sh --repo o/r --ignore-check orchestrate/review --judged --answered-threads --author me --author app/dependabot --author app/waaagh-bot$' "$FX/calls"
 }
 
 @test "a repaired PR held until review-ship is labelled for review; other holds are not" {

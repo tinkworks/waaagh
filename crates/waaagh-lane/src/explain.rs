@@ -44,7 +44,7 @@ fn rank(f: &Finding, places: &Places) -> (u8, u8) {
         "ls-gradle-stop" => 4,
         _ => 1,
     };
-    (kind, f.path.as_deref().map_or(0, |p| if place(p, places).is_empty() { 0 } else { 1 }))
+    (kind, f.path.as_deref().map_or(0, |p| u8::from(!place(p, places).is_empty())))
 }
 
 fn clause(f: &Finding, places: &Places) -> String {

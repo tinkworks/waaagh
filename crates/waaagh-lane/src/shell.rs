@@ -34,6 +34,12 @@ pub struct Word {
 }
 
 impl Word {
+    /// The one piece it is, quoted or not.
+    pub fn only(&self) -> Option<&Piece> {
+        let mut parts = self.pieces.iter().filter(|p| !matches!(p, Piece::Quoted(t) if t.is_empty()));
+        parts.next().filter(|_| parts.next().is_none())
+    }
+
     /// The word's text when no expansion is in it (globs and braces kept as written).
     pub fn literal(&self) -> Option<String> {
         self.pieces
@@ -137,6 +143,9 @@ pub struct Script {
     pub unread: Vec<String>,
 }
 
+/// In [`Script::sets`]: a name that is not known is set.
+pub const ANY_NAME: &str = "!";
+
 /// Reads `text`.
 pub fn read(text: &str) -> Script {
     let mut r = Reader { src: text.chars().collect(), ..Reader::default() };
@@ -184,7 +193,7 @@ fn name_start(c: char) -> bool {
 fn name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
-fn is_name(s: &str) -> bool {
+pub(crate) fn is_name(s: &str) -> bool {
     s.chars().next().is_some_and(name_start) && s.chars().all(name_char)
 }
 
@@ -584,6 +593,11 @@ impl Reader {
                     self.unread("quotes or a substitution in arithmetic");
                     return false;
                 }
+                // No arithmetic holds these: it is a command after all.
+                ';' | '\n' | '#' if c != '#' || !text.ends_with(|p: char| p.is_ascii_digit()) => {
+                    self.unread("a command in what looks like arithmetic");
+                    return false;
+                }
                 '$' if self.starts("$(") && !self.starts("$((") => {
                     self.unread("a substitution in arithmetic");
                     return false;
@@ -757,7 +771,6 @@ impl Reader {
                 break;
             }
             match c {
-                ' ' | '\t' | '\n' | '\r' => break,
                 '<' | '>' if first && self.ahead(1) == Some('(') && !test => {
                     self.skip(2);
                     self.substitution();
@@ -767,7 +780,7 @@ impl Reader {
                     plain.push(c);
                     self.skip(1);
                 }
-                ';' | '&' | '|' | '<' | '>' | ')' => break,
+                ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '<' | '>' | ')' => break,
                 '(' => {
                     // `name()` and `name=(`: the caller reads on. Anything else is a zsh glob.
                     if self.ahead(1) == Some(')') || (plain.ends_with('=') && plain.len() > 1 && pieces.is_empty()) {
@@ -814,8 +827,8 @@ impl Reader {
                     flush(&mut plain, &mut pieces);
                     pieces.push(self.dollar(false));
                 }
-                '=' if first && !test => {
-                    // zsh's `=cmd` and `=(...)`.
+                '=' if first && !test && self.ahead(1).is_some_and(|c| name_start(c) || c == '(') => {
+                    // zsh's `=cmd` and `=(...)`; `[ a = b ]` and `==` are text.
                     self.unread("a word starting with =");
                 }
                 c => {
@@ -872,7 +885,8 @@ impl Reader {
                 }
             }
         }
-        if !text.is_empty() || pieces.is_empty() {
+        // An empty one says that `"$X"` was quoted.
+        if !text.is_empty() || !pieces.iter().any(|p| matches!(p, Piece::Quoted(_))) {
             pieces.push(Piece::Quoted(text));
         }
         pieces
@@ -995,6 +1009,8 @@ impl Reader {
         if (self.starts(":=") || self.starts("=")) && is_name(&name) {
             self.out.sets.push(name.clone());
         }
+        // `${!X:=/}` sets the name X holds.
+        let indirect = name.is_empty() && self.peek() == Some('!');
         // Any other form: its value is not followed, but a command in it runs.
         let mut level = 1_usize;
         while let Some(c) = self.peek() {
@@ -1016,6 +1032,10 @@ impl Reader {
                 '\'' | '"' | '\\' => {
                     self.unread("quotes in ${...}");
                     return Piece::Unknown;
+                }
+                '=' if indirect => {
+                    self.out.sets.push(ANY_NAME.to_owned());
+                    self.skip(1);
                 }
                 _ => self.skip(1),
             }
@@ -1041,6 +1061,18 @@ impl Reader {
                 '\\' => {
                     let e = self.peek();
                     self.skip(1);
+                    if e == Some('x') {
+                        let digits: String =
+                            [self.peek(), self.ahead(1)].into_iter().map_while(|c| c.filter(char::is_ascii_hexdigit)).collect();
+                        // One letter; a byte above that is part of one the shell puts together.
+                        let Some(c) = u8::from_str_radix(&digits, 16).ok().filter(|b| (1..0x80).contains(b)) else {
+                            self.unread("an escape in a $' string");
+                            return Piece::Unknown;
+                        };
+                        self.skip(digits.len());
+                        text.push(char::from(c));
+                        continue;
+                    }
                     text.push(match e {
                         Some('n') => '\n',
                         Some('t') => '\t',

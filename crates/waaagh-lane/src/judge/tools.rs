@@ -79,7 +79,12 @@ pub(super) fn recursive_flag(v: &Val) -> bool {
 
 /// The command reads and prints only.
 pub(super) fn reads(vals: &[Val]) -> bool {
-    let vals = unwrap_simple(vals);
+    let vals = match unwrap(vals) {
+        // `time -o FILE` writes, whatever it times.
+        Ok(u) if !u.writes.is_empty() => return false,
+        Ok(u) => u.rest,
+        Err(_) => vals,
+    };
     let Some(n) = vals.first().and_then(name) else { return vals.is_empty() };
     let rest = vals.get(1..).unwrap_or_default();
     match n {
@@ -213,6 +218,13 @@ fn unwrap(vals: &[Val]) -> Result<Unwrapped<'_>, (&'static str, String)> {
         let mut rest = out.rest.get(1..).unwrap_or_default();
         let mut ended = false;
         while let Some(v) = rest.first() {
+            // `env X="$Y" CMD`: a variable whose value is not known.
+            let sets = |t: &str| t.split_once('=').is_some_and(|(n, _)| shell::is_name(n));
+            if w.name == "env" && v.text.is_none() && sets(&v.show) {
+                out.git_env |= v.show.starts_with("GIT_");
+                rest = rest.get(1..).unwrap_or_default();
+                continue;
+            }
             let Some(t) = v.text.as_deref() else { break };
             if w.name == "env" && t.contains('=') && !t.starts_with('-') {
                 out.git_env |= t.starts_with("GIT_");
@@ -256,7 +268,7 @@ fn operands<'v>(args: &'v [Val], valued: &[&str]) -> Vec<&'v Val> {
             Some("--") if !ended => ended = true,
             Some(t) if !ended && t.starts_with('-') && t.len() > 1 => {
                 // A cluster whose last letter takes a value: `-ft DIR`.
-                let last = t.chars().last().map(|c| format!("-{c}")).unwrap_or_default();
+                let last = t.chars().last().map_or_else(String::new, |c| format!("-{c}"));
                 if valued.contains(&t) || (!t.starts_with("--") && valued.contains(&last.as_str())) {
                     i = i.saturating_add(1);
                 }
@@ -311,10 +323,12 @@ impl Judge<'_> {
         };
         let args = vals.get(1..).unwrap_or_default();
         let has = |t: &str| args.iter().any(|v| v.is(t));
+        // A script this command holds inherits them.
+        let outer = std::mem::replace(&mut self.git_env, git_env);
         match cmd.as_str() {
             "pkill" => self.find("ls-kill-name", Weight::Deny, "pkill: kill only the PIDs you recorded, by number"),
             "killall" if args.iter().any(|v| v.starts("Simulator")) => {
-                self.find("ls-sim-quit", Weight::Deny, "killall Simulator: never quit Simulator.app")
+                self.find("ls-sim-quit", Weight::Deny, "killall Simulator: never quit Simulator.app");
             }
             "killall" => self.find("ls-kill-name", Weight::Deny, "killall: kill only the PIDs you recorded, by number"),
             "kill" => self.kill(args, at),
@@ -328,7 +342,7 @@ impl Judge<'_> {
                 }
             }
             "gradle" | "gradlew" if has("--stop") && self.places.lane.is_some() => {
-                self.find("ls-gradle-stop", Weight::Lane, "gradle --stop: it stops every lane's daemons")
+                self.find("ls-gradle-stop", Weight::Lane, "gradle --stop: it stops every lane's daemons");
             }
             "open" => {
                 let app = args.iter().any(|v| {
@@ -343,7 +357,9 @@ impl Judge<'_> {
             }
             "osascript" => {
                 let text = args.iter().chain(&at.stdin).filter_map(|v| v.text.as_deref()).collect::<Vec<_>>().join(" ").to_lowercase();
-                if text.contains("simulator") && ["quit", "kill", "close"].iter().any(|w| text.contains(w)) {
+                if ["\"simulator\"", "simulator.app", "com.apple.iphonesimulator"].iter().any(|n| text.contains(n))
+                    && ["quit", "kill", "close"].iter().any(|w| text.contains(w))
+                {
                     self.find("ls-sim-quit", Weight::Deny, "osascript: never quit Simulator.app");
                 }
             }
@@ -372,10 +388,16 @@ impl Judge<'_> {
                 self.quiet(at, "rm", quiet || targets.is_empty());
             }
             "rmdir" | "unlink" => {
-                for t in operands(args, &[]) {
+                let targets = operands(args, &[]);
+                for t in &targets {
                     self.delete(t, at, false, &cmd);
                 }
-                self.quiet(at, &cmd, true);
+                // An rmdir that fails left something there; an unlink is an rm.
+                self.quiet(
+                    at,
+                    &cmd,
+                    cmd == "rmdir" || at.errors_only && at.top && !at.background && targets.iter().all(|t| self.quiet_target(t)),
+                );
             }
             "shred" => {
                 let gone = args.iter().any(|v| {
@@ -419,8 +441,12 @@ impl Judge<'_> {
             "rsync" => self.rsync(args, at),
             "sed" | "gsed" | "perl" => self.in_place(&cmd, args, at),
             "find" | "gfind" | "bfs" => self.find_command(args, at, git_env),
-            "fd" if args.iter().any(|v| ["-x", "-X", "--exec"].iter().any(|f| v.starts(f))) => {
-                self.find("ls-find-sh", Weight::Unread, "fd -x: what it runs on each match is not followed")
+            "fd" if args
+                .iter()
+                .position(|v| ["-x", "-X", "--exec"].iter().any(|f| v.starts(f)))
+                .is_some_and(|p| !reads(args.get(p.saturating_add(1)..).unwrap_or_default())) =>
+            {
+                self.find("ls-find-sh", Weight::Unread, "fd -x: what it runs on each match is not followed");
             }
             "xargs" | "gxargs" => self.xargs(args, at, git_env),
             "git" => self.git(args, at, git_env),
@@ -431,13 +457,20 @@ impl Judge<'_> {
                 }
             }
             "source" | "." => match args.first() {
-                Some(v) if v.is("/dev/stdin") || v.starts("/dev/fd/") => self.from_stdin(&cmd, at),
+                Some(v) if v.is("/dev/stdin") || v.starts("/dev/fd/") => self.stdin_script(&cmd, at),
                 Some(v) if v.text.is_none() && v.output => {
-                    self.find("ls-stdin-procsub", Weight::Code, format!("{cmd} {}: it runs a command's output as code", v.show))
+                    self.find("ls-stdin-procsub", Weight::Code, format!("{cmd} {}: it runs a command's output as code", v.show));
                 }
                 _ => {}
             },
             "parallel" | "gparallel" => self.find("ls-parallel-opt", Weight::Unread, "parallel: what it runs is not followed; use a loop"),
+            "watch" | "gwatch"
+                if args.iter().take_while(|v| v.starts("-")).any(|v| {
+                    v.text.as_deref().is_some_and(|t| !t.starts_with("--") && t.contains(|c: char| !"-bcdegnptwx0123456789.".contains(c)))
+                }) =>
+            {
+                self.find("ls-wrap-opt", Weight::Unread, "watch: an option the hook does not know");
+            }
             "watch" | "gwatch" => {
                 let words = args
                     .iter()
@@ -453,7 +486,7 @@ impl Judge<'_> {
             }
             "mise" | "rtx" if has("exec") || has("x") => match args.iter().position(|v| v.is("--")) {
                 Some(p) if !args.iter().take(p).any(|v| v.starts("-C") || v.starts("--cd") || v.starts("-c")) => {
-                    self.command(args.get(p.saturating_add(1)..).unwrap_or_default(), at, git_env)
+                    self.command(args.get(p.saturating_add(1)..).unwrap_or_default(), at, git_env);
                 }
                 _ => self.find("ls-mise-opt", Weight::Unread, "mise exec: write -- before the command"),
             },
@@ -468,6 +501,7 @@ impl Judge<'_> {
             }
             _ => {}
         }
+        self.git_env = outer;
     }
 
     /// A destructive command run where nobody sees it fail. `fine`: a form that loses nothing by it.
@@ -484,12 +518,21 @@ impl Judge<'_> {
     }
 
     /// `rm PATH 2>/dev/null`: PATH, written out, is strictly below a temp dir, the state root or the
-    /// worktree.
+    /// worktree, or a level or more below a lane's worktree root.
     fn quiet_target(&self, v: &Val) -> bool {
         let Some(t) = v.text.as_deref().filter(|t| v.literal && t.starts_with('/')) else { return false };
         let dir = if v.glob { t.rfind('/').and_then(|s| t.get(..s)).unwrap_or_default() } else { t };
+        let home = path::real(&self.places.home).unwrap_or_default();
+        let lanes = |p: &str| {
+            ["worktrees.noindex", "worktrees"]
+                .iter()
+                .any(|d| p.strip_prefix(&format!("{home}/{d}/")).is_some_and(|r| r.split('/').filter(|s| !s.is_empty()).count() > 2))
+        };
+        let temps = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"].map(str::to_owned);
         !dir.contains(['*', '?', '['])
-            && path::entry(&path::norm(dir, "/")).is_some_and(|p| self.places.deletable().iter().any(|r| path::below(&p, r)))
+            && path::entry(&path::norm(dir, "/")).is_some_and(|p| {
+                lanes(&p) || self.places.deletable().iter().chain(&temps).any(|r| path::below(&p, r) && !path::inside(&home, r))
+            })
     }
 
     fn kill(&mut self, args: &[Val], at: &At) {
@@ -525,7 +568,7 @@ impl Judge<'_> {
         let recorded = |v: &&Val| {
             let number = |t: &str| t.parse::<u32>().is_ok_and(|n| n > 1);
             v.own_pid
-                || v.text.as_deref().is_some_and(|t| number(t) || t.strip_prefix('%').is_some_and(|j| j.parse::<u32>().is_ok()))
+                || v.text.as_deref().is_some_and(number)
                 || (at.errors_only
                     && !at.background
                     && at.reads_before
@@ -537,7 +580,7 @@ impl Judge<'_> {
                         !at.cwds.is_empty() && at.cwds.iter().all(read)
                     }))
         };
-        self.quiet(at, "kill", pids.iter().all(recorded));
+        self.quiet(at, "kill", !at.background && pids.iter().all(recorded));
     }
 
     /// `cp`, `mv`, `install` and `ln`.
@@ -773,7 +816,12 @@ impl Judge<'_> {
                 self.delete_in(&Val::known("."), "", &dirs, true, "git clean");
             }
             for p in paths {
-                self.delete(p, &dirs, true, "git clean");
+                // The top of the tree itself stays.
+                if ["./", ":/"].iter().any(|t| p.text.as_deref().is_some_and(|p| p.trim_end_matches('/') == t.trim_end_matches('/'))) {
+                    self.delete_in(&Val::known("."), "", &dirs, true, "git clean");
+                } else {
+                    self.delete(p, &dirs, true, "git clean");
+                }
             }
         }
     }
@@ -816,13 +864,13 @@ impl Judge<'_> {
                     i = i.saturating_add(1);
                 }
                 if t == "-s" {
-                    self.from_stdin(sh, at);
+                    self.stdin_script(sh, at);
                     return;
                 }
             }
         }
         let Some(v) = args.get(i) else {
-            self.from_stdin(sh, at);
+            self.stdin_script(sh, at);
             return;
         };
         if script {
@@ -836,14 +884,14 @@ impl Judge<'_> {
                 ),
             }
         } else if v.is("-") || v.is("/dev/stdin") || v.starts("/dev/fd/") {
-            self.from_stdin(sh, at);
+            self.stdin_script(sh, at);
         } else if v.text.is_none() && v.show.starts_with("<(") {
             self.find("ls-stdin-procsub", Weight::Code, format!("{sh} {}: it runs a command's output as code", v.show));
         }
     }
 
     /// A shell that reads its script from stdin.
-    fn from_stdin(&mut self, sh: &str, at: &At) {
+    fn stdin_script(&mut self, sh: &str, at: &At) {
         match &at.stdin {
             Some(Val { text: Some(t), .. }) => self.script(&t.clone(), at.cwds.clone()),
             Some(v) if v.output => self.find("ls-stdin-procsub", Weight::Code, format!("{sh}: it runs a command's output as code")),

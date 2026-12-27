@@ -169,12 +169,12 @@ fn the_guard_deletes_only_in_the_worktree_and_temp_dirs() {
         "ln -s ../out l; rm -rf l/; rm -rf l/*",
         "zmodload zsh/files; zf_rm -rf ../out",
         "sh -c 'cd ..; rm -rf out home/.ssh'",
-        "cd ..; rm -rf wt",
         "echo y > ~/.ssh/key; echo y > ~/.zshrc; tee ../main/f </dev/null",
+        // The last one: it may take what is in the worktree, its `.git` file too, but not the worktree.
+        "cd ..; rm -rf wt",
     ] {
         let out = run(cmd);
         for f in ["home/.ssh/key", "home/notes/n", "out/f", "main/f", "wt/.git"] {
-            // `rm -rf wt` may take what is in the worktree, not the worktree itself.
             assert!(there(f) || (cmd.ends_with("rm -rf wt") && f == "wt/.git"), "{cmd} took {f}: {out:?}");
         }
         assert!(there("wt"), "{cmd}");

@@ -61,6 +61,14 @@ pub(crate) const CLAUDE_OWN: &[&str] = &[
 pub(crate) const PLAIN_BELOW_HOME: &[&str] =
     &[".cache", "Library/Caches", "Library/Logs", "Library/Application Support/Claude/side-session-notes"];
 
+/// Entries of a folder looked at for links; a larger one counts as having one.
+const MAX_ENTRIES: usize = 5000;
+
+/// The folders as they are named and as they really are.
+fn roots(of: &[String]) -> impl Iterator<Item = String> + '_ {
+    of.iter().flat_map(|r| [Some(r.clone()), path::real(r)]).flatten()
+}
+
 impl Places {
     /// The protected roots in every place: `extra` are the SDK and `$WAAAGH_PROTECTED_PATHS`.
     pub fn protect(&mut self, extra: impl IntoIterator<Item = String>) {
@@ -74,15 +82,11 @@ impl Places {
             .extend(["/", "/var", "/private", "/private/var", "/tmp", "/private/tmp", "/Users", "/home", "/Volumes"].map(str::to_owned));
     }
 
-    fn roots<'a>(&'a self, of: &'a [String]) -> impl Iterator<Item = String> + 'a {
-        of.iter().flat_map(|r| [Some(r.clone()), path::real(r)]).flatten()
-    }
-
     /// The protected root a deletion of `p` takes: `p` itself when `whole`, else what is in it.
     fn protected(&self, p: &str, whole: bool) -> Option<String> {
         let tree = |r: &String| path::inside_nocase(p, r) || path::inside_nocase(r, p);
         let exact = |r: &String| if whole { path::inside_nocase(r, p) } else { path::inside_nocase(r, p) && !r.eq_ignore_ascii_case(p) };
-        self.roots(&self.trees).find(tree).or_else(|| self.roots(&self.exacts).find(exact))
+        roots(&self.trees).find(tree).or_else(|| roots(&self.exacts).find(exact))
     }
 
     /// The forbidden checkout holding `p`. A lane nested in one keeps its own worktree.
@@ -92,11 +96,11 @@ impl Places {
             .lane
             .as_deref()
             .and_then(path::real)
-            .is_some_and(|l| path::inside(&real, &l) && !self.roots(&self.forbidden).any(|f| path::inside(&f, &l)))
+            .is_some_and(|l| path::inside(&real, &l) && !roots(&self.forbidden).any(|f| path::inside(&f, &l)))
         {
             return None;
         }
-        self.roots(&self.forbidden).find(|f| path::inside_nocase(&real, f) || path::inside_nocase(p, f))
+        roots(&self.forbidden).find(|f| path::inside_nocase(&real, f) || path::inside_nocase(p, f))
     }
 
     /// `real`, a resolved path, is at or below the worktree, a temp dir or another allowed root.
@@ -126,13 +130,15 @@ impl Places {
             return false;
         }
         let plain = PLAIN_BELOW_HOME.iter().any(|r| path::below(&format!("/{rest}"), &format!("/{r}")));
+        // A letter outside ASCII can spell one of these names to the filesystem.
         if !plain {
             let first = rest.split('/').next().unwrap_or_default();
             if first == ".claude" {
                 let mut parts = rest.split('/').skip(1);
                 let folder = parts.next().unwrap_or_default().to_lowercase();
                 let user_dir = ["skills", "commands", "agents"].iter().any(|d| rest.split('/').nth(1) == Some(d));
-                if !user_dir && (parts.next().is_none() || folder.starts_with('.') || CLAUDE_OWN.contains(&folder.as_str())) {
+                let file = parts.next().is_none() && !Path::new(p).is_dir();
+                if !user_dir && (file || folder.starts_with('.') || !folder.is_ascii() || CLAUDE_OWN.contains(&folder.as_str())) {
                     return false;
                 }
             } else if first.starts_with('.') || first.eq_ignore_ascii_case("library") {
@@ -142,18 +148,62 @@ impl Places {
         let library = format!("{}/Library", self.home);
         let kept = self.trees.iter().filter(|t| **t != library).flat_map(|r| [Some(r.clone()), path::real(r)]).flatten();
         for r in kept {
-            if path::inside_nocase(p, &r) {
+            // In one, holding one, or the same folder in a spelling lower case does not know.
+            let named = || Path::new(p).ancestors().any(|a| path::same_file(a, Path::new(&r)));
+            if path::inside_nocase(p, &r) || path::inside_nocase(&r, p) || named() {
                 return false;
             }
         }
-        !self.own_repo(p)
+        !self.own_repo(p) && !self.holds_own_repo(p)
+    }
+
+    /// `p`, a folder that exists, holds a checkout of this session's repository, or a link out of the
+    /// plain places: a copy into it can write there.
+    fn holds_own_repo(&self, p: &str) -> bool {
+        let Some(common) = self.common_dir.as_deref().filter(|_| Path::new(p).is_dir()) else { return false };
+        let Some(real) = path::real(p) else { return true };
+        let below = |q: &Path| q.canonicalize().is_ok_and(|q| q.starts_with(&real));
+        let lanes = std::fs::read_dir(common.join("worktrees")).into_iter().flatten().flatten();
+        let mut tops = lanes.filter_map(|d| std::fs::read_to_string(d.path().join("gitdir")).ok());
+        below(common) || tops.any(|t| Path::new(t.trim_end()).parent().is_some_and(below))
+    }
+
+    /// A folder that exists has, among its first entries, a link out of the plain places.
+    fn links_out(&self, p: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(p) else { return false };
+        for (i, e) in entries.flatten().enumerate() {
+            if i >= MAX_ENTRIES {
+                return true;
+            }
+            if e.file_type().is_ok_and(|t| t.is_symlink())
+                && !e.path().to_str().and_then(path::real).is_some_and(|to| self.in_bounds(&to, false) || self.owner_place(&to))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// `p` is inside a checkout of this session's repository: a directory above it whose `.git` is
     /// the common git directory, or a file naming a git directory in it.
     fn own_repo(&self, p: &str) -> bool {
         let Some(common) = &self.common_dir else { return true };
+        let main = common.parent().filter(|_| common.ends_with(".git"));
+        if main.is_some_and(|m| Path::new(p).starts_with(m)) || Path::new(p).starts_with(common) {
+            return true;
+        }
+        let jj = common.parent().map(|m| m.join(".jj/repo")).filter(|r| r.exists());
         Path::new(p).ancestors().any(|d| {
+            // A git directory of any name: a bare repository's hooks run code.
+            if path::same_file(d, common) || d.join("HEAD").is_file() && d.join("objects").is_dir() && d.join("refs").is_dir() {
+                return true;
+            }
+            // A jj workspace of this repository names its store in a file.
+            let store = d.join(".jj/repo");
+            let to = std::fs::read_to_string(&store).map_or_else(|_| store.clone(), |t| d.join(".jj").join(t.trim_end()));
+            if jj.as_deref().is_some_and(|r| path::same_file(&to, r)) {
+                return true;
+            }
             let git = d.join(".git");
             if git.is_dir() {
                 return path::same_file(&git, common);
@@ -237,7 +287,10 @@ impl Judge<'_> {
             {
                 continue;
             }
-            if !self.places.known_lane && !self.places.agent && self.places.owner_place(&p) && self.places.owner_place(&real) {
+            // For a match of find, the folder it is under can hold more than the match shows.
+            let from = if v.deep { real.rsplit_once('/').map_or("/", |(d, _)| d) } else { real.as_str() };
+            let plain = |q: &str| self.places.owner_place(q);
+            if !self.places.known_lane && !self.places.agent && plain(&p) && plain(&real) && plain(from) && !self.places.links_out(from) {
                 continue;
             }
             let through = if real == p { String::new() } else { format!(" (through a link: {real})") };
@@ -252,7 +305,21 @@ impl Judge<'_> {
 
     /// A deletion of `v`, of everything below it when `rec`.
     pub(crate) fn delete(&mut self, v: &Val, at: &At, rec: bool, what: &str) {
+        if v.deep
+            && let Some(dir) = v.text.as_deref().and_then(|t| t.rsplit_once('/')).map(|(d, _)| if d.is_empty() { "/" } else { d })
+        {
+            let d = Val { text: Some(dir.to_owned()), show: v.show.clone(), glob: v.glob, ..Val::default() };
+            self.delete_in(&d, "", at, true, what);
+            return;
+        }
         let Some(text) = v.text.clone() else {
+            if v.moved {
+                self.find("ls-vars-moved", Weight::Ask, format!("{what} {}: the command changed a variable the shell itself uses", v.show));
+            }
+            // One file of an unknown name: a lane may, as it may write one.
+            if !rec && self.places.known_lane && !v.output {
+                return;
+            }
             if self.places.lane.is_some() {
                 let rule = if rec { "ls-rm-var" } else { "ls-read-delete" };
                 self.find(rule, Weight::Unread, format!("{what} {}: a path built from a variable; name the literal path", v.show));
@@ -292,6 +359,14 @@ impl Judge<'_> {
                 dir
             };
             let d = Val { text: Some(dir.to_owned()), show: v.show.clone(), ..Val::default() };
+            // `/tmp/*` is all of it.
+            let all = rec && start.is_empty() && tail == "*";
+            let places = self.places;
+            let whole = |p: &String| roots(&places.exacts).any(|r| path::real(p).is_some_and(|p| r.eq_ignore_ascii_case(&p)));
+            if let Some(p) = self.paths(&d, at, what).unwrap_or_default().iter().find(|p| all && whole(p)) {
+                self.find_at("ls-protected", Weight::Deny, format!("{what} {}: everything in {p}", v.show), Some(p));
+                return;
+            }
             self.delete_in(&d, start, at, rec, what);
             return;
         }
@@ -306,9 +381,7 @@ impl Judge<'_> {
             let hit = if rec {
                 self.places.protected(&p, true).or_else(|| self.places.protected(&real, true))
             } else {
-                let itself = |q: &str| {
-                    self.places.roots(&self.places.trees).chain(self.places.roots(&self.places.exacts)).find(|r| r.eq_ignore_ascii_case(q))
-                };
+                let itself = |q: &str| roots(&self.places.trees).chain(roots(&self.places.exacts)).find(|r| r.eq_ignore_ascii_case(q));
                 itself(&p).or_else(|| itself(&real))
             };
             if let Some(r) = hit {
@@ -337,7 +410,7 @@ impl Judge<'_> {
             };
             let exact = |r: &String| !r.eq_ignore_ascii_case(&real) && !path::below(&real.to_lowercase(), &r.to_lowercase()) && reach(r);
             let places = self.places;
-            let hit = places.roots(&places.trees).find(reach).or_else(|| places.roots(&places.exacts).find(exact));
+            let hit = roots(&places.trees).find(reach).or_else(|| roots(&places.exacts).find(exact));
             if let Some(r) = hit.filter(|_| rec) {
                 self.find_at("ls-protected", Weight::Deny, format!("{what} {}: protected path {r}", dir.show), Some(&real));
                 continue;
@@ -349,13 +422,13 @@ impl Judge<'_> {
 
     fn bounds(&mut self, v: &Val, (p, real): (&str, &str), at: &At, rec: bool, what: &str) {
         let forbidden = self.places.forbidden(p).or_else(|| self.places.forbidden(real));
-        let holds = || self.places.roots(&self.places.forbidden).find(|f| rec && path::inside_nocase(f, real));
+        let holds = || roots(&self.places.forbidden).find(|f| rec && path::inside_nocase(f, real));
         if let Some(f) = forbidden.or_else(holds) {
             self.find_at(
                 "ls-forbidden",
                 Weight::Deny,
                 format!("{what} {}: {p} is in the orchestrator's checkout {f}; work in your own worktree", v.show),
-                Some(&p),
+                Some(p),
             );
             return;
         }
@@ -367,7 +440,7 @@ impl Judge<'_> {
                 format!("{what} {}: that is the worktree itself; use git worktree remove", v.show),
                 Some(real),
             );
-        } else if !self.places.in_bounds(real, rec) && !(!rec && self.places.memory(real)) && !self.other_worktree(real, at) {
+        } else if !self.places.in_bounds(real, rec) && (rec || !self.places.memory(real)) && !self.other_worktree(real, at) {
             self.find_at(
                 "ls-delete-outside",
                 Weight::Lane,

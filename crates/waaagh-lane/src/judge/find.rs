@@ -12,7 +12,8 @@ impl Judge<'_> {
         while let Some(v) = args.get(i) {
             match v.text.as_deref() {
                 Some("-L" | "-H") => follow = true,
-                Some("-P" | "-E" | "-X" | "-d" | "-s" | "-x") => {}
+                Some("-P") => follow = false,
+                Some("-E" | "-X" | "-d" | "-s" | "-x") => {}
                 Some("-f") => i = i.saturating_add(1),
                 _ => break,
             }
@@ -25,7 +26,23 @@ impl Judge<'_> {
         if starts.is_empty() {
             starts.push(Val::known("."));
         }
-        let has = |names: &[&str]| expr.iter().any(|v| v.text.as_deref().is_some_and(|t| names.contains(&t)));
+        // What an -exec runs holds no test of this find.
+        let mut inside = false;
+        let tests: Vec<Option<&str>> = expr
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let t = v.text.as_deref();
+                if inside {
+                    let batch = v.is("+") && i.checked_sub(1).and_then(|p| expr.get(p)).is_some_and(|p| p.is("{}"));
+                    inside = !(v.is(";") || batch);
+                    return None;
+                }
+                inside = matches!(t, Some("-exec" | "-execdir" | "-ok" | "-okdir"));
+                t
+            })
+            .collect();
+        let has = |names: &[&str]| tests.iter().flatten().any(|t| names.contains(t));
         let acts = has(&["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls", "-fprint0"]);
         // An unknown word among the tests can be an action; one among the starts, an option.
         let loose = expr.iter().any(|v| v.text.is_none() && !v.quoted) || starts.iter().skip(1).any(|v| v.text.is_none());
@@ -36,7 +53,7 @@ impl Judge<'_> {
             return;
         }
         follow |= has(&["-follow"]);
-        let word = |i: usize| expr.get(i).and_then(|v| v.text.as_deref());
+        let word = |i: usize| tests.get(i).copied().flatten();
         // The start itself is no match when a test before the first action excludes it and nothing
         // offers a second branch.
         let first = expr
@@ -115,8 +132,13 @@ impl Judge<'_> {
             return;
         }
         // Forms whose path is not the match alone, or a script of its own: not followed here.
-        let joined = cmd.iter().any(|v| v.show.contains("{}") && !v.is("{}"));
-        if m.dir || m.follow || joined || tools::is_shell(&name) || cmd.iter().any(|v| v.text.is_none()) {
+        // `{}.bak` is beside the match, and so is `./{}` in the match's own folder.
+        let beside = |v: &Val| {
+            v.text.as_deref().and_then(|t| t.strip_prefix("./").or(Some(t))).and_then(|t| t.strip_prefix("{}")).map(str::to_owned)
+        };
+        let joined = cmd.iter().any(|v| v.show.contains("{}") && beside(v).is_none_or(|t| t.contains('/') || t.contains("{}")));
+        let elsewhere = m.dir && cmd.iter().skip(1).any(|v| !v.starts("-") && beside(v).is_none());
+        if elsewhere || m.follow || joined || tools::is_shell(&name) || cmd.iter().any(|v| v.text.is_none()) {
             let script = cmd.iter().rev().take_while(|v| !v.is("-c")).last();
             if tools::is_shell(&name) && script.and_then(|v| v.text.as_deref()).is_some_and(|t| t != name && tools::script_reads(t)) {
                 return;
@@ -133,11 +155,18 @@ impl Judge<'_> {
                 text: s.text.as_ref().map(|t| format!("{t}/{MATCH}")),
                 glob: s.glob,
                 show: format!("{}/...", s.show),
+                deep: true,
                 ..Val::default()
             };
             for (stand, used) in [(below, true), (s.clone(), m.itself)] {
                 if used {
-                    let words: Vec<Val> = cmd.iter().map(|v| if v.is("{}") { stand.clone() } else { v.clone() }).collect();
+                    let words: Vec<Val> = cmd
+                        .iter()
+                        .map(|v| match beside(v).filter(|_| v.show.contains("{}")) {
+                            Some(end) => Val { text: stand.text.as_ref().map(|t| format!("{t}{end}")), ..stand.clone() },
+                            None => v.clone(),
+                        })
+                        .collect();
                     self.command(&words, at, m.git_env);
                 }
             }
@@ -191,7 +220,7 @@ impl Judge<'_> {
         let rec = inner.iter().skip(1).any(tools::recursive_flag);
         match name.as_str() {
             "kill" | "pkill" | "killall" => {
-                self.find("ls-xargs-kill", Weight::Deny, "xargs kill: kill only the PIDs you recorded, by number")
+                self.find("ls-xargs-kill", Weight::Deny, "xargs kill: kill only the PIDs you recorded, by number");
             }
             "rm" if rec => {
                 self.find("ls-xargs-rm-r", Weight::Deny, "xargs rm -r: the paths come from its input; list them and delete literal paths")
@@ -205,10 +234,11 @@ impl Judge<'_> {
                 );
             }
             "rsync" | "find" | "fd" if !tools::reads(inner) => {
-                self.find("ls-xargs-delete", Weight::Unread, format!("xargs {name}: it may delete the paths read from its input"))
+                self.find("ls-xargs-delete", Weight::Unread, format!("xargs {name}: it may delete the paths read from its input"));
             }
+            "tee" | "truncate" | "dd" | "touch" if self.places.lane.is_none() => {}
             "tee" | "truncate" | "dd" | "touch" => {
-                self.find("ls-xargs-write", Weight::Lane, format!("xargs {name}: it writes the paths read from its input"))
+                self.find("ls-xargs-write", Weight::Lane, format!("xargs {name}: it writes the paths read from its input"));
             }
             "chmod" | "chown" | "chgrp" | "chflags" if inner.iter().skip(1).any(|v| v.is("-R") || v.starts("-R")) => {
                 self.find("ls-xargs-recursive", Weight::Lane, format!("xargs {name} -R: the paths come from its input"));
@@ -219,7 +249,7 @@ impl Judge<'_> {
                 match script {
                     None => self.find("ls-xargs-code", Weight::Code, format!("xargs {n}: it runs its input as code")),
                     Some(s) if input(s) && s.text.as_deref() == replace.as_deref() => {
-                        self.find("ls-xargs-code", Weight::Code, format!("xargs {n} -c: it runs its input as code"))
+                        self.find("ls-xargs-code", Weight::Code, format!("xargs {n} -c: it runs its input as code"));
                     }
                     Some(s) if s.text.as_deref().is_some_and(tools::script_reads) => {}
                     Some(_) => self.find(
@@ -230,6 +260,22 @@ impl Judge<'_> {
                 }
             }
             _ if tools::reads(inner) => {}
+            "git"
+                if inner
+                    .iter()
+                    .skip(1)
+                    .zip(inner.iter().skip(2))
+                    .any(|(o, v)| (o.is("-C") || o.is("--git-dir") || o.is("--work-tree")) && input(v)) =>
+            {
+                self.find("ls-xargs-git", Weight::Lane, "xargs git: it changes the repositories its input names");
+            }
+            "tar" | "bsdtar" | "gtar" if inner.last().is_some_and(|v| input(v) || v.is("-C")) => {
+                self.find("ls-xargs-tar", Weight::Lane, "xargs tar: it unpacks into the folders its input names");
+            }
+            // `..` in the input leads out of the folder that is named.
+            "cp" | "install" | "ln" | "ditto" if !self.places.known_lane && !self.places.agent && inner.last().is_some_and(input) => {
+                self.find("ls-xargs-write", Weight::Unread, format!("xargs {name}: it writes the paths read from its input"));
+            }
             _ => {
                 // The input is one more operand, or stands where the replace string is.
                 let mut words: Vec<Val> =

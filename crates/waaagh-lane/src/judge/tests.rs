@@ -52,7 +52,7 @@ impl World {
             _ => None,
         };
         let cwd = format!("{r}/{cwd}");
-        judge(&cmd.replace("@", r), &cwd, &session::places(&cwd, who == Who::Agent, &env))
+        judge(&cmd.replace('@', r), &cwd, &session::places(&cwd, who == Who::Agent, &env))
     }
 
     #[track_caller]
@@ -179,7 +179,119 @@ fn the_unread_is_guarded() {
     }
     // The guard holds deletions, not these.
     w.check(Who::Owner, "adb $X kill-server; rm -rf \"$X\"", "deny ls-adb-kill-server");
-    w.check(Who::Owner, "A='simctl erase'; xcrun $A \"$Y\"", "ask ls-cmd-expansion");
+    w.check(Who::Owner, "$CMD simctl erase \"$Y\"", "ask ls-cmd-expansion");
+}
+
+/// bash splits an unquoted value into words and zsh doesn't: whichever runs it, it is judged.
+#[test]
+fn an_unquoted_value_with_spaces_is_judged_split_and_whole() {
+    let w = World::new();
+    w.check(Who::Owner, "A='simctl erase'; xcrun $A all", "deny ls-simctl-all");
+    w.check(Who::Owner, "X='sub @/out'; rm -rf $X", "ask ls-delete-outside");
+    w.check(Who::Owner, "X='sub @/home/.ssh'; rm -rf $X", "deny ls-protected");
+    w.check(Who::Owner, "X='@/out/a b'; cp f $X", "ask ls-write-outside");
+    w.check(Who::Owner, "X='sub @/out'; rm -rf \"$X\"", "pass");
+}
+
+/// Rows of the corpus this hook once let through or could not read.
+#[test]
+fn what_the_corpus_found_stays_found() {
+    let w = World::new();
+    std::os::unix::fs::symlink(w.dir.join("home"), w.dir.join("wt/hm")).expect("link");
+    for (cmd, want) in [
+        // A program run from a variable makes no name unknown, and `=` alone is text.
+        ("L=@/wt/l.sh; $L record; rm -rf $L.d", "pass"),
+        ("L=\"$S/l.sh\"; \"$L\" record", "pass"),
+        ("[ a = b ] && rm -rf sub", "pass"),
+        ("env X=\"$Y\" ls", "pass"),
+        ("L=sub; E=export; $E L=/; rm -rf $L", "guard ls-rm-var"),
+        ("L=sub; printf \"$F\" x; rm -rf $L", "guard ls-rm-var"),
+        ("L=sub; declare -n r=\"$n\"; r=/; rm -rf $L", "guard ls-rm-var"),
+        ("L=sub; : ${!n:=/}; rm -rf $L", "guard ls-rm-var"),
+        ("L=sub; trap 'L=/' DEBUG; rm -rf $L", "guard ls-rm-var"),
+        ("_=sub; rm -rf $_", "ask ls-vars-moved"),
+        ("HOME=$X; rm -rf ~/etc", "ask ls-vars-moved"),
+        ("HOME=/; rm -rf ~/etc", "deny ls-protected"),
+        ("rm -rf {hm/.ssh,'{'}", "deny ls-protected"),
+        ("rm -rf {sub,'{'}", "pass"),
+        ("echo $((1+$((: ]; rm -rf ~/.ssh))))", "guard ls-subst"),
+        ("echo $'a\\x41'; rm -rf sub", "pass"),
+        ("GIT_WORK_TREE=$(pwd)/.. sh -c 'git clean -fdx'", "guard ls-git-clean-tree"),
+        ("git clean -fdx -- .", "pass"),
+        ("eval \"$(mise exec -- ./gen.sh)\"", "ask ls-eval-subst"),
+        ("eval \"$(mise activate bash)\"", "pass"),
+        ("pushd sub && rm -rf build && popd", "pass"),
+        ("popd && cd @/wt && rm -rf sub/build", "pass"),
+        ("popd; rm -rf build", "deny ls-cwd-lost"),
+        ("find @/wt -exec echo -mindepth 1 \\; -exec rm -rf {} +", "ask ls-rm-lane-root"),
+        ("find ~ -name x -exec rm {} \\;", "deny ls-protected"),
+        ("find sub -name x -exec mv {} {}.bak \\;", "pass"),
+        ("find sub -execdir mv ./{}.tmp ./{} \\;", "pass"),
+        ("find sub -execdir cp {} ../../../home/.ssh/ \\;", "guard ls-find-sh"),
+        ("cat l | xargs -I{} git -C {} reset --hard", "ask ls-xargs-git"),
+        ("cat l | xargs tar -xf a.tar -C", "ask ls-xargs-tar"),
+        ("watch -Z ls", "guard ls-wrap-opt"),
+        ("kill 4242 &", "ask ls-backgrounded"),
+        ("kill %1 2>/dev/null", "ask ls-silenced"),
+        ("osascript -e 'tell application \"Finder\" to close window \"my-simulator-notes\"'", "pass"),
+        ("osascript -e 'quit app \"Simulator\"'", "deny ls-sim-quit"),
+    ] {
+        w.check(Who::Owner, cmd, want);
+    }
+}
+
+/// The owner may write a plain folder, but not what a copy into it can reach.
+#[test]
+fn a_folder_is_plain_only_with_what_it_holds() {
+    let w = World::new();
+    let link = |to: &str, at: &str| std::os::unix::fs::symlink(w.dir.join(to), w.dir.join(at)).expect("link");
+    for d in [
+        "home/src/lane",
+        "home/plain/deep",
+        "home/linked",
+        "home/bare/objects",
+        "home/bare/refs",
+        "home/ws/.jj",
+        "main/.jj/repo",
+        "main/.git/worktrees/two",
+    ] {
+        std::fs::create_dir_all(w.dir.join(d)).expect("dir");
+    }
+    let text = |at: &str, t: &str| std::fs::write(w.dir.join(at), t).expect("file");
+    text("main/.git/worktrees/two/gitdir", &format!("{}/home/src/lane/.git\n", w.root));
+    text("home/bare/HEAD", "ref: refs/heads/main\n");
+    text("home/ws/.jj/repo", "../../../main/.jj/repo");
+    link("home/.zshrc", "home/linked/rc.md");
+    for cmd in [
+        "cp -R x/. ~/src/",
+        "rsync -a x/ ~/src/",
+        "find ~/src -name '*.md' -exec sed -i '' s/a/b/ {} +",
+        "cp rc.md ~/linked/",
+        "echo x > ~/linked/rc.md",
+        "echo x > ~/bare/hooks/pre-commit",
+        "echo x > ~/ws/src/f",
+        "echo x > ~/.claude/hoo\u{212A}s/x.sh",
+        "echo x > ~/.claude/\u{17F}kills/x.sh",
+    ] {
+        w.check(Who::Owner, cmd, "ask ls-write-outside");
+    }
+    for cmd in
+        ["cp -R x/. ~/plain/", "echo x > ~/src/new/f", "echo x > ~/linked/log.md", "find ~/plain -name '*.md' -exec sed -i '' s/a/b/ {} +"]
+    {
+        w.check(Who::Owner, cmd, "pass");
+    }
+    w.check(Who::Owner, "echo ../.zshrc | xargs -I% cp x ~/plain/%", "guard ls-xargs-write");
+}
+
+/// The guard's line sent again by the agent is judged by the command in it.
+#[test]
+fn the_guards_own_line_is_judged_by_its_command() {
+    let w = World::new();
+    w.check(Who::Owner, "/x/waaagh lane guard 'rm -rf \"$X\"'", "pass");
+    w.check(Who::Owner, "waaagh lane guard 'rm -rf @/out'", "ask ls-delete-outside");
+    w.check(Who::Owner, "waaagh lane guard 'rm -rf ~'", "deny ls-protected");
+    w.check(Who::Owner, "waaagh lane guard 'ls'; rm -rf @/out", "ask ls-delete-outside");
+    assert!(matches!(w.judge(Who::Agent, "wt", "waaagh lane guard 'rm -rf \"$X\"'"), Verdict::Deny(_)));
 }
 
 #[test]

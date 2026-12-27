@@ -46,7 +46,7 @@ pub fn places(cwd: &str, agent: bool, env: Env<'_>) -> Places {
     let home = path::norm(&home, "/");
     let state = set("ORCHESTRATE_STATE_DIR").unwrap_or_else(|| format!("{home}/.claude/orchestrate"));
     let split =
-        |v: Option<String>| v.map(|v| v.split(':').filter(|p| !p.is_empty()).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
+        |v: Option<String>| v.map_or_else(Vec::new, |v| v.split(':').filter(|p| !p.is_empty()).map(str::to_owned).collect::<Vec<_>>());
     let below_home = |p: String| match p.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
         _ => p,

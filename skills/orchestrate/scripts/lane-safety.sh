@@ -1219,8 +1219,8 @@ owner_sibling() {
   w=$(sibling_worktree "$1") && [[ "$1" != "$w" ]]
 }
 # owner_place PATH: PATH, absolute and normalized, is a place the owner's own session may write from a
-# shell without a question: a file that is neither configuration, nor a secret, nor part of this
-# repository. A session in the main checkout was never asked about any write; the desktop app puts
+# shell without a question: not where configuration, secrets and this repository's checkouts are
+# kept. A session in the main checkout was never asked about any write; the desktop app puts
 # every session in a linked worktree, and there each line added to a worklog was asked about: 1,032
 # of 1,548 asks in a week, too many to read. No decision here leaves the call to the permission mode the
 # owner chose. False, so still asked, for:
@@ -1230,7 +1230,10 @@ owner_sibling() {
 #   - ~/Library but Caches, Logs and the notes the app's side sessions share;
 #   - every other protected root (trees: the SDK, $WAAAGH_PROTECTED_PATHS), in any case;
 #   - a git directory (a hook or config there runs code), in any case;
-#   - this repository's other checkouts: the main one, or another lane's worktree (own_repo).
+#   - this repository's other checkouts: the main one, or another lane's worktree (own_repo);
+#   - a directory that holds one of those, or a link out of the plain places: a copy into it can
+#     write there (owner_folder);
+#   - a path with a part read from xargs's input, which can be `..`.
 # A deletion is never judged here. HOME is matched exactly: another spelling is asked.
 owner_place() {
   local p=$1 h r rest="" seg
@@ -1238,7 +1241,8 @@ owner_place() {
   for h in "$home" "$(phys "$home")"; do
     if [[ "$h" != / && "$p" == "$h"/?* ]]; then rest=${p#"$h"/}; break; fi
   done
-  [[ -n "$rest" ]] || return 1
+  [[ -n "$rest" && "$p" != *"$xin"* && "$p" != *'{}'* && "$p" != *$'\021\022'* ]] || return 1
+  [[ "${via_xargs:-no}" == no || -z "${xrepl:-}" || "$p" != *"$xrepl"* ]] || return 1
   seg=/$rest/
   case "$seg" in */.[Gg][Ii][Tt]/*) return 1 ;; esac
   case "$rest" in
@@ -1252,34 +1256,78 @@ owner_place() {
   fold_on
   for r in "${trees_p[@]}"; do
     case "$r" in "$home/Library" | "$h/Library") continue ;; esac
-    if inside "$p" "$r"; then fold_off; return 1; fi
+    if inside "$p" "$r" || inside "$r" "$p"; then fold_off; return 1; fi
   done
   fold_off
-  ! own_repo "$p"
+  # The same folder in a spelling the folding does not know (Unicode case, composed letters).
+  r=$p
+  while [[ "$r" == "$h"/?* ]]; do
+    for seg in "${trees_p[@]}"; do
+      [[ ! "$r" -ef "$seg" ]] || case "$seg" in "$home/Library" | "$h/Library") ;; *) return 1 ;; esac
+    done
+    r=${r%/*}
+  done
+  ! own_repo "$p" && { [[ -n "${2:-}" || ! -d "$p" ]] || owner_folder "$p"; }
+}
+# owner_folder DIR: DIR, a plain place that exists, holds nothing a copy into it could write that is
+# not plain: no checkout of this repository below it, and no link in it to another place.
+owner_folder() {
+  local d f w n=0 nf=no entries
+  d=$(phys "$1")
+  ! inside "$(phys "$g2")" "$d" || return 1
+  [[ $- != *f* ]] || nf=yes
+  set +f
+  entries=("$g2"/worktrees/*/gitdir "$d"/* "$d"/.*)
+  [[ $nf == no ]] || set -f
+  for f in "${entries[@]}"; do
+    [[ "$f" == "$g2"/worktrees/*/gitdir ]] || continue
+    w=""; [[ ! -f "$f" ]] || IFS= read -r w <"$f" || true
+    [[ -z "$w" ]] || ! inside "$(phys "${w%/.git}")" "$d" || return 1
+  done
+  for f in "${entries[@]}"; do
+    ((n++ < 5000)) || return 1
+    [[ -L "$f" ]] || continue
+    w=$(real "$f")
+    in_allowed "$w" || owner_place "$w" link || return 1
+  done
 }
 # owner_claude REST: REST, a path below ~/.claude, is in a folder of the owner's own (a triage or
 # campaign folder), not a file there or a folder Claude Code reads or keeps its records in.
 owner_claude() {
   local top=${1%%/*}
-  [[ "$1" == */?* ]] || return 1
+  [[ "$1" == */?* || -d "$home/.claude/$1" ]] || return 1
+  # A letter outside ASCII can name one of these folders to the filesystem.
+  [[ -z "$(LC_ALL=C tr -d '[:alnum:]._ -' <<<"$top")" ]] || return 1
   case "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$top")" in
     .* | plugins | hooks | rules | output-styles | workflows | scheduled-tasks | routines | mods | themes | \
       projects | sessions | file-history | shell-snapshots | session-env | todos | tasks | teams | ide | \
       skills | commands | agents) return 1 ;;
   esac
 }
-# own_repo PATH: PATH is inside a checkout of this session's repository: a directory above it (or
-# itself) whose .git is the common git dir, or a gitfile naming a git dir of it (a linked worktree, a
-# submodule). Every directory up is looked at, so a clone inside the checkout counts. No process.
+# own_repo PATH: PATH is inside a checkout of this session's repository, or inside any git directory:
+# a directory above it (or itself) that is the common git dir or looks like one (a bare repository,
+# whose hooks run code), whose .git is the common git dir or a gitfile naming a git dir of it (a
+# linked worktree, a submodule), or that is a jj workspace of it. Every directory up is looked at, so
+# a clone inside the checkout counts. No process.
 own_repo() {
   local d=$1 l
   while [[ "$d" == /?* ]]; do
+    [[ ! "$d" -ef "$g2" ]] || return 0
+    [[ ! -f "$d/HEAD" || ! -d "$d/objects" || ! -d "$d/refs" ]] || return 0
     if [[ -d "$d/.git" ]]; then [[ ! "$d/.git" -ef "$g2" ]] || return 0
     elif [[ -f "$d/.git" ]]; then
       l=""; IFS= read -r l 2>/dev/null <"$d/.git" || true
       l=${l#gitdir: }
       [[ "$l" == /* ]] || l=$d/$l
       while [[ "$l" == /?* ]]; do [[ ! "$l" -ef "$g2" ]] || return 0; l=${l%/*}; done
+    fi
+    if [[ -d "$d/.jj" && -e "${g2%/*}/.jj/repo" ]]; then
+      l=$d/.jj/repo
+      if [[ -f "$l" ]]; then
+        IFS= read -r l 2>/dev/null <"$d/.jj/repo" || true
+        [[ "$l" == /* ]] || l=$d/.jj/$l
+      fi
+      [[ ! "$l" -ef "${g2%/*}/.jj/repo" ]] || return 0
     fi
     d=${d%/*}
   done

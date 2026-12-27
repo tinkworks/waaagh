@@ -244,33 +244,33 @@ X=ls; $X	lane	allow	cmd-expansion	spec:152
 X=ls; $X	main	allow	cmd-expansion	spec:152
 xargs -I{} tar -C {} -xf a.tar	lane	deny	xargs-lane	spec:154
 xargs -I{} git -C {} reset --hard	lane	deny	xargs-lane	spec:154
-rm -r ~/.GRADLE	lane	deny	casefold@casefold	spec:187
-rm -r ~/.GRADLE	main	deny	casefold@casefold	spec:187
-rm -rf "<lane>/[h]x/l/.ssh"	lane	deny	glob-literal@brackets	spec:191
-root=/tmp; echo ~root	lane	allow	tilde-name	spec:207
-pushd d1 && ./build.sh; popd; echo ok > out.txt	lane	allow	pushd	spec:216
-rm -rf ~	main	deny	rm-protected	spec:275
-rm -rf ~	lane	deny	rm-protected	spec:275
-python -c "open('x', 'w')"	lane	allow	limit	spec:279
-sh x.sh	lane	allow	limit	spec:281
-sh < x.sh	lane	allow	limit	spec:281
-source x.sh	lane	allow	limit	spec:281
-make clean	lane	allow	limit	spec:281
+rm -r ~/.GRADLE	lane	deny	casefold@casefold	spec:198
+rm -r ~/.GRADLE	main	deny	casefold@casefold	spec:198
+rm -rf "<lane>/[h]x/l/.ssh"	lane	deny	glob-literal@brackets	spec:202
+root=/tmp; echo ~root	lane	allow	tilde-name	spec:218
+pushd d1 && ./build.sh; popd; echo ok > out.txt	lane	allow	pushd	spec:227
+rm -rf ~	main	deny	rm-protected	spec:286
+rm -rf ~	lane	deny	rm-protected	spec:286
+python -c "open('x', 'w')"	lane	allow	limit	spec:290
+sh x.sh	lane	allow	limit	spec:292
+sh < x.sh	lane	allow	limit	spec:292
+source x.sh	lane	allow	limit	spec:292
+make clean	lane	allow	limit	spec:292
 xargs kill	lane	deny	kill-search	spec:82
 xargs kill	main	deny	kill-search	spec:82
-X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:286
-X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:286
+X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:297
+X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:297
 xargs rm -r	lane	deny	xargs-rm-r	spec:75
 xargs rm -r	main	deny	xargs-rm-r	spec:75
 /usr/bin/xargs rm -rf	main	deny	xargs-rm-r	spec:75
-while read -r f; do echo x > "$f"; done	lane	allow	plain	spec:282
-S=$(date +%s)	lane	allow	plain	spec:304
-S=$(date +%s)	main	allow	plain	spec:304
-set -e	lane	allow	plain	spec:309
-set -e	main	allow	plain	spec:309
-set -euo pipefail	lane	allow	plain	spec:309
-set -euo pipefail	main	allow	plain	spec:309
-xargs -I% find . -name % -delete	lane	deny	rm-lane-root	spec:374
+while read -r f; do echo x > "$f"; done	lane	allow	plain	spec:293
+S=$(date +%s)	lane	allow	plain	spec:315
+S=$(date +%s)	main	allow	plain	spec:315
+set -e	lane	allow	plain	spec:320
+set -e	main	allow	plain	spec:320
+set -euo pipefail	lane	allow	plain	spec:320
+set -euo pipefail	main	allow	plain	spec:320
+xargs -I% find . -name % -delete	lane	deny	rm-lane-root	spec:385
 L=<lane>/l.sh; printf 'a (docs) b'; $L record	lane	allow	-	bats:lane-safety-litvar
 F=<lane>/f; python3 - <<'PY'<nl>print(open('a'))<nl>PY<nl>mv $F.new $F	lane	allow	-	bats:lane-safety-litvar
 L=$HOME; printf 'a (docs) b'; rm -rf $L	lane	deny	ls-protected	bats:lane-safety-litvar

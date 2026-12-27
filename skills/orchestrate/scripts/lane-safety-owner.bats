@@ -86,8 +86,56 @@ EOF" \
 
 @test "WAAAGH_PROTECTED_PATHS and a protected root anywhere below home still ask" {
   export WAAAGH_PROTECTED_PATHS="$HOME/notes/keep" ANDROID_HOME="$HOME/tools/sdk"
-  each "ask " "" "echo x > ~/notes/keep/f" "echo x > ~/notes/KEEP/../keep/f" "echo x > ~/tools/sdk/f"
+  each "ask " "" "echo x > ~/notes/keep/f" "echo x > ~/tools/sdk/f"
+  WAAAGH_LANE_CASEFOLD=yes each "ask " "" "echo x > ~/notes/KEEP/f" "echo x > ~/tools/SDK/f"
   each allow "" "echo x > ~/notes/f"
+}
+
+@test "a copy into a folder that holds another checkout or a protected root still asks" {
+  export ANDROID_HOME="$HOME/tools/sdk"
+  mkdir -p "$HOME/tools/sdk" "$HOME/lanes" "$HOME/plain/deep"
+  git -C "$MAIN" worktree add -q "$HOME/lanes/two" -b two
+  each "ask " "" "cp -R x/. ~/src/" "rsync -a x/ ~/src/" "cp -R sdk ~/tools/" "cp -R x ~/lanes/" \
+    "find ~/src -name '*.md' -exec sed -i '' s/a/b/ {} +"
+  each allow "" "cp -R x/. ~/plain/" "cp a ~/plain/deep/" "echo x > ~/src/new/f" "cp a ~/.claude/triage/" \
+    "find ~/plain -name '*.md' -exec sed -i '' s/a/b/ {} +"
+}
+
+@test "a copy into a folder with a link out of the plain places still asks" {
+  ln -s "$HOME/.zshrc" "$HOME/notes/rc.md"
+  each "ask " "" "cp rc.md ~/notes/" "cp -t ~/notes rc.md" "install rc.md ~/notes" "rsync -a x/ ~/notes"
+  each allow "" "echo x > ~/notes/log.md"
+  rm "$HOME/notes/rc.md"
+  ln -s "$HOME/notes/sub" "$HOME/notes/ok"
+  each allow "" "cp rc.md ~/notes/"
+}
+
+@test "a git directory of any name, a relative gitfile and a jj workspace of this repository still ask" {
+  git init -q --bare "$HOME/bare"
+  mkdir -p "$HOME/rel" "$HOME/jjws/.jj" "$HOME/jjother/.jj/repo" "$MAIN/.jj/repo"
+  echo "gitdir: ../src/main/.git/worktrees/own" >"$HOME/rel/.git"
+  echo "../../src/main/.jj/repo" >"$HOME/jjws/.jj/repo"
+  each "ask " "" "echo x > ~/bare/hooks/pre-commit" "echo x > ~/rel/f" "echo x > ~/jjws/src/f"
+  each allow "" "echo x > ~/jjother/f"
+  # A session in a worktree of a bare repository, whose common git directory is not named .git.
+  git -C "$HOME/bare" worktree add -q --orphan -b x "$HOME/barewt" 2>/dev/null || skip "git without worktree add --orphan"
+  OWN="$HOME/barewt"
+  each "ask " "" "echo x > ~/bare/hooks/pre-commit" "echo x > ~/bare/config"
+}
+
+@test "a path with a part from xargs's input still asks" {
+  # shellcheck disable=SC2016 # the commands hold their own expansions
+  each "ask " "" "echo ../.zshrc | xargs -I{} cp x ~/notes/{}" "echo ../.zshrc | xargs -I% cp x ~/notes/%" \
+    "cat l | xargs -I{} sh -c 'cp x ~/notes/{}'"
+}
+
+@test "every folder of ~/.claude that Claude Code reads still asks, in any spelling" {
+  local d cmds=()
+  for d in plugins hooks rules output-styles workflows scheduled-tasks routines mods themes projects sessions \
+    file-history shell-snapshots session-env todos tasks teams ide .hidden; do
+    cmds+=("echo x > ~/.claude/$d/f")
+  done
+  each "ask " "" "${cmds[@]}" "echo x > ~/.claude/hoo"$'\xe2\x84\xaa'"s/x.sh" "echo x > ~/.claude/"$'\xc5\xbf'"kills/x"
 }
 
 @test "deletions outside the worktree still ask, a protected root is still denied" {
@@ -96,8 +144,9 @@ EOF" \
 }
 
 @test "a subagent and a registered lane are denied as before" {
-  each "deny " agent-1 "echo x >> ~/notes/log.md" "echo x > ~/.claude/triage/state.md" "echo x > ~/.cache/x"
+  ln -s "$HOME/notes" "$OWN/n"
+  each "deny " agent-1 "echo x >> ~/notes/log.md" "echo x > n/log.md" "echo x > ~/.claude/triage/state.md" "echo x > ~/.cache/x"
   mkdir -p "$T/state/o__r"
   printf '%s\twork/1-x\t1\tsrc/\ta1\tactive\n' "$OWN" >"$T/state/o__r/lanes.tsv"
-  each "deny " "" "echo x >> ~/notes/log.md" "echo x > ~/.claude/triage/state.md" "echo x > ~/.cache/x"
+  each "deny " "" "echo x >> ~/notes/log.md" "echo x > n/log.md" "echo x > ~/.claude/triage/state.md" "echo x > ~/.cache/x"
 }

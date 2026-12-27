@@ -243,6 +243,7 @@ to the hosted service.
 | `waaagh devup up\|down\|ps\|logs\|restart\|env` | the local stack in [docker-compose.yml](docker-compose.yml) |
 | `waaagh scaffold crate\|command <name>` | generate a new crate or subcommand (`--dry-run`; never overwrites) |
 | `waaagh inspect --scenario steady\|bursty\|noisy` | the event bus under load, as a streaming report |
+| `waaagh lane hook\|guard\|alerts` | lane safety: judge an agent's shell command, run one that deletes only in its worktree ([lane-safety.md](skills/orchestrate/lane-safety.md)), or learn which questions are worth asking ([docs/alert-model.md](docs/alert-model.md)) |
 | `waaagh build serve\|run\|status\|queue\|cancel\|history\|summary\|shutdown\|uninstall` | the local build scheduler: its daemon, commands run in its grants, and removing its launchd agent ([docs/build-scheduler.md](docs/build-scheduler.md)) |
 
 ### API

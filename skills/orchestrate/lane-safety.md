@@ -461,3 +461,35 @@ Device setup and cleanup involve improvised destructive commands. An agent that 
 emulators, AVDs or simulators runs on a stronger model: **Sonnet over Haiku** (or Opus; see the
 model table in `subagent-hygiene.md`). Haiku stays fine for roles that only read or run fixed
 scripts.
+
+## The Rust hook and the deletion guard (opt-in)
+
+`WAAAGH_LANE_HOOK=rust` makes `lane-safety-hook.sh` ask the `waaagh` binary (`waaagh lane hook`, from
+`$WAAAGH_LANE_BIN` or `PATH`) in place of `lane-safety.sh`, with the same self-check, limits and
+fail-closed answer. Without a binary the script judges. The rules and their ids are the same; what
+differs is what happens to a command that cannot be read.
+
+- **The reader is strict** (`crates/waaagh-lane/src/shell.rs`): it reads the shell that agents write
+  and reports everything else as unread. It never guesses.
+- **In a lane or a subagent** an unread command is refused, as before.
+- **In the owner's own session** (macOS) it is not asked about. It runs as `waaagh lane guard 'COMMAND'`,
+  under a sandbox profile the kernel applies to the command and all it starts:
+  - `rm`, `mv`, `find` and the shells delete only in the worktree, the temp dirs, the state root and
+    `$WAAAGH_LANE_ALLOW`. A refused deletion says `Operation not permitted`. Other programs still replace their own files.
+  - Nothing removes or renames a protected root, a folder on the way to one, or the worktree itself.
+  - Shells and their writing tools write no hidden entry of `$HOME`, no protected root and not the main checkout.
+  - `pkill` and `killall` reach only what the command started.
+
+  The hook gives no decision then, so the permission mode still judges the changed command.
+- **A question is one sentence**, first in the box: `# Deletes ~/photos (312 files).` A command over 60 characters
+  or one line waits in a private file, and `eval "$(waaagh lane take CODE)"` stands for it; `waaagh lane show CODE` prints it
+  ([alert-model.md](../../docs/alert-model.md)).
+- **Still asked:** a deletion or write outside the worktree the hook can name, a silenced or
+  backgrounded deletion or kill, code from a pipe or a command's output, and an unread command that
+  names a device, Simulator, `curl`, `wget` or a tool with a sandbox of its own (`swift build`,
+  `xcodebuild`, `bazel`): sandboxes do not nest.
+
+What the guard does not do: it knows deletion tools by their file, so a copy of `rm` under another
+name, or a program that deletes with its own code (`python -c`), is not held to the worktree, only
+kept from the protected roots' own names. It stops mistakes, not an attacker. `WAAAGH_LANE_GUARD=off`
+asks instead. `waaagh lane guard --profile` prints the profile.

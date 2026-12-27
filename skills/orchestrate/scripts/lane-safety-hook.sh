@@ -22,6 +22,8 @@
 #   its self-check". The canary has 60 seconds, or the call's own limit if that is shorter.
 # Env: ORCHESTRATE_SCRIPTS_DIR (tests only): a directory whose executable lane-safety.sh runs in
 #   place of the sibling one.
+#   WAAAGH_LANE_HOOK=rust: the waaagh binary judges instead (`waaagh lane hook`: $WAAAGH_LANE_BIN, else
+#   the one on PATH), with the same self-check and limits; without a binary, lane-safety.sh does.
 # Unchanged: WAAAGH_LANE_SAFETY=off exits 0 at once; without jq lane-safety.sh runs alone (its
 #   "jq not found" message, exit 1); a tool lane-safety.sh does not judge gets no output.
 # Exit: 0 (allow, or the decision on stdout); 1 no jq; 2 lane-safety.sh's exit 2, or bad usage: any
@@ -41,7 +43,12 @@ script=$here/lane-safety.sh
 # Tests put a broken copy of lane-safety.sh in ORCHESTRATE_SCRIPTS_DIR (_lib.sh's orch_run convention),
 # so the real wrapper runs from the tree and coverage credits it.
 [[ -z "${ORCHESTRATE_SCRIPTS_DIR:-}" || ! -x "$ORCHESTRATE_SCRIPTS_DIR/lane-safety.sh" ]] || script=$ORCHESTRATE_SCRIPTS_DIR/lane-safety.sh
-command -v jq >/dev/null 2>&1 || exec "$script"
+engine=("$script") name=lane-safety.sh bin=""
+if [[ "${WAAAGH_LANE_HOOK:-}" == rust ]]; then
+  bin=${WAAAGH_LANE_BIN:-$(command -v waaagh || true)}
+  if [[ -n "$bin" && -x "$bin" ]]; then engine=("$bin" lane hook) name="waaagh lane hook"; else bin=""; fi
+fi
+command -v jq >/dev/null 2>&1 || exec "${engine[@]}"
 
 payload=""
 IFS= read -r -d '' payload || true
@@ -102,7 +109,8 @@ check=$((limit < 58 ? limit : 58))
 # --- self-check, once per version of lane-safety.sh ----------------------------------------------
 # The key covers this wrapper too, and which awk, jq and bash run them (#598 review): a stub awk
 # put first on PATH after a stamp was written would otherwise judge nothing, unchecked.
-key=$( { cat "$script" "${BASH_SOURCE[0]}"; command -v awk jq bash; } 2>/dev/null | cksum) || key=""
+# The binary is keyed by its inode, size and time: reading all of it would slow every call.
+key=$( { cat "$script" "${BASH_SOURCE[0]}"; command -v awk jq bash; [[ -z "$bin" ]] || ls -liL "$bin"; } 2>/dev/null | cksum) || key=""
 key=${key// /-}
 stamps=${ORCHESTRATE_STATE_DIR:-${HOME:-/nonexistent}/.claude/orchestrate}/lane-safety-canary
 if [[ -z "$key" || ! -e "$stamps/$key" ]]; then
@@ -110,7 +118,7 @@ if [[ -z "$key" || ! -e "$stamps/$key" ]]; then
   cp=$(jq -cn --arg d "$wdir/c/home" '{tool_name: "Bash", tool_input: {command: "rm -rf ~"}, cwd: $d}')
   bounded $((check + 2)) "$cp" env -u WAAAGH_LANE_ROOT -u WAAAGH_LANE_FORBID -u WAAAGH_LANE_ALLOW -u WAAAGH_LANE_TEMP \
     -u WAAAGH_PROTECTED_PATHS -u CDPATH HOME="$wdir/c/home" ORCHESTRATE_STATE_DIR="$wdir/c/state" \
-    WAAAGH_LANE_SAFETY_DEADLINE="$check" "$script"
+    WAAAGH_LANE_SAFETY_DEADLINE="$check" "${engine[@]}"
   out=""
   IFS= read -r -d '' out <"$wdir/out" || true
   if [[ $timedout == yes ]]; then why="it did not finish in $((check + 2)) seconds"
@@ -118,14 +126,14 @@ if [[ -z "$key" || ! -e "$stamps/$key" ]]; then
   elif [[ -z "$out" ]]; then why="exit 0, no output"
   elif [[ "$out" != *'"permissionDecision":"deny"'* ]]; then why="exit 0, not denied: $out"
   else why=""; fi
-  [[ -z "$why" ]] || ask ls-hook-selfcheck "the hook failed its self-check (lane-safety.sh did not deny rm -rf ~ with a fake HOME: $why); lane-safety.sh may be broken"
+  [[ -z "$why" ]] || ask ls-hook-selfcheck "the hook failed its self-check ($name did not deny rm -rf ~ with a fake HOME: $why); $name may be broken"
   if [[ -n "$key" ]] && mkdir -p "$stamps" 2>/dev/null; then : >"$stamps/$key" 2>/dev/null || true; fi
 fi
 
 # --- the call -------------------------------------------------------------------------------------
 # lane-safety.sh's own deadline is 2 seconds inside the wrapper's, so it ends itself.
-bounded $((limit + 2)) "$payload" env WAAAGH_LANE_SAFETY_DEADLINE="$limit" "$script"
-if [[ $timedout == yes ]]; then ask ls-hook-timeout "lane-safety.sh did not finish in $((limit + 2)) seconds"; fi
+bounded $((limit + 2)) "$payload" env WAAAGH_LANE_SAFETY_DEADLINE="$limit" "${engine[@]}"
+if [[ $timedout == yes ]]; then ask ls-hook-timeout "$name did not finish in $((limit + 2)) seconds"; fi
 case $rc in
   0 | 2)
     out="" err=""
@@ -134,5 +142,5 @@ case $rc in
     [[ -z "$out" ]] || printf '%s' "$out"
     [[ -z "$err" ]] || printf '%s' "$err" >&2
     exit "$rc" ;;
-  *) ask ls-hook-failed "lane-safety.sh failed (exit $rc: $(first_err))" ;;
+  *) ask ls-hook-failed "$name failed (exit $rc: $(first_err))" ;;
 esac

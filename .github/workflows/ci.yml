@@ -62,7 +62,7 @@ jobs:
           list=$(ci-setup tools install-action cargo-nextest)
           echo "list=$list" >> "$GITHUB_OUTPUT"
       - if: steps.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: ${{ steps.tools.outputs.list }}
       # recover.sh: a broken cache gets its narrow fix and one retry (docs/ci.md).
@@ -122,7 +122,7 @@ jobs:
         run: |
           list=$(ci-setup tools install-missing shellcheck typos zizmor cargo-deny cargo-shear)
           echo "list=$list" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: ${{ steps.tools.outputs.list }}
       - run: scripts/ci/actionlint.sh

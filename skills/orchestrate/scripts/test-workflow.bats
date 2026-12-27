@@ -78,7 +78,8 @@ step() {
   export SHARDS=2 RUNNER_TEMP="$BATS_TEST_TMPDIR/tmp" GITHUB_STEP_SUMMARY="$BATS_TEST_TMPDIR/summary.md"
   step "Every suite has a passing row" >"$BATS_TEST_TMPDIR/rows.sh"
   step "Merge the timings" >"$BATS_TEST_TMPDIR/merge.sh"
-  [ -s "$BATS_TEST_TMPDIR/rows.sh" ] && [ -s "$BATS_TEST_TMPDIR/merge.sh" ]
+  [ -s "$BATS_TEST_TMPDIR/rows.sh" ]
+  [ -s "$BATS_TEST_TMPDIR/merge.sh" ]
   # Attempt 1: b.bats failed in shard 2, so it has no row.
   mkdir -p timings/timings-1-1 timings/timings-2-1
   printf 'a.bats\t10\n' >timings/timings-1-1/timings-1.tsv

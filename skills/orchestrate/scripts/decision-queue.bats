@@ -57,10 +57,10 @@ items() { grep -c '^- \[' "$Q"; }
   [[ "$output" == *"Usage: decision-queue.sh add"* ]]
   # What the parser would split wrongly: a field ending in " —" (it makes " — — " with the
   # separator) or starting with "— " (with "meanwhile: "), an option ending in " |", a ":" in an
-  # option's NAME. Nothing is written.
+  # option's NAME, an empty NAME. Nothing is written.
   qadd "kept?" "#2" >/dev/null
   cp "$Q" "$BATS_TEST_TMPDIR/before"
-  for a in "--question|which one —" "--option|five: more load —" "--option|five: more load |" "--option|fi:ve: more load" \
+  for a in "--question|which one —" "--option|five: more load —" "--option|five: more load |" "--option|fi:ve: more load" "--option|: : more load" \
     "--meanwhile|wait —" "--meanwhile|— wait" "--meanwhile|—"; do
     run dq add --repo o/r --question "q?" --option "three: x" --blocks "#1" --option "five: y" "${a%%|*}" "${a#*|}"
     [ "$status" -eq 2 ] || { echo "accepted: $a"; false; }
@@ -79,6 +79,20 @@ items() { grep -c '^- \[' "$Q"; }
   [ "$status" -eq 0 ]
   [ "$(dq list | cut -f4)" = "o/r#8" ]
   [ "$(items)" -eq 1 ]
+}
+
+# What the property test below drew with DQ_SEED=10778 when it failed (#866). The fields, not the
+# seed: a change to that test changes what a seed draws.
+@test "add refuses an option whose NAME is empty, which ask would refuse with the whole queue" {
+  qadd "first?" "#1" >/dev/null
+  cp "$Q" "$BATS_TEST_TMPDIR/before"
+  run dq add --repo o/r --question 'q18 a"$(x)aa' --option ": : b" --option "m18: ebex y" --meanwhile " | b" --blocks "#2 #3"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"NAME"*": : b" ]]
+  cmp "$Q" "$BATS_TEST_TMPDIR/before"
+  run dq ask --here
+  [ "$status" -eq 0 ]
+  [[ "$output" == "q1 asked here"* ]]
 }
 
 @test "a decision is never queued twice: pending, asked, answered, dropped, or in decisions.md" {
@@ -326,13 +340,13 @@ items() { grep -c '^- \[' "$Q"; }
     if ((RANDOM % 4)); then f[1]="n$step: ${f[1]}"; fi
     if ((RANDOM % 4)); then f[2]="m$step: ${f[2]}"; fi
     f[0]="q$step ${f[0]}"
-    # Every other step breaks one rule of field_ok on purpose, each rule in turn: random words
+    # Every other step breaks one rule of add's on purpose, each rule in turn: random words
     # seldom put a dash at the edge of a field, and never a tab or a line end in one. The other
     # fields are plain then, so that nothing else gets the decision refused.
     if ((step % 2)); then
       f=("q$step a" "n$step: b" "m$step: c d" "e")
       i=$((RANDOM % 4))
-      edge=$((step / 2 % 7))
+      edge=$((step / 2 % 8))
       case "$edge" in
         0) f[i]="— ${f[i]}" ;;
         1) f[i]+=" —" ;;
@@ -341,6 +355,7 @@ items() { grep -c '^- \[' "$Q"; }
         4) f[i]+=$'\tb' ;;
         5) f[i]+=$'\nb' ;;
         6) f[3]+=$'\r' ;; # the end of the line, where the parser drops it
+        7) i=$((1 + RANDOM % 2)) f[i]=": ${f[i]}" ;; # an option with an empty NAME (#866)
       esac
     fi
     Q="$BATS_TEST_TMPDIR/p$step/o__r/decisions-queue.md"

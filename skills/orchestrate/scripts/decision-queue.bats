@@ -115,7 +115,7 @@ items() { grep -c '^- \[' "$Q"; }
   run dq ask --here
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "q2 asked here; ask the owner this, then record their words with:" ]
-  [ "${lines[1]}" = 'decision.sh record --repo o/r --issue 4 --question which\ port\? --text "<the owner'"'"'s words>"' ]
+  [ "${lines[1]}" = 'decision.sh record --repo o/r --issue 4 --question which\ port\? --queue '"$Q"' --text "<the owner'"'"'s words>"' ]
   # Its decisions.md line, which that record command ticks (decision-unblock.bats runs it).
   [ "$(cat "$ST/decisions.md")" = "- [ ] #4 which port? — three / five — recommend: three — blocks #4 #5 — meanwhile: what waits on it does not start — asked here (2026-11-08)" ]
   [[ "$output" == *$'Question: which port?\n\nOptions:\n1. three (recommended): slower recovery\n2. five: more load\n\nBlocks: #4 #5'* ]]

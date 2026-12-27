@@ -148,7 +148,7 @@ are asked the same way, after the queue's top one if it unblocks more.
 - **Through the decision session**, when the user named one: `"$D/decision-queue.sh" ask --file
   "$STATE/decisions-queue.md"` sends the top one with `decision.sh send` and marks it asked. The next
   waits until this one is answered. Relay the owner's own words with `decision.sh answer --id rN
-  --from SESSION --said "WORDS"`, quoted exactly, as the session passed them on: never a paraphrase
+  --from SESSION --said "WORDS" --covers "SCOPE" --queue "$STATE/decisions-queue.md"`, quoted exactly, as the session passed them on: never a paraphrase
   or a summary, and `--chose` only when the session says the owner picked an option without words of
   their own. A relayed answer is not the owner's yes to close an issue.
 - **Here**, when no session is named: `ask --here` marks it asked, writes its `decisions.md` line,
@@ -161,7 +161,9 @@ since it was queued. If it is the same decision, drop it from the queue (`mark -
 Then `"$D/decision-queue.sh" mark --file "$STATE/decisions-queue.md" --id qN --answered`, or
 `--dropped --why TEXT` for one nobody needs answered. `record` and `answer` link the issues that waited
 to the decision's issue, add `from-decision` and the line `Decision: <id>` to them, and take `blocked` off where
-nothing else blocks them (`../orchestrate/owner-decisions.md`). They print one line per issue: run the command again
+nothing else blocks them (`../orchestrate/owner-decisions.md`). With `--queue` they also read the decisions that
+are queued and not answered yet: an issue one of them names keeps `blocked`. After a `--dropped`, run the last
+`record` or `answer` for its issues again: it takes off what only that one held. They print one line per issue: run the command again
 where a line says so, and put what it leaves to you (a parent it kept, a link that may mean more) in the next plan.
 
 ## Rules

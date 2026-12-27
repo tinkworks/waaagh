@@ -5,7 +5,7 @@
 #
 # Usage: decision.sh record (--issue N | --new-issue) --text TEXT [--step TEXT]... [--date YYYY-MM-DD]
 #                           [--id rN | --question Q | --all | --none] [--blocks REFS]
-#                           [--label L] [--repo OWNER/REPO] [--dry-run] [--kind scope]
+#                           [--label L] [--repo OWNER/REPO] [--dry-run] [--kind scope] [--queue FILE]...
 #        decision.sh batch [--here] [--file PATH] [--repo OWNER/REPO]
 #        decision.sh default [--issue N] --question Q --default D [--date YYYY-MM-DD] [--file PATH]
 #        decision.sh defaults [--file PATH]
@@ -15,6 +15,7 @@
 #        decision.sh sent
 #        decision.sh answer --id rN --from SESSION (--said WORDS | --chose NAME) --covers SCOPE
 #                           [--open TEXT] [--date YYYY-MM-DD] [--step TEXT]... [--label L] [--dry-run]
+#                           [--queue FILE]...
 #        decision.sh withdraw (--id rN | --issue N --question Q) --why TEXT
 #        decision.sh gone
 #        decision.sh ack --id N --item prompts|hooks|memory [--unchanged] [--note TEXT] [--repo OWNER/REPO]
@@ -110,6 +111,9 @@
 #           - Else a blocked-by link to the decision's issue goes, when that issue is only the decision
 #             ("decision: ..." or labelled `decided`) or this script made the link; and `blocked` goes when
 #             no other open question names it and open-blockers.sh finds no other blocker.
+#           An open question is also one that decision-queue.sh still holds, asked or not: in FILE (--queue), and
+#           in <state root>/triage/*/decisions-queue.md and <state root>/*/triage/decisions-queue.md, where
+#           issue-triage keeps it. While one of these can't be read, no `blocked` and no link comes off.
 #           Closed ones are left alone, and pull requests take no link. Each open one also gets the label
 #           `from-decision` (#847): its work implements a recorded decision. A repository's own name for it
 #           (or for `decided`) is the line "from-decision<TAB>NAME" of labels.tsv in that repository's state
@@ -154,7 +158,7 @@ repo="" issue="" issues="" text="" date="" label=needs-decision file="" dry=no q
 kind="" id="" item="" note="" unchanged=no
 blocks="" meanwhile="" irreversible=no another=no said="" chose="" covers="" still_open="" why="" ask_here=no
 from="" all=no none=no undated=no new_issue=no
-steps=() options=()
+steps=() options=() queues=()
 while (($#)); do
   case "$1" in
     --repo) repo=$2; shift 2 ;;
@@ -188,6 +192,7 @@ while (($#)); do
     --all) all=yes; shift ;;
     --none) none=yes; shift ;;
     --new-issue) new_issue=yes; shift ;;
+    --queue) queues+=("$2"); shift 2 ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "decision.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -226,6 +231,10 @@ case "$cmd" in
   steps) [[ -n "$issues" ]] || usage ;;
   *) usage ;;
 esac
+for o in ${queues[@]+"${queues[@]}"}; do
+  [[ "$cmd" == record || "$cmd" == answer ]] || usage
+  [[ -f "$o" ]] || { echo "decision.sh: --queue: no such file: $o" >&2; exit 2; }
+done
 repo=$(orch_repo "$repo")
 state=$(orch_state_dir "$repo")
 
@@ -590,7 +599,7 @@ question_read() {
 quoted() { printf '%s' "$1" | awk '{ gsub(/\r/, " ") } NR > 1 { printf "\n> " } { printf "%s", $0 }'; }
 
 answer_question() {
-  local words now_said earlier="" earlier_date="" body peer log=$state/decisions.log ids r part before="" n
+  local words now_said earlier="" earlier_date="" body peer log=$state/decisions.log ids r part before="" n open_now
   question_read "$id"
   ids=" $(line_ids "$q_line" | tr '\n' ' ')"
   decision_refs=("$id")
@@ -608,7 +617,8 @@ answer_question() {
     $2 == "relayed" && index(ids, " " substr($4, 4) " ") { l = ($6 == "" ? "-" : $6) "\t" $5 } END { print l }' "$log") || true
   part=$(open_part "$ids")
   if [[ "$q_state" == answered && -n "$earlier" ]]; then
-    n=$(awk -F'\t' -v ids="$ids" '$2 == "relayed" && index(ids, " " substr($4, 4) " ") { n++ } END { print n + 0 }' "$log")
+    # An answer logged twice (its open part came with a rerun) is one answer.
+    n=$(awk -F'\t' -v ids="$ids" '$2 == "relayed" && index(ids, " " substr($4, 4) " ") && $5 != last { n++; last = $5 } END { print n + 0 }' "$log")
     n=$((n - $(L="$q_line" awk 'BEGIN { l = ENVIRON["L"]; print gsub(/ — answered \(/, "", l) }')))
     if [[ -n "$part" && "$earlier" != "$now_said" ]]; then
       # The rest of an answer that left a part open.
@@ -619,6 +629,7 @@ answer_question() {
   fi
   # The same answer again, without --open: what it left open is still open.
   if [[ "$earlier" == "$now_said" && -z "$still_open" ]]; then still_open=$part; fi
+  open_now=$(printf '%s' "$still_open" | tr '\t\r\n' '   ') # as note_answer logs it
   if [[ "$q_state" == answered && -z "$earlier" ]]; then earlier="answered without the decision session, see #$issue"; fi
   if [[ "$q_state" != withdrawn && -n "$earlier" && "$earlier" != "$now_said" ]]; then
     printf 'earlier: %s\nnow: %s\n' "$earlier" "$now_said"
@@ -627,7 +638,7 @@ answer_question() {
   case "$q_state" in
     withdrawn) refuse "$id was withdrawn; if the answer still matters, send the question again" ;;
     answered) echo "already recorded: $id"
-      [[ "$still_open" == "$part" ]] || echo "--open changes nothing: $id is recorded with ${part:-nothing} open"
+      [[ "$open_now" == "$part" ]] || echo "--open changes nothing: $id is recorded with ${part:-nothing} open"
       still_open_note "$part"
       # The id its comment names: a question sent again has two.
       r=$(awk -F'\t' -v ids="$ids" '$2 == "relayed" && index(ids, " " substr($4, 4) " ") { r = substr($4, 4) } END { print r }' "$log")
@@ -653,7 +664,8 @@ answer_question() {
   body+=$'\n\n'"The owner said this to another session, which passed it on. It allows no step that can't be undone or that reaches outsiders, and stands for no permission prompt."
   if [[ -n "$still_open" ]] || { grep '^- \[ \] ' "$state/decisions.md" || true; partial_lines; } |
     L="$q_line" awk -v n="#$issue " 'index($0, n) == 7 && $0 != ENVIRON["L"] { f = 1 } END { exit !f }'; then keep_label=yes; fi
-  [[ -z "$earlier" ]] || noted=yes
+  # Logged already, unless this rerun of a stopped answer is the first to name what is open.
+  [[ -z "$earlier" || "$open_now" != "$part" ]] || noted=yes
   entry=$now_said
   post_comment "$body" || return 0
   awk -F'\t' -v n="issue=$issue" -v ids="$ids" '($2 == "decision" || $2 == "relayed" && !index(ids, " " substr($4, 4) " ")) && $3 == n {
@@ -728,15 +740,30 @@ logged_waiting() {
 }
 
 # open_waits: "REF ISSUE" for each issue in the "blocks" field of a question that is still open, or whose
-# answer has an open part; ISSUE is the one the question is on, "-" for a question without one.
+# answer has an open part; ISSUE is the one the question is on, "-" for a question without one. Then
+# the same for what decision-queue.sh holds, and "! FILE" for a queue that can't be read.
 open_waits() {
-  local l r on
+  queue_waits
   [[ -f "$state/decisions.md" ]] || return 0
+  local l r on
   while IFS= read -r l; do
     on=-
     if [[ "${l:6}" =~ ^(#[0-9]+)\  ]]; then on=${BASH_REMATCH[1]}; fi
     for r in $(waiting_refs "$l"); do echo "$r $on"; done
   done < <(grep -E '^- \[ \] .* — blocks ' "$state/decisions.md" || true; partial_lines)
+}
+
+queue_waits() {
+  local root f out
+  orch_state_root_into root
+  for f in ${queues[@]+"${queues[@]}"} "$root"/triage/*/decisions-queue.md "$root"/*/triage/decisions-queue.md; do
+    [[ -f "$f" ]] || continue
+    if out=$(orch_run decision-queue.sh waits --file "$f" 8>&-); then
+      R="$repo#" awk 'NF { for (i = 1; i <= 2; i++) if (index($i, ENVIRON["R"]) == 1) $i = substr($i, length(ENVIRON["R"])); print $1, $2 }' <<<"$out"
+    else
+      echo "! $f"
+    fi
+  done
 }
 
 # read_decision: the decision's issue as REST has it in d_info ("" when it can't be read), and what
@@ -754,11 +781,12 @@ read_decision() {
 #   said also names what is left for a person: this never replaces a parent, and never drops a
 #   blocked-by link that may mean more than the answer.
 link_decision() {
-  local r=$1 d="#$issue" id parent deps='[]' dep=no closed_dep=no on others="" own=no list rc=0 kept=""
+  local r=$1 d="#$issue" id parent deps='[]' dep=no closed_dep=no on others="" own=no list rc=0 kept="" unread
   [[ "$wrp" == "$repo" ]] || d="$repo#$issue"
   if [[ "$wrp#$wn" == "$repo#$issue" ]]; then own=yes said="the decision is on it"; fi
   if jq -e 'has("pull_request")' <<<"$info" >/dev/null; then said="a pull request, which takes no link"; return 0; fi
   on=$(awk -v r="$r" '$1 == r { print $2 }' <<<"$waits")
+  unread=$(sed -n 's/^! //p' <<<"$waits" | awk '!seen[$0]++ { printf "%s%s", (n++ ? ", " : ""), $0 }')
   if [[ "$own" == no ]]; then
     if [[ -z "$d_info" ]]; then said="not linked: #$issue could not be read; run this again"; return 0; fi
     if jq -e 'has("pull_request")' <<<"$d_info" >/dev/null; then said="not linked: #$issue is a pull request"; return 0; fi
@@ -784,6 +812,8 @@ link_decision() {
       fi
       said+="; blocked by $d"
       [[ "$d_state" != closed ]] || said+=", which is closed"
+    elif [[ "$dep" == yes && "$d_state" != closed && -n "$unread" ]]; then
+      said+="; still blocked by $d"
     elif [[ "$dep" == yes && "$d_state" != closed ]]; then
       if [[ "$d_own" == yes ]] || grep -qE "^[^"$'\t'"]+"$'\t'"blocked-by"$'\t'"issue=$issue"$'\t'"$r\$" "$state/decisions.log"; then
         link_write DELETE "repos/$wrp/issues/$wn/dependencies/blocked_by/$d_id" ||
@@ -794,10 +824,13 @@ link_decision() {
       fi
     fi
   fi
-  others=$(awk 'NF && !seen[$0]++' <<<"$on" | tr '\n' ' ')
+  others=$(awk 'NF && !seen[$0]++ { print ($0 == "-" ? "a question without an issue" : $0) }' <<<"$on" | tr '\n' ' ')
   if [[ -n "$others" ]]; then
-    others=${others% }
-    said+="; still waits for an answer on ${others//-/a question without an issue}"
+    said+="; still waits for an answer on ${others% }"
+    return 0
+  fi
+  if [[ -n "$unread" ]]; then
+    said+="; what else it waits for could not be read, so nothing is unblocked: fix $unread and run this again"
     return 0
   fi
   jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null || return 0

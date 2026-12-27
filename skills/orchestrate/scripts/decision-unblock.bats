@@ -255,6 +255,47 @@ issue edit 35 --repo o/r --add-label from-decision" ]
   [[ "$output" == *"could not be marked blocked by #12; run this again"* ]]
 }
 
+@test "blocked stays while a queued decision that nobody has asked yet names the issue (#848)" {
+  name_it
+  dq add --repo o/r --question "which retry cap?" --option "three: x" --option "five: y" --blocks "#31 #32" --issue 14 >/dev/null
+  dq add --repo o/r --question "which log level?" --option "info: x" --option "debug: y" --blocks "#31" --issue 15 >/dev/null
+  dq add --repo o/my-app --question "which name?" --option "a: x" --option "b: y" --blocks "o/r#31" --issue 3 >/dev/null
+  echo '[{"name":"blocked"}]' >"$FX/labels-32"
+  dq ask >/dev/null
+  run ans r1 three all --queue "$Q"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\n- #31: sub-issue of #14; still waits for an answer on #15 o/my-app#3\n'* ]]
+  # The answered question itself is still "asked" in the queue: it holds nothing.
+  [[ "$output" == *$'\n- #32: sub-issue of #14; `blocked` removed\n'* ]]
+  grep -q '"blocked"' "$FX/labels-31"
+  dq mark --id q1 --answered >/dev/null
+  dq mark --id q3 --dropped --why "no app" >/dev/null
+  dq ask >/dev/null
+  run ans r2 info all --queue "$Q"
+  [[ "$output" == *'- #31: keeps its parent o/r#14, so it is no sub-issue of #15; `blocked` removed'* ]]
+}
+
+@test "issue-triage's queues in the state folder are read without --queue, and an unreadable one unblocks nothing (#848)" {
+  for Q in "$ORCHESTRATE_STATE_DIR/triage/o/decisions-queue.md" "$ST/triage/decisions-queue.md"; do
+    dq add --repo o/r --question "which port?" --option "a: x" --option "b: y" --blocks "#31" --issue 15 >/dev/null
+    line "#31"
+    rec
+    [[ "$output" == *'- #31: sub-issue of #12; still waits for an answer on #15'* ]]
+    rm "$Q"
+  done
+  echo "not a decision" >"$Q"
+  echo "decision: cap" >"$FX/title-12"; echo 1012 >"$FX/deps-31"
+  rec
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"- #31: sub-issue of #12; still blocked by #12; what else it waits for could not be read, so nothing is unblocked: fix $Q and run this again"* ]]
+  held 31
+  rm "$Q"
+  rec
+  [[ "$output" == *'no longer blocked by #12; `blocked` removed'* ]]
+  run d record --issue 12 --text three --queue "$Q"
+  [ "$status" -eq 2 ]
+}
+
 # partial: r1 on #14, which #32 waits for, answered for staging only.
 partial() {
   name_it
@@ -331,6 +372,28 @@ held() { grep -q '"blocked"' "$FX/labels-$1" && [ -s "$FX/deps-$1" ]; }
   [ "$(jq length "$FX/labels-14")" -eq 0 ]
   run ans r1 "b" production
   [[ "$output" == "already recorded: r1"* ]]
+}
+
+@test "an open part named only by the rerun of a stopped answer is kept, and holds the work back (#848)" {
+  name_it
+  echo '[{"name":"blocked"}]' | tee "$FX/labels-32" >"$FX/labels-14"
+  d send --issue 14 --question "which host?" --option "a: x" --option "b: y" --blocks "#32" --meanwhile m >/dev/null
+  cp "$ST/decisions.md" "$BATS_TEST_TMPDIR/md"
+  # The first run stopped after its comment: the line is still open, and nothing was unblocked.
+  ans r1 "a, for now" staging >/dev/null
+  cp "$BATS_TEST_TMPDIR/md" "$ST/decisions.md"; echo '[{"name":"blocked"}]' >"$FX/labels-32"
+  run ans r1 "a, for now" staging --open $'production\nand more'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"still waits for an answer on #14"* ]]
+  held 32
+  before=$(writes) md=$(cat "$ST/decisions.md")
+  run ans r1 "a, for now" staging --open $'production\nand more'
+  [[ "$output" == *"already recorded: r1"* && "$output" != *"changes nothing"* ]]
+  held 32
+  [ "$(writes)" = "$before" ]
+  [ "$(cat "$ST/decisions.md")" = "$md" ]
+  run ans r1 b production
+  [[ "$output" == *'`blocked` removed'* ]]
 }
 
 @test "record settles the open part of an answer, and a rerun changes nothing (#848)" {

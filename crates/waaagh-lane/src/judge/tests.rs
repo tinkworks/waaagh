@@ -238,6 +238,10 @@ fn what_the_corpus_found_stays_found() {
         ("find @/wt -exec echo -mindepth 1 \\; -exec rm -rf {} +", "ask ls-rm-lane-root"),
         ("find ~ -name x -exec rm {} \\;", "deny ls-protected"),
         ("find sub -name x -exec mv {} {}.bak \\;", "pass"),
+        // -name looks at the last part of the start as it is written.
+        ("find @/out/.. -name x -exec rm -rf {} +", "deny ls-protected"),
+        ("find sub/../sub -name t -exec rm -rf {} +", "pass"),
+        ("find ../wt -name 'wt*' -exec rm -rf {} +", "ask ls-rm-lane-root"),
         ("find sub -execdir mv ./{}.tmp ./{} \\;", "pass"),
         ("find sub -execdir cp {} ../../../home/.ssh/ \\;", "guard ls-find-sh"),
         ("cat l | xargs -I{} git -C {} reset --hard", "ask ls-xargs-git"),
@@ -460,7 +464,7 @@ fn what_the_review_found_stays_found() {
     assert!(matches!(edit(&format!("{}/state/lane-safety/model.json", w.root), &at, &p), Verdict::Deny(_)));
 }
 
-/// The review of cace053, the same rule in the other hook: a copy is plain only when every name it
+/// What a review of the same rule in the other hook found: a copy is plain only when every name it
 /// writes is surely known.
 #[test]
 fn a_copy_with_a_name_in_doubt_is_asked() {

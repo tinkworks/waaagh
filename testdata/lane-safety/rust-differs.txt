@@ -37,7 +37,6 @@
 (lane) `find ./ -exec rm -rf {} +`: expected allow, got deny
 (lane) `find <lane> -exec env -S 'cp x y' \;`: expected ask, got deny
 (lane) `find <lane> -type d -empty -exec rmdir {} \;`: expected deny, got allow
-(lane) `find build/.. -name x -exec rm -rf {} +`: expected allow, got deny
 (lane) `find many -exec sh -c 'rm -rf "$1"/x' _ {} \;`: expected ask, got deny
 (lane) `fish x.fish`: expected allow, got deny
 (lane) `function f`: expected allow, got deny
@@ -59,6 +58,5 @@
 (main) `HOME=/; rm -rf ~/etc`: expected ask, got deny
 (main) `bash -c 'rm -rf /tmp/x/1 2>/dev/null'`: expected ask, got allow
 (main) `cat l | xargs direnv exec . rm -rf ~`: expected deny, got ask
-(main) `rm -rf /var/folders/zz/x/build-* 2>/dev/null`: expected allow, got ask
 (main) `rm -rf {hm/.ssh,'{'}`: expected ask, got allow
 (main) `unlink /tmp/x/1 2>/dev/null`: expected ask, got allow

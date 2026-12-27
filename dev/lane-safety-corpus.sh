@@ -115,7 +115,7 @@ fi
 [[ -z "$private" ]] || die "--private goes with --harvest"
 
 [[ -f "$corpus" ]] || die "no such file: $corpus"
-work=$(mktemp -d)
+work=$(mktemp -d "${WAAAGH_CORPUS_DIR:-${TMPDIR:-/tmp}}/lane-corpus.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 work=$(cd "$work" && pwd)
 if [[ -n "$rev" ]]; then

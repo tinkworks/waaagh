@@ -71,8 +71,11 @@ impl Judge<'_> {
                     let known = p.trim_matches('*');
                     !known.is_empty()
                         && !known.contains(['*', '?', '[', '\\'])
-                        && starts.iter().all(|s| !s.text.as_deref().unwrap_or("/").to_lowercase().contains(&known.to_lowercase()))
-                        && at.cwds.iter().all(|c| !c.to_lowercase().contains(&known.to_lowercase()))
+                        && starts.iter().all(|s| {
+                            // It looks at the start's last part as written: `.` for `.`, `..` for `a/..`.
+                            let last = s.text.as_deref().filter(|_| !s.glob).and_then(|t| t.trim_end_matches('/').rsplit('/').next());
+                            last.is_some_and(|l| !l.is_empty() && !l.to_lowercase().contains(&known.to_lowercase()))
+                        })
                 }),
                 Some("-type") => {
                     value.is_some_and(|t| t != "d" && !t.contains(','))

@@ -682,8 +682,8 @@ impl Run<'_> {
                 return None;
             } else {
                 relative = true;
-                let froms: Vec<String> = self.cwds.iter().chain(&out).cloned().collect();
-                out.extend(froms.iter().map(|b| path::norm(&text, b)));
+                let starts: Vec<String> = self.cwds.iter().chain(&out).cloned().collect();
+                out.extend(starts.iter().map(|b| path::norm(&text, b)));
             }
         }
         Some(out)

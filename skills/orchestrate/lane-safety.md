@@ -488,14 +488,14 @@ and the binary follows; the rest are commands that cannot be read.
   ([alert-model.md](../../docs/alert-model.md)).
 - **A command that names the guard itself** (`waaagh lane guard 'COMMAND'`) is judged by the command in it. After
   a `cd` out of the worktree or a change to a variable the guard reads (`$HOME`, `$PATH`, `$WAAAGH_*`) it is asked about.
-- **The hook's own records** (`<state root>/lane-safety`: questions, answers, the model) are the owner's: a shell
-  write or deletion there asks, an edit tool is refused, and so asks `waaagh lane alerts mark`.
+- **The hook's own records** (the `lane-safety` folder of the state root: questions, answers, the model) are the owner's: a shell
+  write or deletion there asks, an edit tool is refused, and marking an answer from a shell asks too.
 - **Still asked:** a deletion or write outside the worktree the hook can name, a silenced or
   backgrounded deletion or kill, code from a pipe or a command's output, and an unread command that
   names a device, Simulator, `curl`, `wget` or a tool with a sandbox of its own (`swift build`,
   `xcodebuild`, `bazel`): sandboxes do not nest.
 
-Not seen: a write to a path from a variable the command never sets (`echo x >> "$F"`), which passes as it
+Not seen: a write to a path from a variable the command never sets, which passes as it
 does in the script; every text the command itself gives the variable is judged.
 
 What the guard does not do: it knows deletion tools by their file, so a copy of `rm` under another

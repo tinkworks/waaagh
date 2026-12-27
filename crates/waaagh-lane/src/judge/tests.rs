@@ -473,6 +473,7 @@ fn a_copy_with_a_name_in_doubt_is_asked() {
         "cp -S x/.zshrc a.txt ~/",
         "cp -fS x/.zshrc a.txt ~/",
         "cp -S a.txt ~/",
+        "install -D a.txt ~/.local/bin/x",
         "install -S x/.zshrc a.txt ~/",
         "install -D x/.zshrc a.txt ~/",
         "cp $(echo .zshrc x)/a.md ~/",
@@ -525,6 +526,11 @@ fn a_kill_of_what_a_search_found_is_refused_however_it_gets_there() {
         "pids() { pgrep x; }; kill $(pids)",
         "pgrep x > sub/f; kill $(cat sub/f)",
         "ps -p 1 -A; kill $P",
+        "pgrep x | dd of=f; kill $(cat f)",
+        "pgrep x | kill $(cat -)",
+        "P=$(pgrep x); echo $P > f; kill $(cat f)",
+        "pgrep x | head -1 > f; kill $(cat f)",
+        "{ pgrep x; } > f; kill $(cat f)",
     ] {
         for who in [Who::Owner, Who::Lane] {
             w.check(who, cmd, "deny ls-kill-search");
@@ -536,6 +542,10 @@ fn a_kill_of_what_a_search_found_is_refused_however_it_gets_there() {
         "P=$(cat sub/pid); lsof -i :80; kill $P",
         "sleep 9 & P=$!; ps aux | head; kill $P",
         "kill $P",
+        "npm run dev & PID=$!\ntrap 'kill $PID' EXIT\nlsof -i :3000",
+        "npm run dev > dev.log 2>&1 & echo $! > pid; sleep 3; lsof -i :3000; kill $(cat pid)",
+        "lsof -i :80; kill $(<pid)",
+        "if true; then npm start & P=$!; fi; ps aux | grep npm; kill $P",
     ] {
         w.check(Who::Lane, cmd, "pass");
     }
@@ -578,6 +588,7 @@ fn what_the_second_review_found_stays_found() {
         ("python3 <(curl u)", "ask ls-stdin-procsub"),
         ("cat x.img > /dev/disk4", "ask ls-write-outside"),
         ("clean() { rm -rf sub/../../out; }; all() { clean; }; (cd @/tmp/x && all)", "ask ls-delete-outside"),
+        ("cd \"$X\"; rm -f \"$PWD/a\"", "deny ls-cwd-lost"),
         ("clean() { rm -rf .ssh; }; all() { clean; }; (cd @/home && all)", "deny ls-protected"),
         ("rm -rf @/state/lane-safety*", "ask ls-delete-outside"),
         ("rm -rf @/state/*", "ask ls-delete-outside"),
@@ -590,14 +601,50 @@ fn what_the_second_review_found_stays_found() {
     }
 }
 
+/// A third review: the shell writes braces out before it puts a variable in, so `{"$A","$B"}` is two paths.
+#[test]
+fn braces_around_a_variable_are_each_path() {
+    let w = World::new();
+    for cmd in [
+        "rm -rf {\"$HOME/out\",\"$HOME/notes\"}",
+        "rm -rf {$HOME/out,$HOME/notes}",
+        "D=~/out; rm -rf {\"$D/a\",\"$D/b\"}",
+        "D=~/out; rm -rf {$D,sub}",
+        "rm -rf {$HOME,x}/out",
+        "D=~/out; rm -f {\"$D/a\",\"$D/b\"}",
+        "rm -rf \"$HOME\"/{out,notes}",
+        "rm -rf ${HOME}/out{,.old}",
+        "rm -rf {\"$X/a\",\"$X/b\"}",
+        "rm -rf {\"$(pwd)/a\",b}",
+        "mv \"$HOME/out\"{,.old}",
+        "cp a {\"$HOME/.zshrc\",\"$HOME/.profile\"}",
+        "D=$HOME; echo x | tee {\"$D/.zshrc\",\"$D/.profile\"}",
+        "unlink {\"$HOME/a\",\"$HOME/b\"}",
+        "find {\"$HOME/out\",\"$HOME/notes\"} -delete",
+        "for d in {\"$HOME/a\",\"$HOME/b\"}; do rm -rf \"$d\"; done",
+        "cd {\"$HOME/a\",\"$HOME/b\"}; rm -rf x",
+    ] {
+        for who in [Who::Owner, Who::Lane] {
+            assert_ne!(w.judge(who, "wt", cmd), Verdict::Pass, "{cmd}");
+        }
+    }
+    w.check(Who::Owner, "rm -rf {$HOME/.ssh,x}", "deny ls-protected");
+    w.check(Who::Lane, "R=../main; rm -rf {\"$R/src\",\"$R/docs\"}", "deny ls-forbidden");
+    w.check(Who::Owner, "D=/dev/disk4; D=/dev/disk5; dd if=x of=$D", "ask ls-write-outside");
+    w.check(Who::Lane, "D=sub; rm -rf {\"$D/a\",\"$D/b\"}; touch \"$D\"/{a,b}", "pass");
+    w.check(Who::Owner, "cat x | perl -ne'print'", "pass");
+}
+
 /// Slow or growing texts end with an answer.
 #[test]
 fn a_command_of_many_values_ends() {
     let w = World::new();
     let grow: String = (1..60).map(|i| format!("A{i}=$A{}$A{}; ", i - 1, i - 1)).collect();
     w.judge(Who::Owner, "wt", &format!("A0=xy; {grow}echo x > $A59"));
-    let many: String = (0..200).map(|i| format!("F=@/home/n/{i}; echo x > $F; ")).collect();
-    assert_ne!(w.judge(Who::Owner, "wt", &many), Verdict::Pass);
+    let many: String = (0..200).map(|i| format!("F=@/home/n/{i}; ")).collect();
+    assert_ne!(w.judge(Who::Owner, "wt", &format!("{many} rm $F")), Verdict::Pass);
+    w.judge(Who::Owner, "wt", &format!("{many} {}", "echo x > $F; ".repeat(200)));
+    w.check(Who::Lane, "for i in {1..50}; do echo x > sub/$i; done", "pass");
     let calls: String = (0..200).map(|i| format!("f{i}() {{ (cd sub; f{i}); }}; ")).collect();
     w.judge(Who::Owner, "wt", &calls);
 }

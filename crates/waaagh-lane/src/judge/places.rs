@@ -267,7 +267,6 @@ impl Judge<'_> {
             if v.lost {
                 self.cwd_lost(v, what);
             }
-            self.too_many(v, what);
             for t in v.maybe.iter().take(MAX_GIVEN) {
                 if !self.seen.insert(format!("{what}\0{t}\0{}", at.cwds.join("\0"))) {
                     continue;
@@ -325,6 +324,10 @@ impl Judge<'_> {
         let Some(text) = v.text.clone() else {
             if v.moved {
                 self.find("ls-vars-moved", Weight::Ask, format!("{what} {}: the command changed a variable the shell itself uses", v.show));
+            }
+            if v.lost {
+                self.cwd_lost(v, what);
+                return;
             }
             // In a lane each text its variables were given; the owner's runs under the guard.
             if self.places.known_lane || self.places.agent {

@@ -505,8 +505,10 @@ impl Judge<'_> {
             }
             "dd" => {
                 for v in args {
-                    if let Some(f) = v.text.as_deref().and_then(|t| t.strip_prefix("of=")) {
-                        self.write(&Val::known(f), at, "dd");
+                    let file = |t: &String| t.strip_prefix("of=").map(str::to_owned);
+                    if v.show.starts_with("of=") {
+                        let maybe = v.maybe.iter().filter_map(file).collect();
+                        self.write(&Val { text: v.text.as_ref().and_then(file), maybe, ..v.clone() }, at, "dd");
                     }
                 }
             }
@@ -577,7 +579,11 @@ impl Judge<'_> {
                     self.in_place(n, args, at);
                 }
                 let bare = args.iter().all(|v| v.starts("-"))
-                    && !args.iter().any(|v| ["-c", "-e", "-m", "-p", "-V", "-v", "-l", "-h", "--"].iter().any(|f| v.starts(f)));
+                    && !args.iter().any(|v| {
+                        ["-V", "-v", "-l", "-h", "--"].iter().any(|f| v.starts(f))
+                            // Its code or module is an operand: `-c`, `-ne'print'`.
+                            || v.text.as_deref().is_some_and(|t| t.contains(['c', 'e', 'E', 'm', 'p', 'r']))
+                    });
                 if bare && at.stdin.as_ref().is_none_or(|s| s.output) && (at.piped_in || at.stdin.is_some()) {
                     self.find("ls-stdin-pipe", Weight::Code, format!("{cmd} runs what it reads from another command as code"));
                 }
@@ -739,8 +745,10 @@ impl Judge<'_> {
             (Some(d), all) => (all.to_vec(), Some(d.clone())),
             (None, [one]) if cmd == "ln" => (vec![*one], Some(Val::known("."))),
             (None, [from @ .., last]) if !from.is_empty() => (from.to_vec(), Some((*last).clone())),
-            // `cp -S a ~/x`: the option takes a value in GNU's and none in the Mac's.
-            (None, [last]) if args.iter().any(|v| v.starts("-S")) => (Vec::new(), Some((*last).clone())),
+            // `cp -S a ~/x`, `install -D a ~/x`: the option takes a value in one of GNU's and the Mac's.
+            (None, [last]) if args.iter().any(|v| v.starts("-S") || cmd == "install" && (v.starts("-D") || v.starts("-T"))) => {
+                (Vec::new(), Some((*last).clone()))
+            }
             _ => return,
         };
         let links = cmd == "ln"
@@ -983,9 +991,12 @@ impl Judge<'_> {
         if sub == "worktree" && has(&["remove"]) {
             self.quiet(at, "git worktree remove", false);
         }
-        let dry = rest
-            .iter()
-            .any(|v| v.is("--dry-run") || v.text.as_deref().is_some_and(|t| t.starts_with('-') && !t.starts_with("--") && t.contains('n')));
+        let dry = rest.iter().any(|v| {
+            v.is("--dry-run")
+                || v.text
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with('-') && !t.starts_with("--") && t.split('e').next().is_some_and(|t| t.contains('n')))
+        });
         if sub == "clean" && !dry {
             if elsewhere || dirs.cwds.is_empty() {
                 self.find(

@@ -70,6 +70,7 @@ pub fn judge(text: &str, cwd: &str, places: &Places) -> Verdict {
         fed: false,
         listed: false,
         listed_file: false,
+        inherit: HashMap::new(),
         seen: HashSet::new(),
         start: cwd.to_owned(),
     };
@@ -235,7 +236,9 @@ pub(crate) struct Judge<'a> {
     guard_env: bool,
     /// The script being read may have a pipe as its stdin.
     fed: bool,
-    /// The command lists processes, and also writes a file: what a PID it does not name may be.
+    /// Variables a handler (`trap`) sees that hold a process this command started or recorded.
+    inherit: HashMap<String, Var>,
+    /// The command lists processes, and may write what it found to a file.
     listed: bool,
     listed_file: bool,
     /// What was judged as a text some variable may have, with where: once is enough.
@@ -477,13 +480,17 @@ impl Judge<'_> {
             self.find("ls-subst", Weight::Unread, format!("the command holds {what}, which the hook does not read"));
         }
         self.listed |= script.cmds.iter().any(tools::lists);
-        self.listed_file |= script.cmds.iter().any(|c| {
-            tools::program(c).as_deref() == Some("tee")
-                || c.redirects.iter().any(|r| r.kind == RedirKind::Write && r.target.literal().as_deref() != Some("/dev/null"))
-        });
         let names = Names::of(&script);
         self.guard_env |= names.blind || names.count.keys().any(|n| guard_reads(n));
         let calls = |c: &Cmd| tools::program(c).is_some_and(|n| script.functions.iter().any(|(f, _)| f.eq_ignore_ascii_case(&n)));
+        let made = |c: &Cmd| {
+            let part = |w: &Word| w.pieces.iter().any(|p| matches!(p, Piece::Sub { .. } | Piece::Part(_)));
+            tools::lists(c) || c.piped_in || c.closes.is_some() || calls(c) || c.words.iter().any(part)
+        };
+        self.listed_file |= script.cmds.iter().any(|c| {
+            matches!(tools::program(c).as_deref(), Some("tee" | "dd"))
+                || made(c) && c.redirects.iter().any(|r| r.kind == RedirKind::Write && r.target.literal().as_deref() != Some("/dev/null"))
+        });
         let mut run = Run {
             cds: (0..).zip(&script.cmds).filter(|(_, c)| tools::program(c).is_some_and(|n| changes_dir(&n))).map(|(i, _)| i).collect(),
             callers: script
@@ -495,7 +502,7 @@ impl Judge<'_> {
                 .collect(),
             names,
             script: &script,
-            vars: HashMap::new(),
+            vars: std::mem::take(&mut self.inherit),
             given: HashMap::new(),
             search: script.cmds.iter().any(|c| (c.piped_out || c.scope.iter().any(|s| s.sub)) && searches(c)),
             cwds,
@@ -564,13 +571,17 @@ impl Judge<'_> {
             self.guard_env |= guard_reads(name);
         }
         let vals = run.values(&cmd.words, self.places);
+        self.listed_file |= vals.iter().any(|v| v.search) && cmd.redirects.iter().any(|r| r.kind == RedirKind::Write);
         self.shell_builtin(run, cmd, &vals);
         if vals.first().is_some_and(|v| v.is("trap")) {
             // The handler runs later, wherever the shell is then.
             at.cwds = Run::also(at.cwds, run.moves(i, &cmd.scope, None, self.places));
+            let own = |v: &Var| Var { val: Val { own_pid: v.val.own_pid, kept: v.val.kept, ..Val::default() }, scope: Vec::new() };
+            self.inherit = run.vars.iter().filter(|(_, v)| v.val.own_pid || v.val.kept).map(|(n, v)| (n.clone(), own(v))).collect();
         }
         let git_env = self.git_env || run.names.blind || run.names.count.keys().any(|n| n.starts_with("GIT_"));
         self.command(&vals, &at, git_env);
+        self.inherit.clear();
         if !tools::reads(&vals) {
             run.reads_only = false;
         }
@@ -828,8 +839,9 @@ impl Run<'_> {
         val.many |= value.is_none();
         if !once || !sure {
             val.text = None;
-            val.own_pid = false;
         }
+        // One that may not have been set names no other process.
+        val.own_pid &= once;
         self.vars.insert(name.to_owned(), Var { val, scope: cmd.scope.clone() });
     }
 
@@ -865,7 +877,7 @@ impl Run<'_> {
     fn values(&self, words: &[Word], places: &Places) -> Vec<Val> {
         let mut out = Vec::new();
         for w in words {
-            match (word_braced(w), brace_text(w)) {
+            match (word_braced(w), self.brace_text(w, places)) {
                 (false, _) => {
                     let v = self.value(w, places);
                     // An unquoted value with spaces is several words in bash and one in zsh: both are
@@ -885,14 +897,37 @@ impl Run<'_> {
                     out.push(v);
                 }
                 (true, Some(text)) => match braces(&text) {
-                    Some(all) => out.extend(all.into_iter().map(|t| self.value(&brace_word(&t), places))),
-                    None => out.push(Val { show: w.show(), many: true, ..Val::default() }),
+                    Some(all) => {
+                        let literal = w.literal().is_some();
+                        out.extend(all.into_iter().map(|t| Val { literal, ..self.value(&brace_word(&t), places) }));
+                    }
+                    None => out.push(Val { many: true, ..self.value(w, places) }),
                 },
-                // A variable beside the braces.
-                _ => out.push(Val { show: w.show(), ..self.value(w, places) }),
+                // A part of it is not known.
+                _ => out.push(Val { many: true, ..self.value(w, places) }),
             }
         }
         out
+    }
+
+    /// `w` as one text, its quoted letters and its variables' values set apart, which the shell puts in
+    /// after the braces; `None` when a part of it is not known.
+    fn brace_text(&self, w: &Word, places: &Places) -> Option<String> {
+        let mut out = String::new();
+        for p in &w.pieces {
+            let value = match p {
+                Piece::Plain(t) => {
+                    out.push_str(t);
+                    continue;
+                }
+                Piece::Quoted(t) => t.clone(),
+                // An unquoted value's blanks and globs would count.
+                Piece::Var(n) => self.lookup(n, places).text.filter(|t| !t.contains([' ', '\t', '\n', '*', '?', '[']))?,
+                _ => return None,
+            };
+            out.extend(value.chars().map(|c| QUOTED.iter().find(|(q, _)| *q == c).map_or(c, |(_, m)| *m)));
+        }
+        Some(out)
     }
 
     fn value(&self, word: &Word, places: &Places) -> Val {
@@ -966,10 +1001,14 @@ impl Run<'_> {
                             .and_then(|w| w.into_iter().next());
                         val.cat = match (one.words.as_slice(), one.redirects.as_slice()) {
                             ([cat, file], _) if cat.literal().as_deref() == Some("cat") => {
-                                val.kept = true;
+                                // Not what is piped to it.
+                                val.kept = !file.literal().is_some_and(|f| f == "-" || f.starts_with("/dev/"));
                                 if one.redirects.is_empty() { self.value(file, places).text } else { None }
                             }
-                            ([], [r]) if r.kind == RedirKind::Read => self.value(&r.target, places).text,
+                            ([], [r]) if r.kind == RedirKind::Read => {
+                                val.kept = true;
+                                self.value(&r.target, places).text
+                            }
                             _ => None,
                         };
                     }
@@ -990,7 +1029,8 @@ impl Run<'_> {
                 Piece::Unknown => add(None),
             }
         }
-        val.text = text.filter(|t| t.len() <= MAX_TEXT);
+        // Braces around a variable, `{"$A","$B"}`: `values` writes them out.
+        val.text = text.filter(|t| t.len() <= MAX_TEXT && !word_braced(word));
         if val.text.is_none() {
             val.maybe = self.maybe(word, places);
         }
@@ -999,6 +1039,9 @@ impl Run<'_> {
 
     /// The texts `word` may have, when each variable in it was only given known ones.
     fn maybe(&self, word: &Word, places: &Places) -> Vec<String> {
+        if word_braced(word) {
+            return Vec::new();
+        }
         let mut out = vec![String::new()];
         for (i, p) in word.pieces.iter().enumerate() {
             let parts = match p {
@@ -1048,20 +1091,7 @@ const QUOTED: &[(char, char)] = &[
     ('.', '\u{E007}'),
 ];
 
-/// `w` as one text, its quoted letters set apart; `None` when a part of it is not known.
-fn brace_text(w: &Word) -> Option<String> {
-    let mut out = String::new();
-    for p in &w.pieces {
-        match p {
-            Piece::Plain(t) => out.push_str(t),
-            Piece::Quoted(t) => out.extend(t.chars().map(|c| QUOTED.iter().find(|(q, _)| *q == c).map_or(c, |(_, m)| *m))),
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
-/// The word a text of [`brace_text`] is.
+/// The word a text of [`Run::brace_text`] is.
 fn brace_word(t: &str) -> Word {
     let mut pieces: Vec<Piece> = Vec::new();
     for c in t.chars() {

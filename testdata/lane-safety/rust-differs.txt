@@ -45,7 +45,6 @@
 (lane) `ls | xargs sh`: expected allow, got deny
 (lane) `make; cd <lane>; (true); rm -rf build`: expected deny, got allow
 (lane) `make; cd <lane>; cd sub; rm -rf build`: expected deny, got allow
-(lane) `rm -f $X/{a,b}`: expected deny, got allow
 (lane) `rm -f out/*#`: expected deny, got allow
 (lane) `rm -rf <lane>/[q]z/x <lane>/src/*.o`: expected allow, got deny
 (lane) `touch out/{1..99999999999}`: expected deny, got allow

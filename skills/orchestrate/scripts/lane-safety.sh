@@ -1279,14 +1279,15 @@ owner_place() {
 # run, or run again after WORD is written (`cd ~/.claude; [ -d t ] && cd t; echo x >settings.json`);
 # the cd tracking follows one path through these. So a relative word counts with at most one cd in the
 # whole command, and with one, no loop, function or trap in it. Counted in the text, once per call: a cd
-# in a string counts too.
+# in a string counts too. A word spelled out from a variable (own_pwd, check_write) is relative when the
+# command names the working directory (`"$PWD/x"`, `D=$PWD`, `D=$(pwd)`), and so is `~+/x`.
 own_cds=""
 own_there() {
   local w=$1 rest n=0
-  [[ "$w" != /* && "$w" != \~* && "$w" != '$HOME'* && "$w" != '${HOME}'* ]] || return 0
+  [[ "${own_pwd:-no}" == yes || "$w" != /* && "$w" != \~ && "$w" != \~/* && "$w" != '$HOME'* && "$w" != '${HOME}'* ]] || return 0
   if [[ -z "$own_cds" ]]; then
     own_cds=sure rest=$whole_cmd
-    while [[ "$rest" =~ (^|[^A-Za-z0-9_./=-])(cd|chdir|pushd|popd)([^A-Za-z0-9_./=-](.*))?$ ]]; do
+    while ((n < 2)) && [[ "$rest" =~ (^|[^A-Za-z0-9_./=-])(cd|chdir|pushd|popd)([^A-Za-z0-9_./=-](.*))?$ ]]; do
       n=$((n + 1)) rest=${BASH_REMATCH[4]}
     done
     if ((n > 0)) && [[ "$whole_cmd" =~ (^|[^A-Za-z0-9_./-])(for|while|until|repeat|function|foreach|trap)[[:space:]] || "$whole_cmd" == *'()'* ]]; then own_cds=no; fi
@@ -1928,6 +1929,7 @@ del_ok() {
 # check_write WORD BASE WHAT: a file a shell command writes (lane mode only). A brace expansion is
 # judged word by word, a zsh glob refused (pre_words); the literal word is judged first and, when it
 # passes, a glob anywhere in it is expanded within bounds and every match judged as well (#384).
+own_seen=""
 check_write() {
   [[ "$1" == /dev/* || -z "$1" ]] || line_dw=yes
   [[ -n "$lane" || ${#forbid[@]} -gt 0 ]] || return 0
@@ -1948,7 +1950,8 @@ check_write() {
   fi
   # A variable the hook cannot spell out is no path it can judge; one a literal assignment set is
   # judged by its value, as check_delete judges it (`X=../x; echo y > "$X"`, #490).
-  local ww s
+  local ww s own_pwd=${own_pwd:-no}
+  if [[ "$w" == *'$'* && "$w" != '$HOME'* && "$w" != '${HOME}'* && "$whole_cmd" == *[Pp][Ww][Dd]* ]]; then own_pwd=yes; fi
   if subst_word "$w" "$base"; then ww=$sw
   elif s=$(subst_var "$w"); then ww=$s
   else
@@ -1962,12 +1965,20 @@ check_write() {
     local vals=()
     for ((k = 0; k < ${#var_names[@]}; k++)); do [[ "${var_names[k]}" != "$name" ]] || vals+=("${var_vals[k]}"); done
     ((${#vals[@]} < 2)) || for k in "${vals[@]}"; do judge_write "$k$rest" "$base" "$what $w"; done
-    # In the owner's session every value written out for it, also one a condition may skip.
-    if [[ -n "$lane" ]] && ! is_known; then
+    # In the owner's session every value the text gives it, also one a condition may skip: up to the
+    # first quote or blank, and with its quoted parts whole (a quote may also end a sh -c script). One
+    # that names a variable is judged by that one's value (`F=$B/x`), one step deep. Each once.
+    if [[ -n "$lane" && "${own_deep:-no}" == no ]] && ! is_known; then
+      local own_deep=yes plain="[^][:space:];&|()\"'\`]"
+      mk="${#denies}.${#asks}"
       while IFS= read -r k; do
-        k=${k#*=}; k=${k#[\"\']}
-        [[ -z "$k" ]] || more=yes judge_write "$k$rest" "$base" "$what $w, which may be $k"
-      done < <(grep -oE "(^|[^A-Za-z0-9_])$name=[\"']?[^][:space:];&|()\"'\$\`]+" <<<"$whole_cmd" || true)
+        k=${k#*=}; k=${k//[\"\'\\]/}; k=${k%\$}
+        [[ -n "$k" && "$own_seen" != *$'\n'"$base $k$rest"$'\n'* ]] || continue
+        own_seen+=$'\n'"$base $k$rest"$'\n' glob_left=$glob_max
+        more=yes check_write "$k$rest" "$base" "$what $w, which may be"
+        [[ "${#denies}.${#asks}" == "$mk" ]] || break
+      done < <(grep -oE "(^|[^A-Za-z0-9_])$name=(\"[^\"]*\"|'[^']*'|$plain)+" <<<"$whole_cmd" || true
+        grep -oE "(^|[^A-Za-z0-9_])$name=[\\\"']*$plain+" <<<"$whole_cmd" || true)
     fi
     return 0
   fi
@@ -6763,9 +6774,10 @@ analyze_simple() {
                     if [[ -n "$o" ]]; then amb+=("$o")
                     elif [[ "${a[j+1]:-}" != -* ]]; then amb+=("${a[j+1]:-}"); ((j += 1)); fi ;;
                   installl)
-                    # BSD: a link instead of a copy (-l s, -l h).
-                    lk=sym
-                    [[ -n "$o" ]] || ((j += 1)); o="" ;;
+                    # BSD: a link instead of a copy (-l s, -l h; r a relative one, m either kind).
+                    [[ -n "$o" ]] || { o=${a[j+1]:-}; ((j += 1)); }
+                    case "$o" in *[hm]*) lk=hard ;; *r*) lk=rel ;; *) lk=sym ;; esac
+                    o="" ;;
                   *S | install[BfghMmNo]) [[ -n "$o" ]] || ((j += 1)); o="" ;;
                   installd) idir=yes ;;
                   *T) notdir=yes ;;
@@ -6785,7 +6797,7 @@ analyze_simple() {
         done
       elif [[ -n "$lk" && -n "$last" ]]; then
         local lna=()
-        [[ $lk != sym ]] || lna+=(-s)
+        case $lk in sym) lna+=(-s) ;; rel) lna+=(-s -r) ;; esac
         [[ $notdir == no ]] || lna+=(-T)
         [[ -z "$tdir" ]] || lna+=("--target-directory=$tdir")
         check_ln "$base" ${lna[@]+"${lna[@]}"} -- ${srcs[@]+"${srcs[@]}"} "$last"

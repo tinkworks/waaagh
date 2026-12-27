@@ -191,10 +191,30 @@ EOF" \
     "cd ~/src/main; test -f q && cd ~/notes; echo x > f" \
     "cd ~/notes; for i in 1 2; do echo x > .zshrc; cd ..; done" "cd ~/notes; while read -r i; do echo x > .zshrc; cd ..; done" \
     "cd ~/notes/sub; for d in 1 2; do echo x > config; cd ../../.ssh; done" \
-    "cd ~/notes; f() { echo x > .zshrc; }; f; cd ..; f" 'D=~/.ssh; test -f q && D=~/notes; echo x > $D/config'
+    "cd ~/notes; f() { echo x > .zshrc; }; f; cd ..; f" \
+    'cd ~/.claude; [ -d triage ] && cd triage; echo x > "$PWD/settings.json"' \
+    'cd ~/.claude; [ -d triage ] && cd triage; cp x/settings.json "$PWD"' \
+    'cd ~; test -f q && cd notes; D=$PWD; echo x > $D/.zshrc' 'cd ~; test -f q && cd notes; echo x > ~+/.zshrc' \
+    'cd ~/notes; for i in 1 2; do echo x > "$PWD/.zshrc"; cd ..; done'
   mkdir -p "$OWN/x"
   each allow "" "cd ~/notes && echo x > log.md && cat log.md" "cd ~/notes; for i in 1 2; do echo x > ~/notes/log.md; done" \
-    'D=~/notes; test -f q && D=~/notes/sub; echo x > $D/a.md' "cd x; echo x > log.md"
+    "cd x; echo x > log.md" 'cd ~/notes && echo x > "$PWD/log.md"'
+}
+
+@test "a variable a condition may set again is judged by every value written for it" {
+  # shellcheck disable=SC2016 # the commands hold their own expansions
+  each "ask " "" \
+    'D=~/.ssh; test -f q && D=~/notes; echo x > $D/config' \
+    'F="$HOME/.zshrc"; [ -f "$F" ] || F="$HOME/notes/zshrc.md"; echo x >> "$F"' \
+    'F=${HOME}/.zshrc; [ -f "$F" ] || F=${HOME}/notes/zshrc.md; echo x | tee "$F"' \
+    'F="$HOME"/.zshrc; [ -f "$F" ] || F="$HOME"/notes/zshrc.md; sed -i "" s/a/b/ "$F"' \
+    'R="$HOME/src/main"; [ -d "$R" ] || R="$HOME/notes"; echo x > "$R/f"' \
+    'D="$HOME/.claude/hooks/x.sh"; if [ ! -d q ]; then D="$HOME/notes/x.sh"; fi; cp a.sh "$D"' \
+    'B=$HOME; F=$B/.zshrc; [ -f "$F" ] || F=$B/notes/a.md; echo x > "$F"' \
+    'F="$HOME/a b/../.zshrc"; [ -f "$F" ] || F="$HOME/notes/a.md"; echo x > "$F"' \
+    "bash -c 'F=\"\$HOME/.zshrc\"; [ -f q ] || F=\"\$HOME/notes/a.md\"; echo x > \"\$F\"'"
+  each allow "" 'D=~/notes; test -f q && D=~/notes/sub; echo x > $D/a.md' \
+    'F="$HOME/notes/a.md"; [ -f "$F" ] || F="$HOME/notes/b c.md"; echo x > "$F"'
 }
 
 @test "a link made in the command to a place that is asked, or not known, asks" {
@@ -202,6 +222,7 @@ EOF" \
   each "ask " "" \
     'ln -s "$(echo ~/.ssh)" ~/notes/k9 && echo x > ~/notes/k9/config' 'ln -s "$X" ~/notes/k9 && echo x > ~/notes/k9/config' \
     "install -l s ~/.ssh ~/notes/k7 && echo x > ~/notes/k7/config" "install -l h ~/.zshrc ~/notes/k7 && echo x > ~/notes/k7" \
+    "install -l h ../main/f ~/notes/k7" "install -l rs ../main/f ~/notes/k7" "install -lh ../main/f ~/notes/k7" \
     "link ~/.zshrc ~/notes/k7 && echo x > ~/notes/k7"
   each allow "" 'ln -s "$X" sub/k' "ln -s ~/notes/a.md ~/notes/b.md"
 }

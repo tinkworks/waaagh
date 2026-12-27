@@ -65,7 +65,7 @@ pub struct Before {
     pub refused: u32,
 }
 
-/// Past answers by [`kind_of`] a question.
+/// Past answers by `kind_of` a question.
 pub type History = BTreeMap<String, Before>;
 
 /// A question's facts.

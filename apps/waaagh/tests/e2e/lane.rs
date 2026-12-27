@@ -22,7 +22,8 @@ fn world() -> (Scratch, String) {
 }
 
 fn waaagh(root: &str) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_waaagh"));
+    // Relative under Bazel, and this changes the directory.
+    let mut c = Command::new(std::path::absolute(env!("CARGO_BIN_EXE_waaagh")).expect("the waaagh binary's path"));
     c.current_dir(Path::new(root).join("wt"))
         .env_clear()
         .env("PATH", "/usr/bin:/bin")

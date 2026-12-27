@@ -190,6 +190,45 @@ calls() { wc -l <"$T/waaagh.args" 2>/dev/null | tr -d ' ' || echo 0; }
   [ "$(calls)" -eq 1 ]
 }
 
+# ungranted: why each build in the daemon's log went to the slots, one word a line.
+ungranted() { sed -n 's/^{"at":[0-9]*,"event":"ungranted","by":"[a-z-]*[.]sh","why":"\([a-z-]*\)"}$/\1/p' "$ORCHESTRATE_STATE_DIR/build-daemon/events.jsonl" 2>/dev/null; }
+
+@test "a build that goes to the slots with the flag on is one line in the daemon's log, with why (#856)" {
+  run "$SCRIPTS/gate-slot.sh" -- cargo build
+  [ "$status" -eq 0 ]
+  [ -z "$(ungranted)" ] # the flag is off: the daemon isn't in use
+  export ORCHESTRATE_BUILD_DAEMON=1
+  run "$SCRIPTS/gate-slot.sh" -- cargo build
+  [ "$status" -eq 0 ]
+  STUB=busy run "$SCRIPTS/gate-slot.sh" -- cargo build
+  [ "$status" -eq 75 ]
+  [ -z "$(ungranted)" ] # granted, and refused in time: neither ran without a grant
+  STUB=down run "$SCRIPTS/gate-slot.sh" -- cargo build # through heavy-build-slot.sh too, and said once
+  [ "$status" -eq 0 ]
+  STUB=nothing run "$SCRIPTS/heavy-build-slot.sh" -- cargo build
+  [ "$status" -eq 0 ]
+  ORCHESTRATE_WAAAGH="$T/none/waaagh" run "$SCRIPTS/gate-slot.sh" -- sh -c true
+  [ "$status" -eq 0 ]
+  printf '#!/bin/sh\necho gradle\n' >"$T/bin/gradle"
+  chmod +x "$T/bin/gradle"
+  run "$SCRIPTS/gate-slot.sh" -- gradle build
+  [ "$status" -eq 0 ]
+  WAAAGH_BUILD_GRANT=ab-1 run "$SCRIPTS/gate-slot.sh" -- gradle build # inside a grant
+  [ "$status" -eq 0 ]
+  [ "$(ungranted | tr '\n' ' ')" = "unavailable no-run no-binary no-adapter " ]
+  [ "$(wc -l <"$ORCHESTRATE_STATE_DIR/build-daemon/events.jsonl")" -eq 4 ]
+}
+
+@test "a log that can't be written never holds up the build (#856)" {
+  export ORCHESTRATE_BUILD_DAEMON=1 STUB=down
+  mkdir -p "$ORCHESTRATE_STATE_DIR"
+  : >"$ORCHESTRATE_STATE_DIR/build-daemon"
+  run "$SCRIPTS/gate-slot.sh" -- sh -c 'echo ran'
+  [ "$status" -eq 0 ]
+  [ "$output" = "gate-slot.sh: the build daemon is unavailable; using the slots
+ran" ]
+}
+
 # falls_back STUB MESSAGE: a cargo build through gate-slot.sh runs once, in the slots' cores, with MESSAGE on
 # stderr, and the daemon was tried once.
 falls_back() {

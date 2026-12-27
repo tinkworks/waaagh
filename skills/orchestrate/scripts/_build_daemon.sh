@@ -21,11 +21,25 @@
 # of the scripts' own slots it stays on the slots.
 # The command runs under _build_grant.sh, the grant's process-group leader, which mirrors the grant
 # into the scripts' cargo pool (try-only), so a lane on the fallback sees the daemon's builds.
+# Each build that goes to the slots with the flag on is an `ungranted` line in the daemon's log
+# (build_daemon_note), which `waaagh build summary` counts (#856).
 
 # A gate that already fell back and hands its cargo command to heavy-build-slot.sh says so here, so the
 # daemon isn't tried twice. The mark goes no further.
 build_daemon_down=${ORCHESTRATE_BUILD_DAEMON_SKIP:-}
 unset ORCHESTRATE_BUILD_DAEMON_SKIP
+
+# build_daemon_note WHY: one line in the daemon's events.jsonl, for a build that goes to the slots with the
+# flag on. WHY is a plain word (it isn't escaped): no-binary, no-temp, unavailable, silent, late, no-run or no-adapter. The
+# daemon renames the file when it is long, so an append at that moment lands in the older one, which is
+# read too. A log that can't be written never holds up the build.
+build_daemon_note() {
+  local dir="${ORCHESTRATE_STATE_DIR:-$HOME/.claude/orchestrate}/build-daemon"
+  (
+    umask 077
+    mkdir -p "$dir" && printf '{"at":%s,"event":"ungranted","by":"%s","why":"%s"}\n' "$(date +%s)" "${0##*/}" "$1" >>"$dir/events.jsonl"
+  ) 2>/dev/null || true
+}
 
 # build_daemon_client: the text of `perl -e "$build_daemon_client" CLAIM CHECK MAX CLIENT ARGS...`: becomes
 # CLIENT (same PID, terminal and signals), with a child that checks on it as above until the claim is made or
@@ -81,7 +95,7 @@ exec { $client[0] } @client or exit 127;
 # takes its slots. Lane build dirs are applied first, so the daemon plans the command as it will run.
 build_daemon_run() {
   [[ "${ORCHESTRATE_BUILD_DAEMON:-}" == 1 && -z "$build_daemon_down" ]] || return 0
-  local limit=$1 bin=${ORCHESTRATE_WAAAGH:-waaagh} check=${ORCHESTRATE_BUILD_DAEMON_CHECK:-5} opts=() rc=0 tmp by why t0=$SECONDS
+  local limit=$1 bin=${ORCHESTRATE_WAAAGH:-waaagh} check=${ORCHESTRATE_BUILD_DAEMON_CHECK:-5} opts=() rc=0 tmp by why word=no-run t0=$SECONDS
   shift
   while (($#)) && [[ "$1" != -- ]]; do opts+=("$1"); shift; done
   shift
@@ -89,11 +103,12 @@ build_daemon_run() {
   [[ "$check" =~ ^[1-9][0-9]{0,3}$ ]] || check=5
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "${0##*/}: ORCHESTRATE_BUILD_DAEMON=1 but $bin is not found; using the slots" >&2
+    build_daemon_note no-binary
     build_daemon_down=1
     return 0
   fi
   build_dirs_apply "$@"
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/build-daemon.XXXXXX") || { echo "${0##*/}: cannot make a temporary folder; using the slots" >&2; build_daemon_down=1; return 0; }
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/build-daemon.XXXXXX") || { echo "${0##*/}: cannot make a temporary folder; using the slots" >&2; build_daemon_note no-temp; build_daemon_down=1; return 0; }
   # When the client is stopped, bash reports it on its own stderr with the whole command line, so that is
   # /dev/null here (#820). The client and its command write to the caller's stderr, kept on fd 7.
   # shellcheck disable=SC2154  # here: the sourcing script's directory
@@ -104,15 +119,16 @@ build_daemon_run() {
     by=$(readlink "$tmp/claim" 2>/dev/null || true) # a launcher whose client died just now
   fi
   why="$bin build run ended with $rc without running the command"
-  [[ ! -s "$tmp/down" ]] || why="the build daemon is unavailable"
+  [[ ! -s "$tmp/down" ]] || { why="the build daemon is unavailable"; word=unavailable; }
   # Without the folder no launcher can claim any more.
   rm -rf "$tmp"
   case "$by:$rc" in
     grant:* | :75 | :129 | :130 | :143) exit "$rc" ;;
-    silent:*) why="the build daemon stopped answering" ;;
-    late:*) why="$bin build run outlived its --wait" ;;
+    silent:*) why="the build daemon stopped answering" word=silent ;;
+    late:*) why="$bin build run outlived its --wait" word=late ;;
   esac
   build_daemon_down=1
+  build_daemon_note "$word"
   # shellcheck disable=SC2034  # wait_s: the sourcing script's
   wait_s=$((limit - (SECONDS - t0)))
   ((wait_s >= 0)) || wait_s=0

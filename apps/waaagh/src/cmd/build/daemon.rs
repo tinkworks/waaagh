@@ -23,7 +23,8 @@ use waaagh_builds::adapter::{self, Context};
 use waaagh_builds::history::{self, History, Key, Peak, Run};
 use waaagh_builds::protocol::{self, Adopt, ClientMsg, GrantId, Kind, LineBuf, Request, ServerMsg, Target, Tool};
 use waaagh_builds::sample::GroupSampler;
-use waaagh_builds::sched::{self, Cancelled, Config, GrantObservation, Holder, Observation, Spec, State, TokenMove, Why};
+use waaagh_builds::sched::{self, Cancelled, Cause, Config, GrantObservation, Holder, Observation, Reason, Spec, State, TokenMove, Why};
+use waaagh_builds::waits::Waits;
 use waaagh_core::clock::{Clock, SharedClock};
 
 use super::Paths;
@@ -199,6 +200,8 @@ struct RunAcc {
     /// A program of it whose memory couldn't be read (`GroupReading::unread`): the peak is too low.
     unread: Option<String>,
     adopted: bool,
+    /// Its command was started: an adopted one's was.
+    started: bool,
     lane: String,
     /// Core-seconds held.
     held_core_s: f64,
@@ -255,6 +258,8 @@ struct Daemon {
     keys: BTreeMap<GrantId, Asked>,
     fifos: BTreeMap<GrantId, Fifo>,
     runs: BTreeMap<GrantId, RunAcc>,
+    /// What the waiters wait for.
+    waits: Waits,
     deadlines: BTreeMap<GrantId, Instant>,
     /// FIFOs an earlier daemon left, removed once no adopt has claimed them within the grace.
     stale_fifos: Vec<(GrantId, PathBuf)>,
@@ -267,6 +272,11 @@ struct Daemon {
     warning_names: bool,
     exit_when_idle: bool,
     exit: bool,
+}
+
+/// Where `events` goes when it passes [`EVENTS_CAP`].
+pub(super) fn events_before(events: &Path) -> PathBuf {
+    events.with_extension("1.jsonl")
 }
 
 /// Runs the daemon until `shutdown`, SIGTERM or SIGINT. Returns 0 at once when another daemon
@@ -311,7 +321,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         history,
         history_file: paths.history.clone(),
         history_lines: text.lines().count(),
-        events: paths.dir.join("events.jsonl"),
+        events: paths.events.clone(),
         js: paths.js.clone(),
         sampler: GroupSampler::default(),
         busy: args.busy_from.clone().map_or(Busy::Host(None), Busy::File),
@@ -322,6 +332,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         keys: BTreeMap::new(),
         fifos: BTreeMap::new(),
         runs: BTreeMap::new(),
+        waits: Waits::default(),
         deadlines: BTreeMap::new(),
         stale_fifos: fifos_left(&paths.js),
         stale_until: now + grace,
@@ -552,6 +563,7 @@ impl Daemon {
                 if self.owner.get(&id) == Some(&c) && self.state.start(&id, pgid) {
                     if let Some(r) = self.runs.get_mut(&id) {
                         r.granted_at = now;
+                        r.started = true;
                     }
                     self.send(c, ServerMsg::Ok);
                 } else {
@@ -817,6 +829,7 @@ impl Daemon {
                     peak_live: 0.0,
                     unread: None,
                     adopted: true,
+                    started: true,
                     lane: req.lane.clone(),
                     held_core_s: 0.0,
                 });
@@ -877,7 +890,13 @@ impl Daemon {
                 f.remove();
             }
         }
-        self.runs.retain(|i, _| live.contains(i));
+        // Those that ended by `end` are recorded and gone from here: nobody saw how these did.
+        let unseen: Vec<GrantId> = self.runs.keys().filter(|i| !live.contains(*i)).cloned().collect();
+        for id in unseen {
+            if let Some(r) = self.runs.remove(&id) {
+                self.note_ended(&id, &r, None);
+            }
+        }
         self.keys.retain(|i, _| live.contains(i));
         self.deadlines.retain(|i, _| live.contains(i));
         let owner = std::mem::take(&mut self.owner);
@@ -891,20 +910,13 @@ impl Daemon {
     }
 
     fn record(&mut self, id: &GrantId, exit_code: i32, now: Instant) {
-        let Some(r) = self.runs.get(id) else { return };
+        let Some(r) = self.runs.remove(id) else { return };
+        self.note_ended(id, &r, Some(exit_code));
         if r.adopted {
+            // What it did before the adoption isn't known, so it teaches nothing.
             return;
         }
         let run = r.ended(now, self.clock.unix(), exit_code);
-        let mut ended = json!({
-            "id": id, "lane": run.lane, "cores": run.cores, "wall_s": run.wall_s, "waited_s": run.waited_s,
-            "cpu_s": run.cpu_s, "held_core_s": run.held_core_s, "peak_cores": run.peak_parallelism,
-            "peak_rss_mb": r.peak_rss_mb, "exit_code": exit_code,
-        });
-        if let Some(program) = &r.unread {
-            ended["unread"] = program.as_str().into();
-        }
-        self.note("ended", &ended);
         if r.unread.is_some() && r.peak_rss_mb.is_none() {
             // Nothing of it could be read: it says nothing of memory, and its CPU time is too low.
             return;
@@ -915,6 +927,27 @@ impl Daemon {
         self.history.record(run);
     }
 
+    /// Notes a grant's end with its command's exit status, `None` when nobody saw it: its wrapper was
+    /// killed, or it was never started. An adopted build's times count from its adoption.
+    fn note_ended(&self, id: &GrantId, r: &RunAcc, exit_code: Option<i32>) {
+        let mut ended = json!({
+            "id": id, "lane": r.lane, "key": r.key.name(), "cores": r.cores,
+            "wall_s": self.now().saturating_duration_since(r.granted_at).as_secs_f64(),
+            "waited_s": r.waited.map(|w| w.as_secs_f64()), "cpu_s": r.cpu_s, "held_core_s": r.held_core_s,
+            "peak_cores": r.peak_live, "peak_rss_mb": r.peak_rss_mb, "exit_code": exit_code,
+        });
+        if let Some(program) = &r.unread {
+            ended["unread"] = program.as_str().into();
+        }
+        if r.adopted {
+            ended["adopted"] = true.into();
+        }
+        if !r.started {
+            ended["started"] = false.into();
+        }
+        self.note("ended", &ended);
+    }
+
     /// Appends one event to `events.jsonl`: `at` in Unix seconds, `event`, and `fields`.
     fn note(&self, event: &str, fields: &serde_json::Value) {
         let mut line = json!({ "at": self.clock.unix().as_secs_f64(), "event": event });
@@ -922,9 +955,12 @@ impl Daemon {
             l.extend(f.clone());
         }
         if std::fs::metadata(&self.events).is_ok_and(|m| m.len() > EVENTS_CAP) {
-            let _ = std::fs::rename(&self.events, self.events.with_extension("1.jsonl"));
+            let _ = std::fs::rename(&self.events, events_before(&self.events));
         }
-        let ok = OpenOptions::new().create(true).append(true).open(&self.events).and_then(|mut f| writeln!(f, "{line}"));
+        let ok = OpenOptions::new().create(true).append(true).open(&self.events).and_then(|mut f| {
+            // In one write: the scripts append to the file as well (`ungranted`).
+            f.write_all(format!("{line}\n").as_bytes())
+        });
         if let Err(e) = ok {
             tracing::warn!(error = %e, "build.events.write");
         }
@@ -1044,7 +1080,7 @@ impl Daemon {
         self.note(
             "load",
             &json!({
-                "promised": self.state.cfg.budget(), "granted": self.state.granted(), "used": self.state.used(),
+                "cores": self.state.cfg.cpus, "promised": self.state.cfg.budget(), "granted": self.state.granted(), "used": self.state.used(),
                 "busy": self.state.host_busy(), "outside": self.state.external(), "load1": self.load1(),
                 "running": self.state.grants().count(), "waiting": self.state.waiters().len(),
             }),
@@ -1133,7 +1169,15 @@ impl Daemon {
     }
 
     fn admit(&mut self, now: Instant) {
-        for g in sched::admit(&self.state, now) {
+        let (grants, mut why) = sched::admit_reasoned(&self.state, now);
+        let reasons = self.state.waiters().iter().map(|w| {
+            let gone = || Reason { cause: Cause::Disconnected, text: "its connection is closed".into() };
+            let again = || Reason { cause: Cause::Retry, text: "its cores could not be handed over".into() };
+            let reason = why.remove(&w.id).unwrap_or_else(|| if w.left_at.is_some() { gone() } else { again() });
+            (w.id.clone(), reason)
+        });
+        self.waits.look(now, reasons);
+        for g in grants {
             let Some(w) = self.state.waiters().iter().find(|w| w.id == g.waiter) else { continue };
             let jobserver = w.spec.jobserver;
             let waited = now.saturating_duration_since(w.arrival);
@@ -1172,6 +1216,7 @@ impl Daemon {
                                 peak_live: 0.0,
                                 unread: None,
                                 adopted: false,
+                                started: false,
                                 lane: lane.clone(),
                                 held_core_s: 0.0,
                             },
@@ -1179,7 +1224,16 @@ impl Daemon {
                     }
                     self.deadlines.remove(&made.id);
                     tracing::info!(id = %made.id, cores, "build.granted");
-                    self.note("granted", &json!({ "id": made.id, "lane": lane, "cores": cores, "waited_s": waited.as_secs_f64() }));
+                    let held = self.waits.granted(&made.id, now);
+                    let (cause, reason) = held.longest().unzip();
+                    self.note(
+                        "granted",
+                        &json!({
+                            "id": made.id, "lane": lane, "key": self.keys.get(&made.id).map(|a| a.key.name()), "cores": cores,
+                            "waited_s": waited.as_secs_f64(), "waited_for_s": held.seconds(),
+                            "cause": cause.map(Cause::name), "reason": reason,
+                        }),
+                    );
                     self.send_to_owner(
                         &made.id,
                         ServerMsg::Granted {
@@ -1218,12 +1272,19 @@ impl Daemon {
             self.deadlines.remove(&id);
             if self.state.waiters().iter().any(|w| w.id == id && w.left_at.is_none()) {
                 // Why it waits now, not when it asked: the CLI says it with its exit 75.
+                let mut expired = json!({ "id": id });
+                if let Some(w) = self.state.waiters().iter().find(|w| w.id == id) {
+                    expired["lane"] = w.spec.lane.as_str().into();
+                    expired["key"] = w.spec.key.as_str().into();
+                    expired["waited_s"] = now.saturating_duration_since(w.arrival).as_secs_f64().into();
+                }
                 if let Some(e) = self.state.entries(now).into_iter().find(|e| e.id == id) {
                     let (position, reason) = (e.position.unwrap_or(0), e.reason.unwrap_or_default());
+                    expired["reason"] = reason.as_str().into();
                     self.send_to_owner(&id, ServerMsg::Queued { id: id.clone(), position, reason, est_wait_s: None });
                 }
                 self.send_to_owner(&id, ServerMsg::Expired { id: id.clone() });
-                self.note("expired", &json!({ "id": id }));
+                self.note("expired", &expired);
                 let moves = self.state.disconnect(&id, now);
                 self.apply_end_moves(&moves);
             }
@@ -1294,6 +1355,7 @@ mod tests {
                 peak_live: 0.0,
                 unread: unread.map(str::to_owned),
                 adopted: false,
+                started: true,
                 lane: "a".into(),
                 held_core_s: 0.0,
             };

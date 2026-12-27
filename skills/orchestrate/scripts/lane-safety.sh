@@ -3470,7 +3470,7 @@ analyze() {
   local lo_at=-1 lo_nm="" lo_n=0 lo_on=no lo_rd=no lo_kn=() lo_kv=()
   local dstack=() cdepth=0 cd_ctx=0 func_seen=no fs_calm=yes calm=no cd_moved="" cd_unsure="" prev_paren=""
   local ch_cd="" ch_any="" ch_or=no ch_exit=no ch_pipe=no
-  local sv_cur=() sv_lost=() sv_ch=() sv_n=() sv_stk=() id made=()
+  local sv_cur=() sv_lost=() sv_ch=() sv_n=() sv_keep=() sv_stk=() id made=()
   # The mkdirs a later command can count on (mk_step, mk_dir): mk_d, `p:DIR` with -p, else `n:DIR`;
   # mk_l, the compound commands open around it; mk_s, its state. mk_ch[L]: the commands so far of the
   # list at level L let its next one run. mk_new: those of the command judged last (analyze_simple).
@@ -3584,7 +3584,13 @@ analyze() {
         case "$ari_sh:$tok_x" in yes:[ae] | exp:e) ((ari_at >= 0)) || ari_at=${#sv_cur[@]} ;; esac
         last_words=""
       elif [[ "$tok_x" == p && $ari_sh != no ]]; then
-        # The ) of a case pattern closes nothing: a branch starts.
+        # The ) of a case pattern closes nothing: a branch starts. A subshell's cwd holds in it where it
+        # is sure (sv_keep: it was, at an earlier pattern, so one lost since stays lost). One that was
+        # never sure is taken back, or `(cd $d && case $x in a) rm -rf build;; esac)` would be refused.
+        hold=$((${#sv_cur[@]} - 1))
+        if ((hold >= 0)); then
+          if [[ -z "$cwd_lost$ch_cd" ]]; then sv_keep[hold]=yes; elif [[ ${sv_keep[hold]} == no ]]; then scope_pop; fi
+        fi
         grp_none; prev_paren=")"
       else
         if ((arr_at == ${#sv_cur[@]})); then arr_at=-1; fi
@@ -3954,9 +3960,9 @@ list_end() {
   esac
 }
 # scope_push / scope_pop: a subshell's `(` saves the cwd state and the list state; its `)` restores
-# them. A `)` with no `(` (a case pattern) restores nothing.
+# them. analyze calls neither for the `)` of a case pattern, but where the cwd is unsure.
 scope_push() {
-  sv_cur+=("$cur") sv_lost+=("$cwd_lost") sv_ch+=("$ch_cd$US$ch_any$US$ch_or$US$ch_exit$US$ch_pipe") sv_n+=("${#dstack[@]}")
+  sv_cur+=("$cur") sv_lost+=("$cwd_lost") sv_ch+=("$ch_cd$US$ch_any$US$ch_or$US$ch_exit$US$ch_pipe") sv_n+=("${#dstack[@]}") sv_keep+=(no)
   sv_stk+=(${dstack[@]+"${dstack[@]}"})
   ch_cd="" ch_any="" ch_or=no ch_exit=no ch_pipe=no
 }
@@ -3972,7 +3978,7 @@ scope_pop() {
   m=$((${#sv_stk[@]} - n))
   for ((f = m; f < ${#sv_stk[@]}; f++)); do dstack+=("${sv_stk[f]}"); done
   for ((f = ${#sv_stk[@]} - 1; f >= m; f--)); do unset 'sv_stk[f]'; done
-  unset 'sv_cur[k]' 'sv_lost[k]' 'sv_ch[k]' 'sv_n[k]'
+  unset 'sv_cur[k]' 'sv_lost[k]' 'sv_ch[k]' 'sv_n[k]' 'sv_keep[k]'
 }
 
 # group_silenced FROM: a group, a loop, sh -c or eval was silenced (or, after `exec 2>/dev/null`, the

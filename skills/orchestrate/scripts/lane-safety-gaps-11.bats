@@ -400,12 +400,14 @@ each() {
 
 @test "the ) of a case pattern does not end the subshell around it, and one that closes a ( does (#768)" {
   each deny "[ls-delete-outside]" '(cd ~ && case $x in a) rm -rf y;; esac)' '(cd ~ && ls; case $x in a|b) ls;; *) rm -rf build;; esac)' '(cd ~; (case $x in a) rm -rf y;; esac))'
-  each deny "" 'f() (cd ~; case $x in a) rm -rf y;; esac)'
+  each deny "[ls-cwd-lost]" '(cd ~; case $x in a) cd "$q";; b) rm -rf y;; esac)' '(cd ~; case $x in a) ls;; esac; cd "$q"; case $x in a) rm -rf y;; esac)'
   # The words `case a in b` in an array, a pattern or arithmetic start no case: the ) ends the subshell.
   each deny "[ls-delete-outside]" "cd ~; (cd $LANE; case x in a) ls;; esac); rm -rf y" "cd ~; (cd $LANE; case x in (a) ls;; esac); rm -rf y" "cd ~; (cd $LANE; x=(case a in b)); rm -rf y" \
     "cd ~; (cd $LANE; echo @(case a in b)); rm -rf y" "cd ~; (cd $LANE; echo @((case a in b))); rm -rf y" "cd ~; (cd $LANE; ((case a in b))); rm -rf y" \
     "cd ~; (cd $LANE; for ((case a in b)); do ls; done); rm -rf y" "cd ~; (cd $LANE; [[ x == (case a in b) ]]); rm -rf y" "cd ~; (cd $LANE; \"case\" x in b); rm -rf y"
-  each allow "" "(cd $LANE && case \$x in a|b) rm -rf build;; *) ls;; esac)" '(case $x in a) cd /tmp;; esac); rm -rf build' '(cd ~; case $x in a) ls;; esac); rm -rf build'
+  each allow "" "(cd $LANE && case \$x in a|b) rm -rf build;; *) ls;; esac)" '(case $x in a) cd /tmp;; esac); rm -rf build' '(cd ~; case $x in a) ls;; esac); rm -rf build' \
+    'for d in a b; do (cd $d && case $x in a) rm -rf build;; esac); done' '( set -e; cd build; case "$(uname)" in Darwin) rm -rf a;; Linux) rm -rf b;; esac )' \
+    'if true; then (cd build; case $x in a) ls;; esac; rm -rf z); fi'
   done_
 }
 

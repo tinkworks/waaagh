@@ -79,7 +79,9 @@ other repositories too (#848), and print what holds now for each:
   rest is recorded under the same id: `answer --id rN` with the new words, or `record --id rN`.
 - An answer that holds the work back ("not yet, after the release") needs `--keep-blocked`, on `record` or
   `answer`: the script can't tell it from a "go". The issue keeps `blocked`, or gets it, and stays held whatever
-  else is answered. When the owner lets it start, record that on the same issue with `--lift-hold`.
+  else is answered. The decision's own issue, while it is open, is held the same way: it gets `blocked` before
+  `needs-decision` goes. When the owner lets it start, record that on the same issue with `--lift-hold`; the
+  decision's own issue goes free with the last of the others.
 - Otherwise the answer unblocks it. `blocked` comes off when no open question names it and
   `open-blockers.sh` finds nothing else. A `blocked_by` link to the decision's issue comes off when that
   issue is only the decision (titled "decision: …", or labelled `decided`) or the script made the link.

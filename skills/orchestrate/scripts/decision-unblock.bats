@@ -483,7 +483,7 @@ on() { grep -q '"blocked"' "$FX/labels-$1"; }
   [[ "$output" == *"- #32: sub-issue of #12; held back by the decision on #12"* ]]
   no --keep-blocked
   [ "$(writes)" = "$before" ]
-  [ "$(grep -c $'\theld\t' "$ST/decisions.log")" -eq 1 ]
+  [ "$(grep -c $'\theld\t' "$ST/decisions.log")" -eq 2 ] # #12 itself, and what waited
   # Neither the other question there nor a decision elsewhere frees it.
   run d record --issue 12 --question "which log level?" --text info
   [[ "$output" == *"- #31: sub-issue of #12; still blocked by #12; held back by the decision on #12"* ]]
@@ -495,7 +495,7 @@ on() { grep -q '"blocked"' "$FX/labels-$1"; }
   # The go, for one issue and then for the rest.
   run d record --issue 12 --text "go for 31" --blocks "#31" --lift-hold
   [[ "$output" == *'- #31: sub-issue of #12; no longer blocked by #12; `blocked` removed'* ]]
-  on 32
+  on 32; on 12
   run d record --issue 12 --text "go" --lift-hold
   [[ "$output" == *'- #32: sub-issue of #12; `blocked` removed'* ]]
   before=$(writes)
@@ -527,10 +527,98 @@ on() { grep -q '"blocked"' "$FX/labels-$1"; }
   [[ "$output" != *"held back"* ]]
 }
 
+@test "a not yet holds the issue it is recorded on, before needs-decision goes, until it is lifted (#848)" {
+  no() { run d record --issue 12 --text "not yet, after the release" "$@"; }
+  held='- #12: the decision is on it; held back by the decision on #12: when the owner lets it start, record that there with --lift-hold'
+  # While it can't be read or labelled, needs-decision still holds it.
+  touch "$FX/unreadable-12"
+  no --keep-blocked
+  [ "$status" -eq 5 ]
+  rm "$FX/unreadable-12"; touch "$FX/no-label-12"
+  no --keep-blocked
+  [ "$status" -eq 5 ]
+  grep -q needs-decision "$FX/labels-12"
+  rm "$FX/no-label-12" "$FX/edits"
+  no --keep-blocked
+  [ "$status" -eq 0 ]
+  [ "$output" = "recorded decision on 12
+waited on this decision:
+$held" ]
+  [ "$(cat "$FX/edits")" = "issue edit 12 --repo o/r --add-label blocked
+issue edit 12 --repo o/r --remove-label needs-decision" ]
+  before=$(writes)
+  no
+  [[ "$output" == *"$held" ]]
+  no --keep-blocked
+  [ "$(writes)" = "$before" ]
+  # Another decision there leaves it on; the go takes it off, and the old one again holds nothing.
+  run d record --issue 12 --text "use three"
+  [[ "$output" == *"$held" ]]
+  on 12
+  run d record --issue 12 --text go --lift-hold
+  [[ "$output" == *'- #12: the decision is on it; `blocked` removed' ]]
+  before=$(writes)
+  no --keep-blocked
+  [ "$status" -eq 0 ]
+  [ "$(writes)" = "$before" ]
+}
+
+@test "a relayed not yet holds its own issue too, and the go that names the other frees both (#848)" {
+  name_it
+  echo '[{"name":"needs-decision"}]' >"$FX/labels-14"
+  ask() { d send --issue 14 --question "$1" --option "yes: x" --option "no: y" --blocks "$2" --meanwhile m >/dev/null; }
+  ask "start the migration?" "#32"
+  run ans r1 "not yet" all --keep-blocked
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.[].name' "$FX/labels-14")" = blocked ]
+  on 32
+  ask "start the migration now?" "#32"
+  run ans r2 go all --lift-hold
+  [[ "$output" == *'- #32: sub-issue of #14; `blocked` removed'* ]]
+  [[ "$output" == *'- #14: the decision is on it; `blocked` removed'* ]]
+  # A question that names no issue.
+  ask "drop the old table?" "the cleanup"
+  run ans r3 "not yet" all --keep-blocked
+  [ "$status" -eq 0 ]
+  on 14
+}
+
+@test "--keep-blocked labels an issue that can't be linked, and --lift-hold takes the label off (#848)" {
+  no() { run d record --issue 12 --text "not yet" --blocks "$1" --keep-blocked; }
+  go() { run d record --issue 12 --text "go" --lift-hold; }
+  # The issue is a pull request.
+  touch "$FX/pr-32"
+  no "#32"
+  [[ "$output" == *'- #32: a pull request, which takes no link; held back by the decision on #12'*'; labelled `blocked`'* ]]
+  on 32
+  go
+  [[ "$output" == *'- #32: a pull request, which takes no link; `blocked` removed'* ]]
+  # The decision's issue is one.
+  touch "$FX/pr-13"
+  run d record --issue 13 --text "not yet" --blocks "#33" --keep-blocked
+  [[ "$output" == *'- #33: not linked: #13 is a pull request; held back by the decision on #13'*'; labelled `blocked`'* ]]
+  on 33
+  run d record --issue 13 --text go --lift-hold
+  [[ "$output" == *'- #33: not linked: #13 is a pull request; `blocked` removed'* ]]
+  # GitHub refuses the blocked-by link, which an open question there asks for.
+  echo "- [ ] #15 which log level? — info / debug — recommend: info — blocks #34 — meanwhile: info" >"$ST/decisions.md"
+  echo "Validation Failed (HTTP 422)" >"$FX/fail-dep"
+  run d record --issue 15 --none --text "not yet" --blocks "#34" --keep-blocked
+  [[ "$output" == *'- #34: sub-issue of #15; could not be marked blocked by #15; GitHub refused it'*'held back by the decision on #15'*'; labelled `blocked`'* ]]
+  on 34
+}
+
 @test "--keep-blocked and --lift-hold: what they can't do is said or refused, and record takes no --open (#848)" {
+  # A closed issue and a pull request hold no work.
+  touch "$FX/closed-12"
   run d record --issue 12 --text three --keep-blocked
   [ "$status" -eq 0 ]
   [[ "$output" == *"--keep-blocked holds nothing"* ]]
+  rm "$FX/closed-12"; touch "$FX/pr-12"
+  run d record --issue 12 --text three --keep-blocked
+  [[ "$output" == *"--keep-blocked holds nothing"* ]]
+  [ "$(grep -c -- --add-label "$FX/writes")" -eq 0 ]
+  rm "$FX/pr-12"
   run d record --issue 12 --text three --lift-hold --blocks "#31"
   [[ "$output" == *"--lift-hold frees nothing"* ]]
   run d record --issue 12 --text three --keep-blocked --lift-hold

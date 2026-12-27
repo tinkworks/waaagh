@@ -113,9 +113,11 @@
 #             ("decision: ..." or labelled `decided`) or this script made the link; and `blocked` goes when
 #             no other open question names it and open-blockers.sh finds no other blocker.
 #           --keep-blocked: the answer holds the work back ("not yet"). Each issue that waited keeps `blocked` and
-#           its links, and gets the label when it has none. That is kept in decisions.log: neither a rerun
+#           its links, and gets the label when it has none, also when it can't be linked. So does the decision's
+#           own issue while it is open, before label L goes (exit 5 when that fails). That is kept in decisions.log: neither a rerun
 #           without the flag nor another decision takes `blocked` off, until a later decision on the same
-#           issue says --lift-hold. That one frees the issues it names, or without any all that are held there.
+#           issue says --lift-hold. That one frees the issues it names, or without any all that are held there; the
+#           decision's own issue goes free with the last of the others.
 #           `blocked` also stays while the issue's text says "blocked by" something that is no issue of its
 #           repository (open-blockers.sh --unnamed), such as an upstream release: the line quotes it.
 #           Open questions are read from the decisions.md of every repository in the state root, since one may
@@ -431,6 +433,8 @@ record() {
   post_comment "Owner decision ($date): $text" || return 0
   posted_refs
   note_waiting "$picked"
+  hold_key=$decision_key
+  hold_own
   drop_label
   if [[ -n "$picked" ]]; then
     # The owner answered here what the decision session was still to ask.
@@ -450,7 +454,6 @@ record() {
   [[ "$new_issue" == no ]] || close_own
   printf '%s\tdecision\tissue=%s\tsteps=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$issue" "${#steps[@]}" "$text" >>"$state/decisions.log"
   echo "recorded decision on $issue"
-  hold_key=$decision_key
   link_waiting "$(logged_waiting)"
   if [[ "$kind" == scope ]]; then scope_checklist; fi
 }
@@ -660,6 +663,7 @@ answer_question() {
       r=$(awk -F'\t' -v ids="$ids" '$2 == "relayed" && index(ids, " " substr($4, 4) " ") { r = substr($4, 4) } END { print r }' "$log")
       [[ -n "$r" ]] || r=$(line_ids "$q_line" | tail -n 1)
       decision_refs=("$r")
+      hold_own
       link_waiting "$(waiting_refs "$q_line")" # finishes a run that stopped before its links
       return 0 ;;
   esac
@@ -686,6 +690,7 @@ answer_question() {
   post_comment "$body" || return 0
   awk -F'\t' -v n="issue=$issue" -v ids="$ids" '($2 == "decision" || $2 == "relayed" && !index(ids, " " substr($4, 4) " ")) && $3 == n {
     print "earlier on #" substr(n, 7) ": " substr($1, 1, 10) " " $5 " (if they disagree, show the owner both)" }' "$log"
+  hold_own
   drop_label
   tick_lines "$q_line" " — answered ($date, relayed)"
   relay_done "$id" "recorded on #$issue"
@@ -772,23 +777,47 @@ hold_logged() {
     $2 == k && $3 == i && $4 == key { n = split($5, r, " "); for (j = 1; j <= n; j++) print r[j] }' "$state/decisions.log"
 }
 
+# held_here REF: a decision on this issue holds REF back.
+held_here() { grep -qxF -- "$1"$'\t'"#$issue" < <(held_rows "$state/decisions.log"); }
+
+# hold_own: with --keep-blocked, the decision's own issue is held too while it is open: logged once for a
+# decision, and labelled `blocked` before drop_label takes needs-decision off, so that it is never without
+# a label that holds it. A pull request, or the record --new-issue makes and closes, holds no work.
+hold_own() {
+  [[ "$keep" == yes && "$new_issue" == no ]] || return 0
+  touch "$state/decisions.log"
+  [[ -n "$d_info" ]] || read_decision ||
+    { echo "decision recorded on $issue but the issue could not be read to hold it back; rerun to finish"; exit 5; }
+  [[ "$d_state" == open ]] && jq -e 'has("pull_request") | not' <<<"$d_info" >/dev/null || return 0
+  grep -qxF -- "#$issue" < <(hold_logged held) ||
+    printf '%s\theld\tissue=%s\tkey=%s\t#%s\n' "$(orch_iso "$(orch_now)")" "$issue" "$hold_key" "$issue" >>"$state/decisions.log"
+  held_here "#$issue" || return 0 # an old decision again: a later one let it go
+  jq -e '[.labels[]?.name] | index("blocked")' <<<"$d_info" >/dev/null ||
+    gh issue edit "$issue" --repo "$repo" --add-label blocked >/dev/null 2>&1 8>&- ||
+    { echo "decision recorded on $issue but adding blocked failed; rerun to finish"; exit 5; }
+}
+
 # hold_step: link_waiting's first step: logs what --keep-blocked holds or --lift-hold frees, each once
-# for a decision, so that a rerun of an older one changes nothing. Adds to refs the issues this decision freed.
+# for a decision, so that a rerun of an older one changes nothing. The decision's own issue (hold_own) goes free
+# with the last of the others. Adds to refs the issues this decision freed, and the own one while it is held.
 hold_step() {
-  local new="" kind=held had
+  local new="" kind=held had held
   if [[ "$lift" == yes ]]; then
     kind=released had=$(hold_logged released)
-    new=$(held_rows "$state/decisions.log" | awk -F'\t' -v i="#$issue" '$2 == i { print $1 }')
-    if [[ -n "$refs" ]]; then new=$(grep -xF -e "$refs" <<<"$new" || true)
+    held=$(held_rows "$state/decisions.log" | awk -F'\t' -v i="#$issue" '$2 == i { print $1 }')
+    new=$held
+    if [[ -n "$refs" ]]; then
+      new=$(grep -xF -e "$refs" <<<"$held" || true)
+      if [[ -z "$had" && -z "$(grep -vxF -e "$refs"$'\n'"#$issue" <<<"$held" || true)" ]]; then new=$held; fi
     elif [[ -n "$had" ]]; then new=""; fi
     [[ -n "$new$had" ]] || echo "--lift-hold frees nothing: no decision on #$issue holds back what this one names"
   elif [[ "$keep" == yes ]]; then
     had=$(hold_logged held) new=$refs
-    [[ -n "$refs" ]] || echo "--keep-blocked holds nothing: no issue waits on this decision (record --blocks names them)"
+    [[ -n "$refs$had" ]] || echo "--keep-blocked holds nothing: no issue waits on this decision (record --blocks names them), and #$issue is closed or a pull request"
   fi
   [[ -z "${had:-}" || -z "$new" ]] || new=$(grep -vxF -e "$had" <<<"$new" || true)
   [[ -z "$new" ]] || printf '%s\t%s\tissue=%s\tkey=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$kind" "$issue" "$hold_key" "${new//$'\n'/ }" >>"$state/decisions.log"
-  refs=$( (printf '%s\n' "$refs"; hold_logged released) | awk 'NF && !seen[$0]++')
+  refs=$( (printf '%s\n' "$refs"; hold_logged released; if held_here "#$issue"; then echo "#$issue"; fi) | awk 'NF && !seen[$0]++')
 }
 
 # open_waits: "REF ISSUE" for each issue in the "blocks" field of a question that is still open, or whose
@@ -862,62 +891,77 @@ read_decision() {
     (if (.title // "" | test("^decision\\b"; "i")) or ([.labels[]?.name] | index([$l])) then "yes" else "no" end)] | @tsv' <<<"$d_info")
 }
 
+# native_link: link_decision's step for the native link between its issue and the decision's. Adds to said what
+# holds now. Exit 1: `blocked` must not come off in this run; 2: there can be no link, so only a --lift-hold takes it off.
+native_link() {
+  local id parent deps='[]' dep=no closed_dep=no
+  if [[ -z "$d_info" ]]; then said="not linked: #$issue could not be read; run this again"; return 1; fi
+  if jq -e 'has("pull_request")' <<<"$d_info" >/dev/null; then said="not linked: #$issue is a pull request"; return 2; fi
+  id=$(jq -r .id <<<"$info")
+  parent=$(jq -r '.parent_issue_url // "" | sub("^.*/repos/"; "") | sub("/issues/"; "#")' <<<"$info")
+  if [[ "$parent" == "$repo#$issue" ]]; then said="sub-issue of $d"
+  elif [[ -n "$parent" ]]; then
+    said="keeps its parent $parent, so it is no sub-issue of $d" closed_dep=yes
+  elif link_write POST "repos/$repo/issues/$issue/sub_issues" -F "sub_issue_id=$id"; then said="sub-issue of $d"
+  else said="could not be made a sub-issue of $d; $retry"; closed_dep=yes; fi
+  if [[ "$(jq -r '.issue_dependencies_summary.total_blocked_by // 1' <<<"$info")" != 0 ]]; then
+    deps=$(orch_pages "repos/$wrp/issues/$wn/dependencies/blocked_by?per_page=100" 8>&-) ||
+      { said+="; its blocked-by links could not be read; run this again"; return 1; }
+  fi
+  ! jq -e --argjson i "$d_id" 'any(.[]; .id == $i)' <<<"$deps" >/dev/null || dep=yes
+  if grep -qxF "#$issue" <<<"$on" || { [[ "$closed_dep" == yes && "$d_state" == closed ]]; }; then
+    # Still waiting for an answer there, or the only link left: a closed issue blocks nothing.
+    if [[ "$dep" == no ]]; then
+      if link_write POST "repos/$wrp/issues/$wn/dependencies/blocked_by" -F "issue_id=$d_id"; then
+        dep=yes
+        printf '%s\tblocked-by\tissue=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$issue" "$r" >>"$state/decisions.log"
+      else
+        said+="; could not be marked blocked by $d; $retry"
+        [[ "$retry" == "run this again" ]] || return 2
+        return 1
+      fi
+    fi
+    said+="; blocked by $d"
+    [[ "$d_state" != closed ]] || said+=", which is closed"
+  elif [[ "$dep" == yes && "$d_state" != closed && -n "$unread$held" ]]; then
+    said+="; still blocked by $d"
+  elif [[ "$dep" == yes && "$d_state" != closed ]]; then
+    if [[ "$d_own" == yes ]] || grep -qE "^[^"$'\t'"]+"$'\t'"blocked-by"$'\t'"issue=$issue"$'\t'"$r\$" "$state/decisions.log"; then
+      link_write DELETE "repos/$wrp/issues/$wn/dependencies/blocked_by/$d_id" ||
+        { said+="; its blocked-by link to $d could not be removed; $retry"; return 1; }
+      said+="; no longer blocked by $d"
+    else
+      said+="; still blocked by $d, which is more than the decision: remove that link if only the answer was missing"
+    fi
+  fi
+}
+
 # link_decision REF: the native link between the open issue REF (info, wrp, wn) and the decision's issue, and
 # REF's `blocked` label, off once nothing blocks REF. Sets said to what holds now.
 #   said also names what is left for a person: this never replaces a parent, and never drops a
 #   blocked-by link that may mean more than the answer.
 link_decision() {
-  local r=$1 d="#$issue" id parent deps='[]' dep=no closed_dep=no on others="" own=no list rc=0 kept="" unread held texts
+  local r=$1 d="#$issue" on others="" own=no list rc=0 kept="" unread held texts note="" linked=0
   [[ "$wrp" == "$repo" ]] || d="$repo#$issue"
-  if [[ "$wrp#$wn" == "$repo#$issue" ]]; then own=yes said="the decision is on it"; fi
-  if jq -e 'has("pull_request")' <<<"$info" >/dev/null; then said="a pull request, which takes no link"; return 0; fi
   on=$(awk -v r="$r" '$1 == r && $3 == "" { print $2 }' <<<"$waits")
   held=$(awk -v r="$r" '$1 == r && $3 == "held" && !seen[$2]++ { printf "%s%s", (n++ ? ", " : ""), $2 }' <<<"$waits")
   unread=$(sed -n 's/^! //p' <<<"$waits" | awk '!seen[$0]++ { printf "%s%s", (n++ ? ", " : ""), $0 }')
-  if [[ "$own" == no ]]; then
-    if [[ -z "$d_info" ]]; then said="not linked: #$issue could not be read; run this again"; return 0; fi
-    if jq -e 'has("pull_request")' <<<"$d_info" >/dev/null; then said="not linked: #$issue is a pull request"; return 0; fi
-    id=$(jq -r .id <<<"$info")
-    parent=$(jq -r '.parent_issue_url // "" | sub("^.*/repos/"; "") | sub("/issues/"; "#")' <<<"$info")
-    if [[ "$parent" == "$repo#$issue" ]]; then said="sub-issue of $d"
-    elif [[ -n "$parent" ]]; then
-      said="keeps its parent $parent, so it is no sub-issue of $d" closed_dep=yes
-    elif link_write POST "repos/$repo/issues/$issue/sub_issues" -F "sub_issue_id=$id"; then said="sub-issue of $d"
-    else said="could not be made a sub-issue of $d; $retry"; closed_dep=yes; fi
-    if [[ "$(jq -r '.issue_dependencies_summary.total_blocked_by // 1' <<<"$info")" != 0 ]]; then
-      deps=$(orch_pages "repos/$wrp/issues/$wn/dependencies/blocked_by?per_page=100" 8>&-) ||
-        { said+="; its blocked-by links could not be read; run this again"; return 0; }
-    fi
-    ! jq -e --argjson i "$d_id" 'any(.[]; .id == $i)' <<<"$deps" >/dev/null || dep=yes
-    if grep -qxF "#$issue" <<<"$on" || { [[ "$closed_dep" == yes && "$d_state" == closed ]]; }; then
-      # Still waiting for an answer there, or the only link left: a closed issue blocks nothing.
-      if [[ "$dep" == no ]]; then
-        if link_write POST "repos/$wrp/issues/$wn/dependencies/blocked_by" -F "issue_id=$d_id"; then
-          dep=yes
-          printf '%s\tblocked-by\tissue=%s\t%s\n' "$(orch_iso "$(orch_now)")" "$issue" "$r" >>"$state/decisions.log"
-        else said+="; could not be marked blocked by $d; $retry"; return 0; fi
-      fi
-      said+="; blocked by $d"
-      [[ "$d_state" != closed ]] || said+=", which is closed"
-    elif [[ "$dep" == yes && "$d_state" != closed && -n "$unread$held" ]]; then
-      said+="; still blocked by $d"
-    elif [[ "$dep" == yes && "$d_state" != closed ]]; then
-      if [[ "$d_own" == yes ]] || grep -qE "^[^"$'\t'"]+"$'\t'"blocked-by"$'\t'"issue=$issue"$'\t'"$r\$" "$state/decisions.log"; then
-        link_write DELETE "repos/$wrp/issues/$wn/dependencies/blocked_by/$d_id" ||
-          { said+="; its blocked-by link to $d could not be removed; $retry"; return 0; }
-        said+="; no longer blocked by $d"
-      else
-        said+="; still blocked by $d, which is more than the decision: remove that link if only the answer was missing"
-      fi
-    fi
-  fi
+  # Before the link: the hold must not depend on whether there can be one.
   if [[ -n "$held" ]]; then
-    said+="; held back by the decision on $held: when the owner lets it start, record that there with --lift-hold"
+    note="; held back by the decision on $held: when the owner lets it start, record that there with --lift-hold"
     if [[ "$keep" == yes ]] && ! jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null; then
-      if gh issue edit "$wn" --repo "$wrp" --add-label blocked >/dev/null 2>&1 8>&-; then said+="; labelled \`blocked\`"
-      else said+="; \`blocked\` could not be added; run this again"; fi
+      if gh issue edit "$wn" --repo "$wrp" --add-label blocked >/dev/null 2>&1 8>&-; then note+="; labelled \`blocked\`"
+      else note+="; \`blocked\` could not be added; run this again"; fi
     fi
   fi
+  if [[ "$wrp#$wn" == "$repo#$issue" ]]; then own=yes said="the decision is on it"; fi
+  if jq -e 'has("pull_request")' <<<"$info" >/dev/null; then said="a pull request, which takes no link" linked=2
+  elif [[ "$own" == no ]]; then native_link || linked=$?; fi
+  said+=$note
+  case "$linked" in
+    1) return 0 ;;
+    2) grep -qxF -- "$r" < <(hold_logged released) || return 0 ;;
+  esac
   others=$(awk 'NF && !seen[$0]++ { r = $0
     print ($0 == "-" ? "a question without an issue" : sub(/#-$/, "", r) ? "a question without an issue in " r : $0) }' <<<"$on" | tr '\n' ' ')
   if [[ -n "$others" ]]; then
@@ -956,8 +1000,9 @@ link_decision() {
 # from-decision (#847) and writes the Decision line there (#849). One line per issue says what holds now, whether or not this run did it. Nothing is
 # printed when nothing waits.
 link_waiting() {
-  local refs r wrp wn info said out="" l done_="" failed="" lined="" unlined="" public="" waits
+  local refs named r wrp wn info said out="" l done_="" failed="" lined="" unlined="" public="" waits
   refs=$(printf '%s\n' "$1" | awk 'NF && !seen[$0]++')
+  named=$refs
   touch "$state/decisions.log"
   hold_step
   [[ -n "$refs" ]] || return 0
@@ -976,6 +1021,8 @@ link_waiting() {
     said=""
     link_decision "$r"
     out+=$'\n'"- $r: $said"
+    # The decision's own issue is only here for its hold, unless "blocks" names it.
+    [[ "$r" != "#$issue" ]] || grep -qxF -- "$r" <<<"$named" || continue
     l=$(label_name from-decision "$wrp")
     if jq -e --arg l "$l" '[.labels[]?.name] | index($l)' <<<"$info" >/dev/null ||
       gh issue edit "$wn" --repo "$wrp" --add-label "$l" >/dev/null 2>&1 8>&-; then

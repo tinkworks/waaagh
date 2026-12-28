@@ -29,7 +29,8 @@ with `cloud-ready` starts nothing either.
 | `triage-tick.sh` | not in the `dispatch` count or `next=`; `outside=N` says how many |
 | `engine-route.sh plan` | `hold #N outside: opened by LOGIN ...` |
 | `cloud-dispatch.sh payload` | refused (exit 3); `--no-blocker-check` doesn't skip it |
-| `lane-claim.sh check` and `add`, for local lanes, Hive workers and external agents | a conflict (exit 3) |
+| `lane-claim.sh check` and `add`, for local lanes, Hive workers and external agents | a conflict (exit 3), also for the N of a `work/N-...` branch |
+| `review-followup.sh file --append` | refused before it posts |
 | `travel-cycle.sh` | not dispatched, an `outside #N` line for the owner; never in a routing request |
 | the implement brief | a worker sent to one stops and posts nothing |
 

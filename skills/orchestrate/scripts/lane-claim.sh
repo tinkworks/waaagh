@@ -15,7 +15,8 @@
 #          on stderr (#530), and so is a PR that doesn't count (a stranger's: orch_pr_counts in
 #          _lib.sh, #898) and names the issue. A path ending in "/" covers everything under it.
 #          An issue that nobody trusted opened is a conflict too, "conflict: issue N by LOGIN ..."
-#          (orch_mark_outside in _lib.sh): one more read per issue, before any other.
+#          (orch_mark_outside in _lib.sh): one more read per issue, before any other. So is the N of
+#          a work/N-... branch, listed in --issues or not.
 #   add    the same check, then appends the lane as `active` (under a lock, so two launches cannot
 #          both pass). Refused when the check finds a conflict.
 #          Lane branches are named work/<first issue>-<slug>; add notes any other name on stderr
@@ -197,11 +198,16 @@ with_lock() { # serialize writers
 
 # conflicts: prints one line per overlap with an active lane or an open PR.
 conflicts() {
-  local prs rc=0 n f who
-  for n in ${issues//,/ }; do
+  local prs rc=0 n f who seen=" "
+  # The issue a lane branch is named after counts too, listed or not.
+  n=""
+  [[ ! "$branch" =~ ^work/([0-9]+)- ]] || n=${BASH_REMATCH[1]}
+  for n in ${issues//,/ } $n; do
     n=${n//[^0-9]/}
-    [[ -n "$n" ]] || continue
-    who=$(orch_issue_outside "$repo" "$n") || { echo "unreadable"; return; }
+    [[ -n "$n" && "$seen" != *" $n "* ]] || continue
+    seen+="$n "
+    # A pull request's number is a claim on that PR's own work (a repair, a dependency bump).
+    who=$(orch_issue_outside "$repo" "$n" skip-prs) || { echo "unreadable"; return; }
     [[ -z "$who" ]] || { echo "conflict: issue $who: $ORCH_OUTSIDE_HOW"; return; }
   done
   if [[ "$api" != rest ]]; then

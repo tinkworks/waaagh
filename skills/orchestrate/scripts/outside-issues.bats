@@ -96,7 +96,7 @@ marked() { ( set -o pipefail; mark "$@" ); }
   [ "$status" -eq 7 ]
   run "$SCRIPTS/lane-claim.sh" add --repo o/r --worktree wt --branch work/1-x --issues 1 --files a
   [ "$status" -eq 4 ]
-  [ ! -s "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv" ] || ! grep -q wt "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"
+  run ! grep -q wt "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"
   run ! grep -qE -- '-X|issue edit' "$FX/calls"
 }
 
@@ -167,6 +167,12 @@ marked() { ( set -o pipefail; mark "$@" ); }
   [ "$status" -eq 3 ]
   run pay --issue 2 --brief-ref repair --pr 9
   [ "$status" -eq 0 ]
+  # A stranger's pull request is no way round it.
+  jq 'map(if .number == 2 then .pr = true else . end)' "$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"
+  run pay --issue 2
+  [ "$status" -eq 3 ]
+  run "$SCRIPTS/issue-route.sh" set --repo o/r --issue 2 --route cloud-ready
+  [ "$status" -eq 3 ]
 }
 
 @test "lane-claim: a conflict for check and add, on any of the issues, and nothing is claimed; a pull request's number passes" {
@@ -180,6 +186,8 @@ marked() { ( set -o pipefail; mark "$@" ); }
   run lc add --worktree hive:s1 --agent hive:s1 --branch work/2-x --issues '#2' --files a
   [ "$status" -eq 3 ]
   run ! grep -q hive:s1 "$ORCHESTRATE_STATE_DIR/o__r/lanes.tsv"
+  run lc add --worktree wb --branch work/2-x --files b   # named after it, though not listed
+  [ "$status" -eq 3 ]
   run lc add --worktree wt --branch work/1-x --issues 1,3 --files a
   [ "$status" -eq 0 ]
 }

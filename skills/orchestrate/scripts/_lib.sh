@@ -302,12 +302,12 @@ _orch_outside() { # TRUSTED: one login per line
     ($t | split("\n") | map(sub("#.*$"; "") | gsub("^\\s+|\\s+$"; "") | select(. != "") | who)) as $t
     | map(.outside = ((.author.login // .user.login // "" | who) as $a | $t | index([$a]) == null))' 2>/dev/null
 }
-# orch_issue_outside OWNER/REPO N: "N by LOGIN" when issue N is an outside one, nothing when it isn't, or when N is
-# a pull request (orch_pr_counts judges those). Exit 1 when that can't be read.
+# orch_issue_outside OWNER/REPO N [skip-prs]: "N by LOGIN" when issue N is an outside one, else nothing. N may be a
+# pull request's number, judged the same; with skip-prs that prints nothing. Exit 1 when it can't be read.
 orch_issue_outside() {
   local _orch_i
   _orch_i=$(orch_read_retry 3 gh api "repos/$1/issues/$2" </dev/null) || return 1
-  _orch_i=$(jq -ce 'if type == "object" and has("user") then [select(.pull_request == null) | {number, user: {login: .user.login}}] else error("not an issue") end' <<<"$_orch_i" 2>/dev/null) || return 1
+  _orch_i=$(jq -ce --arg skip "${3:-}" 'if type == "object" and has("user") then [select($skip == "" or .pull_request == null) | {number, user: {login: .user.login}}] else error("not an issue") end' <<<"$_orch_i" 2>/dev/null) || return 1
   [[ "$_orch_i" != '[]' ]] || return 0
   _orch_i=$(orch_mark_outside "$1" <<<"$_orch_i") || return 1
   jq -r --arg n "$2" '.[] | select(.outside) | "\($n) by \(.user.login // "a deleted account")"' <<<"$_orch_i"

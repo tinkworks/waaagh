@@ -19,7 +19,8 @@ type Name = (u32, Duration);
 struct Snap {
     at: Instant,
     /// The CPU time of each process and of the ended children it waited for, as last read: macOS gives none for
-    /// a zombie, whose time its parent has only once it waits.
+    /// a zombie, whose time its parent has only once it waits. What was shown of a zombie's own children goes to its
+    /// `reaped` when they are gone: its parent gets that too, however late it waits.
     cpu: BTreeMap<Name, Duration>,
     reaped: BTreeMap<Name, Duration>,
     pgids: BTreeSet<u32>,
@@ -102,33 +103,41 @@ fn name(p: &Process) -> Name {
     (p.pid, p.start_time)
 }
 
-/// The CPU time each process of `last` got since `first` from children it waited for, less what `first` already
-/// showed of them: a child that ran for an hour before it ended adds an hour to its parent at once, and all
-/// but its last seconds were counted as its own. Nothing for a parent when a child of it was in `first` with
-/// a CPU time that couldn't be read (another user's), since how much of it is new isn't known.
-fn ended(first: &Snap, last: &Snap) -> BTreeMap<Name, Duration> {
-    let was: BTreeMap<u32, &Process> = first.table.iter().map(|p| (p.pid, p)).collect();
-    let is: BTreeSet<Name> = last.table.iter().map(name).collect();
-    // What each process still there had been shown to use through those that are gone; `None`: not known.
+/// What `was` showed of each process that is gone from `table`, own CPU time and its ended children's, summed for
+/// the nearest parent still there: its time went up through the parents that ended too. `None`: a time wasn't
+/// known.
+fn handed_up(was: &Snap, table: &[Process]) -> BTreeMap<Name, Option<Duration>> {
+    let by_pid: BTreeMap<u32, &Process> = was.table.iter().map(|p| (p.pid, p)).collect();
+    let is: BTreeSet<Name> = table.iter().map(name).collect();
     let mut shown: BTreeMap<Name, Option<Duration>> = BTreeMap::new();
-    for gone in first.table.iter().filter(|p| !is.contains(&name(p))) {
-        // Its time went up through the parents that ended too, to the nearest one still there. The table is
-        // read at no single instant, so its parents can make a loop.
+    for gone in was.table.iter().filter(|p| !is.contains(&name(p))) {
+        // The table is read at no single instant, so its parents can make a loop.
         let mut seen = BTreeSet::from([gone.pid]);
         let mut at = gone;
         let heir = loop {
-            match was.get(&at.ppid) {
+            match by_pid.get(&at.ppid) {
                 Some(up) if is.contains(&name(up)) => break Some(name(up)),
                 Some(up) if seen.insert(up.pid) => at = up,
                 _ => break None,
             }
         };
         if let Some(heir) = heir {
-            let used = first.cpu.get(&name(gone)).zip(first.reaped.get(&name(gone))).map(|(own, reaped)| own.saturating_add(*reaped));
+            let used = was.cpu.get(&name(gone)).zip(was.reaped.get(&name(gone))).map(|(own, reaped)| own.saturating_add(*reaped));
             let sum = shown.entry(heir).or_insert(Some(Duration::ZERO));
             *sum = sum.zip(used).map(|(a, b)| a.saturating_add(b));
         }
     }
+    shown
+}
+
+/// The CPU time each process of `last` got since `first` from children it waited for, less what `first` already
+/// showed of them: a child that ran for an hour before it ended adds an hour to its parent at once, and all
+/// but its last seconds were counted as its own. Nothing for a parent when a child of it was in `first` with
+/// a CPU time that couldn't be read (another user's), since how much of it is new isn't known. A zombie has
+/// what it was shown to use itself since `first`: the table gives no time for it, so `live` is without it.
+fn ended(first: &Snap, last: &Snap) -> BTreeMap<Name, Duration> {
+    let was: BTreeSet<Name> = first.table.iter().map(name).collect();
+    let shown = handed_up(first, &last.table);
     let mut out = BTreeMap::new();
     for (n, now) in &last.reaped {
         // One born since counts from zero, and so does one macOS started again at 0, as it does at each
@@ -136,7 +145,7 @@ fn ended(first: &Snap, last: &Snap) -> BTreeMap<Name, Duration> {
         let then = match first.reaped.get(n) {
             Some(then) if then <= now => *then,
             Some(_) => Duration::ZERO,
-            None if was.get(&n.0).is_none_or(|p| name(p) != *n) => Duration::ZERO,
+            None if !was.contains(n) => Duration::ZERO,
             None => continue,
         };
         if let Some(shown) = shown.get(n).copied().unwrap_or(Some(Duration::ZERO)) {
@@ -144,6 +153,13 @@ fn ended(first: &Snap, last: &Snap) -> BTreeMap<Name, Duration> {
             if !new.is_zero() {
                 out.insert(*n, new);
             }
+        }
+    }
+    for n in last.table.iter().filter(|p| p.cpu_time.is_none()).map(name) {
+        let then = first.cpu.get(&n).copied().or_else(|| (!was.contains(&n)).then_some(Duration::ZERO));
+        if let Some(new) = last.cpu.get(&n).zip(then).map(|(now, then)| now.saturating_sub(then)).filter(|new| !new.is_zero()) {
+            let sum = out.entry(n).or_insert(Duration::ZERO);
+            *sum = sum.saturating_add(new);
         }
     }
     out
@@ -164,7 +180,16 @@ impl GroupSampler {
             Some((name(p), now.or_else(|| then(before?).get(&name(p)).copied()).or_else(|| born().then_some(Duration::ZERO))?))
         };
         let cpu = table.iter().filter_map(|p| read(p, p.cpu_time, |s| &s.cpu)).collect();
-        let reaped = table.iter().filter_map(|p| read(p, p.reaped_cpu_time, |s| &s.reaped)).collect();
+        let mut reaped: BTreeMap<_, _> = table.iter().filter_map(|p| read(p, p.reaped_cpu_time, |s| &s.reaped)).collect();
+        let kept = |s: &&Snap| table.iter().any(|p| p.reaped_cpu_time.is_none() && s.reaped.contains_key(&name(p)));
+        let up = before.filter(kept).map_or_default(|s| handed_up(s, &table));
+        for n in table.iter().filter(|p| p.reaped_cpu_time.is_none()).map(name) {
+            match (up.get(&n), reaped.get_mut(&n)) {
+                (Some(Some(more)), Some(sum)) => *sum = sum.saturating_add(*more),
+                (Some(None), _) => drop(reaped.remove(&n)),
+                _ => {}
+            }
+        }
         let pgids = table.iter().map(|p| p.pgid).collect();
         self.snaps.push_back(Snap { at: now, cpu, reaped, pgids, table });
         // Keep the newest snapshot at least LIVE_WINDOW old, and every one after it.
@@ -336,6 +361,108 @@ mod tests {
         let got = cores(vec![run(0), run(1), vec![shell(61_400)], vec![shell(61_400)], vec![shell(61_400)], vec![shell(61_400)]]);
         // 1.4 s of 2 since the first table, then of 3; and none of it once all tables are from after the end.
         assert_eq!(got, [(0.0, 0.0), (1.0, 0.0), (0.0, 0.7), (0.0, 0.467), (0.0, 0.133), (0.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_parent_that_waits_late_does_not_count_its_grandchildren_twice() {
+        // 11 is `sh -c 'work'` and 12 the work, one core, 60 s so far. 12 ends, 11 waits for it and ends too, all between two
+        // tables; 10 waits for 11 only when every table with 12 is out of the window.
+        let work = |s: u64| vec![p(10, 1, 10, 1, 0), p(11, 10, 10, 1, 0), p(12, 11, 10, 1, 57_000 + 1000 * s)];
+        let zombie = || vec![p(10, 1, 10, 1, 0), Process { ppid: 10, ..unreadable(11, 1, Reading::Zombie) }];
+        let waited = || vec![reaped(60_500, p(10, 1, 10, 1, 0))];
+        let got =
+            cores(vec![work(0), work(1), work(2), work(3), zombie(), zombie(), zombie(), zombie(), waited(), waited(), waited(), waited()]);
+        let used: Vec<f64> = got.iter().map(|(live, ended)| ((live + ended) * 1000.0).round() / 1000.0).collect();
+        // The half second no table showed comes when 10 waits, over 3 s.
+        assert_eq!(used, [0.0, 1.0, 1.0, 1.0, 0.667, 0.333, 0.0, 0.0, 0.167, 0.167, 0.167, 0.0]);
+    }
+
+    /// Processes of a random tree below 10, in steps of 10 ms: each works or not, starts children, ends once they are
+    /// gone and is waited for at once or late. Returns the CPU seconds they used and those charged to the group.
+    fn random_tree(seed: u64, mean_life: u64) -> (f64, f64) {
+        struct S {
+            row: Process,
+            busy: bool,
+            life: u64,
+            waits: bool,
+        }
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let step = Duration::from_millis(10);
+        let t0 = Fake::default().now();
+        let mut s = GroupSampler::default();
+        let mut all = vec![S { row: p(10, 1, 10, 1, 0), busy: false, life: u64::MAX, waits: true }];
+        s.observe(t0, vec![all[0].row.clone()]);
+        let (mut pid, mut used, mut charged, mut at, mut last) = (11, 0.0, 0.0, 1000, 0);
+        for ms in (10..80_000).step_by(10) {
+            // It is quiet at the end, for the last windows to pass.
+            let quiet = ms > 70_000;
+            for i in 0..all.len() {
+                if all[i].row.reading == Reading::Zombie {
+                    continue;
+                }
+                if all[i].busy {
+                    all[i].row.cpu_time = all[i].row.cpu_time.map(|c| c + step);
+                    used += step.as_secs_f64();
+                }
+                if !quiet && all.len() < 40 && below(60) == 0 {
+                    let row = p(pid, all[i].row.pid, 10, ms, 0);
+                    all.push(S { row, busy: below(4) > 0, life: 1 + below(mean_life / 5), waits: below(4) > 0 });
+                    pid += 1;
+                }
+                all[i].life = all[i].life.saturating_sub(1);
+                let me = all[i].row.pid;
+                if (all[i].life == 0 || quiet && me != 10) && all.iter().all(|c| c.row.ppid != me) {
+                    all[i].row.reading = Reading::Zombie;
+                }
+            }
+            let mut i = 0;
+            while i < all.len() {
+                let up = all.iter().position(|q| q.row.pid == all[i].row.ppid && q.row.reading != Reading::Zombie);
+                match up.filter(|_| all[i].row.reading == Reading::Zombie) {
+                    Some(up) if all[up].waits || quiet || below(500) == 0 => {
+                        let gone = all[i].row.clone();
+                        let time = [all[up].row.reaped_cpu_time, gone.cpu_time, gone.reaped_cpu_time].into_iter().flatten().sum();
+                        all[up].row.reaped_cpu_time = Some(time);
+                        all.remove(i);
+                    }
+                    _ => i += 1,
+                }
+            }
+            if ms >= at {
+                // As macOS gives it: a zombie has no times.
+                let seen = |q: &S| {
+                    if q.row.reading == Reading::Zombie {
+                        Process { ppid: q.row.ppid, pgid: 10, ..unreadable(q.row.pid, q.row.start_time.as_secs(), Reading::Zombie) }
+                    } else {
+                        q.row.clone()
+                    }
+                };
+                s.observe(t0 + Duration::from_millis(ms), all.iter().map(seen).collect());
+                let g = s.group(10);
+                charged += (g.live + g.ended) * Duration::from_millis(ms - last).as_secs_f64();
+                (last, at) = (ms, ms + 900 + below(400));
+            }
+        }
+        (used, charged)
+    }
+
+    #[test]
+    fn a_group_is_charged_what_its_processes_used_whoever_waits_and_when() {
+        for life in [100, 1000, 8000] {
+            for seed in 1..=20 {
+                let (used, charged) = random_tree(seed, life);
+                assert!(
+                    (charged - used).abs() <= 0.05 * used + 1.0,
+                    "life {life} ms, seed {seed}: used {used:.1} s, charged {charged:.1} s"
+                );
+            }
+        }
     }
 
     #[test]

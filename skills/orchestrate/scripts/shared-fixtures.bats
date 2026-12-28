@@ -35,7 +35,12 @@ setup() {
 
 @test "lane-claim keeps gh-rest-pr.sh's failure reason on stderr when the REST read fails" {
   mkdir -p "$BATS_TEST_TMPDIR/bin"
-  printf '#!/usr/bin/env bash\necho "stub-boom: no route" >&2; exit 1\n' >"$BATS_TEST_TMPDIR/bin/gh"
+  cat >"$BATS_TEST_TMPDIR/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+[[ "$*" != *issues/1* ]] || { echo '{"user": {"login": "o"}}'; exit 0; }
+echo "stub-boom: no route" >&2
+exit 1
+STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   export PATH="$BATS_TEST_TMPDIR/bin:$PATH" ORCHESTRATE_GH_API=rest GH_READ_TRIES=1
   run --separate-stderr "$SCRIPTS/lane-claim.sh" check --issues 1 --repo o/r

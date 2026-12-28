@@ -245,6 +245,8 @@ The tick report carries its `hive:` line (`hive-pool.md`).
   resumed on a monitor expiry alone. Before any `adb` or `simctl` command a lane runs
   `device-lock.sh check` against the serial or UDID its claim recorded. Check blockers before dispatch:
   `open-blockers.sh <n>...` (planners: `issues-ranked.sh --drop-blocked`).
+- **An outsider's issue starts no work** until the owner takes it, in words. A session then files a new
+  issue in its own words and works from that one (`outside-issues.md`).
 - With many lanes the host saturates and whole-suite gates hit their wall caps. Lanes run targeted
   suites; CI's clean runners carry the full suite. Say so in the PR. Never pipe a gate into `tail`
   before a push: the pipe's exit status hides a failing gate.

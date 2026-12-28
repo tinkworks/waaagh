@@ -575,8 +575,8 @@ unrouted backlog (#672). The orchestrator notices; worker-triage, where judgment
 - **Request.** It lists the oldest unrouted open issues, at most `--route-cap` (10): no route label
   (`cloud-ready`, `needs-local:*`, `hive-ready`), no skip label (`issue-route.sh`'s defaults), not
   excluded by the owner, not `main-red`, not claimed (assigned, a worker label, `hold`, another engine
-  as in step 7, or named by an open PR), and opened by the owner, the App or `github-actions[bot]`: a stranger's issue on a
-  public repository waits for the host. An issue in a request of the last `--route-again-hours`
+  as in step 7, or named by an open PR), and opened by somebody trusted (`outside-issues.md`): a stranger's
+  issue waits for the owner, here and in step 7. An issue in a request of the last `--route-again-hours`
   (72) is left out too, so issues triage leaves unrouted cannot fill every batch. One open `route-request` issue carries the batch: filed
   the first time and then labelled `cloud-triage`, after that a comment with the next batch and `cloud-triage` again.
   No new request within `--route-hours` (6) of the last (journal `route-request`). If

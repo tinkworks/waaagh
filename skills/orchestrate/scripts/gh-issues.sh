@@ -23,6 +23,8 @@
 # prs-open also takes two names gh has not: counts (whether this open PR stops work on an issue it
 # names, #898) and who (its author and association when it doesn't). See orch_pr_counts in _lib.sh;
 # exit 7 when an association could not be read.
+# issues takes one such name: outside, true when nobody trusted opened the issue, so no session works on
+# it (orch_mark_outside in _lib.sh); exit 7 when who is trusted could not be read.
 # closingIssuesReferences over REST: prs-open parses the PR body for GitHub's closing keywords
 # (close[sd], fix(e[sd]), resolve[sd], optional colon, then #N); issues linked by hand in the
 # sidebar, or from another repository, are not seen. prs-merged gives [] (callers already scan
@@ -73,6 +75,10 @@ if [[ "$cmd" == prs-open && ",$fields," == *,counts,* ]]; then
   judge=yes
   gh_fields=$(jq -rn --arg f "$fields" '$f | split(",") - ["counts", "who"] + ["number", "author", "headRefName", "isCrossRepository"] | unique | join(",")')
 fi
+if [[ "$cmd" == issues && ",$fields," == *,outside,* ]]; then
+  judge=yes
+  gh_fields=$(jq -rn --arg f "$fields" '$f | split(",") - ["outside"] + ["number", "author"] | unique | join(",")')
+fi
 [[ "$limit" =~ ^[1-9][0-9]*$ ]] || { echo "gh-issues.sh: --limit must be a positive number" >&2; exit 2; }
 api=$(orch_gh_api gh-issues.sh) || exit 2
 repo=$(orch_repo "$repo")
@@ -89,10 +95,15 @@ at_limit() {
     echo "gh-issues.sh: warning: $cmd returned --limit $limit items; the list may be incomplete (raise --limit)" >&2
 }
 
-# judged FILE: print FILE's PRs with counts and who, cut to --fields.
+# judged FILE: print FILE's PRs with counts and who, or its issues with outside, cut to --fields.
 project() { jq -c --arg f "$fields" '($f | split(",")) as $k | map(. as $r | reduce $k[] as $x ({}; .[$x] = $r[$x]))'; }
 judged() {
   local out
+  if [[ "$cmd" == issues ]]; then
+    out=$(orch_mark_outside "$repo" <"$1") || { echo "gh-issues.sh: whose issues are trusted could not be read" >&2; exit 7; }
+    project <<<"$out"
+    return
+  fi
   out=$(orch_pr_counts "$repo" <"$1") || { echo "gh-issues.sh: who opened the forks' pull requests could not be read" >&2; exit 7; }
   project <<<"$out"
 }
@@ -101,7 +112,7 @@ judged() {
 if [[ "$api" == graphql ]]; then
   case "$cmd" in
     issues)
-      args=(issue list --repo "$repo" --state open --limit "$limit" --json "$fields")
+      args=(issue list --repo "$repo" --state open --limit "$limit" --json "$gh_fields")
       [[ -z "$label" ]] || args+=(--label "$label")
       [[ -z "$since" ]] || args+=(--search "updated:>=$since sort:updated-desc") ;;
     prs-open) args=(pr list --repo "$repo" --state open --limit "$limit" --json "$gh_fields") ;;

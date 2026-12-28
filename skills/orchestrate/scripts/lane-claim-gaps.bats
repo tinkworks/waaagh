@@ -39,6 +39,7 @@ fi
 echo '[]'
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  own_issues
 }
 # wait_for PATH: up to 10 s for PATH to exist.
 wait_for() {

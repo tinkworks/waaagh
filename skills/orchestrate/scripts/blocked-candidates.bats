@@ -40,6 +40,7 @@ case "$all" in
 esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  own_issues
   echo '[]' >"$FX/prs.json"
 }
 
@@ -132,7 +133,7 @@ sweep() { "$SCRIPTS/issue-candidates.sh" sweep --repo o/r --checkout "$BATS_TEST
   echo 500 >"$FX/issue-5.json"
   run cd_ payload --issue 5 --env env_1 --source u --base main --fixtures none
   [ "$status" -eq 7 ]
-  [[ "$output" == *"#5: blockers unverified (issue); do not dispatch it"* ]]
+  [[ "$output" == *"who opened #5 could not be read; do not dispatch it"* ]]
   rest_issue 5 open "Blocked by #30"   # #30 does not answer at all
   echo 500 >"$FX/issue-30.json"
   run cd_ payload --issue 5 --env env_1 --source u --base main --fixtures none

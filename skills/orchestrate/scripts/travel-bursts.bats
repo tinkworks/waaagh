@@ -56,7 +56,7 @@ case "$method $p" in
   "GET pulls/"*) [ ! -f "$FX/pulls-closed" ] || echo closed ;;
   "GET issues/"*/comments*) echo '[]' ;;
   "POST issues/"*/comments) [ ! -f "$FX/no-comment" ] || exit 1; jq -nc --argjson n "$n" --arg b "$body" '{n: $n, body: $b}' >>"$FX/comments" ;;
-  "GET issues/"*) jq -c --argjson n "$n" '.[] | select(.number == $n) | .state = "open"' "$FX/issues.json" ;;
+  "GET issues/"*) jq -c --argjson n "$n" '.[] | select(.number == $n) | .state = "open" | .user = (.author // {login: "o"})' "$FX/issues.json" ;;
   *) ;;
 esac
 STUB

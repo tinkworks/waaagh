@@ -77,8 +77,10 @@
 #               runs the fixtures check first (exits 5 or 7 as that does). Before that it runs
 #               open-blockers.sh for the issue: refused (exit 8) when an open issue blocks it,
 #               naming the blockers; exit 7 when the blockers could not be read (unverified is
-#               not clear). --no-blocker-check skips it. --brief-ref sends the one-line prompt
-#               as the message; repair needs --pr, skips the ledger refusal, the blocker check
+#               not clear). --no-blocker-check skips it. First of all it refuses (exit 3) an issue
+#               that nobody trusted opened (../outside-issues.md), exit 7 when its author could not
+#               be read; no flag skips that. --brief-ref sends the one-line prompt
+#               as the message; repair needs --pr, skips the ledger refusal, the author and blocker checks
 #               and the fixtures check (the issue was dispatched before; its PR exists), and is
 #               refused (exit 3) while a repair is in flight on PR P (review-ledger.sh inflight).
 #               review is the same as repair: it needs --pr, skips those checks, and is refused
@@ -165,7 +167,7 @@
 # could not be judged.
 # Exit 10: a repair was recorded and marked but its REPAIR-START marker was not posted.
 # Exit 11: held, erk found a secret in the brief. Exit 12: it could not be scanned (no erk, or it failed).
-# Exit: 0 ok | 2 usage | 3 refused (dispatched, repair in flight, not released) | 4 no template | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12
+# Exit: 0 ok | 2 usage | 3 refused (dispatched, an outside issue, repair in flight, not released) | 4 no template | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
 case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esac
@@ -428,6 +430,15 @@ check_blockers() {
   esac
 }
 
+# check_outside: payload's refusal of an issue nobody trusted opened (orch_mark_outside in _lib.sh): exit 3,
+# 7 when that can't be read. No flag skips it.
+check_outside() {
+  local who
+  who=$(orch_issue_outside "$repo" "$issue") ||
+    { echo "cloud-dispatch.sh: who opened #$issue could not be read; do not dispatch it" >&2; exit 7; }
+  [[ -z "$who" ]] || { echo "cloud-dispatch.sh: refused: #$who: $ORCH_OUTSIDE_HOW" >&2; exit 3; }
+}
+
 # decision_list: the Decision lines on one line, each as code: "`Decision: r3`, `Decision: #12`".
 decision_list() { decision_lines "${decisions[@]}" | awk '{ printf "%s`%s`", (NR > 1 ? ", " : ""), $0 }'; }
 
@@ -629,7 +640,10 @@ case "$cmd" in
       echo "cloud-dispatch.sh: #$issue already dispatched: $(live | awk -F'\t' -v n="$issue" '$1 == n { print $2 " at " $3 }')" >&2
       exit 3
     fi
-    if [[ "$brief_ref" != repair && "$brief_ref" != review && "$blocker_check" == yes ]]; then check_blockers; fi
+    if [[ "$brief_ref" != repair && "$brief_ref" != review ]]; then
+      check_outside
+      if [[ "$blocker_check" == yes ]]; then check_blockers; fi
+    fi
     if [[ -z "$fixtures" ]]; then fixtures=$(check_fixtures); fi
     if [[ -z "$at" ]]; then
       at=$((now + lead))

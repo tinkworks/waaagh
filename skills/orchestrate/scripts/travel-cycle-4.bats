@@ -102,7 +102,7 @@ label() { # N LABEL: issue N gets LABEL
   grep -q 'never route an issue carrying one): .*hold, hive: in progress, ' "$FX/calls"
   # issue-route.sh, which triage routes with, refuses them too.
   for l in hold "hive: in progress"; do
-    jq -n --arg l "$l" '{state: "open", labels: [{name: $l}]}' >"$FX/issue"
+    jq -n --arg l "$l" '{state: "open", user: {login: "o"}, labels: [{name: $l}]}' >"$FX/issue"
     printf '#!/usr/bin/env bash\ncase "$*" in *comments*) echo "[]" ;; *) cat "$FX/issue" ;; esac\n' >"$T/bin/gh"
     run env -u ORCHESTRATE_SCRIPTS_DIR ORCHESTRATE_GH_API=rest "$SCRIPTS/issue-route.sh" set --repo o/r --issue 40 --route cloud-ready
     [ "$status" -eq 3 ]

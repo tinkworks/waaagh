@@ -168,6 +168,7 @@ case "$*" in
       created_at: "2026-11-21T00:00:00Z", updated_at: "2026-11-21T00:00:00Z", html_url: "u"})' "$FX/list.json" ;;
   "issue list"*) cat "$FX/issues.json" ;;
   "api repos/o/r/issues?"*) jq -c 'map({number, title: "t", body: "", state: "open", labels, user: {login: "me"}, created_at: "2026-11-21T00:00:00Z", updated_at: "2026-11-21T00:00:00Z"})' "$FX/issues.json" ;;
+  "api repos/o/r/issues/"*) echo '{"user": {"login": "o"}}' ;;
   *) echo "HTTP 404: $*" >&2; exit 1 ;;
 esac
 STUB
@@ -183,7 +184,7 @@ row() { # NUMBER LOGIN ASSOCIATION FORK BRANCH ISSUE
 seven() {
   { row 1 me OWNER true x 11; row 2 pal MEMBER true x 12; row 3 app/waaagh-bot NONE true x 13; row 4 worker CONTRIBUTOR false work/14-auto 14
     row 5 stranger NONE true work/15-auto 15; row 6 maybe CONTRIBUTOR true x 16; row 7 app/dependabot NONE false dependabot/npm/x 17; } | jq -sc . >"$FX/list.json"
-  jq -n '[range(11; 18) | {number: ., title: "t", labels: [{name: "cloud-ready"}], createdAt: "2026-11-20T00:00:00Z", updatedAt: "2026-11-20T00:00:00Z", milestone: null}]' >"$FX/issues.json"
+  jq -n '[range(11; 18) | {number: ., title: "t", author: {login: "me"}, labels: [{name: "cloud-ready"}], createdAt: "2026-11-20T00:00:00Z", updatedAt: "2026-11-20T00:00:00Z", milestone: null}]' >"$FX/issues.json"
 }
 
 @test "gh-issues prs-open: counts and who agree over GraphQL and REST, past the first page; an unread page is an error" {

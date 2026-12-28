@@ -14,6 +14,8 @@
 #          one "conflict: ..." line per overlap. Any other "#N" in a title or body is only a warning
 #          on stderr (#530), and so is a PR that doesn't count (a stranger's: orch_pr_counts in
 #          _lib.sh, #898) and names the issue. A path ending in "/" covers everything under it.
+#          An issue that nobody trusted opened is a conflict too, "conflict: issue N by LOGIN ..."
+#          (orch_mark_outside in _lib.sh): one more read per issue, before any other.
 #   add    the same check, then appends the lane as `active` (under a lock, so two launches cannot
 #          both pass). Refused when the check finds a conflict.
 #          Lane branches are named work/<first issue>-<slug>; add notes any other name on stderr
@@ -50,7 +52,7 @@
 # does not see the flock and can overlap a new run between the new run's mkdir and its pid write;
 # it cannot break a new holder's lock (its rmdir fails on the non-empty dir), but nor can it clear
 # a dead new holder's, so it exits 4 until a new copy runs: update every copy together. Waits $ORCHESTRATE_LANE_CLAIM_WAIT seconds (default 30) for the lock, then exit 4.
-# Exit: 0 ok | 3 conflict | 4 the open PRs (check, add) or an issue (closed: the others are still
+# Exit: 0 ok | 3 conflict | 4 the open PRs or who opened an issue (check, add), or an issue (closed: the others are still
 #       printed) could not be read; no verdict, see gh-read.sh; or lanes.tsv is locked | 2 usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -195,7 +197,13 @@ with_lock() { # serialize writers
 
 # conflicts: prints one line per overlap with an active lane or an open PR.
 conflicts() {
-  local prs rc=0 n f
+  local prs rc=0 n f who
+  for n in ${issues//,/ }; do
+    n=${n//[^0-9]/}
+    [[ -n "$n" ]] || continue
+    who=$(orch_issue_outside "$repo" "$n") || { echo "unreadable"; return; }
+    [[ -z "$who" ]] || { echo "conflict: issue $who: $ORCH_OUTSIDE_HOW"; return; }
+  done
   if [[ "$api" != rest ]]; then
     prs=$(orch_gql_read 4 --json gh pr list --repo "$repo" --state open --limit 200 \
       --json number,title,body,closingIssuesReferences,files,author,headRefName,isCrossRepository) || rc=$?
@@ -243,7 +251,7 @@ check_and() {
   local c w
   # exec 9>&- first: this subshell and the gh reads it runs must not keep the lock (see with_lock).
   c=$(exec 9>&-; conflicts)
-  if [[ "$c" == unreadable ]]; then echo "unverified: open PRs could not be read; not starting"; exit 4; fi
+  if [[ "$c" == unreadable ]]; then echo "unverified: open PRs, or who opened the issue, could not be read; not starting"; exit 4; fi
   # A passing "#N" mention is a warning on stderr, not a conflict (#530).
   w=$(grep '^warning: ' <<<"$c" || true); c=$(grep -v '^warning: ' <<<"$c" || true)
   if [[ -n "$w" ]]; then printf '%s\n' "$w" >&2; fi

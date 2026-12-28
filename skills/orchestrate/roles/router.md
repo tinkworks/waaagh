@@ -11,7 +11,8 @@ pull requests. Already-done and needs-decision issues are reported, not acted on
 
 ## Inputs
 - `{{SCRIPTS}}/issue-route.sh status --repo {{REPO}}` — route counts, the `unrouted` and `multi`
-  issues. Work from this list; read each issue (`gh issue view N --repo {{REPO}}`) once.
+  issues. Leave the `outside` rows alone, unread: they wait for the owner (`{{SCRIPTS}}/../outside-issues.md`).
+  Work from this list; read each issue (`gh issue view N --repo {{REPO}}`) once.
 - The local types this campaign serves and any routing rules are in your prompt.
 
 ## Steps

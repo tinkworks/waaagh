@@ -148,7 +148,7 @@ load travel-cycle-common
   set_issue 41 '.assignees = [{login: "me"}]'
   set_issue 42 '.labels = [{name: "hold"}]'
   set_issue 43 '.labels = [{name: "cloud-dispatched"}]'
-  set_issue 44 'del(.author)'
+  set_issue 44 '.author = null'
   set_issue 47 '.author.login = "app/github-actions"'
   pr 90 "" work/90-x "Part of #45"
   run cyc

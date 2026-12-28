@@ -15,6 +15,7 @@ case "$*" in
     p=${2##*=}
     [ ! -f "$FX/fail-$p" ] || { echo "HTTP 502" >&2; exit 1; }
     jq -c --argjson p "$p" '.[(($p - 1) * 100):($p * 100)]' "$FX/comments.json" ;;
+  "api repos/o/r/commits/"*"/statuses?per_page=100"*) cat "$FX/statuses.json" ;;
   "api repos/o/r/issues?state=all&labels=priority:p"*) cat "$FX/issues.json" ;;
   "api -X POST repos/o/r/issues --input -")
     [ ! -f "$FX/post-fails" ] || { echo "HTTP 502" >&2; exit 1; }
@@ -25,7 +26,7 @@ esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   A=$(printf 'a%.0s' {1..40}) B=$(printf 'b%.0s' {1..40}) C=$(printf 'c%.0s' {1..40})
-  echo '[]' >"$FX/comments.json"; echo '[]' >"$FX/issues.json"; : >"$FX/calls"
+  echo '[]' >"$FX/comments.json"; echo '[]' >"$FX/issues.json"; echo '[]' >"$FX/statuses.json"; : >"$FX/calls"
 }
 rl() { "$SCRIPTS/review-limits.sh" "$@" --repo o/r --pr 5; }
 # comment BODY [LOGIN] [ASSOCIATION]: the next comment on #5.
@@ -52,6 +53,17 @@ review() { comment "Findings.${3:+$'\n'<!-- waaagh:findings p1=$3 p2=$4 p3=$5 --
   [ "$output" = "round=3 since=$B holds=p1" ]
 }
 
+@test "a second review of the same commit is a later round once the first one's status is posted" {
+  review "$A" fix-first 0 1 0
+  jq -n '[{context: "orchestrate/review", created_at: (1795200030 | todate)}, {context: "ci", created_at: (1795200031 | todate)}]' >"$FX/statuses.json"
+  run -0 rl check --sha "$A" --state failure        # the review the status is for
+  run -0 rl round --sha "$A"
+  [ "$output" = "round=2 since=$A holds=p1" ]
+  review "$A" fix-first 0 1 0                       # a repair answered a thread, and pushed nothing
+  run -6 rl check --sha "$A" --state failure
+  [[ "$output" == "refused: this is review 2 of #5"* ]]
+}
+
 @test "a first review holds for p1 or p2, never for p3 alone" {
   review "$A" fix-first 0 1 3
   run -0 rl check --sha "$A" --state failure
@@ -60,7 +72,7 @@ review() { comment "Findings.${3:+$'\n'<!-- waaagh:findings p1=$3 p2=$4 p3=$5 --
   [[ "$output" == "refused: nothing in the review of aaaaaaaaa is a p1 or p2."* ]]
   review "$A" fix-first
   run -6 rl check --sha "$A" --state failure
-  [[ "$output" == *"has no line <!-- waaagh:findings p1=N p2=N p3=N -->"* ]]
+  [[ "$output" == *"has no line <!-- waaagh:findings p1=N p2=N p3=N -->"*"review 1 of #5, which holds it for p1 or p2 only"* ]]
 }
 
 @test "a later review holds for p1 only, and a ship never carries one" {

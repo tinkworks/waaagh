@@ -16,7 +16,9 @@
 #   file   file findings as an issue labelled priority:<p2|p3>, with the Fixes-PR line of N. It is not
 #          routed: triage does that. The same title for the same PR is filed once. erk scans the text first
 # A review is a comment on N with the line `<!-- waaagh:review SHA VERDICT -->` by an owner or member of the
-# repository, or by the login this runs as. Rounds count the commits that have one, not the comments.
+# repository, or by the login this runs as. Rounds count the commits that have one. A second review of the
+# same commit (a repair that only answered threads) is a round of its own when the status of the first,
+# orchestrate/review, was posted between the two; a comment that corrects another is not.
 # Exit: 0 done or allowed | 2 usage | 3 could not be read or written | 6 refused (stdout says what to do) |
 #   11 a secret in the text | 12 the text was not scanned
 # check allows what it can't read: the broker still wants its own proof of the review (#675).
@@ -108,9 +110,16 @@ reviews=$(jq -c --arg self "$self" "$ORCH_BY_OWNER_JQ"'
        | [.a, .b, .c] | map(tonumber)] | last) as $p
    | $lines[] | capture("^<!-- waaagh:review (?<sha>[0-9a-f]{40}) (?<verdict>ship|fix-first|rethink) -->$") | . + {at: $at, id: $id, p: $p}]
   | sort_by(.at, .id)' <<<"$comments")
-# Commits reviewed before the newest review of SHA; all of them while SHA has none.
-read -r round since < <(jq -r --arg s "$sha" '(map(.sha == $s) | rindex(true)) as $i
-  | (if $i == null then . else .[:$i] end) | map(select(.sha != $s) | .sha)
+# When verdicts on SHA were posted. Unread: a second review of SHA counts as the first, which holds more.
+posted=$(rd "repos/$repo/commits/$sha/statuses?per_page=100" |
+  jq -c '[.[] | select(.context == "orchestrate/review") | .created_at]' 2>/dev/null) || posted='[]'
+# The reviews before this one: of other commits, and of SHA where its status is posted. For `round` this one is
+# still to come; for `check` it is the newest comment on SHA.
+read -r round since < <(jq -r --arg s "$sha" --arg op "$op" --argjson posted "${posted:-[]}" '
+  (if $op == "check" then (map(.sha == $s) | rindex(true)) else null end) as $i
+  | (if $i == null then "9" else .[$i].at end) as $at
+  | (if $i == null then . else .[:$i] end)
+  | map(select(.sha != $s or (.at as $r | any($posted[]; . >= $r and . < $at))) | .sha)
   | "\(unique | length + 1) \(last // "-")"' <<<"$reviews")
 holds=p1; ((round > 1)) || holds=p1,p2
 if [[ "$op" == round ]]; then echo "round=$round since=$since holds=$holds"; exit 0; fi
@@ -123,7 +132,7 @@ case "$state $verdict" in
   "success ship")
     [[ "$p1" == - || "$p1" == 0 ]] || refuse "the review of ${sha:0:9} says ship and counts $p1 p1: a p1 is fix-first" ;;
   "failure fix-first")
-    [[ "$p1" != - ]] || refuse "the review of ${sha:0:9} has no line <!-- waaagh:findings p1=N p2=N p3=N -->. Post a new comment with the counts, then the review line"
+    [[ "$p1" != - ]] || refuse "the review of ${sha:0:9} has no line <!-- waaagh:findings p1=N p2=N p3=N -->. This is review $round of #$pr, which holds it for ${holds/,/ or } only. Post a new comment with the counts, then the review line"
     if ((round > 1 && p1 == 0)); then
       refuse "this is review $round of #$pr, and from the second on only a p1 holds it. File the p2 and p3 findings (review-limits.sh file), $again"
     elif ((p1 + p2 == 0)); then

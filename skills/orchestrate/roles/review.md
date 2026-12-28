@@ -76,23 +76,26 @@ Give each finding a priority by what happens to a user, not by how sure you are 
 
 Say in the finding what puts a p1 there. "It could, if" with no path that normal use takes is a p2.
 
-Then the round decides (`{{SCRIPTS}}/review-limits.sh round --repo {{REPO}} --pr N --sha SHA` prints it):
+Then the round decides. In a cloud review `{{SCRIPTS}}/review-limits.sh round --repo {{REPO}} --pr N --sha SHA`
+prints it. In a local campaign don't run that: your prompt says so when the pull request was reviewed
+before, and at which commit; else it is review 1.
 
 | | Review 1 | Review 2 and later |
 |---|---|---|
 | Read | the whole change | only what changed since the last reviewed commit (`since=`): `git diff <since> <SHA>`, in the files the pull request changes, and whether each earlier p1 is fixed |
 | `fix-first` for | p1 and p2 | p1 only |
-| The other findings | in the review, for the one repair to take where the fix is small | filed as issues, and the verdict is `ship` |
+| The other findings | in the review, for the one repair to take where the fix is small | filed as issues, whatever the verdict; with no p1 left it is `ship` |
 
 - Never search code you already reviewed for more in a later round. A p1 you come across there still counts.
 - An answer in a review thread that you find inadequate is a finding like any other: it holds the pull
   request only at a priority that holds it in this round.
-- With `ship`, file what is left, earlier p2 and p3 findings that the repair did not take included:
+- With `ship`, and in every later review, file what is left, earlier p2 and p3 findings that the repair did not take included:
   one issue per p2, and all p3 together in one. Search the open issues for the same fault first.
   `{{SCRIPTS}}/review-limits.sh file --repo {{REPO}} --pr N --sha SHA --priority p2 --title "<the fault>"
   --body-file F`; F says where, what goes wrong and the smallest fix. Name the issues in your review.
   In a local campaign you file nothing: list them, and the orchestrator does.
-- A review comment lists the findings under "Fix now" and "Filed" (or "Take if small", in review 1), and
+- A review comment lists the findings under "Fix now", which is all a repair must do, and "Filed" (or "Take
+  if small", in review 1), and
   has this line just above its last one, with the counts of this review:
   `<!-- waaagh:findings p1=N p2=N p3=N -->`. For a `fix-first` that its round does not allow, or
   without that line, `app-broker.sh status` posts nothing and says what to do (exit 6).

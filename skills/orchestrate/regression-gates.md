@@ -26,7 +26,7 @@ flaw in new code or a missed improvement?
   By the owner's rule of 2026-12-28 only a p1 holds a PR from the second review on: over the 604 PRs
   since 2026-12-24 in 27 repositories, 102 took three or more reviews, and used 349 of the 469 repairs.
 - **No:** handle it as usual: fix pass, follow-up issue, or a reasoned reply.
-- **Unsure:** treat it as yes, and met in normal use, until a read of the base branch's code path says otherwise.
+- **Unsure whether it worked before:** treat it as yes until a read of the base branch's code path says otherwise.
 
 The reviewer marks every finding `regression: yes|no` with the evidence (`roles/review.md`); the
 PR doctor checks the mark before it files or resolves any thread, first round or later.

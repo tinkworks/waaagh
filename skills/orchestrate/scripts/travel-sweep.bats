@@ -46,8 +46,8 @@ elif [[ "$2 $3" == "-X POST" ]]; then
   if [ -f "$FX/posts-fail" ]; then read -r on left <"$FX/posts-fail"
     if [ "$on" = "$n" ] && [ "$left" -gt 0 ]; then echo "$on $((left - 1))" >"$FX/posts-fail"; echo "HTTP 502" >&2; exit 1; fi; fi
   has "$n" "$l" || { ev LabeledEvent "$n" "$l" "$who"; echo "$who $l #$n" >>"$FX/log"; }
-elif [[ "$2" == repos/o/r/issues/*/labels?per_page=100 ]]; then
-  n=${2#repos/o/r/issues/}; jq -c --argjson n "${n%%/*}" '[(.issues + .prs)[] | select(.number == $n) | .labels[] | {name: .}]' "$FX/db" | jq -r "$4"
+elif [[ "$2" == "repos/o/r/issues?state=open&labels=cloud-ready&sort=updated&per_page=100" ]]; then
+  jq -c '[.issues[] | select(.labels | index("cloud-ready")) | {number, labels: [.labels[] | {name: .}]}]' "$FX/db" | jq -r "$4"
 elif [[ "$2" == "repos/o/r/pulls?state=open&per_page=100" ]]; then
   jq -c '[.prs[] | {number, head: {repo: {full_name: (.repo // "o/r")}}, labels: [.labels[] | {name: .}]}]' "$FX/db" | jq -r "$4"
 else echo "unexpected gh call: $*" >&2; exit 9; fi
@@ -85,6 +85,21 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
   sweep; [ "$(added)" -eq 1 ]
 }
 
+@test "sweep: a lost tick gets three tries whoever added it; a CI tick on top of a lost one counts as a try" {
+  item prs 10; label 10 cloud-tick github-actions
+  for i in 1 2 3 4 5; do later 300; sweep; [ "$(added)" -eq $((i <= 3 ? 1 : 0)) ]; done
+  # A pass takes it, and CI ticks again: the count starts again.
+  unlabel 10 cloud-tick; label 10 cloud-tick github-actions
+  for i in 1 2 3 4 5; do later 300; sweep; [ "$(added)" -eq $((i <= 3 ? 1 : 0)) ]; done
+  # Added by a worker's claim, not by Actions.
+  unlabel 10 cloud-tick; label 10 cloud-tick
+  for i in 1 2 3 4 5; do later 300; sweep; [ "$(added)" -eq $((i <= 3 ? 1 : 0)) ]; done
+  # Three CI ticks in a row that no pass took: the first is the label, two are tries, one is left.
+  unlabel 10 cloud-tick; label 10 cloud-tick github-actions
+  for i in 1 2; do gh api -X DELETE repos/o/r/issues/10/labels/cloud-tick; label 10 cloud-tick github-actions; done
+  for i in 1 2 3; do later 300; sweep; [ "$(added)" -eq $((i <= 1 ? 1 : 0)) ]; done
+}
+
 @test "sweep: an item with a second worker's label or mark is left alone" {
   item prs 10; item prs 11; item prs 12
   label 10 cloud-review; label 10 cloud-repairing
@@ -117,7 +132,7 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
 }
 
 @test "sweep: a routed issue ticks one pull request that starts nothing else" {
-  export EVENT=issues ISSUE=40
+  export EVENT=issues
   item prs 9 x/fork; item prs 10; item prs 11; item prs 12
   label 10 cloud-reviewing; label 11 cloud-dispatched
   sweep
@@ -128,11 +143,21 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
 }
 
 @test "sweep: the tick for the fix of a red main waits until its triage has ended" {
-  export EVENT=issues ISSUE=40
+  export EVENT=issues
   item issues 40; item prs 11; label 40 cloud-triaging; label 40 cloud-ready
   printf '#!/usr/bin/env bash\n[ "$(grep -c "sleep 30" "$FX/log")" -ne 3 ] || ACTOR=owner gh api -X DELETE repos/o/r/issues/40/labels/cloud-triaging\n' >"$FX/meanwhile"; chmod +x "$FX/meanwhile"
   sweep
   [ "$(cat "$FX/log")" = $'sleep 20\nsleep 30\nsleep 30\nsleep 30\ngithub-actions cloud-tick #11' ]
+}
+
+@test "sweep: the tick waits for the triage of every cloud-ready issue: its run may have replaced another's; other triage holds nothing" {
+  export EVENT=issues
+  # 41 started this run; 40's run waited and was replaced. 42 is not routed yet.
+  item issues 40; item issues 41; item issues 42; item prs 11
+  label 40 cloud-triage; label 40 cloud-ready; label 41 cloud-ready; label 42 cloud-triaging
+  printf '#!/usr/bin/env bash\n[ "$(grep -c "sleep 30" "$FX/log")" -ne 2 ] || ACTOR=owner gh api -X DELETE repos/o/r/issues/40/labels/cloud-triage\n' >"$FX/meanwhile"; chmod +x "$FX/meanwhile"
+  sweep
+  [ "$(cat "$FX/log")" = $'sleep 20\nsleep 30\nsleep 30\ngithub-actions cloud-tick #11' ]
 }
 
 @test "sweep: a label that came off goes on again though GitHub fails for a while; one that can't is an error, and the rest goes on" {

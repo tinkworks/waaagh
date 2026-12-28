@@ -70,10 +70,11 @@ again by hand. Each repository carries `.github/workflows/travel-sweep.yml` (`ro
 
 - **A label nobody took.** A worker's label older than two minutes, or a `cloud-tick` older than five, comes off
   and goes on again, a new event. If it is gone when the sweep takes it off, a worker has claimed it, and
-  nothing is added. At most three times in a row; then the stale rule has it. An item with a second worker's
+  nothing is added. At most three times in a row (a CI tick on top of one that no pass took counts as one);
+  then the stale rule has it. An item with a second worker's
   label or mark is left alone.
-- **A new `cloud-ready` issue** ticks one open pull request that carries no worker's label, once its triage has
-  ended. Issues routed within about 20 seconds share a tick. With no pull request open, the hourly pass finds the issue.
+- **A new `cloud-ready` issue** ticks one open pull request that carries no worker's label, once the triage
+  of every `cloud-ready` issue has ended (10 minutes at most). Issues routed within about 20 seconds share a tick. With no pull request open, the hourly pass finds the issue.
 
 A pass that adds a worker's label asks for a sweep at its end (`repository_dispatch`); so does every finished CI
 or App broker run, and a schedule of ten minutes. The schedule alone would not do: on 2026-12-25 to 2026-12-27 GitHub

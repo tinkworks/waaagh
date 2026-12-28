@@ -159,10 +159,43 @@ call (the payload carries `agent_id`), a session with `WAAAGH_LANE_ROOT` set, or
 `active` row in a `lanes.tsv` under the state root (`lane-claim.sh add`). Any other linked worktree
 is the owner's own session (the Claude desktop app runs every session in one), so the same rules
 **ask** there instead: the owner approves or declines in the permission prompt. Register every lane
-with `lane-claim.sh add` before it starts, or its out-of-worktree writes reach the owner as prompts
-rather than denials. A write to `~/.claude/skills/`, `~/.claude/commands/` or `~/.claude/agents/`
+with `lane-claim.sh add` before it starts, or its out-of-worktree writes are judged as the owner's:
+asked about, or left to the permission mode in a plain place. A write to `~/.claude/skills/`, `~/.claude/commands/` or `~/.claude/agents/`
 (user-level skills, commands, agents; #453) is **allowed** in the owner's own session and
-**denied** in a known lane; `rm` there is judged as before. Temp dirs are `/tmp`, `/private/tmp`,
+**denied** in a known lane; `rm` there is judged as before.
+
+**The owner's shell writes are judged by what is at the path**, not by whether it is in the worktree:
+a write to a plain place gets no decision, so the permission mode you chose decides (in auto mode its
+classifier, which an `ask` from a hook skips). It still **asks** for:
+
+- a path outside `$HOME`, and one that `xargs` hands to a tool that writes it;
+- a folder that exists, when the files written in it are not surely named: a copy of `.` or of a glob, one
+  with an option that is not a plain flag (`-S` takes a value in GNU's `cp` and none on a Mac) or an
+  expansion the hook cannot spell out, `rsync`, a `find` that edits below it. Of any other copy, the file it makes there is judged;
+- a relative path, when the command changes directory more than once, or in a loop or a function: which
+  directory it is written in is not sure. An absolute path is;
+- a link to a path the hook cannot spell out, which a later command could write through;
+- a file with a second name (a hard link), which can be a dotfile;
+- a hidden entry of `$HOME` (`~/.ssh`, `~/.zshrc`, `~/.config`) but `~/.cache`; `~/Library` but `Caches`,
+  `Logs` and Claude's `side-session-notes`; every other protected root;
+- a file directly in `~/.claude`, the folders Claude Code itself keeps there (`plugins`, `hooks`,
+  `rules`, `projects`, ...), and in any other folder there a file that is already executable or has no extension; so
+  notes in a triage folder there are plain;
+- any git directory, bare ones too, and this repository's other checkouts: the main one, the lanes'
+  worktrees and its jj workspaces.
+
+A link is judged by where it leads. Another repository's checkout is plain. **Left to the permission
+mode**, so not caught here: files that run or are read later and lie in a plain place, such as a
+dotfiles folder that `~/.zshrc` links to, `~/bin`, or another repository's `.env`, `.envrc` and
+`.claude/settings.json`; a link the same command copied there first; a repository or worktree the same
+command made there; a script it makes executable, as with a mode given to install; a path the hook cannot spell out, such as
+one from a variable set to a command's output or to `${X:-Y}`; and the campaign files below
+`~/.claude/orchestrate`, `lanes.tsv` among them, which orchestrators write. Deletions are judged as before, but what overwrites a file is a write: `truncate`,
+`shred` without `-u`, and a move or a forced link onto one. Why: from 2026-12-20 to 27 on the owner's Mac,
+1,032 of the hook's 1,548 asks were these writes, most of them lines added to a worklog and few to a whole folder. So many
+questions are approved unread, and then the ones that matter are too (`lane-safety-owner.bats`).
+
+Temp dirs are `/tmp`, `/private/tmp`,
 `/var/folders` and
 `$TMPDIR` (`WAAAGH_LANE_TEMP` overrides); `WAAAGH_LANE_ALLOW` adds roots (colon-separated).
 The hook follows `cd` the way the shell does: `..` in a `cd` argument is applied by text against

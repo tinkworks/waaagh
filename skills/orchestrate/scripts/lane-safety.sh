@@ -259,6 +259,7 @@ done < <(jq -j 'def f: (. // "") | tostring | gsub("\u0000"; "");
   | map(f + "\u0000") | add' <<<"$payload" 2>/dev/null && printf 'end\0')
 ((${#fields[@]} == 5)) || { echo "lane-safety.sh: unreadable payload" >&2; exit 1; }
 tool=${fields[0]} cmd=${fields[1]} cwd=${fields[2]} agent=${fields[3]}
+whole_cmd=$cmd # analyze and what it calls have a cmd of their own
 case "$tool" in Bash | Edit | Write | MultiEdit | NotebookEdit) ;; *) exit 0 ;; esac
 [[ -n "$cwd" ]] || cwd=$PWD
 [[ -n "$cmd" ]] || exit 0
@@ -1169,7 +1170,8 @@ claude_memory() {
 claude_memory_p() { claude_memory "$1" || claude_memory "$1" "$(phys "$home")"; }
 # claude_user_dir PATH [HOME]: PATH is ~/.claude/skills, commands or agents (below HOME, default
 # $HOME) or anything under one: user-level skills, commands and agents (#453). Only the owner's
-# session may write there (judge_write and real_ok check known_lane).
+# session may write there (judge_write and real_ok check known_lane). Its other shell writes are
+# judged by what is at the path (owner_place).
 claude_user_dir() {
   local rest=${1#"${2:-$home}/.claude/"}
   [[ "$rest" != "$1" && "$rest" =~ ^(skills|commands|agents)(/|$) ]]
@@ -1216,6 +1218,127 @@ owner_sibling() {
   local w
   [[ "${WAAAGH_OWNER_SIBLING_WORKTREES:-ask}" == allow ]] && ! is_known || return 1
   w=$(sibling_worktree "$1") && [[ "$1" != "$w" ]]
+}
+# owner_place PATH: PATH, absolute and normalized, is a place the owner's own session may write from a
+# shell without a question: not where configuration, secrets and this repository's checkouts are
+# kept. A session in the main checkout was never asked about any write; the desktop app puts
+# every session in a linked worktree, and there each line added to a worklog was asked about: 1,032
+# of 1,548 asks in a week, too many to read. No decision here leaves the call to the permission mode the
+# owner chose. False, so still asked, for:
+#   - anything not below $HOME;
+#   - a hidden entry of $HOME (~/.ssh, ~/.zshrc, ~/.config), but ~/.cache and the folders of ~/.claude
+#     that Claude Code does not read as settings (owner_claude);
+#   - ~/Library but Caches, Logs and the notes the app's side sessions share;
+#   - every other protected root (trees: the SDK, $WAAAGH_PROTECTED_PATHS), in any case;
+#   - a git directory (a hook or config there runs code), in any case;
+#   - this repository's other checkouts: the main one, or another lane's worktree (own_repo);
+#   - a folder that exists: what a copy into it, or a find below it, writes is not named. 57 of the
+#     week's 1,049 write questions were one, too few to look for what each holds (#999 review);
+#   - a file with a second name (a hard link), which can be a dotfile;
+#   - anything under xargs, whose input can be the path, or `..` in it.
+# A deletion is never judged here. HOME is matched exactly: another spelling is asked.
+#   - a relative path when the command changes directory more than once, or in a loop or a function
+#     (own_there): which of them it is written in is not sure.
+owner_place() {
+  local p=$1 h r rest="" seg
+  [[ -n "${g2:-}" ]] || return 1
+  for h in "$home" "$(phys "$home")"; do
+    if [[ "$h" != / && "$p" == "$h"/?* ]]; then rest=${p#"$h"/}; break; fi
+  done
+  [[ -n "$rest" && "$p" != *"$xin"* && "$p" != *'{}'* && "$p" != *$'\021\022'* ]] || return 1
+  [[ "${via_xargs:-no}" == no && ! -d "$p" ]] || return 1
+  [[ ! -f "$p" || -z "$(find "$p" -maxdepth 0 -links +1 2>/dev/null)" ]] || return 1
+  seg=/$rest/
+  case "$seg" in */.[Gg][Ii][Tt]/*) return 1 ;; esac
+  case "$rest" in
+    .cache/?* | Library/Caches/?* | Library/Logs/?*) ;;
+    "Library/Application Support/Claude/side-session-notes/"?*) ;;
+    .claude/?*) owner_claude "${rest#.claude/}" "$p" || return 1 ;;
+    .*) return 1 ;;
+    [Ll][Ii][Bb][Rr][Aa][Rr][Yy] | [Ll][Ii][Bb][Rr][Aa][Rr][Yy]/*) return 1 ;;
+  esac
+  phys_roots
+  fold_on
+  for r in "${trees_p[@]}"; do
+    case "$r" in "$home/Library" | "$h/Library") continue ;; esac
+    if inside "$p" "$r"; then fold_off; return 1; fi
+  done
+  fold_off
+  # The same folder in a spelling the folding does not know (Unicode case, composed letters).
+  r=$p
+  while [[ "$r" == "$h"/?* ]]; do
+    for seg in "${trees_p[@]}"; do
+      [[ ! "$r" -ef "$seg" ]] || case "$seg" in "$home/Library" | "$h/Library") ;; *) return 1 ;; esac
+    done
+    r=${r%/*}
+  done
+  ! own_repo "$p"
+}
+# own_there WORD: WORD, a path to write, is where the hook takes it to be: it is absolute, or the
+# directory it is relative to is sure. A cd after && or ||, in a loop or in a function may not have
+# run, or run again after WORD is written (`cd ~/.claude; [ -d t ] && cd t; echo x >settings.json`);
+# the cd tracking follows one path through these. So a relative word counts with at most one cd in the
+# whole command, and with one, no loop, function or trap in it. Counted in the text, once per call: a cd
+# in a string counts too. A word spelled out from a variable (own_pwd, check_write) is relative when the
+# command names the working directory (`"$PWD/x"`, `D=$PWD`, `D=$(pwd)`), and so is `~+/x`.
+own_cds=""
+own_there() {
+  local w=$1 rest n=0
+  [[ "${own_pwd:-no}" == yes || "$w" != /* && "$w" != \~ && "$w" != \~/* && "$w" != '$HOME'* && "$w" != '${HOME}'* ]] || return 0
+  if [[ -z "$own_cds" ]]; then
+    own_cds=sure rest=$whole_cmd
+    while ((n < 2)) && [[ "$rest" =~ (^|[^A-Za-z0-9_./=-])(cd|chdir|pushd|popd)([^A-Za-z0-9_./=-](.*))?$ ]]; do
+      n=$((n + 1)) rest=${BASH_REMATCH[4]}
+    done
+    if ((n > 0)) && [[ "$whole_cmd" =~ (^|[^A-Za-z0-9_./-])(for|while|until|repeat|function|foreach|trap)[[:space:]] || "$whole_cmd" == *'()'* ]]; then own_cds=no; fi
+    ((n < 2)) || own_cds=no
+  fi
+  [[ $own_cds == sure ]]
+}
+# owner_claude REST PATH: REST, PATH below ~/.claude, is a file in a folder of the owner's own (a
+# triage or campaign folder): not a file directly there, nor in a folder Claude Code reads or keeps
+# its records and programs in. Its names are not all known, so a program is told by the file too:
+# one that is executable, or has no extension (rm-guard/*/direct/rm, chrome/chrome-native-host).
+owner_claude() {
+  local top=${1%%/*} f=${1##*/}
+  [[ "$1" == */?* && "$f" == ?*.?* && ! -x "$2" ]] || return 1
+  # A letter outside ASCII can name one of these folders to the filesystem.
+  [[ -z "$(LC_ALL=C tr -d '[:alnum:]._ -' <<<"$top")" ]] || return 1
+  case "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$top")" in
+    .* | agent-memory* | agents | backups | cache | chrome | commands | debug | downloads | file-history | hooks | \
+      ide | local | mods | output-styles | paste-cache | plans | plugins | projects | rm-guard | routines | \
+      rules | scheduled-tasks | session-env | sessions | shell-snapshots | skills | state | statsig | tasks | \
+      teams | telemetry | themes | todos | uploads | workflows) return 1 ;;
+  esac
+}
+# own_repo PATH: PATH is inside a checkout of this session's repository, or inside any git directory:
+# a directory above it (or itself) that is the common git dir or looks like one (a bare repository,
+# whose hooks run code), whose .git is the common git dir or a gitfile naming a git dir of it (a
+# linked worktree, a submodule), or that is a jj workspace of it. Every directory up is looked at, so
+# a clone inside the checkout counts. No process.
+own_repo() {
+  local d=$1 l
+  while [[ "$d" == /?* ]]; do
+    [[ ! "$d" -ef "$g2" ]] || return 0
+    [[ ! -f "$d/HEAD" || ! -d "$d/objects" || ! -d "$d/refs" ]] || return 0
+    if [[ -d "$d/.git" ]]; then [[ ! "$d/.git" -ef "$g2" ]] || return 0
+    elif [[ -f "$d/.git" ]]; then
+      l=""; IFS= read -r l 2>/dev/null <"$d/.git" || true
+      l=${l#gitdir: }
+      [[ "$l" == /* ]] || l=$d/$l
+      while [[ "$l" == /?* ]]; do [[ ! "$l" -ef "$g2" ]] || return 0; l=${l%/*}; done
+    fi
+    if [[ -d "$d/.jj" && -e "${g2%/*}/.jj/repo" ]]; then
+      l=$d/.jj/repo
+      if [[ -f "$l" ]]; then
+        IFS= read -r l 2>/dev/null <"$d/.jj/repo" || true
+        [[ "$l" == /* ]] || l=$d/.jj/$l
+      fi
+      [[ ! "$l" -ef "${g2%/*}/.jj/repo" ]] || return 0
+    fi
+    d=${d%/*}
+  done
+  return 1
 }
 # local_props TARGET BASE SRC...: the documented Android worktree setup step in the owner's session,
 # `cp <checkout>/android/local.properties <worktree>/android/` (the file is gitignored and every
@@ -1806,10 +1929,14 @@ del_ok() {
 # check_write WORD BASE WHAT: a file a shell command writes (lane mode only). A brace expansion is
 # judged word by word, a zsh glob refused (pre_words); the literal word is judged first and, when it
 # passes, a glob anywhere in it is expanded within bounds and every match judged as well (#384).
+own_seen=""
+# by_pwd WORD: WORD is spelled out from a variable that may hold the working directory (own_there).
+by_pwd() { [[ "$1" == *'$'* && "$1" != '$HOME'* && "$1" != '${HOME}'* && "$whole_cmd" == *[Pp][Ww][Dd]* ]]; }
 check_write() {
   [[ "$1" == /dev/* || -z "$1" ]] || line_dw=yes
   [[ -n "$lane" || ${#forbid[@]} -gt 0 ]] || return 0
-  local w=$1 base=$2 what=$3 m mk rc=0
+  local w=$1 base=$2 what=$3 m mk rc=0 own_pwd=${own_pwd:-no}
+  ! by_pwd "$w" || own_pwd=yes
   case "$w" in /dev/null | /dev/stdout | /dev/stderr | /dev/tty | /dev/fd/* | "") return 0 ;; esac
   if lost_rel "$w"; then deny ls-cwd-lost "$what $w: $(lost_why)"; return 0; fi
   pre_words "$w" "$base" "$what $w" || rc=$?
@@ -1835,11 +1962,30 @@ check_write() {
     local loop_v=yes glob_left
     for m in ${maw[@]+"${maw[@]}"}; do glob_left=$glob_max; more=yes check_write "$m" "$base" "$what $w, which may be"; done
     # Given more than one literal value: judged by each.
-    [[ "${depth:-0}" == 0 && "$w" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?([/.-].*)?$ ]] || return 0
+    # `"${F}"`: quoted braces are marked; in a lane that form stays unjudged, as it was.
+    um=$w; is_known || unmark "$w"
+    [[ "${depth:-0}" == 0 && "$um" =~ ^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?([/.-].*)?$ ]] || return 0
     local name=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]} k
     local vals=()
     for ((k = 0; k < ${#var_names[@]}; k++)); do [[ "${var_names[k]}" != "$name" ]] || vals+=("${var_vals[k]}"); done
     ((${#vals[@]} < 2)) || for k in "${vals[@]}"; do judge_write "$k$rest" "$base" "$what $w"; done
+    # In the owner's session every value the text gives it, also one a condition may skip: up to the
+    # first quote or blank, and with its quoted parts whole (a quote may also end a sh -c script). One
+    # that names a variable is judged by that one's value (`F=$B/x`), one step deep. Each once. One
+    # with a command's output in it cannot be read (`T="$(mktemp -d)"`), nor its first part alone.
+    if [[ -n "$lane" && "${own_deep:-no}" == no ]] && ! is_known; then
+      local own_deep=yes plain="[^][:space:];&|()\"'\`]"
+      mk="${#denies}.${#asks}"
+      while IFS= read -r k; do
+        k=${k#*=}; k=${k//[\"\'\\]/}
+        case "$k" in *'$' | *'$('* | *'`'*) continue ;; esac
+        [[ -n "$k" && "$own_seen" != *$'\n'"$base $k$rest"$'\n'* ]] || continue
+        own_seen+=$'\n'"$base $k$rest"$'\n' glob_left=$glob_max
+        more=yes check_write "$k$rest" "$base" "$what $w, which may be"
+        [[ "${#denies}.${#asks}" == "$mk" ]] || break
+      done < <(grep -oE "(^|[^A-Za-z0-9_])$name=(\"[^\"]*\"|'[^']*'|$plain)+" <<<"$whole_cmd" || true
+        grep -oE "(^|[^A-Za-z0-9_])$name=[\\\"']*$plain+" <<<"$whole_cmd" || true)
+    fi
     return 0
   fi
   mk="${#denies}.${#asks}"
@@ -1864,7 +2010,7 @@ judge_write() {
   if [[ "$t" == "$xin"* ]]; then [[ -z "$lane" ]] || more=${xmore:-no} lane_deny ls-xargs-write "$3: it writes the paths read from xargs's input, which the hook cannot see; name literal paths"; return 0; fi
   if f=$(forbidden "$t"); then deny ls-forbidden "$3: $(forbid_why "$t" "$f")"; return 0; fi
   [[ -n "$lane" ]] || return 0
-  if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t" || { claude_user_dir "$t" && ! is_known; }; }; then lane_deny ls-write-outside "$3: $why"; return 0; fi
+  if ! { in_allowed "$t" || claude_memory "$t" || owner_sibling "$t" || { claude_user_dir "$t" && ! is_known; } || { own_there "$1" && owner_place "$t" && ! is_known; }; }; then lane_deny ls-write-outside "$3: $why"; return 0; fi
   rt=$(real "$t")
   [[ "$rt" != "$t" ]] || return 0
   case "$rt" in /dev | /dev/*) return 0 ;; esac
@@ -1875,7 +2021,7 @@ real_ok() {
   local a
   ! in_allowed "$1" || return 0
   for a in ${allowed_p[@]+"${allowed_p[@]}"}; do ! inside "$1" "$a" || return 0; done
-  claude_memory_p "$1" || owner_sibling "$1" || { claude_user_dir_p "$1" && ! is_known; }
+  claude_memory_p "$1" || owner_sibling "$1" || { claude_user_dir_p "$1" && ! is_known; } || { owner_place "$1" && ! is_known; }
 }
 # lname SRC: the name a link to SRC gets in a directory, SRC's last part; a literal variable's value
 # (`X=up/README; ln -s "$X" ../d` makes ../d/README, #490).
@@ -1889,6 +2035,27 @@ lname() {
 # symlink target resolves against the link's directory, a hard link's or ln -r's against BASE) is
 # judged as a write too, so a link created and used in one command (`ln -s <checkout> nl && echo x
 # > nl/f`) cannot lead out of bounds.
+# copy_names DEST BASE CMD NOTDIR PARENTS SRC...: sets cpn to the paths a cp, mv or install writes: DEST, or,
+# when the owner's own session copies into a folder that exists outside the worktree, DEST/NAME for
+# each source, so that owner_place judges the files and not the folder. DEST alone when one name is
+# not known (a variable, a glob, a trailing slash, `.`), for rsync, and with any option (NOTDIR) but
+# the plain flags of copy_flags. An expansion before the last / counts: `$X/a` is two words when X
+# holds a blank.
+cpn=()
+copy_names() {
+  local dest=$1 base=$2 d s names=(); cpn=("$1")
+  [[ -n "$lane" && $3 != rsync && $4 == no && $5 == no && "${via_xargs:-no}" == no ]] && ! is_known || return 0
+  shift 5
+  (($#)) && ! lost_rel "$dest" && subst_word "$dest" "$base" && d=$(expand "$sw" "$base") && [[ -d "$d" ]] && ! in_allowed "$d" || return 0
+  for s in "$@"; do
+    if subst_word "$s" "$base"; then s=$sw; elif d=$(subst_var "$s"); then s=$d; fi
+    [[ "$s" != *[\$\`[:space:]]* ]] || return 0
+    s=${s##*/}
+    [[ -n "$s" && "$s" =~ ^[A-Za-z0-9._+=@,-]+$ && "$s" != . && "$s" != .. ]] || return 0
+    names+=("${dest%/}/$s")
+  done
+  cpn=("${names[@]}")
+}
 # long_opt TOOL WORD: sets lo to WORD with a GNU long option of cp, mv, ln or install spelled out
 # (#515): getopt_long takes any prefix of one option (`--targ` is --target-directory, `--mo` is
 # --mode), an exact name first. A word that is no such option, or a prefix of several, stays as it
@@ -1989,7 +2156,13 @@ check_ln() {
     s=${srcs[k]}
     if subst_word "$s" "$base"; then tw=$sw
     elif tw=$(subst_var "$s"); then :
-    else continue; fi
+    else
+      # What the link leads to is not known, and a later command can write through it.
+      if [[ -n "$lane" ]] && ! is_known && L=$(expand "${links[k]}" "$base") && ! in_allowed "$L"; then
+        lane_deny ls-write-outside "ln $s: a link outside the worktree to a path the hook cannot spell out"
+      fi
+      continue
+    fi
     ld=$base
     if [[ $sym == yes && $rel == no && "$tw" != /* ]]; then
       # resolve (via expand) walks a `..` in the target from the link directory's physical path.
@@ -1998,6 +2171,8 @@ check_ln() {
       ld=${ld:-/}
     fi
     case "$tw" in /dev | /dev/*) continue ;; esac
+    local own_pwd=no
+    ! by_pwd "$s" || own_pwd=yes
     judge_write "$tw" "$ld" "ln $s (target of the link ${links[k]})" \
       "links outside the lane worktree $lane and temp dirs; a link created and used in one command is not checked when used"
   done
@@ -5932,6 +6107,8 @@ analyze_simple() {
         check_write "$t" "$base" "shred"
         [[ $su == no ]] || check_delete "$t" "$base" "shred -u" no
       done ;;
+    link)
+      check_ln "$base" -- ${a[@]+"${a[@]}"} ;;
     ln)
       ! ln_again ${a[@]+"${a[@]}"} || glob_refuse ls-ln-again "ln ${a[*]}" "run again, it follows the link it made before and writes where that leads; use ln -sfn, or name the links"
       check_ln "$base" "${a[@]:-}" ;;
@@ -6561,7 +6738,7 @@ analyze_simple() {
       # directory: each is judged, and so is the value of -D, -S or -T, which GNU install reads as a
       # flag (#515). rsync has no -t DIR (it keeps times). cp -s and cp -l make links instead of
       # copies: judged as ln (#389).
-      local last="" tdir="" srcs=() lk="" notdir=no ends=no w o ch rsrm=no rsdel=no idir=no amb=()
+      local flags=yes last="" tdir="" srcs=() lk="" notdir=no ends=no w o ch rsrm=no rsdel=no idir=no parents=no amb=()
       for ((j = 0; j < n; j++)); do
         w=${a[j]}
         if [[ $ends == no && "$w" == -?* ]]; then
@@ -6574,11 +6751,17 @@ analyze_simple() {
             continue
           fi
           long_opt "$c" "$w"; w=$lo
+          # The flags that surely take no value and change no name, for copy_names.
+          case "$w" in
+            -- | --target-directory | --target-directory=* | --recursive | --force | --verbose | --archive | --no-clobber | -t) ;;
+            *) [[ "$w" =~ ^-[RrapfvnicHLPX]+$ ]] || flags=no ;;
+          esac
           case "$w" in
             --) ends=yes ;;
             --target-directory=*) tdir=${w#*=} ;;
             --target-directory) tdir=${a[j+1]:-}; ((j += 1)) ;;
             --no-target-directory) notdir=yes ;;
+            --parents) parents=yes ;;
             --symbolic-link) [[ $c != cp ]] || lk=sym ;;
             --link) [[ $c != cp || $lk == sym ]] || lk=hard ;;
             --directory) [[ $c != install ]] || idir=yes ;;
@@ -6598,7 +6781,12 @@ analyze_simple() {
                   install[DT])
                     if [[ -n "$o" ]]; then amb+=("$o")
                     elif [[ "${a[j+1]:-}" != -* ]]; then amb+=("${a[j+1]:-}"); ((j += 1)); fi ;;
-                  *S | install[BfghlMmNo]) [[ -n "$o" ]] || ((j += 1)); o="" ;;
+                  installl)
+                    # BSD: a link instead of a copy (-l s, -l h; r a relative one, a an absolute one, m either kind).
+                    [[ -n "$o" ]] || { o=${a[j+1]:-}; ((j += 1)); }
+                    case "$o" in *[hm]*) lk=hard ;; *[ar]*) lk=rel ;; *) lk=sym ;; esac
+                    o="" ;;
+                  *S | install[BfghMmNo]) [[ -n "$o" ]] || ((j += 1)); o="" ;;
                   installd) idir=yes ;;
                   *T) notdir=yes ;;
                   cps) lk=sym ;;
@@ -6617,7 +6805,7 @@ analyze_simple() {
         done
       elif [[ -n "$lk" && -n "$last" ]]; then
         local lna=()
-        [[ $lk != sym ]] || lna+=(-s)
+        case $lk in sym) lna+=(-s) ;; rel) lna+=(-s -r) ;; esac
         [[ $notdir == no ]] || lna+=(-T)
         [[ -z "$tdir" ]] || lna+=("--target-directory=$tdir")
         check_ln "$base" ${lna[@]+"${lna[@]}"} -- ${srcs[@]+"${srcs[@]}"} "$last"
@@ -6647,7 +6835,9 @@ analyze_simple() {
           esac
         fi
         if [[ -n "$last" ]] && ! { [[ $c == cp ]] && local_props "$last" "$base" "${srcs[@]:-}"; }; then
-          check_write "$last" "$base" "$c"
+          [[ $flags == yes ]] || notdir=yes
+          copy_names "$last" "$base" "$c" "$notdir" "$parents" ${srcs[@]+"${srcs[@]}"}
+          for t in "${cpn[@]}"; do check_write "$t" "$base" "$c"; done
         fi
       fi ;;
     sed | gsed | perl)

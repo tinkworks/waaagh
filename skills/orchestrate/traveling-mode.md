@@ -60,7 +60,7 @@ so the orchestrator also has three GitHub event triggers (`routines.sh hook --ro
 - `pull_request_review.submitted`: new threads.
 
 No issue event starts it (#904): one on `cloud-ready` started a pass for every label the routing added.
-`travel-sweep.yml` ticks one open pull request instead, once for a batch.
+`travel-sweep.yml` ticks one open pull request instead.
 
 ### The sweep
 
@@ -72,8 +72,8 @@ again by hand. Each repository carries `.github/workflows/travel-sweep.yml` (`ro
   and goes on again, a new event. If it is gone when the sweep takes it off, a worker has claimed it, and
   nothing is added. At most three times in a row; then the stale rule has it. An item with a second worker's
   label or mark is left alone.
-- **A new `cloud-ready` issue** ticks one open pull request that carries no worker's label. With none open,
-  the hourly pass finds the issue.
+- **A new `cloud-ready` issue** ticks one open pull request that carries no worker's label, once its triage has
+  ended. Issues routed within about 20 seconds share a tick. With no pull request open, the hourly pass finds the issue.
 
 A pass that adds a worker's label asks for a sweep at its end (`repository_dispatch`); so does every finished CI
 or App broker run, and a schedule of ten minutes. The schedule alone would not do: on 2026-12-25 to 2026-12-27 GitHub

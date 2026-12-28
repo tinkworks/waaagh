@@ -31,11 +31,17 @@ if [[ "$2" == graphql ]]; then
 elif [[ "$2 $3" == "-X DELETE" ]]; then
   n=${4#repos/o/r/issues/}; l=${n##*/}; n=${n%%/*}
   [ ! -x "$FX/race" ] || "$FX/race"
+  [ ! -f "$FX/delete-fails" ] || { echo "HTTP 502" >&2; exit 1; }
   has "$n" "$l" || { echo "HTTP 404" >&2; exit 1; }
   ev UnlabeledEvent "$n" "$l" "$who"
 elif [[ "$2 $3" == "-X POST" ]]; then
   n=${4#repos/o/r/issues/}; n=${n%%/*}; l=${6#labels\[\]=}
+  # posts-fail: "10 9" fails the next 9 adds on #10, and none elsewhere.
+  if [ -f "$FX/posts-fail" ]; then read -r on left <"$FX/posts-fail"
+    if [ "$on" = "$n" ] && [ "$left" -gt 0 ]; then echo "$on $((left - 1))" >"$FX/posts-fail"; echo "HTTP 502" >&2; exit 1; fi; fi
   has "$n" "$l" || { ev LabeledEvent "$n" "$l" "$who"; echo "$who $l #$n" >>"$FX/log"; }
+elif [[ "$2" == repos/o/r/issues/*/labels?per_page=100 ]]; then
+  n=${2#repos/o/r/issues/}; jq -c --argjson n "${n%%/*}" '[(.issues + .prs)[] | select(.number == $n) | .labels[] | {name: .}]' "$FX/db" | jq -r "$4"
 elif [[ "$2" == "repos/o/r/pulls?state=open&per_page=100" ]]; then
   jq -c '[.prs[] | {number, head: {repo: {full_name: (.repo // "o/r")}}, labels: [.labels[] | {name: .}]}]' "$FX/db" | jq -r "$4"
 else echo "unexpected gh call: $*" >&2; exit 9; fi
@@ -105,7 +111,7 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
 }
 
 @test "sweep: a routed issue ticks one pull request that starts nothing else" {
-  export EVENT=issues
+  export EVENT=issues ISSUE=40
   item prs 9 x/fork; item prs 10; item prs 11; item prs 12
   label 10 cloud-reviewing; label 11 cloud-dispatched
   sweep
@@ -113,6 +119,30 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
   echo '{"issues":[],"prs":[]}' >"$FX/db"
   sweep; [[ "$output" == *"the hourly pass finds the issue"* ]]
   grep -qF "if: github.event_name != 'issues' || github.event.label.name == 'cloud-ready'" "$WF"
+}
+
+@test "sweep: the tick for the fix of a red main waits until its triage has ended" {
+  export EVENT=issues ISSUE=40
+  item issues 40; item prs 11; label 40 cloud-triaging; label 40 cloud-ready
+  printf '#!/usr/bin/env bash\n[ "$(grep -c "sleep 30" "$FX/log")" -ne 3 ] || ACTOR=owner gh api -X DELETE repos/o/r/issues/40/labels/cloud-triaging\n' >"$FX/meanwhile"; chmod +x "$FX/meanwhile"
+  sweep
+  [ "$(cat "$FX/log")" = $'sleep 20\nsleep 30\nsleep 30\nsleep 30\ngithub-actions cloud-tick #11' ]
+}
+
+@test "sweep: a label that came off goes on again though GitHub fails for a while; one that can't is an error, and the rest goes on" {
+  item prs 10; item prs 11; label 10 cloud-review; label 11 cloud-review; later 200
+  echo "10 3" >"$FX/posts-fail"
+  sweep; [ "$(added)" -eq 2 ]
+  later 200; echo "10 9" >"$FX/posts-fail"; : >"$FX/log"
+  run bash "$FX/step.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"::error::cloud-review came off #10 and could not be added again"* ]]
+  [ "$(added)" -eq 1 ]
+  # A removal with no answer is no claim: it says so, and adds nothing.
+  later 200; touch "$FX/delete-fails"; : >"$FX/log"
+  run bash "$FX/step.sh"
+  [ "$status" -eq 1 ]; [[ "$output" == *"GitHub did not answer"* && "$output" != *"taken meanwhile"* ]]
+  [ "$(added)" -eq 0 ]
 }
 
 @test "sweep: labels that can't be read change nothing" {

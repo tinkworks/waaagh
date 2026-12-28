@@ -294,7 +294,7 @@ result if the tree changed during the run. Return per command the one-line verdi
 path and, for FAIL/VOID, the excerpt it printed. No diagnosis, no fixes. Nobody edits that checkout
 while validation runs.
 
-**Review brief** (`roles/review.md`): goal, acceptance criteria, risk surface, and the diff as a
+**Review brief** (`roles/review.md`): whether the pull request was reviewed before, and at which commit (from then on only a p1 holds it), goal, acceptance criteria, risk surface, and the diff as a
 path — never pasted inline. Verified findings only, with `file:line` and a failure scenario.
 When a PR changes what an input means (units, coordinate space, encoding, default), the verdict
 must carry a written-out "Callers of changed functions" section listing every caller, internal

@@ -55,4 +55,5 @@
 (main) `bash -c 'rm -rf /tmp/x/1 2>/dev/null'`: expected ask, got allow
 (main) `cat l | xargs direnv exec . rm -rf ~`: expected deny, got ask
 (main) `rm -rf {hm/.ssh,'{'}`: expected ask, got allow
+(main) `rm -rf ~/worktrees.noindex/r/lane/target/debug/build/foo-* 2>/dev/null`: expected ask, got allow
 (main) `unlink /tmp/x/1 2>/dev/null`: expected ask, got allow

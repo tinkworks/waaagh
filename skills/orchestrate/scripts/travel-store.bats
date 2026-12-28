@@ -32,7 +32,7 @@ lease_of() { git -C "$T/$1" show origin/main:kaeawc__waaagh/LEASE 2>/dev/null ||
   run ts a lease take --holder cloud-run:1
   [ "$status" -eq 0 ]
   [[ "$output" == "taken by cloud-run:1 until "* ]]
-  [[ "$(lease_of a)" == "holder=cloud-run:1 expires=$((ORCHESTRATE_NOW + 5400)) since="* ]]
+  [[ "$(lease_of a)" == "holder=cloud-run:1 expires=$((ORCHESTRATE_NOW + 600)) since="* ]]
   run ts b lease take --holder cloud-run:2
   [ "$status" -eq 4 ]
   [[ "$output" == "held by cloud-run:1 until "* ]]

@@ -10,7 +10,7 @@
 #   lease show               print the LEASE line (no LEASE file: `holder=none expires=0 since=-`)
 #   lease take --holder H [--ttl SECONDS]
 #                            take the lease when it is free (holder=none), expired, or already H's:
-#                            write `holder=H expires=<now+ttl> since=<iso>` (ttl default 5400),
+#                            write `holder=H expires=<now+ttl> since=<iso>` (ttl default 600),
 #                            journal it, commit and push. Exit 4 when another holder's lease is
 #                            unexpired; exit 3 when it could not be pushed (nothing was taken)
 #   lease renew --holder H [--ttl SECONDS]   extend H's own lease (exit 4 if H does not hold it)
@@ -44,7 +44,7 @@ case "$cmd" in -h | --help) orch_usage; exit 0 ;; esac
 shift
 sub=""
 if [[ "$cmd" == lease ]]; then sub=${1:-}; shift || true; fi
-store=${ORCHESTRATE_STATE_DIR:-} repo="" holder="" ttl=5400 actor="" action="" detail="" push=no mode_arg="" demand="" scan_dir="" scan=no
+store=${ORCHESTRATE_STATE_DIR:-} repo="" holder="" ttl=600 actor="" action="" detail="" push=no mode_arg="" demand="" scan_dir="" scan=no
 case "$cmd" in set-mode) mode_arg=${1:-}; shift || true ;; hive-demand) demand=${1:-}; shift || true ;; scan) [[ "${1:-}" == -* || -z "${1:-}" ]] || { scan_dir=$1; shift; } ;; esac
 while (($#)); do
   case "$1" in

@@ -130,6 +130,26 @@ load travel-cycle-common
   [[ "$output" == *"pass merged=1 reviews=0 repairs=0 dispatched=0 main=green" ]]
 }
 
+@test "a ship that ends a repair's hold merges in the pass that records it, not in the next" {
+  printf '20\tSKIP\t%s\tMERGEABLE\t3\thold ready-but-skipped\tREADY\n' "$H40" >"$FX/rows"
+  echo 20 >"$FX/held"; printf '20\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n' >"$FX/holds"
+  pr 20
+  jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-20.json"
+  app_status "$H40" success
+  # The real ledger's record releases the hold; the stub does what that shows here.
+  stub review-ledger.sh 'case "$1" in
+  record) printf "x\t20\tship\t%s\t-\n" "$H" >"$FX/ledger-20"; rm -f "$FX/held" "$FX/holds"; printf "20\tREADY\t%s\tMERGEABLE\t3\t-\n" "$H" >"$FX/rows" ;;
+  latest) cat "$FX/ledger-20" 2>/dev/null || exit 3 ;; esac'
+  H=$H40 run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"merge requested #20"*"pass merged=1 "* ]]
+  [ "$(calls pr-ready.sh)" -eq 2 ]
+  # With nothing newly shipped the rows are read once.
+  : >"$FX/calls"
+  H=$H40 run cyc
+  [ "$(calls pr-ready.sh)" -eq 1 ]
+}
+
 @test "the App login: tinkworks-bot[bot] on a tinkworks repository, waaagh-bot[bot] elsewhere, ORCHESTRATE_APP_LOGIN over both" {
   printf '5\tREADY\t%s\tMERGEABLE\t3\t-\t-\n' "${H40:0:9}" >"$FX/rows"
   jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-5.json"

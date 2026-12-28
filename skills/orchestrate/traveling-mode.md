@@ -44,19 +44,26 @@ Caps to plan around:
 A routine's schedule cannot be shorter than an hour (the API answers `cron interval too short`),
 so the orchestrator also has three GitHub event triggers (`routines.sh hook --role orchestrator`):
 
-- `pull_request.labeled` with `cloud-tick`. A routine has no trigger for CI finishing, so each
-  repository carries `.github/workflows/ci-tick.yml` (`routines.sh ci-tick`): when a run of one of
-  its pull-request workflows completes and none of the others is still running on that head, it removes and re-adds `cloud-tick` on that PR (never on a fork's, nor for a run that waits for
-  approval: anyone can open one, and each label starts a paid run). It leaves out a workflow that
-  `labeled` or `unlabeled` starts, which would tick without end. A pass
-  starts minutes after CI turns a PR READY or red.
+- `pull_request.labeled` with `cloud-tick`, which two things add:
+  - **A review or a repair that ends** (`travel-claim.sh done`). A verdict is a commit status and a comment,
+    and no routine trigger covers either. Until 2026-12-28 what follows a verdict waited for another event
+    or the hourly run: by the journals and label events of 27 repositories, 2026-12-25 16:00 to 2026-12-28 09:00 UTC, the median was 18
+    minutes from the end of a review to the merge request, and 39 from a fix-first to its repair, while
+    98% of the CI ticks had their pass within a minute.
+  - **CI that finishes.** A routine has no trigger for that, so each
+    repository carries `.github/workflows/ci-tick.yml` (`routines.sh ci-tick`): when a run of one of
+    its pull-request workflows completes and none of the others is still running on that head, it removes and re-adds `cloud-tick` on that PR (never on a fork's, nor for a run that waits for
+    approval: anyone can open one, and each label starts a paid run). It leaves out a workflow that
+    `labeled` or `unlabeled` starts, which would tick without end. A pass
+    starts minutes after CI turns a PR READY or red.
 - `pull_request.closed` when merged: main moved.
 - `pull_request_review.submitted`: new threads.
 
 No issue event starts it (#904): the hourly pass finds routed issues.
 
-Any pass may start at any time: one that finds the lease held ends `skipped=lease-held`, and the
-hourly run catches what an event missed.
+Any pass may start at any time. One that finds another pass at work waits up to 90 seconds for it, since the
+event that started it may be newer than what that pass read; then, or when the host holds the lease, it ends
+`skipped=lease-held`, and the hourly run catches what it missed.
 
 ### One start per label
 
@@ -74,7 +81,8 @@ request and ten workers in three minutes (#904). The order of the labels now kee
 
 - **Claim.** A worker's first act is `travel-claim.sh take`: it takes its label off, then puts its mark
   on. GitHub takes a label off once, and answers 404 to the second worker, which stops. From then on
-  no label starts another worker there. `travel-claim.sh done` takes the mark off as its last act.
+  no label starts another worker there. `travel-claim.sh done` takes the mark off as its last act, and after a
+  review or a repair then adds `cloud-tick`.
 - **One writer per PR.** The session that opened a PR stays awake for its events and can push beside the
   repair. So a repair's claim also posts a `REPAIR-START` comment, a new one for each repair, and the
   briefs stop at it before a push: from the first repair on, only the latest repair writes to that branch.
@@ -84,7 +92,7 @@ request and ten workers in three minutes (#904). The order of the labels now kee
 - **A worker that dies.** With its mark on, or with its label never taken: the stale rule frees the item
   after 3 hours without activity. Between the two steps of its claim: an issue still has
   `cloud-dispatched`, so the same rule finds it and nobody is dispatched meanwhile. For a PR the
-  journal keeps a second worker away for an hour; then it is looked at like any other.
+  journal keeps a second worker away from that head for an hour; then it is looked at like any other.
 - **Giving up.** Every start is paid for, so a worker that gets nowhere is not started for ever. After
   3 automatic starts a pass stops and lists the item under `for the owner:` ("gave up ..."): an issue
   with no merged PR since the first of them, a PR whose check still fails at the same head (its other
@@ -112,8 +120,8 @@ What starts no run any more, and how long the work waits:
 |---|---|---|
 | An issue gets `cloud-ready`: routed by triage, by hand, or the fix of a red main | a pass at once | the next pass: a merge, a finished CI run or a review anywhere in the repository, at most an hour. With a [refill](#refill) routine: a closed PR or its hourly start, also at most an hour |
 | Any label on a PR that still had `cloud-tick` | a pass, by accident | the next pass, at most an hour |
-| A PR that becomes ready while its repair's mark is on | a review at once | the first pass after the repair ends, at most an hour later |
-| A PR that turns red or gets threads while its review runs | a repair at once | the first pass after the review ends, at most an hour later |
+| A PR that becomes ready while its repair's mark is on | a review at once | the pass that the repair's end starts |
+| A PR that turns red or gets threads while its review runs | a repair at once | the pass that the review's end starts |
 | New red runs on main while triage works on the `main-red` issue | a second triage run beside the first | the first pass after it ends, at most an hour later |
 | A ready issue beyond the workers in flight | dispatched at once, up to 10 | when a PR merges (that starts a pass), or 3 hours after a dispatch whose PR is still open. With a refill routine: when a PR closes, or at its first hourly start after those 3 hours |
 | A routing run that dies | 6 hours | 6 hours; its issues 72 hours if it died between the two steps of its claim |
@@ -477,7 +485,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    pass. So too a PR that is READY but for a repair's review-ship hold, or but for a ship verdict
    its head has moved past (`review:stale`), as after a `cloud-repair` label added by hand.
 6. **Repair.** Add `cloud-repair` to PRs with a failing required check or a conflict, at most once
-   an hour per PR and at most 2 per stack. A fix-first verdict (the App's `orchestrate/review` is
+   an hour per PR at one head (a repair that pushed has a new head, and nothing there waits for the hour) and at most 2 per stack. A fix-first verdict (the App's `orchestrate/review` is
    `failure` at the head) counts too, even with every check green: once per head (#647). So do,
    once per head:
    - a PR review-flagged (`pr-ready.sh` SKIP `review:stale` or `review:fix-first`) or held

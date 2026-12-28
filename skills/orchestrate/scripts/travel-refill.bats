@@ -189,7 +189,7 @@ lease() { "$SCRIPTS/travel-store.sh" lease "$@" --store "$T/store" --repo o/r; }
   [ "$(calls 'title=Route')" -eq 1 ]
 }
 
-@test "lease: refill and run wait for each other; neither waits for its own kind" {
+@test "lease: refill and run wait for each other; refill never waits for its own kind, run a short while" {
   export ORCHESTRATE_LEASE_POLL=0 ORCHESTRATE_LEASE_WAIT=60
   # A sleep that frees the lease: whoever waits gets it on the next try, with no real wait.
   printf '#!/usr/bin/env bash\n[ "$1" = 0 ] || exec /bin/sleep "$@"\necho waited >>"$FX/calls"\n"%s/travel-store.sh" lease release --holder "$(cat "$FX/holder")" --store "%s" --repo o/r >/dev/null\n' "$SCRIPTS" "$T/store" >"$T/bin/sleep"
@@ -211,6 +211,15 @@ lease() { "$SCRIPTS/travel-store.sh" lease "$@" --store "$T/store" --repo o/r; }
   ORCHESTRATE_LEASE_WAIT=0 run cyc
   [[ "$output" == *"skipped=lease-held"* ]]
   [ "$(calls waited)" -eq 2 ]
+  lease release --holder cloud-refill:9 >/dev/null
+  # An event during a pass: its own pass waits for that one, unless the short wait is used up.
+  echo cloud-run:9 >"$FX/holder"; lease take --holder cloud-run:9 >/dev/null
+  ORCHESTRATE_LEASE_WAIT_OWN=0 run cyc
+  [[ "$output" == *"skipped=lease-held"* ]]
+  [ "$(calls waited)" -eq 2 ]
+  ORCHESTRATE_LEASE_WAIT_OWN=60 run cyc
+  [[ "$output" != *skipped* ]]
+  [ "$(calls waited)" -eq 3 ]
 }
 
 @test "lease: a host that came back while the pass waited keeps the work" {

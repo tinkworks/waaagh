@@ -24,7 +24,8 @@ on:
 permissions: {}
 concurrency:
   # One runs and one waits; a newer one replaces the one that waits, and sees everything it would have.
-  group: travel-sweep-${{ github.event_name }}
+  # The labels that start nothing have a group of their own, or one of them would replace a cloud-ready that waits.
+  group: travel-sweep-${{ github.event_name }}-${{ github.event_name != 'issues' || github.event.label.name == 'cloud-ready' }}
   cancel-in-progress: false
 jobs:
   sweep:
@@ -88,6 +89,18 @@ jobs:
             return 1
           }
           failed=0
+          # After a removal that GitHub gave no answer to: was it done, and by this job? Then no worker has the label.
+          ours() { # NUMBER LABEL
+            # shellcheck disable=SC2016  # GraphQL variables, not shell expansions
+            gh api graphql -F owner="${REPO%%/*}" -F name="${REPO##*/}" -F number="$1" -f query='
+              query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){item:issueOrPullRequest(number:$number){
+                ... on Issue{timelineItems(last:20,itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){nodes{...L ...U}}}
+                ... on PullRequest{timelineItems(last:20,itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){nodes{...L ...U}}}}}}
+              fragment L on LabeledEvent{__typename label{name} actor{login}}
+              fragment U on UnlabeledEvent{__typename label{name} actor{login}}' |
+              jq -e --arg l "$2" '[.data.repository.item.timelineItems.nodes[] | select(.label.name == $l)] | last
+                | .__typename == "UnlabeledEvent" and .actor.login == "github-actions"' >/dev/null
+          }
           sweep() {
             local n l items err
             again=0
@@ -97,10 +110,10 @@ jobs:
               # A claim takes the label off first. Gone means a worker has it: adding it again would start a second one.
               if ! err=$(gh api -X DELETE "$labels/$n/labels/$l" 2>&1 >/dev/null); then
                 case "$err" in
-                  *"HTTP 404"*) echo "$l on #$n: taken meanwhile" ;;
-                  *) echo "::error::$l on #$n: GitHub did not answer, so look whether the label is still there"; failed=1 ;;
+                  *"HTTP 404"*) echo "$l on #$n: taken meanwhile"; continue ;;
                 esac
-                continue
+                sleep 10
+                if ! ours "$n" "$l"; then echo "::warning::$l on #$n: not taken off, the next sweep has it"; continue; fi
               fi
               if [ "$l" != cloud-tick ]; then gh api -X DELETE "$labels/$n/labels/cloud-tick" >/dev/null 2>&1 || true; fi
               add "$n" "$l" || continue
@@ -113,7 +126,7 @@ jobs:
             sleep 20 # triage labels several issues in a row, and one pass takes them all
             # No pass dispatches an issue while its triage still runs (the main-red issue's comes after the label).
             for _ in $(seq 20); do
-              on=$(gh api "$labels/$ISSUE/labels?per_page=100" --jq '[.[].name | select(startswith("cloud-triag"))] | join(" ")') || on=""
+              on=$(gh api "$labels/$ISSUE/labels?per_page=100" --jq '[.[].name | select(startswith("cloud-triag"))] | join(" ")') || on=unread
               if [ -z "$on" ]; then break; fi
               sleep 30
             done

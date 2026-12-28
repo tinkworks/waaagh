@@ -23,7 +23,9 @@ ev() { # TYPE NUMBER LABEL ACTOR: change the label and record the event
 }
 has() { jq -e --argjson n "$1" --arg l "$2" 'any((.issues + .prs)[]; .number == $n and (.labels | index($l)))' "$FX/db" >/dev/null; }
 who=${ACTOR:-github-actions}
-if [[ "$2" == graphql ]]; then
+if [[ "$*" == "api graphql"*"number="* ]]; then
+  n=${8#number=}; jq -c --argjson n "$n" '{data: {repository: {item: {timelineItems: {nodes: ((.issues + .prs)[] | select(.number == $n) | .events)}}}}}' "$FX/db"
+elif [[ "$2" == graphql ]]; then
   [ ! -f "$FX/graphql-fails" ] || exit 1
   jq -c 'def n: {number, labels: {nodes: [.labels[] | {name: .}]}, timelineItems: {nodes: .events}};
     def with($w): map(select((.labels - (.labels - $w)) != []) | n);
@@ -31,7 +33,11 @@ if [[ "$2" == graphql ]]; then
 elif [[ "$2 $3" == "-X DELETE" ]]; then
   n=${4#repos/o/r/issues/}; l=${n##*/}; n=${n%%/*}
   [ ! -x "$FX/race" ] || "$FX/race"
-  [ ! -f "$FX/delete-fails" ] || { echo "HTTP 502" >&2; exit 1; }
+  # delete-fails: no answer; "done" in it means GitHub did it all the same.
+  if [ -f "$FX/delete-fails" ] && [ "$l" != cloud-tick ]; then
+    [ "$(cat "$FX/delete-fails")" != "done" ] || ev UnlabeledEvent "$n" "$l" "$who"
+    echo "HTTP 502" >&2; exit 1
+  fi
   has "$n" "$l" || { echo "HTTP 404" >&2; exit 1; }
   ev UnlabeledEvent "$n" "$l" "$who"
 elif [[ "$2 $3" == "-X POST" ]]; then
@@ -138,11 +144,16 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
   [ "$status" -eq 1 ]
   [[ "$output" == *"::error::cloud-review came off #10 and could not be added again"* ]]
   [ "$(added)" -eq 1 ]
-  # A removal with no answer is no claim: it says so, and adds nothing.
-  later 200; touch "$FX/delete-fails"; : >"$FX/log"
-  run bash "$FX/step.sh"
-  [ "$status" -eq 1 ]; [[ "$output" == *"GitHub did not answer"* && "$output" != *"taken meanwhile"* ]]
-  [ "$(added)" -eq 0 ]
+}
+
+@test "sweep: a removal that GitHub did not answer: the label goes on again only if this job took it off" {
+  item prs 10; label 10 cloud-review; later 200; touch "$FX/delete-fails"
+  sweep
+  [ "$(added)" -eq 0 ]; [[ "$output" == *"not taken off, the next sweep has it"* && "$output" != *"taken meanwhile"* ]]
+  echo "done" >"$FX/delete-fails"
+  sweep
+  [ "$(added)" -eq 1 ]
+  jq -e '.prs[0].labels == ["cloud-review"]' "$FX/db"
 }
 
 @test "sweep: labels that can't be read change nothing" {

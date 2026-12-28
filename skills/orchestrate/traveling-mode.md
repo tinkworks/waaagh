@@ -240,10 +240,13 @@ How the lease works:
   just before the summary line, under `for the owner:`, one line each with its link, those that hold a
   merge first, at most 20 and then `and <n> more`. The routine ends its report with that part.
 - The summary line ends in `store=…` when a write was lost, such as `store=lease-not-released`.
-- A run renews the lease before any step that might outlast it, and releases it (`holder=none`)
-  as its last push.
-- The expiry is longer than one run (90 minutes for an hourly routine), so a crashed run frees
-  the lease by the next hour but one.
+- The lease is for 10 minutes. Before each step, and each item in one, a run renews a lease it last
+  renewed 2 minutes ago or more, so at least 8 minutes are left for what comes next. A renewal also
+  pushes the journal rows so far. The run releases the lease (`holder=none`) as its last push.
+- A run that finds another holder has the lease stops there (`store=lease-lost`), and so does one that
+  could not renew it until its last minute (`store=lease-not-renewed`).
+- A run that dies leaves its lease to expire, so its repository stands still for 10 minutes at most,
+  and the next pass takes it.
 - Never force-push the store, and never delete its history.
 
 GitHub stays the source of truth for every fact it can hold. The store caches those facts and

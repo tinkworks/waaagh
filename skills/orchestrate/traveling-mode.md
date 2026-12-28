@@ -72,7 +72,7 @@ again by hand. Each repository carries `.github/workflows/travel-sweep.yml` (`ro
   and goes on again, a new event. If it is gone when the sweep takes it off, a worker has claimed it, and
   nothing is added. At most three times in a row, after at least 7, 10 and 30 minutes (a tick 5, 25 and 75); then the stale rule has it.
   The first wait is seven minutes because in some repositories a session often starts five or six minutes late (reseetz: 8 of 33
-  worker labels were claimed after 300 to 400 seconds, 2026-12-28), and a label added again then pays for a second session.
+  worker labels came off after 300 to 400 seconds, by its label events read on 2026-12-28, tinkworks/reseetz#163), and a label added again then pays for a second session.
   In a quiet repository the later waits take longer: nothing but the schedule starts a sweep there.
   A CI tick on top of one that no pass took counts as one of the three. The
   waits grow because sessions queue when many start at once: on 2026-12-28 pull requests in 26 repositories, opened within four minutes,

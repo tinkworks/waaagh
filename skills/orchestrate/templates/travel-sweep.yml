@@ -128,7 +128,7 @@ jobs:
               ! soon=$(due "$((began + last_start))" <<<"$items"); then
               echo "::warning::the labels could not be read"; return 0
             fi
-            # A label nobody took yet, and due while this job can still act: look again.
+            # A label nobody took yet that may still be due before this job's time is up: look again.
             if [ "$soon" = "$list" ]; then more=0; fi
             while read -r n l; do
               [ -n "$n" ] || continue

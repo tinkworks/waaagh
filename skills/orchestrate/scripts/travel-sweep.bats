@@ -8,7 +8,8 @@ setup() {
   ROOT="$(cd "$SCRIPTS/../../.." && pwd)"
   WF="$SCRIPTS/../templates/travel-sweep.yml"
   FX="$BATS_TEST_TMPDIR/fx"; mkdir -p "$FX/bin"
-  export FX REPO=o/r EVENT=workflow_run PAUSE=145 NOW=1795200000 PATH="$FX/bin:$PATH"
+  PAUSE=$(sed -n 's/^          PAUSE: "\([0-9]*\)".*/\1/p' "$WF"); export PAUSE # the workflow's own
+  export FX REPO=o/r EVENT=workflow_run NOW=1795200000 PATH="$FX/bin:$PATH"
   sed -n '/^        run: |$/,$p' "$WF" | sed '1d; s/^          //' >"$FX/step.sh"
   echo '{"issues":[],"prs":[]}' >"$FX/db"; : >"$FX/log"; echo "$NOW" >"$FX/now"
   printf '#!/usr/bin/env bash\necho $(($(cat "$FX/now") + $1)) >"$FX/now"; echo "sleep $1" >>"$FX/log"\n[ ! -x "$FX/meanwhile" ] || "$FX/meanwhile"\n' >"$FX/bin/sleep"
@@ -96,6 +97,9 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
 @test "sweep: a lost tick gets three tries whoever added it; a CI tick on top of a lost one counts as a try" {
   item prs 10; label 10 cloud-tick github-actions
   for i in 1 2 3 4 5; do later 4500; sweep; [ "$(added)" -eq $((i <= 3 ? 1 : 0)) ]; done
+  # The waits are 5, 25 and 75 minutes.
+  unlabel 10 cloud-tick; label 10 cloud-tick
+  for w in 300 1500 4500; do later $((w - 1)); sweep; [ "$(added)" -eq 0 ]; later 1; sweep; [ "$(added)" -eq 1 ]; done
   # A pass takes it, and CI ticks again: the count starts again.
   unlabel 10 cloud-tick; label 10 cloud-tick github-actions
   for i in 1 2 3 4 5; do later 4500; sweep; [ "$(added)" -eq $((i <= 3 ? 1 : 0)) ]; done
@@ -141,6 +145,10 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
   # Lost: added at the third look, and the next try is due after this job's time.
   rm "$FX/meanwhile"; sweep
   [ "$(cat "$FX/log")" = $'sleep 145\nsleep 145\nsleep 145\ngithub-actions cloud-review #10' ]
+  # Added again twice, so due in half an hour: nothing this job could do, so one look.
+  later 600; sweep; [ "$(added)" -eq 1 ]
+  sweep
+  [ "$(cat "$FX/log")" = $'sleep 145' ]
   # Nothing waits: one look.
   unlabel 10 cloud-review; sweep
   [ "$(cat "$FX/log")" = "sleep 145" ]

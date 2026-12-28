@@ -50,6 +50,8 @@ The full reference is `../orchestrate/routines.md`. Read it first. Also read
      `app-broker-key.sh` or handle the key yourself: that script is the owner's, in a terminal.
    - The ci-tick workflow: in the same PR, `"$SCRIPTS/routines.sh" ci-tick --dir <checkout>` as
      `.github/workflows/ci-tick.yml`. It starts the orchestrator when a PR's CI finishes.
+   - The sweep: in the same PR, `"$SCRIPTS/routines.sh" travel-sweep --dir <checkout>` as
+     `.github/workflows/travel-sweep.yml`. It adds a label again that no routine took.
    - The briefs: `cloud-dispatch.sh briefs install --gates "<gates>"` in a checkout, then a PR. Ask
      the user for the gate commands if `CLAUDE.md` does not name them.
    - The cloud environment: take its ID from an existing routine's

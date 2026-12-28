@@ -14,6 +14,7 @@
 #        routines.sh list --repo OWNER/REPO
 #        routines.sh labels --repo OWNER/REPO [--apply]
 #        routines.sh ci-tick [--dir CHECKOUT]
+#        routines.sh travel-sweep [--dir CHECKOUT]
 #   roles    the six roles, one per line: orchestrator implement repair review triage refill
 #   render   the body for RemoteTrigger create: the prompt from templates/routines/ROLE.txt with
 #            {{REPO}}, {{STORE}} and {{WAAAGH}} filled in, the sources the role needs (each once, so
@@ -27,7 +28,7 @@
 #            `issues.labeled` for cloud-dispatch, triage for cloud-triage, repair and review on
 #            `pull_request.labeled` for their label (filter clauses, scope_id github.com/OWNER/REPO,
 #            #599). The orchestrator gets three bodies, one per line: pull_request.labeled cloud-tick
-#            (ci-tick.yml re-adds it when a PR's CI run finishes), pull_request.closed merged, and
+#            (ci-tick.yml re-adds it when a PR's CI run finishes, travel-claim.sh when a review or a repair ends), pull_request.closed merged, and
 #            pull_request_review.submitted. refill fires on every pull_request.closed: a slot is free.
 #   triggers for routines that exist (all recorded ones, or --repo's): what must change so that they
 #            have the triggers hook prints now. A trigger can't be edited, only removed on the
@@ -42,6 +43,9 @@
 #            runs concluded action_required are skipped: each label is a paid run. A workflow that
 #            labeled or unlabeled starts is left out, and named on stderr: it would tick without end.
 #            Exit 2 when the checkout has no other pull_request workflow.
+#   travel-sweep  the .github/workflows/travel-sweep.yml for that checkout: adds a label again that no
+#            routine took, and ticks once for a new cloud-ready issue. It watches ci-tick's workflows
+#            and the App broker's; its minute comes from the repository's name, so that they don't all start at once
 #   --store   the private state store (default: <owner>/orchestrate-state)
 #   --waaagh  the repository whose main every routine runs its scripts from (default
 #             tinkworks/waaagh)
@@ -57,7 +61,7 @@ source "$here/_lib.sh"
 orch_gh_priority normal
 
 op=${1:-}
-case "$op" in roles | render | hook | triggers | record | forget | list | labels | ci-tick) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
+case "$op" in roles | render | hook | triggers | record | forget | list | labels | ci-tick | travel-sweep) shift ;; -h | --help) orch_usage; exit 0 ;; *) orch_usage >&2; exit 2 ;; esac
 role="" repo="" env_id="" store="" waaagh=tinkworks/waaagh model="" minute="" update=no trigger="" apply=no dir=.
 while (($#)); do
   case "$1" in
@@ -82,7 +86,7 @@ roles="orchestrator implement repair review triage refill"
 labels="cloud-ready cloud-dispatch cloud-dispatched cloud-repair cloud-repairing cloud-review cloud-reviewing cloud-tick cloud-triage cloud-triaging main-red route-request route:parked"
 
 if [[ "$op" == roles ]]; then tr ' ' '\n' <<<"$roles"; exit 0; fi
-if [[ "$op" == ci-tick ]]; then
+if [[ "$op" == ci-tick || "$op" == travel-sweep ]]; then
   # The workflow names (their `name:`) of every workflow with a pull_request trigger. workflow_run
   # takes names; it has no wildcard. Not one that a label change starts (labeled or unlabeled among its
   # pull_request types): a pass takes cloud-tick off, which would start it, and its end would put cloud-tick
@@ -98,10 +102,11 @@ if [[ "$op" == ci-tick ]]; then
       pr && /(^|[^[:alnum:]_])(un)?labeled([^[:alnum:]_]|$)/ { hit = 1 }
       END { if (hit) print "yes" }' "$1"
   }
-  wf=()
+  wf=() broker=no
   for f in "$dir"/.github/workflows/*.yml "$dir"/.github/workflows/*.yaml; do
     [[ -f "$f" ]] || continue
-    case "${f##*/}" in ci-tick.yml | ci-tick.yaml | app-broker.yml | app-broker.yaml) continue ;; esac
+    case "${f##*/}" in ci-tick.yml | ci-tick.yaml | travel-sweep.yml | travel-sweep.yaml) continue ;;
+      app-broker.yml | app-broker.yaml) broker=yes; continue ;; esac
     grep -qE '^[[:space:]]*pull_request(_target)?:|^on:.*pull_request|^[[:space:]]*-[[:space:]]*pull_request[[:space:]]*$' "$f" || continue
     n=$(sed -nE 's/^name:[[:space:]]*["'\'']?([^"'\'']*)["'\'']?[[:space:]]*$/\1/p' "$f" | head -1)
     [[ -n "$n" ]] || n=${f#"$dir"/}
@@ -109,9 +114,16 @@ if [[ "$op" == ci-tick ]]; then
     wf+=("$n")
   done
   ((${#wf[@]})) || bad "no pull_request workflow to watch under $dir/.github/workflows"
+  [[ "$op" == ci-tick || "$broker" == no ]] || wf+=(app-broker)
   list=$(printf '%s\n' "${wf[@]}" | sort -u | jq -R . | jq -sc .)
   # The template holds a valid YAML placeholder, ["__WORKFLOWS__"], so actionlint can lint it.
-  sed 's|\["__WORKFLOWS__"\]|'"$list"'|' "$here/../templates/ci-tick.yml"
+  sed 's|\["__WORKFLOWS__"\]|'"$list"'|' "$here/../templates/$op.yml" |
+    if [[ "$op" == ci-tick ]]; then cat
+    else
+      name=$(git -C "$dir" remote get-url origin 2>/dev/null) || name=""
+      name=${name%.git}; name=${name##*/}
+      sed "s|\"7/10 |\"$(($(printf '%s' "$name" | cksum | cut -d' ' -f1) % 9 + 1))/10 |"
+    fi
   exit 0
 fi
 if [[ "$op" == triggers ]]; then
@@ -177,7 +189,7 @@ case "$op" in
     case "$role" in
       # The orchestrator: one body per line, each its own create_webhook_trigger call (a filter
       # cannot span event kinds). A pass is safe to start any time: a run while another holds the
-      # lease is skipped=lease-held, and the hourly schedule catches anything an event missed. None is
+      # lease waits for it, then is skipped=lease-held, and the hourly schedule catches anything an event missed. None is
       # on an issue: one on cloud-ready started a pass for every label the routing and the dispatch
       # added (#904). The hourly pass finds routed issues.
       orchestrator)

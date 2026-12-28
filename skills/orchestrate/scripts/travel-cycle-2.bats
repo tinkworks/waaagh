@@ -144,10 +144,30 @@ load travel-cycle-common
   [ "$status" -eq 0 ]
   [[ "$output" == *"merge requested #20"*"pass merged=1 "* ]]
   [ "$(calls pr-ready.sh)" -eq 2 ]
+  # No worker was started, so nothing asks for a sweep.
+  [ "$(calls event_type=travel-sweep)" -eq 0 ]
   # With nothing newly shipped the rows are read once.
   : >"$FX/calls"
   H=$H40 run cyc
   [ "$(calls pr-ready.sh)" -eq 1 ]
+}
+
+@test "a second read of the rows that fails keeps the first; a pass that starts a worker asks for one sweep" {
+  printf '20\tREADY\t%s\tMERGEABLE\t3\t-\n21\tSKIP\t%s\tMERGEABLE\t3\thold ready-but-skipped\tREADY\n' "$B40" "$H40" >"$FX/rows"
+  pr 20; pr 21
+  app_status "$H40" success
+  # The mirrored ship asks for the second read, and that one fails.
+  stub review-ledger.sh 'case "$1" in
+  record) printf "x\t21\tship\t%s\t-\n" "$H" >"$FX/ledger-21"; touch "$FX/rows-fail" ;;
+  latest) [[ "$*" == *"--pr 21"* ]] && cat "$FX/ledger-21" 2>/dev/null || exit 3 ;; esac'
+  stub pr-ready.sh '[ ! -f "$FX/rows-fail" ] || exit 1; cat "$FX/rows"'
+  H=$H40 run cyc
+  [ "$status" -eq 0 ]
+  [ "$(calls pr-ready.sh)" -eq 2 ]
+  [[ "$output" == *"review #20"* ]]
+  [ "$(calls 'dispatches -f event_type=travel-sweep')" -eq 1 ]
+  H=$H40 run cyc --dry-run
+  [ "$(calls 'dispatches -f event_type=travel-sweep')" -eq 1 ]
 }
 
 @test "the App login: tinkworks-bot[bot] on a tinkworks repository, waaagh-bot[bot] elsewhere, ORCHESTRATE_APP_LOGIN over both" {

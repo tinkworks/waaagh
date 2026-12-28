@@ -59,7 +59,26 @@ so the orchestrator also has three GitHub event triggers (`routines.sh hook --ro
 - `pull_request.closed` when merged: main moved.
 - `pull_request_review.submitted`: new threads.
 
-No issue event starts it (#904): the hourly pass finds routed issues.
+No issue event starts it (#904): one on `cloud-ready` started a pass for every label the routing added.
+`travel-sweep.yml` ticks one open pull request instead, once for a batch.
+
+### The sweep
+
+An event can be lost: by the label events of 27 repositories from 2026-12-25 16:00 to 2026-12-28 09:00 UTC about
+one worker label in a hundred was not claimed within a minute, and one waited over 10 minutes until it was added
+again by hand. Each repository carries `.github/workflows/travel-sweep.yml` (`routines.sh travel-sweep`):
+
+- **A label nobody took.** A worker's label older than two minutes, or a `cloud-tick` older than five, comes off
+  and goes on again, a new event. If it is gone when the sweep takes it off, a worker has claimed it, and
+  nothing is added. At most three times in a row; then the stale rule has it. An item with a second worker's
+  label or mark is left alone.
+- **A new `cloud-ready` issue** ticks one open pull request that carries no worker's label. With none open,
+  the hourly pass finds the issue.
+
+A pass that adds a worker's label asks for a sweep at its end (`repository_dispatch`); so does every finished CI
+or App broker run, and a schedule of ten minutes. The schedule alone would not do: on 2026-12-25 to 2026-12-27 GitHub
+started this repository's nightly workflow 6 to 9 hours late. It has no `pull_request` or push trigger: such a run is
+a check on the pull request, which readiness would wait for, and the CI runs that a push starts already sweep.
 
 Any pass may start at any time. One that finds another pass at work waits up to 90 seconds for it, since the
 event that started it may be newer than what that pass read; then, or when the host holds the lease, it ends
@@ -118,7 +137,7 @@ What starts no run any more, and how long the work waits:
 
 | Event | Before | Now |
 |---|---|---|
-| An issue gets `cloud-ready`: routed by triage, by hand, or the fix of a red main | a pass at once | the next pass: a merge, a finished CI run or a review anywhere in the repository, at most an hour. With a [refill](#refill) routine: a closed PR or its hourly start, also at most an hour |
+| An issue gets `cloud-ready`: routed by triage, by hand, or the fix of a red main | a pass at once | a pass within a minute or so, by way of the sweep, if a pull request is open; else the next pass, at most an hour. With a [refill](#refill) routine: a closed PR or its hourly start, also at most an hour |
 | Any label on a PR that still had `cloud-tick` | a pass, by accident | the next pass, at most an hour |
 | A PR that becomes ready while its repair's mark is on | a review at once | the pass that the repair's end starts |
 | A PR that turns red or gets threads while its review runs | a repair at once | the pass that the review's end starts |

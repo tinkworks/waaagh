@@ -1,0 +1,137 @@
+#!/usr/bin/env bats
+# travel-sweep.yml: a label that no routine took is added again, one that a worker took never is. The step
+# comes from the template and runs against a fake gh that keeps labels and their events. Run: bats travel-sweep.bats
+
+setup() {
+  load test_helper
+  SCRIPTS="$(cd "$(dirname "$BATS_TEST_FILENAME")" && pwd)"
+  ROOT="$(cd "$SCRIPTS/../../.." && pwd)"
+  WF="$SCRIPTS/../templates/travel-sweep.yml"
+  FX="$BATS_TEST_TMPDIR/fx"; mkdir -p "$FX/bin"
+  export FX REPO=o/r EVENT=workflow_run PAUSE=125 NOW=1795200000 PATH="$FX/bin:$PATH"
+  sed -n '/^        run: |$/,$p' "$WF" | sed '1d; s/^          //' >"$FX/step.sh"
+  echo '{"issues":[],"prs":[]}' >"$FX/db"; : >"$FX/log"; echo "$NOW" >"$FX/now"
+  printf '#!/usr/bin/env bash\necho $(($(cat "$FX/now") + $1)) >"$FX/now"; echo "sleep $1" >>"$FX/log"\n[ ! -x "$FX/meanwhile" ] || "$FX/meanwhile"\n' >"$FX/bin/sleep"
+  printf '#!/usr/bin/env bash\ncat "$FX/now"\n' >"$FX/bin/date"
+  cat >"$FX/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+ev() { # TYPE NUMBER LABEL ACTOR: change the label and record the event
+  jq -c --arg t "$1" --argjson n "$2" --arg l "$3" --arg a "$4" --argjson now "$(cat "$FX/now")" '(.issues, .prs) |= map(if .number != $n then . else
+    .labels = (if $t == "LabeledEvent" then (.labels - [$l]) + [$l] else .labels - [$l] end)
+    | .events += [{__typename: $t, createdAt: ($now | todate), label: {name: $l}, actor: {login: $a}}] end)' "$FX/db" >"$FX/db2"
+  mv "$FX/db2" "$FX/db"
+}
+has() { jq -e --argjson n "$1" --arg l "$2" 'any((.issues + .prs)[]; .number == $n and (.labels | index($l)))' "$FX/db" >/dev/null; }
+who=${ACTOR:-github-actions}
+if [[ "$2" == graphql ]]; then
+  [ ! -f "$FX/graphql-fails" ] || exit 1
+  jq -c 'def n: {number, labels: {nodes: [.labels[] | {name: .}]}, timelineItems: {nodes: .events}};
+    def with($w): map(select((.labels - (.labels - $w)) != []) | n);
+    {data: {repository: {issues: {nodes: (.issues | with(["cloud-dispatch", "cloud-triage"]))}, pullRequests: {nodes: (.prs | with(["cloud-repair", "cloud-review", "cloud-tick"]))}}}}' "$FX/db"
+elif [[ "$2 $3" == "-X DELETE" ]]; then
+  n=${4#repos/o/r/issues/}; l=${n##*/}; n=${n%%/*}
+  [ ! -x "$FX/race" ] || "$FX/race"
+  has "$n" "$l" || { echo "HTTP 404" >&2; exit 1; }
+  ev UnlabeledEvent "$n" "$l" "$who"
+elif [[ "$2 $3" == "-X POST" ]]; then
+  n=${4#repos/o/r/issues/}; n=${n%%/*}; l=${6#labels\[\]=}
+  has "$n" "$l" || { ev LabeledEvent "$n" "$l" "$who"; echo "$who $l #$n" >>"$FX/log"; }
+elif [[ "$2" == "repos/o/r/pulls?state=open&per_page=100" ]]; then
+  jq -c '[.prs[] | {number, head: {repo: {full_name: (.repo // "o/r")}}, labels: [.labels[] | {name: .}]}]' "$FX/db" | jq -r "$4"
+else echo "unexpected gh call: $*" >&2; exit 9; fi
+STUB
+  chmod +x "$FX/bin/"*
+}
+item() { jq -c --arg k "$1" --argjson n "$2" --arg r "${3:-o/r}" '.[$k] += [{number: $n, labels: [], events: [], repo: $r}]' "$FX/db" >"$FX/d" && mv "$FX/d" "$FX/db"; }
+label() { ACTOR=${3:-owner} gh api -X POST "repos/o/r/issues/$1/labels" -f "labels[]=$2"; }
+unlabel() { ACTOR=owner gh api -X DELETE "repos/o/r/issues/$1/labels/$2"; }
+later() { echo $(($(cat "$FX/now") + $1)) >"$FX/now"; }
+sweep() { : >"$FX/log"; run bash "$FX/step.sh"; [ "$status" -eq 0 ] || { echo "$output"; return 1; }; }
+added() { grep -c '^github-actions ' "$FX/log" || true; }
+
+@test "sweep: a worker's label that nobody took in two minutes is a new event, a younger one is left alone" {
+  item prs 10; item prs 11; item issues 40; item issues 41
+  label 10 cloud-review; label 40 cloud-dispatched; label 40 cloud-dispatch
+  later 119; label 11 cloud-repair
+  sweep; [ "$(added)" -eq 0 ]
+  later 1; sweep
+  [ "$(sort "$FX/log")" = $'github-actions cloud-dispatch #40\ngithub-actions cloud-review #10' ]
+}
+
+@test "sweep: a label that a worker takes meanwhile is not added again" {
+  item prs 10; label 10 cloud-review; later 300
+  printf '#!/usr/bin/env bash\nrm "$FX/race"; ACTOR=owner gh api -X DELETE repos/o/r/issues/10/labels/cloud-review\n' >"$FX/race"; chmod +x "$FX/race"
+  sweep
+  [[ "$output" == *"cloud-review on #10: taken meanwhile"* ]]
+  [ "$(added)" -eq 0 ]
+}
+
+@test "sweep: three tries in a row, then the stale rule has it; a label by somebody else starts the count again" {
+  item prs 10; label 10 cloud-repair
+  for i in 1 2 3 4 5; do later 200; sweep; [ "$(added)" -eq $((i <= 3 ? 1 : 0)) ]; done
+  unlabel 10 cloud-repair; label 10 cloud-repair; later 200
+  sweep; [ "$(added)" -eq 1 ]
+}
+
+@test "sweep: an item with a second worker's label or mark is left alone" {
+  item prs 10; item prs 11; item prs 12
+  label 10 cloud-review; label 10 cloud-repairing
+  label 11 cloud-tick github-actions; label 11 cloud-reviewing
+  label 12 cloud-review; label 12 cloud-repair
+  later 1000; sweep
+  [ "$(added)" -eq 0 ]
+}
+
+@test "sweep: a tick that no pass took in five minutes goes again; beside a worker's label it comes off" {
+  item prs 10; item prs 11
+  label 10 cloud-tick github-actions; label 11 cloud-tick github-actions; label 11 cloud-review
+  later 299; sweep
+  [ "$(cat "$FX/log")" = "github-actions cloud-review #11" ]
+  jq -e '.prs[1].labels == ["cloud-review"]' "$FX/db"
+  later 1; sweep
+  [ "$(cat "$FX/log")" = "github-actions cloud-tick #10" ]
+}
+
+@test "sweep: after a pass it waits, looks, and looks again only while something was not taken" {
+  export EVENT=repository_dispatch
+  item prs 10; label 10 cloud-review
+  # Lost once: the worker takes it after the second event.
+  printf '#!/usr/bin/env bash\n[ "$(grep -c sleep "$FX/log")" -ne 2 ] || ACTOR=owner gh api -X DELETE repos/o/r/issues/10/labels/cloud-review\n' >"$FX/meanwhile"; chmod +x "$FX/meanwhile"
+  sweep
+  [ "$(cat "$FX/log")" = $'sleep 125\ngithub-actions cloud-review #10\nsleep 125' ]
+  rm "$FX/meanwhile"; label 10 cloud-review
+  sweep                                      # never taken: three tries
+  [ "$(added)" -eq 3 ]
+}
+
+@test "sweep: a routed issue ticks one pull request that starts nothing else" {
+  export EVENT=issues
+  item prs 9 x/fork; item prs 10; item prs 11; item prs 12
+  label 10 cloud-reviewing; label 11 cloud-dispatched
+  sweep
+  [ "$(tail -1 "$FX/log")" = "github-actions cloud-tick #11" ]; [ "$(added)" -eq 1 ]
+  echo '{"issues":[],"prs":[]}' >"$FX/db"
+  sweep; [[ "$output" == *"the hourly pass finds the issue"* ]]
+  grep -qF "if: github.event_name != 'issues' || github.event.label.name == 'cloud-ready'" "$WF"
+}
+
+@test "sweep: labels that can't be read change nothing" {
+  item prs 10; label 10 cloud-review; later 500; touch "$FX/graphql-fails"
+  sweep; [ "$(added)" -eq 0 ]; [[ "$output" == *"could not be read"* ]]
+}
+
+@test "sweep: no pull request event, no checkout; the generator fills in the workflows, the broker and a minute" {
+  run ! grep -qE 'pull_request(_target)?:|^  push:|actions/checkout|secrets\.' "$WF"
+  d=$BATS_TEST_TMPDIR/co; mkdir -p "$d/.github/workflows"
+  printf 'name: CI\non:\n  pull_request:\n' >"$d/.github/workflows/ci.yml"
+  run -0 "$SCRIPTS/routines.sh" travel-sweep --dir "$d"
+  [[ "$output" == *'    workflows: ["CI"]'* ]]
+  printf 'name: app-broker\non:\n  repository_dispatch:\n' >"$d/.github/workflows/app-broker.yml"
+  cp "$WF" "$d/.github/workflows/travel-sweep.yml"
+  git -C "$d" init -q; git -C "$d" remote add origin https://github.com/o/some-repo.git
+  run -0 "$SCRIPTS/routines.sh" travel-sweep --dir "$d"
+  [[ "$output" == *'    workflows: ["CI","app-broker"]'* && "$output" != *__WORKFLOWS__* ]]
+  [[ "$output" =~ cron:\ \"[1-9]/10\ \*\ \*\ \*\ \*\" ]]
+  # waaagh's own copy is the template, apart from those two lines.
+  [ "$(diff "$WF" "$ROOT/.github/workflows/travel-sweep.yml" | grep -c '^>')" -eq 2 ]
+}

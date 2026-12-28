@@ -121,7 +121,7 @@ review() { comment "Findings.${3:+$'\n'<!-- waaagh:findings p1=$3 p2=$4 p3=$5 --
   [ "$output" = "filed #31 pr=5 priority=p2" ]
   jq -e '.title == "Empty page drops a row" and .labels == ["priority:p2"]' "$FX/issue"
   jq -r .body "$FX/issue" | grep -x "Fixes-PR: o/r#5"
-  jq -r .body "$FX/issue" | grep -qF "drops the last row"
+  jq -e '.body | contains("drops the last row")' "$FX/issue"
   jq -c '[. + {number: 31}]' "$FX/issue" >"$FX/issues.json"; rm "$FX/issue"
   run -0 f --priority p2 --title "Empty page drops a row"
   [ "$output" = "already filed #31 pr=5" ]

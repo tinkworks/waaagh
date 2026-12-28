@@ -26,6 +26,8 @@ waaagh-client = { path = "crates/waaagh-client", version = "=0.1.0" }
 waaagh-telemetry = { path = "crates/waaagh-telemetry", version = "=0.1.0" }
 waaagh-db = { path = "crates/waaagh-db", version = "=0.1.0" }
 waaagh-jobs = { path = "crates/waaagh-jobs", version = "=0.1.0" }
+waaagh-alerts = { path = "crates/waaagh-alerts", version = "=0.1.0" }
+waaagh-lane = { path = "crates/waaagh-lane", version = "=0.1.0" }
 waaagh-builds = { path = "crates/waaagh-builds", version = "=0.1.0" }
 
 anyhow = "1"
@@ -84,6 +86,10 @@ kae-spectra-host = { git = "https://github.com/tinkworks/kae-spectra-host", rev 
 # opened and checked) and launchd socket activation (docs/build-scheduler.md, section 8). Not on
 # crates.io: pinned to a commit.
 kae-spectra-sys = { git = "https://github.com/tinkworks/kae-spectra-sys", rev = "a2f468b36c4cdc1bfe0aa89c6df17bcceeb270d1", default-features = false }
+# tot's model format, records and datasets: the score of a lane-safety question (crates/waaagh-alerts).
+# Pinned to a commit until they are published.
+tot-core = { git = "https://github.com/tinkworks/tot", rev = "cab7eb8c91e0f8269ae906c77413e11e8129f9de", default-features = false }
+tot-model = { git = "https://github.com/tinkworks/tot", rev = "cab7eb8c91e0f8269ae906c77413e11e8129f9de", default-features = false }
 # System calls without `unsafe` of ours for the build daemon: flock, killpg, statvfs and the nice
 # value (docs/build-scheduler.md, section 8).
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }

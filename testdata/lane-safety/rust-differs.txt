@@ -1,0 +1,58 @@
+(lane) `B=$PWD/x >log; rm -rf $B`: expected deny, got allow
+(lane) `IFS=u; X=sub; find $X -exec touch {} +`: expected ask, got allow
+(lane) `L=<lane>/x; [[ $N -eq 1 ]]; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; [[ -v X[$N] ]]; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; e''cho 'L'; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; echo $((N)); rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; echo 'L' ><lane>/n; N=$(cat <lane>/n); : $(($N = 5)); rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; echo 'L'; x=$_; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; env sh -c 'L=/'; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; f() { :; }; f 'L'; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; n='L'; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; nice echo 'L'; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; print -f '%d' $N; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; printf '%d' $N; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; printf '%d' 'L'; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; printf '%d' 'L=5'; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; printf '%s' 'L' ><lane>/n; printf '%s' '=0' >><lane>/n; N=$(<<lane>/n); [[ 1 -eq $N ]]; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; printf '%s' 'L' ><lane>/n; printf '%s' '=0' >><lane>/n; N=$(<<lane>/n); echo ${X:$N}; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; printf '%s' 'L' ><lane>/n; printf '%s' '=0' >><lane>/n; N=$(<<lane>/n); echo ${X[$N]}; rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; sh <<'EOF'<nl>L=/<nl>EOF<nl>rm -rf $L`: expected deny, got allow
+(lane) `L=<lane>/x; trap 'L=/' EXIT; rm -rf $L`: expected deny, got allow
+(lane) `P='$HOME/x'; cd "$P"; rm -rf build`: expected deny, got allow
+(lane) `P=<lane>; cd '$P'; rm -rf build`: expected deny, got allow
+(lane) `P=<lane>; cd \$P; rm -rf build`: expected deny, got allow
+(lane) `PATH=<lane>/bin; rm -rf $PATH`: expected allow, got deny
+(lane) `PWD=/ rm -rf ${PWD}/etc`: expected deny, got allow
+(lane) `P{W,}D=/; rm -rf $PWD/etc`: expected deny, got allow
+(lane) `cat <1-10>`: expected allow, got deny
+(lane) `cat l | xargs -I`: expected deny, got allow
+(lane) `cd -P -L d1 && rm -rf x`: expected deny, got allow
+(lane) `cp a b; eval "$(direnv export bash)"`: expected deny, got allow
+(lane) `find $X -exec sh -c 'cp x "$1"' _ {} \;`: expected ask, got deny
+(lane) `find -L many -name x -delete`: expected ask, got deny
+(lane) `find . -exec fish -C x -c 'rm -rf $argv' {} \;`: expected ask, got deny
+(lane) `find . -exec rm -rf {} +`: expected allow, got deny
+(lane) `find . -exec time -o {}.t ls \;`: expected deny, got allow
+(lane) `find ./ -exec rm -rf {} +`: expected allow, got deny
+(lane) `find <lane> -exec env -S 'cp x y' \;`: expected ask, got deny
+(lane) `find <lane> -type d -empty -exec rmdir {} \;`: expected deny, got allow
+(lane) `find many -exec sh -c 'rm -rf "$1"/x' _ {} \;`: expected ask, got deny
+(lane) `fish x.fish`: expected allow, got deny
+(lane) `function f`: expected allow, got deny
+(lane) `kill -1 4242`: expected deny, got allow
+(lane) `ls *(N)`: expected allow, got deny
+(lane) `ls | xargs sh`: expected allow, got deny
+(lane) `make; cd <lane>; (true); rm -rf build`: expected deny, got allow
+(lane) `make; cd <lane>; cd sub; rm -rf build`: expected deny, got allow
+(lane) `rm -f out/*#`: expected deny, got allow
+(lane) `rm -rf <lane>/[q]z/x <lane>/src/*.o`: expected allow, got deny
+(lane) `touch out/{1..99999999999}`: expected deny, got allow
+(lane) `touch {1..1000000}`: expected deny, got allow
+(lane) `true | true; B=$PWD/x; rm -rf $B`: expected deny, got allow
+(lane) `watch -h`: expected allow, got deny
+(main) `HOME=/; rm -rf ~/etc`: expected ask, got deny
+(main) `bash -c 'rm -rf /tmp/x/1 2>/dev/null'`: expected ask, got allow
+(main) `cat l | xargs direnv exec . rm -rf ~`: expected deny, got ask
+(main) `rm -rf {hm/.ssh,'{'}`: expected ask, got allow
+(main) `unlink /tmp/x/1 2>/dev/null`: expected ask, got allow

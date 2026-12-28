@@ -1,0 +1,21 @@
+[package]
+name = "waaagh-lane"
+description = "Lane safety: reads a shell command strictly, judges what it deletes, writes and kills, and builds the sandbox profile for one it cannot read."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dev-dependencies]
+waaagh-testkit.workspace = true
+tear-pbt.workspace = true
+
+[lints]
+workspace = true

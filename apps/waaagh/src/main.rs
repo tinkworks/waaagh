@@ -40,6 +40,9 @@ enum Command {
     /// Background jobs: enqueue, counts, run workers.
     #[command(subcommand)]
     Jobs(cmd::jobs::Command),
+    /// Lane safety: judge an agent's shell command, or run one under the deletion guard.
+    #[command(subcommand)]
+    Lane(cmd::lane::Command),
     /// Local stack via docker compose: up, down, ps, logs, env.
     Devup(cmd::devup::Args),
     /// Generate a crate or an `waaagh` subcommand.
@@ -50,6 +53,10 @@ enum Command {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // Before any logging: its stdout is the hook's answer, or the command's own.
+    if let Command::Lane(c) = cli.command {
+        return cmd::lane::run(c);
+    }
     let telemetry = waaagh_telemetry::Config {
         filter: cli.log.clone(),
         format: cli.log_format,
@@ -87,7 +94,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 Ok(())
             }
-            Command::Cert(_) | Command::Devup(_) | Command::Scaffold(_) => {
+            Command::Cert(_) | Command::Devup(_) | Command::Scaffold(_) | Command::Lane(_) => {
                 unreachable!("handled above")
             }
         }

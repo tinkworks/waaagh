@@ -18,7 +18,10 @@ type Name = (u32, Duration);
 #[derive(Debug, Clone)]
 struct Snap {
     at: Instant,
+    /// The CPU time of each process and of the ended children it waited for, as last read: macOS gives none for
+    /// a zombie, whose time its parent has only once it waits.
     cpu: BTreeMap<Name, Duration>,
+    reaped: BTreeMap<Name, Duration>,
     pgids: BTreeSet<u32>,
     table: Vec<Process>,
 }
@@ -28,8 +31,11 @@ struct Snap {
 pub struct GroupReading {
     /// Processes whose pgid is the group's.
     pub members: usize,
-    /// Cores in use, averaged over up to [`LIVE_WINDOW`]; 0 until two samples exist.
+    /// Cores the processes in the table use, averaged over up to [`LIVE_WINDOW`]; 0 until two samples exist.
     pub live: f64,
+    /// Cores used beside `live` by processes of theirs that ended in that window, such as one too short to
+    /// be in any table (waaagh#1014). One whose parent didn't wait for it is missing.
+    pub ended: f64,
     /// Resident size of the group and its descendants, in bytes, of those the system reads; `None` when
     /// it reads none of them, or none is in the table.
     pub rss_bytes: Option<u64>,
@@ -44,7 +50,7 @@ pub struct GroupReading {
 pub struct Outside {
     pub command: String,
     pub processes: usize,
-    /// Cores in use over the sampler's window; it misses processes that ended within it.
+    /// Cores in use over the sampler's window, by them and by the children they waited for.
     pub cores: f64,
     /// The process group most of them are in.
     pub pgid: u32,
@@ -75,6 +81,8 @@ pub fn mem_holders(table: &[Process]) -> Vec<MemHolder> {
 #[derive(Debug, Clone, Default)]
 pub struct GroupSampler {
     snaps: VecDeque<Snap>,
+    /// [`ended`] between the oldest table and the newest.
+    ended: BTreeMap<Name, Duration>,
 }
 
 fn tree(table: &[Process], pgid: u32) -> Vec<&Process> {
@@ -90,6 +98,57 @@ fn tree(table: &[Process], pgid: u32) -> Vec<&Process> {
     out
 }
 
+fn name(p: &Process) -> Name {
+    (p.pid, p.start_time)
+}
+
+/// The CPU time each process of `last` got since `first` from children it waited for, less what `first` already
+/// showed of them: a child that ran for an hour before it ended adds an hour to its parent at once, and all
+/// but its last seconds were counted as its own. Nothing for a parent when a child of it was in `first` with
+/// a CPU time that couldn't be read (another user's), since how much of it is new isn't known.
+fn ended(first: &Snap, last: &Snap) -> BTreeMap<Name, Duration> {
+    let was: BTreeMap<u32, &Process> = first.table.iter().map(|p| (p.pid, p)).collect();
+    let is: BTreeSet<Name> = last.table.iter().map(name).collect();
+    // What each process still there had been shown to use through those that are gone; `None`: not known.
+    let mut shown: BTreeMap<Name, Option<Duration>> = BTreeMap::new();
+    for gone in first.table.iter().filter(|p| !is.contains(&name(p))) {
+        // Its time went up through the parents that ended too, to the nearest one still there. The table is
+        // read at no single instant, so its parents can make a loop.
+        let mut seen = BTreeSet::from([gone.pid]);
+        let mut at = gone;
+        let heir = loop {
+            match was.get(&at.ppid) {
+                Some(up) if is.contains(&name(up)) => break Some(name(up)),
+                Some(up) if seen.insert(up.pid) => at = up,
+                _ => break None,
+            }
+        };
+        if let Some(heir) = heir {
+            let used = first.cpu.get(&name(gone)).zip(first.reaped.get(&name(gone))).map(|(own, reaped)| own.saturating_add(*reaped));
+            let sum = shown.entry(heir).or_insert(Some(Duration::ZERO));
+            *sum = sum.zip(used).map(|(a, b)| a.saturating_add(b));
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (n, now) in &last.reaped {
+        // One born since counts from zero, and so does one macOS started again at 0, as it does at each
+        // `exec`; one there before whose time wasn't read, not at all.
+        let then = match first.reaped.get(n) {
+            Some(then) if then <= now => *then,
+            Some(_) => Duration::ZERO,
+            None if was.get(&n.0).is_none_or(|p| name(p) != *n) => Duration::ZERO,
+            None => continue,
+        };
+        if let Some(shown) = shown.get(n).copied().unwrap_or(Some(Duration::ZERO)) {
+            let new = now.saturating_sub(then).saturating_sub(shown);
+            if !new.is_zero() {
+                out.insert(*n, new);
+            }
+        }
+    }
+    out
+}
+
 /// Whether `p` runs and its memory couldn't be read. A zombie has none.
 fn unread(p: &Process) -> bool {
     p.rss_bytes.is_none() && p.reading != Reading::Zombie
@@ -98,18 +157,30 @@ fn unread(p: &Process) -> bool {
 impl GroupSampler {
     /// Records the table read at `now`.
     pub fn observe(&mut self, now: Instant, table: Vec<Process>) {
-        let cpu = table.iter().filter_map(|p| p.cpu_time.map(|c| ((p.pid, p.start_time), c))).collect();
+        let before = self.snaps.back();
+        let read = |p: &Process, now: Option<Duration>, then: fn(&Snap) -> &BTreeMap<Name, Duration>| {
+            // Nothing was shown yet of a zombie born since the last table; its parent gets all of it.
+            let born = || p.reading == Reading::Zombie && before.is_some_and(|s| s.table.iter().all(|q| name(q) != name(p)));
+            Some((name(p), now.or_else(|| then(before?).get(&name(p)).copied()).or_else(|| born().then_some(Duration::ZERO))?))
+        };
+        let cpu = table.iter().filter_map(|p| read(p, p.cpu_time, |s| &s.cpu)).collect();
+        let reaped = table.iter().filter_map(|p| read(p, p.reaped_cpu_time, |s| &s.reaped)).collect();
         let pgids = table.iter().map(|p| p.pgid).collect();
-        self.snaps.push_back(Snap { at: now, cpu, pgids, table });
+        self.snaps.push_back(Snap { at: now, cpu, reaped, pgids, table });
         // Keep the newest snapshot at least LIVE_WINDOW old, and every one after it.
         while self.snaps.len() > 2 && self.snaps.get(1).is_some_and(|s| now.saturating_duration_since(s.at) >= LIVE_WINDOW) {
             self.snaps.pop_front();
         }
+        self.ended = match (self.snaps.front(), self.snaps.back()) {
+            (Some(first), Some(last)) if self.snaps.len() > 1 => ended(first, last),
+            _ => BTreeMap::new(),
+        };
     }
 
     /// Forgets every table, as before the first: the daemon reads none while it has nothing to watch.
     pub fn clear(&mut self) {
         self.snaps.clear();
+        self.ended.clear();
     }
 
     /// Whether any process of the newest table has `pgid`; `None` before the first table.
@@ -128,24 +199,24 @@ impl GroupSampler {
             unread(p) && before.is_some_and(|s| s.table.iter().any(|q| (q.pid, q.start_time) == (p.pid, p.start_time) && unread(q)))
         };
         let unread = procs.iter().find(|p| twice(p)).map(|p| p.command.clone());
-        let live = match self.snaps.front() {
+        let (live, ended) = match self.snaps.front() {
             Some(first) if self.snaps.len() > 1 => {
                 let wall = last.at.saturating_duration_since(first.at).as_secs_f64();
                 let used: f64 = procs
                     .iter()
                     .filter_map(|p| {
-                        let name = (p.pid, p.start_time);
-                        let now = last.cpu.get(&name)?;
+                        let now = p.cpu_time?;
                         // A process born inside the window counts from zero.
-                        let then = first.cpu.get(&name).copied().unwrap_or_default();
+                        let then = first.cpu.get(&name(p)).copied().unwrap_or_default();
                         Some(now.saturating_sub(then).as_secs_f64())
                     })
                     .sum();
-                if wall > 0.0 { used / wall } else { 0.0 }
+                let ended: f64 = procs.iter().filter_map(|p| self.ended.get(&name(p))).map(Duration::as_secs_f64).sum();
+                if wall > 0.0 { (used / wall, ended / wall) } else { (0.0, 0.0) }
             }
-            _ => 0.0,
+            _ => (0.0, 0.0),
         };
-        GroupReading { members, live, rss_bytes, unread }
+        GroupReading { members, live, ended, rss_bytes, unread }
     }
 
     /// [`mem_holders`] of the newest table; empty before the first.
@@ -155,8 +226,8 @@ impl GroupSampler {
 
     /// Who runs outside the groups `held` and their descendants, by program name: the two that use the
     /// most cores, then the two with the most processes, none twice. The count finds a storm of
-    /// processes each too short to be seen using a core. Empty before the second table: one says nothing
-    /// of cores.
+    /// processes each too short to be seen using a core, whose parents don't wait for them. Empty before the
+    /// second table: one says nothing of cores.
     pub fn outside(&self, held: &BTreeSet<u32>) -> Vec<Outside> {
         let (Some(first), Some(last)) = (self.snaps.front(), self.snaps.back()) else { return Vec::new() };
         if self.snaps.len() < 2 {
@@ -167,9 +238,9 @@ impl GroupSampler {
         // Of each name: processes, CPU seconds, processes by group.
         let mut names: BTreeMap<&str, (usize, f64, BTreeMap<u32, usize>)> = BTreeMap::new();
         for p in last.table.iter().filter(|p| !ours.contains(&p.pid)) {
-            let name = (p.pid, p.start_time);
-            let then = first.cpu.get(&name).copied().unwrap_or_default();
-            let used = last.cpu.get(&name).map_or(0.0, |c| c.saturating_sub(then).as_secs_f64());
+            let then = first.cpu.get(&name(p)).copied().unwrap_or_default();
+            let used = p.cpu_time.map_or(0.0, |c| c.saturating_sub(then).as_secs_f64());
+            let used = used + self.ended.get(&name(p)).map_or(0.0, Duration::as_secs_f64);
             let n = names.entry(p.command.as_str()).or_default();
             n.0 += 1;
             n.1 += used;
@@ -206,6 +277,7 @@ mod tests {
             uid: 501,
             start_time: Duration::from_secs(start),
             cpu_time: Some(Duration::from_millis(cpu_ms)),
+            reaped_cpu_time: Some(Duration::ZERO),
             rss_bytes: Some(1 << 20),
             reading: Reading::Full,
             command: "x".into(),
@@ -225,6 +297,91 @@ mod tests {
         assert_eq!(g.members, 2);
         assert!((g.live - 1.5).abs() < 1e-9, "{g:?}");
         assert_eq!(g.rss_bytes, Some(2 << 20));
+    }
+
+    /// `q` with `ms` of CPU from the ended children it waited for.
+    fn reaped(ms: u64, q: Process) -> Process {
+        Process { reaped_cpu_time: Some(Duration::from_millis(ms)), ..q }
+    }
+
+    /// `live` and `ended` of group 10 after each table, one a second.
+    fn cores(tables: Vec<Vec<Process>>) -> Vec<(f64, f64)> {
+        let t0 = Fake::default().now();
+        let mut s = GroupSampler::default();
+        let read = |(i, table)| {
+            s.observe(t0 + Duration::from_secs(i), table);
+            let g = s.group(10);
+            // To a thousandth, so that they compare as written.
+            let round = |x: f64| (x * 1000.0).round() / 1000.0;
+            (round(g.live), round(g.ended))
+        };
+        (0u64..).zip(tables).map(read).collect()
+    }
+
+    /// waaagh#1014: a job of processes too short for any table read as 0 cores, and as other programs'.
+    #[test]
+    fn processes_that_ran_between_two_tables_count_through_the_parent_that_waited() {
+        // 11, a worker of the build 10, used 0.1 s itself and 3 s through children no table shows. 20 is another's.
+        let table = |s: u64| vec![p(10, 1, 10, 1, 0), reaped(3000 * s, p(11, 10, 10, 1, 100 * s)), reaped(5000 * s, p(20, 1, 20, 1, 0))];
+        assert_eq!(cores(vec![table(0), table(1), table(2)]), [(0.0, 0.0), (0.1, 3.0), (0.1, 3.0)]);
+        // A worker born since the first table counts from zero.
+        assert_eq!(cores(vec![vec![p(10, 1, 10, 1, 0)], table(1)])[1], (0.1, 3.0));
+    }
+
+    #[test]
+    fn a_child_that_ran_for_long_adds_only_its_last_seconds_when_it_ends() {
+        let shell = |ms| reaped(ms, p(10, 1, 10, 1, 0));
+        // 12, below 11, used 60 s, one a second. Then both end, and 10 gets it all, with 0.4 s no table showed.
+        let run = |s: u64| vec![shell(0), p(11, 10, 10, 1, 0), p(12, 11, 10, 1, 60_000 + 1000 * s)];
+        let got = cores(vec![run(0), run(1), vec![shell(61_400)], vec![shell(61_400)], vec![shell(61_400)], vec![shell(61_400)]]);
+        // 1.4 s of 2 since the first table, then of 3; and none of it once all tables are from after the end.
+        assert_eq!(got, [(0.0, 0.0), (1.0, 0.0), (0.0, 0.7), (0.0, 0.467), (0.0, 0.133), (0.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_child_first_seen_as_a_zombie_hides_nothing_of_its_parents() {
+        // 12, a child of the worker 11, was born and ended between the first two tables: macOS gives no time for it.
+        let zombie = || unreadable(12, 5, Reading::Zombie);
+        let worker = |ms| vec![p(10, 1, 10, 1, 0), reaped(ms, p(11, 10, 10, 1, 0))];
+        let with = |mut table: Vec<Process>| {
+            table.push(Process { ppid: 11, ..zombie() });
+            table
+        };
+        assert_eq!(cores(vec![with(worker(1000)), worker(2000)])[1], (0.0, 0.0), "there from the start: not known what it used");
+        let got = cores(vec![worker(0), with(worker(1000)), worker(3000), worker(4000), worker(5000), worker(6000)]);
+        assert_eq!(got[1..], [(0.0, 1.0), (0.0, 1.5), (0.0, 1.333), (0.0, 1.333), (0.0, 1.0)]);
+    }
+
+    #[test]
+    fn a_shell_that_execs_counts_from_zero_again() {
+        // 11 waited for 60 s of children, then replaced itself: macOS forgets them and keeps its start time.
+        let table = |ms| vec![p(10, 1, 10, 1, 0), reaped(ms, p(11, 10, 10, 1, 0))];
+        assert_eq!(cores(vec![table(60_000), table(0), table(2000)]), [(0.0, 0.0), (0.0, 0.0), (0.0, 1.0)]);
+    }
+
+    #[test]
+    fn a_zombie_keeps_its_last_cpu_time_until_its_parent_waits() {
+        // As macOS gives it: no CPU time, so a table with 11 as a zombie would forget its 60 s.
+        let zombie = || unreadable(11, 1, Reading::Zombie);
+        let (alive, waited) = (|| vec![p(10, 1, 10, 1, 0), p(11, 10, 10, 1, 60_000)], || vec![reaped(60_000, p(10, 1, 10, 1, 0))]);
+        let ended = || vec![p(10, 1, 10, 1, 0), zombie()];
+        assert_eq!(cores(vec![alive(), ended(), ended(), ended(), ended(), waited(), waited()]), [(0.0, 0.0); 7]);
+    }
+
+    #[test]
+    fn time_that_cannot_be_told_from_what_was_shown_is_left_out() {
+        // 11 is another user's: its time was never read, so the 60 s that 10 gets for it are not taken for new.
+        let before = vec![p(10, 1, 10, 1, 0), unreadable(11, 1, Reading::Refused)];
+        assert_eq!(cores(vec![before, vec![reaped(60_000, p(10, 1, 10, 1, 0))]]), [(0.0, 0.0); 2]);
+        // Its parent's own time wasn't read before.
+        let before = vec![Process { reaped_cpu_time: None, ..p(10, 1, 10, 1, 0) }];
+        assert_eq!(cores(vec![before, vec![reaped(60_000, p(10, 1, 10, 1, 0))]]), [(0.0, 0.0); 2]);
+        // An orphan's time goes to no one, and takes nothing from the group's other children.
+        let before = vec![p(10, 1, 10, 1, 0), p(11, 1, 10, 1, 60_000)];
+        assert_eq!(cores(vec![before, vec![reaped(2000, p(10, 1, 10, 1, 0))]]), [(0.0, 0.0), (0.0, 2.0)]);
+        // Two that are each other's parent, as pids reused while the table was read can say.
+        let before = vec![p(10, 1, 10, 1, 0), p(11, 12, 10, 1, 60_000), p(12, 11, 10, 1, 0)];
+        assert_eq!(cores(vec![before, vec![p(10, 1, 10, 1, 0)]]), [(0.0, 0.0); 2]);
     }
 
     #[test]
@@ -251,7 +408,7 @@ mod tests {
     }
 
     fn unreadable(pid: u32, start: u64, reading: Reading) -> Process {
-        Process { cpu_time: None, rss_bytes: None, reading, command: "sudo".into(), ..p(pid, 10, 10, start, 0) }
+        Process { cpu_time: None, reaped_cpu_time: None, rss_bytes: None, reading, command: "sudo".into(), ..p(pid, 10, 10, start, 0) }
     }
 
     #[test]
@@ -374,5 +531,11 @@ mod tests {
         let short: Vec<(&str, usize, u32)> = got.iter().map(|o| (o.command.as_str(), o.processes, o.pgid)).collect();
         assert_eq!(short, [("fuzz", 1, 20), ("browser", 1, 30), ("sh", 60, 99)], "the grant's rustc is not outside");
         assert!((got[0].cores - 1.0).abs() < 1e-9, "{got:?}");
+        // The shells' own children, too short for a table, are theirs once they wait for them.
+        let storm = table(2000).into_iter().map(|q| if q.pgid == 99 { reaped(500, q) } else { q }).collect();
+        s.observe(t0 + Duration::from_secs(4), storm);
+        let got = s.outside(&BTreeSet::from([10]));
+        assert_eq!((got[0].command.as_str(), got[0].pgid), ("sh", 99), "{got:?}");
+        assert!((got[0].cores - 7.5).abs() < 1e-9, "30 s in 4: {got:?}");
     }
 }

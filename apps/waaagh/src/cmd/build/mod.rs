@@ -215,6 +215,7 @@ async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
             used,
             outside,
             warning,
+            over,
             cpus,
             load1,
             host_busy,
@@ -234,6 +235,9 @@ async fn one(paths: &Paths, msg: &ClientMsg, json: bool) -> i32 {
             );
             if let Some(w) = warning {
                 println!("warning: {w}");
+            }
+            for o in over {
+                println!("warning: {o}");
             }
             entries.iter().for_each(print_entry);
         }

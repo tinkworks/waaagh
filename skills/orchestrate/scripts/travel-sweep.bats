@@ -24,6 +24,8 @@ ev() { # TYPE NUMBER LABEL ACTOR: change the label and record the event
 has() { jq -e --argjson n "$1" --arg l "$2" 'any((.issues + .prs)[]; .number == $n and (.labels | index($l)))' "$FX/db" >/dev/null; }
 who=${ACTOR:-github-actions}
 if [[ "$*" == "api graphql"*"number="* ]]; then
+  # lookup-fails: this many lookups of one item get no answer.
+  if [ -f "$FX/lookup-fails" ] && left=$(cat "$FX/lookup-fails") && [ "$left" -gt 0 ]; then echo $((left - 1)) >"$FX/lookup-fails"; echo "HTTP 502" >&2; exit 1; fi
   n=${8#number=}; jq -c --argjson n "$n" '{data: {repository: {item: {timelineItems: {nodes: ((.issues + .prs)[] | select(.number == $n) | .events)}}}}}' "$FX/db"
 elif [[ "$2" == graphql ]]; then
   [ ! -f "$FX/graphql-fails" ] || exit 1
@@ -48,6 +50,8 @@ elif [[ "$2 $3" == "-X POST" ]]; then
   if [ -f "$FX/posts-fail" ]; then read -r on left <"$FX/posts-fail"
     if [ "$on" = "$n" ] && [ "$left" -gt 0 ]; then echo "$on $((left - 1))" >"$FX/posts-fail"; echo "HTTP 502" >&2; exit 1; fi; fi
   has "$n" "$l" || { ev LabeledEvent "$n" "$l" "$who"; echo "$who $l #$n" >>"$FX/log"; }
+  # post-unanswered: the add works, its answer is lost, and a worker claims the label at once.
+  if [ -f "$FX/post-unanswered" ] && [ "$who" = github-actions ]; then rm "$FX/post-unanswered"; ev UnlabeledEvent "$n" "$l" owner; echo "HTTP 502" >&2; exit 1; fi
 elif [[ "$2" == "repos/o/r/issues?state=open&labels=cloud-ready&sort=updated&per_page=100" ]]; then
   jq -c '[.issues[] | select(.labels | index("cloud-ready")) | {number, labels: [.labels[] | {name: .}]}]' "$FX/db" | jq -r "$4"
 elif [[ "$2" == "repos/o/r/pulls?state=open&per_page=100" ]]; then
@@ -183,6 +187,53 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
   sweep
   [ "$(added)" -eq 1 ]
   jq -e '.prs[0].labels == ["cloud-review"]' "$FX/db"
+}
+
+@test "sweep: a removal without an answer whose lookup fails too is an error; one failed lookup is not" {
+  item prs 10; label 10 cloud-review; later 200; echo "done" >"$FX/delete-fails"; echo 1 >"$FX/lookup-fails"
+  sweep; [ "$(added)" -eq 1 ]
+  later 700; echo 9 >"$FX/lookup-fails"; : >"$FX/log"
+  run bash "$FX/step.sh"
+  [ "$status" -eq 1 ]; [ "$(added)" -eq 0 ]
+  [[ "$output" == *"::error::cloud-review on #10: whether it came off could not be read"* && "$output" != *"not taken off"* ]]
+}
+
+@test "sweep: an add whose answer was lost is not repeated once a worker has the label" {
+  item prs 10; label 10 cloud-review; later 200; touch "$FX/post-unanswered"
+  sweep
+  [ "$(added)" -eq 1 ]; jq -e '.prs[0].labels == []' "$FX/db"
+}
+
+@test "sweep: an add that failed waits for a lookup that works; with none it is an error, not a blind second add" {
+  item prs 10; label 10 cloud-review; later 200; echo "10 1" >"$FX/posts-fail"; echo 2 >"$FX/lookup-fails"
+  sweep; [ "$(added)" -eq 1 ]
+  later 700; echo "10 1" >"$FX/posts-fail"; echo 9 >"$FX/lookup-fails"; : >"$FX/log"
+  run bash "$FX/step.sh"
+  [ "$status" -eq 1 ]; [ "$(added)" -eq 0 ]
+  [[ "$output" == *"::error::cloud-review came off #10, and whether it is on again could not be read"* ]]
+}
+
+@test "sweep: no item is begun after 12 minutes, so the job's end can't fall between a removal and its add" {
+  item prs 10; item prs 11; item prs 12
+  for n in 10 11 12; do label "$n" cloud-review; done
+  later 200
+  printf '#!/usr/bin/env bash\n[[ "$(cat "$FX/log")" == *"cloud-review #11"* ]] || echo $(($(cat "$FX/now") + 200)) >"$FX/now"\n' >"$FX/race"; chmod +x "$FX/race"
+  sweep                                      # each item makes two removals, its label's and a tick's: 400 seconds
+  [ "$(cat "$FX/log")" = $'github-actions cloud-review #10\ngithub-actions cloud-review #11' ]
+  [[ "$output" == *"out of time before cloud-review on #12"* ]]
+  jq -e '.prs[2].labels == ["cloud-review"]' "$FX/db"
+  # After a pass: no wait that would end past the 12 minutes.
+  export EVENT=repository_dispatch PAUSE=400
+  rm "$FX/race"; sweep
+  [ "$(grep -c sleep "$FX/log")" -eq 1 ]
+}
+
+@test "sweep: after a pass, a label that could not be taken off is tried again" {
+  export EVENT=repository_dispatch
+  item prs 10; label 10 cloud-review; touch "$FX/delete-fails"
+  printf '#!/usr/bin/env bash\n[ "$(grep -c "sleep 125" "$FX/log")" -ne 2 ] || rm -f "$FX/delete-fails"\n' >"$FX/meanwhile"; chmod +x "$FX/meanwhile"
+  sweep
+  [ "$(cat "$FX/log")" = $'sleep 125\nsleep 10\nsleep 125\ngithub-actions cloud-review #10\nsleep 125' ]
 }
 
 @test "sweep: labels that can't be read change nothing" {

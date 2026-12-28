@@ -1017,7 +1017,7 @@ done < <(jq -r '.[] | select((.headRefName // "") | test("^work/[0-9]+-auto")) |
 # --- 9 release -------------------------------------------------------------------------------------
 if [[ "$op" == run ]]; then journal pass "merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main"
 else journal refill "dispatched=$dispatched supply=$supply pipeline=$pipeline target=$target${frees:+ frees=$frees} seen=$seen idle=$idle"; fi
-# travel-sweep.yml looks two minutes from now whether the labels were taken, and adds one again that was not:
-# about one label event in a hundred never reaches its routine. A repository without the workflow ignores this.
+# travel-sweep.yml looks from now on whether the labels were taken, and adds one again that nobody took in seven
+# minutes: about one label event in a hundred never reaches its routine. A repository without the workflow ignores this.
 [[ "$asked_any" == no || "$dry" == yes ]] || gh api -X POST "repos/$repo/dispatches" -f event_type=travel-sweep >/dev/null 2>&1 || true
 finish

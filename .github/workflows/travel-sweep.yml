@@ -1,8 +1,8 @@
 # waaagh traveling mode (skills/orchestrate/routines.md): catches what an event missed. A routine starts when a
 # label is added, and about one event in a hundred never reaches it; the work then waited for the hourly run.
-#   1. A worker's label (cloud-dispatch, -repair, -review, -triage) that no worker took within two minutes, or a
+#   1. A worker's label (cloud-dispatch, -repair, -review, -triage) that no worker took within seven minutes, or a
 #      cloud-tick that no pass took within five, is taken off and added again: a new event. At most three times
-#      in a row, each wait (2, 10, 30 minutes; a tick 5, 25, 75) longer than the last and each "at least": in a quiet
+#      in a row, each wait (7, 10, 30 minutes; a tick 5, 25, 75) longer than the last and each "at least": in a quiet
 #      repository the label waits for the schedule. After that the label stays, and travel-cycle.sh's stale rule has it.
 #      ci-tick.yml adds cloud-tick as github-actions too: a CI tick on top of one that no pass took counts as a try.
 #   2. An issue that gets cloud-ready ticks one open pull request, since no issue event starts the orchestrator.
@@ -44,7 +44,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
-          PAUSE: "125" # seconds a worker has to take its label
+          PAUSE: "145" # seconds between two looks after a pass: the third comes when a label it added is due
         run: |
           set -euo pipefail
           labels="repos/$REPO/issues"
@@ -63,10 +63,10 @@ jobs:
               fragment L on LabeledEvent{__typename createdAt label{name} actor{login}}
               fragment U on UnlabeledEvent{__typename createdAt label{name} actor{login}}'
           }
-          # NUMBER LABEL for each one that is due. A routine's filter sees every label on the item, so an item with
+          # NUMBER LABEL for each one that is due at TIME. A routine's filter sees every label on the item, so an item with
           # a second worker's label or mark is left alone: adding one label there would start both.
-          due() {
-            jq -r --argjson now "$(date +%s)" '
+          due() { # TIME
+            jq -r --argjson now "$1" '
               ["cloud-dispatch", "cloud-repair", "cloud-review", "cloud-triage"] as $work
               | ["cloud-repairing", "cloud-reviewing", "cloud-triaging"] as $marks
               | .data.repository | (.issues.nodes + .pullRequests.nodes)[]
@@ -81,9 +81,10 @@ jobs:
               | ([$e[] | .actor.login == "github-actions"] | rindex(false) // -1) as $other
               | ([$e[$other + 1:][] | select(.__typename == "LabeledEvent")] | length
                  - (if $other >= 0 and $e[$other].__typename == "LabeledEvent" then 0 else 1 end)) as $tries
-              # The second wait is five times the first and the third fifteen times: when many sessions start at once
+              # Seven minutes, since in some repositories a session often starts five or six minutes late, and a label
+              # added again then pays for a second one. The later waits are longer: when many sessions start at once
               # they queue for minutes, and every label added again is one more in that queue.
-              | select($tries < 3 and $now - $at >= (if $l == "cloud-tick" then 300 else 120 end) * [1, 5, 15][$tries])
+              | select($tries < 3 and $now - $at >= (if $l == "cloud-tick" then [300, 1500, 4500] else [420, 600, 1800] end)[$tries])
               | "\($n) \($l)"'
           }
           # A label that is off and not back on is lost: nothing would look for it again. So try for a minute.
@@ -120,13 +121,15 @@ jobs:
             case "$is" in true) return 0 ;; false) return 1 ;; *) return 2 ;; esac
           }
           sweep() {
-            local n l items list err off
-            again=0 more=1 # more: something is left that the next try may do
+            local n l items list soon err off
+            again=0 more=1 # more: something is left that the next look may do
             # Into variables: a process substitution would lose the exit code, and a failed read look like nothing due.
-            if ! items=$(read_items) || ! list=$(due <<<"$items"); then
+            if ! items=$(read_items) || ! list=$(due "$(date +%s)" <<<"$items") ||
+              ! soon=$(due "$((began + last_start))" <<<"$items"); then
               echo "::warning::the labels could not be read"; return 0
             fi
-            more=0
+            # A label nobody took yet that may still be due before this job's time is up: look again.
+            if [ "$soon" = "$list" ]; then more=0; fi
             while read -r n l; do
               [ -n "$n" ] || continue
               if [ $(($(date +%s) - began)) -ge "$last_start" ]; then
@@ -174,11 +177,11 @@ jobs:
             exit 0
           fi
           if [ "$EVENT" != repository_dispatch ]; then sweep; exit "$failed"; fi
-          for _ in 1 2 3; do
-            if [ $(($(date +%s) + PAUSE - began)) -ge "$last_start" ]; then break; fi
+          # Mostly the first look finds every label taken, and the job ends.
+          while [ $(($(date +%s) + PAUSE - began)) -lt "$last_start" ]; do
             sleep "$PAUSE"
             sweep
-            # Labels that could not be read or taken off are not "nothing is due": the next try has them.
-            if [ "$again" -eq 0 ] && [ "$more" -eq 0 ]; then break; fi
+            # Labels that could not be read or taken off are not "nothing is due": the next look has them.
+            if [ "$more" -eq 0 ]; then break; fi
           done
           exit "$failed"

@@ -962,9 +962,11 @@ impl Run<'_> {
                 Piece::Plain(t) => vec![t.clone()],
                 Piece::Quoted(t) => vec![marked(t)],
                 Piece::Var(n) => {
-                    let known = self.lookup(n, places).text;
-                    sure &= known.is_some();
-                    let values = known.map_or_else(|| self.given.get(n).cloned(), |t| Some(vec![t]))?;
+                    let (values, known) = self.texts(n, places);
+                    sure &= known;
+                    if values.is_empty() {
+                        return None;
+                    }
                     // An unquoted value's blanks and globs would count.
                     if w.splits && values.iter().any(|t| t.contains([' ', '\t', '\n', '*', '?', '['])) {
                         return None;
@@ -981,7 +983,24 @@ impl Run<'_> {
         Some((out, sure)).filter(|(o, _)| !o.is_empty())
     }
 
+    /// The texts variable `n` may hold, and whether the one there is surely it. After a `cd` that may
+    /// not have run, `$PWD` is any of the directories.
+    fn texts(&self, n: &str, places: &Places) -> (Vec<String>, bool) {
+        match self.lookup(n, places).text {
+            Some(t) => (vec![t], true),
+            None if n == "PWD" && !self.names.blind && !self.names.count.contains_key("PWD") => (self.cwds.clone(), false),
+            None => (self.given.get(n).cloned().unwrap_or_default(), false),
+        }
+    }
+
     fn value(&self, word: &Word, places: &Places) -> Val {
+        match cwd_tilde(word) {
+            Some(w) => self.value_of(&w, places),
+            None => self.value_of(word, places),
+        }
+    }
+
+    fn value_of(&self, word: &Word, places: &Places) -> Val {
         let mut val = Val { show: word.show(), literal: word.literal().is_some(), splits: word.splits, ..Val::default() };
         if let Some(Piece::Plain(t) | Piece::Quoted(t)) = word.pieces.last() {
             val.tail = t.rsplit_once('/').map(|(_, name)| name.to_owned());
@@ -1101,11 +1120,7 @@ impl Run<'_> {
                     None => return Vec::new(),
                 },
                 Piece::Plain(t) | Piece::Quoted(t) => vec![t.clone()],
-                Piece::Var(n) => match self.lookup(n, places).text {
-                    Some(t) => vec![t],
-                    None if n == "PWD" && !self.names.blind && !self.names.count.contains_key("PWD") => self.cwds.clone(),
-                    None => self.given.get(n).cloned().unwrap_or_default(),
-                },
+                Piece::Var(n) => self.texts(n, places).0,
                 _ => return Vec::new(),
             };
             out = out.iter().flat_map(|o| parts.iter().map(move |p| format!("{o}{p}"))).take(MAX_GIVEN.saturating_add(1)).collect();
@@ -1119,6 +1134,23 @@ impl Run<'_> {
     fn value_searches(&self, w: &Word) -> bool {
         w.pieces.iter().any(|p| matches!(p, Piece::Var(n) if self.vars.get(n).is_some_and(|v| v.val.search)))
     }
+}
+
+/// `~+` and `~+/x` with the variable they stand for, `$PWD`.
+fn cwd_tilde(w: &Word) -> Option<Word> {
+    let (Piece::Plain(first), rest) = w.pieces.split_first()? else { return None };
+    let below = first.strip_prefix("~+")?;
+    // `~+"/x"` is no such tilde: the quotes end it.
+    let ends = if below.is_empty() { rest.is_empty() } else { below.starts_with('/') };
+    if !ends {
+        return None;
+    }
+    let mut pieces = vec![Piece::Var("PWD".to_owned())];
+    if !below.is_empty() {
+        pieces.push(Piece::Plain(below.to_owned()));
+    }
+    pieces.extend_from_slice(rest);
+    Some(Word { pieces, ..w.clone() })
 }
 
 /// `$PID` alone, or `-$PID`, its group.

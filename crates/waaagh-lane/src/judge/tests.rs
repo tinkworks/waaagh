@@ -489,6 +489,12 @@ fn a_copy_with_a_name_in_doubt_is_asked() {
         "cd ~/.claude; [ -d triage ] && cd triage; cp x/settings.json \"$PWD\"",
         "cd ~; test -f q && cd notes; D=$PWD; echo x > $D/.zshrc",
         "cd ~/notes; for i in 1 2; do echo x > \"$PWD/.zshrc\"; cd ..; done",
+        "cd ~; test -f q && cd notes; echo x > ~+/.zshrc",
+        "cd ~; test -f q && cd notes; echo x | tee ~+/{.zshrc,b}",
+        "cd ~; test -f q && cd notes; D=~+; echo x > $D/.zshrc",
+        "cd ~; test -f q && cd notes; echo x | tee \"$PWD\"/{.zshrc,b}",
+        "cd ~; test -f q && cd notes; echo x | tee {\"$PWD\",sub}/.zshrc",
+        "cd ~ && echo x > ~+/.zshrc",
         "install -lh ~/.zshrc ~/notes/k",
         "F=\"$HOME/.zshrc\"; [ -f \"$F\" ] || F=\"$HOME/notes/zshrc.md\"; echo x >> \"$F\"",
         "cd ~/notes; f() { echo x > ~/notes/a; echo x > .zshrc; }; f; cd ~; f",
@@ -500,9 +506,13 @@ fn a_copy_with_a_name_in_doubt_is_asked() {
     .filter(|cmd| w.judge(Who::Owner, "wt", cmd) == Verdict::Pass)
     .collect();
     assert!(silent.is_empty(), "silent: {silent:#?}");
-    for cmd in
-        ["cp -Rp a.md \"$X/b.md\" ~/notes/", "cd ~/notes && cp @/wt/a.md .", "cd ~/notes && echo x > \"$PWD/a.md\"", "ln -s sub/a sub/b"]
-    {
+    for cmd in [
+        "cp -Rp a.md \"$X/b.md\" ~/notes/",
+        "cd ~/notes && cp @/wt/a.md .",
+        "cd ~/notes && echo x > \"$PWD/a.md\"",
+        "cd ~/notes && echo x > ~+/a.md",
+        "ln -s sub/a sub/b",
+    ] {
         w.check(Who::Owner, cmd, "pass");
     }
 }

@@ -27,6 +27,8 @@ if [[ "$*" == "api graphql"*"number="* ]]; then
   n=${8#number=}; jq -c --argjson n "$n" '{data: {repository: {item: {timelineItems: {nodes: ((.issues + .prs)[] | select(.number == $n) | .events)}}}}}' "$FX/db"
 elif [[ "$2" == graphql ]]; then
   [ ! -f "$FX/graphql-fails" ] || exit 1
+  # graphql-odd: an answer that jq can't take apart.
+  [ ! -f "$FX/graphql-odd" ] || { echo '{"data":{"repository":null}}'; exit 0; }
   jq -c 'def n: {number, labels: {nodes: [.labels[] | {name: .}]}, timelineItems: {nodes: .events}};
     def with($w): map(select((.labels - (.labels - $w)) != []) | n);
     {data: {repository: {issues: {nodes: (.issues | with(["cloud-dispatch", "cloud-triage"]))}, pullRequests: {nodes: (.prs | with(["cloud-repair", "cloud-review", "cloud-tick"]))}}}}' "$FX/db"
@@ -186,6 +188,25 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
 @test "sweep: labels that can't be read change nothing" {
   item prs 10; label 10 cloud-review; later 500; touch "$FX/graphql-fails"
   sweep; [ "$(added)" -eq 0 ]; [[ "$output" == *"could not be read"* ]]
+  rm "$FX/graphql-fails"; touch "$FX/graphql-odd"
+  sweep; [ "$(added)" -eq 0 ]; [[ "$output" == *"could not be read"* && "$output" != *"added again:"* ]]
+}
+
+@test "sweep: after a pass, labels that can't be read are no reason to stop: the next try reads them" {
+  export EVENT=repository_dispatch
+  for f in graphql-fails graphql-odd; do
+    echo '{"issues":[],"prs":[]}' >"$FX/db"; item prs 10; label 10 cloud-review
+    # The first read fails, the second works; a worker takes the label after its new event.
+    touch "$FX/$f"
+    printf '#!/usr/bin/env bash\ncase $(grep -c sleep "$FX/log") in 2) rm "$FX/%s" ;; 3) ACTOR=owner gh api -X DELETE repos/o/r/issues/10/labels/cloud-review ;; esac\n' "$f" >"$FX/meanwhile"; chmod +x "$FX/meanwhile"
+    sweep
+    [ "$(cat "$FX/log")" = $'sleep 125\nsleep 125\ngithub-actions cloud-review #10\nsleep 125' ]
+    # Never readable: three tries, not more.
+    rm "$FX/meanwhile"; touch "$FX/$f"
+    sweep
+    [ "$(cat "$FX/log")" = $'sleep 125\nsleep 125\nsleep 125' ]
+    rm "$FX/$f"
+  done
 }
 
 @test "sweep: no pull request event, no checkout; the generator fills in the workflows, the broker and a minute" {

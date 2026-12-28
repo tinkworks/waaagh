@@ -226,7 +226,11 @@ finish() {
 read_json() { orch_run gh-read.sh --json -- api "$1" 2>/dev/null; }
 # write ARGS...: a GitHub write (gh api ...), or its `would` line under --dry-run.
 write() { if [[ "$dry" == yes ]]; then say "would gh $*"; else gh "$@" >/dev/null; fi; }
-add_label() { write api -X POST "repos/$repo/issues/$1/labels" -f "labels[]=$2"; }
+asked_any=no   # a worker's label was added in this pass
+add_label() {
+  case "$2" in cloud-dispatch | cloud-repair | cloud-review | cloud-triage) asked_any=yes ;; esac
+  write api -X POST "repos/$repo/issues/$1/labels" -f "labels[]=$2"
+}
 remove_label() { write api -X DELETE "repos/$repo/issues/$1/labels/$2"; }
 # drop_label N L: remove_label where L may be gone already (a 404 is no failure).
 drop_label() { remove_label "$1" "$2" 2>/dev/null || true; }
@@ -428,8 +432,9 @@ prs_all=yes; (($(jq length <<<"$prs") < 1000)) || { prs_all=no; say "open PRs no
 # read_rows: rows, and held, as they are now.
 rows="" held=""
 read_rows() {
-  local ready_err; ready_err=$(mktemp)
-  [[ "$op" == refill ]] || rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --judged --answered-threads "${authors[@]}" 2>"$ready_err") || rows=""
+  local ready_err got; ready_err=$(mktemp)
+  [[ "$op" == refill ]] || got=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --judged --answered-threads "${authors[@]}" 2>"$ready_err") || got=$rows   # a second read that fails keeps the first
+  rows=${got:-}
   # Threads that don't count block nothing and start nothing: these lines are all that tells the owner.
   for_owner < <(orch_thread_lines "$ready_err")
   rm -f "$ready_err"
@@ -966,4 +971,7 @@ done < <(jq -r '.[] | select((.headRefName // "") | test("^work/[0-9]+-auto")) |
 # --- 9 release -------------------------------------------------------------------------------------
 if [[ "$op" == run ]]; then journal pass "merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main"
 else journal refill "dispatched=$dispatched supply=$supply pipeline=$pipeline target=$target${frees:+ frees=$frees} seen=$seen idle=$idle"; fi
+# travel-sweep.yml looks two minutes from now whether the labels were taken, and adds one again that was not:
+# about one label event in a hundred never reaches its routine. A repository without the workflow ignores this.
+[[ "$asked_any" == no || "$dry" == yes ]] || gh api -X POST "repos/$repo/dispatches" -f event_type=travel-sweep >/dev/null 2>&1 || true
 finish

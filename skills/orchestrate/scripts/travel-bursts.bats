@@ -53,6 +53,7 @@ case "$method $p" in
     [ ! -f "$FX/no-answer" ] || { echo "gh: Bad gateway (HTTP 502)" >&2; exit 1; }
     now_labels | jq -e --arg l "$l" 'index([$l]) != null' >/dev/null || { echo "gh: Label does not exist (HTTP 404)" >&2; exit 1; }
     edit --arg l "$l" 'map(if .number == $n then .labels |= map(select(.name != $l)) else . end)' ;;
+  "GET pulls/"*) [ ! -f "$FX/pulls-closed" ] || echo closed ;;
   "GET issues/"*/comments*) echo '[]' ;;
   "POST issues/"*/comments) [ ! -f "$FX/no-comment" ] || exit 1; jq -nc --argjson n "$n" --arg b "$body" '{n: $n, body: $b}' >>"$FX/comments" ;;
   "GET issues/"*) jq -c --argjson n "$n" '.[] | select(.number == $n) | .state = "open"' "$FX/issues.json" ;;
@@ -214,6 +215,12 @@ touched() { # N FILE: something just happened on item N
   [ "$(labels_of 10)" = cloud-tick ]
   run -0 finish triage 40
   [ "$(labels_of 40)" = cloud-ready ]
+  # A pull request that merged meanwhile gets none: nothing would take it off.
+  gh api -X DELETE repos/o/r/issues/10/labels/cloud-tick
+  touch "$FX/pulls-closed"
+  run -0 finish review 10
+  [ -z "$(labels_of 10)" ]
+  rm "$FX/pulls-closed"
   gh api -X POST repos/o/r/issues/11/labels -f "labels[]=cloud-repairing"
   touch "$FX/no-answer"
   run -5 finish repair 11

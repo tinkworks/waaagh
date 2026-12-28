@@ -80,7 +80,9 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
 
 @test "sweep: three tries in a row, then the stale rule has it; a label by somebody else starts the count again" {
   item prs 10; label 10 cloud-repair
-  for i in 1 2 3 4 5; do later 200; sweep; [ "$(added)" -eq $((i <= 3 ? 1 : 0)) ]; done
+  # Two minutes, then ten, then thirty: sessions that queue are not given company.
+  for w in 120 600 1800; do later $((w - 1)); sweep; [ "$(added)" -eq 0 ]; later 1; sweep; [ "$(added)" -eq 1 ]; done
+  later 9000; sweep; [ "$(added)" -eq 0 ]
   unlabel 10 cloud-repair; label 10 cloud-repair; later 200
   sweep; [ "$(added)" -eq 1 ]
 }
@@ -112,8 +114,8 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
   sweep
   [ "$(cat "$FX/log")" = $'sleep 125\ngithub-actions cloud-review #10\nsleep 125' ]
   rm "$FX/meanwhile"; label 10 cloud-review
-  sweep                                      # never taken: three tries
-  [ "$(added)" -eq 3 ]
+  sweep                                      # not taken either: the next one is due in ten minutes, not here
+  [ "$(cat "$FX/log")" = $'sleep 125\ngithub-actions cloud-review #10\nsleep 125' ]
 }
 
 @test "sweep: a routed issue ticks one pull request that starts nothing else" {
@@ -139,7 +141,7 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
   item prs 10; item prs 11; label 10 cloud-review; label 11 cloud-review; later 200
   echo "10 3" >"$FX/posts-fail"
   sweep; [ "$(added)" -eq 2 ]
-  later 200; echo "10 9" >"$FX/posts-fail"; : >"$FX/log"
+  later 700; echo "10 9" >"$FX/posts-fail"; : >"$FX/log"
   run bash "$FX/step.sh"
   [ "$status" -eq 1 ]
   [[ "$output" == *"::error::cloud-review came off #10 and could not be added again"* ]]

@@ -330,7 +330,8 @@ Then the daemon logs `build.crowded` once, and `queue` shows the same line until
 process table, so a warning that begins then names no one at first: the daemon reads the table until two samples
 show who it is, then renews the line and logs it once more (`build.crowded.named`, waaagh#876). It names the two
 programs outside the grants that use the most cores, and the two with the most processes, each with its
-count, cores and largest process group. The count is what finds a storm: each of its processes is too short
+count, cores and largest process group. A build's wrapper, or whoever waited for that, has no ended children counted
+while one of the tables of the last 3 s shows the build (waaagh#1017): their time was the build's. The count is what finds a storm: each of its processes is too short
 to be seen using a core. Nothing is killed. Outside load counts for at most `C`, so on 3 cores or more some
 promised cores are always left and builds still start; on fewer, one starts after 5 minutes (Overdue). `serve --halt-when-crowded` also holds starts and loans back while the load is over
 the limit and a grant runs; it is off by default because it saves few threads and costs much waiting
@@ -754,7 +755,7 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
      with the cores they were told at their start; those don't grow, give nothing back and leave no history. If the old
      daemon had taken cores back, the last to come get fewer, one at least, and new builds wait until enough have ended.
   4. Waiting builds ask again by themselves and lose their place and their age. For 10 s nothing starts.
-  5. Point the callers at the new binary: an older one can't read the new `queue`. Its `run` still works.
+  5. Point the callers at the new binary: a binary from before waaagh#1017 can't read a `queue` with a field it doesn't know. Its `run` still works.
 
   Stopped, a hand-started daemon removes its socket; what stays is in `<state dir>/build-daemon/`
   only (`lock`, `history.jsonl`, `events.jsonl`, an empty `js/`). An agent installed earlier is untouched by the

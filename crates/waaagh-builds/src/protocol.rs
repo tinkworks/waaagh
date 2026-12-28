@@ -236,9 +236,10 @@ pub struct HistoryEntry {
     pub peak_at_least_mb: Option<u64>,
 }
 
-/// A message from the daemon to a client.
+/// A message from the daemon to a client. The daemon can be newer, so a client passes over a field it doesn't
+/// know (waaagh#1017): what it must not miss needs an `op` of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum ServerMsg {
     Hello {
         boot: String,
@@ -485,6 +486,15 @@ mod tests {
         assert_eq!(decode_client(br#"{"v":2,"op":"queue"}"#), Err(ProtocolError::Version(2)));
         assert!(matches!(decode_client(br#"{"op":"queue"}"#), Err(ProtocolError::Bad(_))));
         assert!(matches!(decode_client(br#"{"v":1,"op":"start","id":"a-1","pgid":1,"extra":1}"#), Err(ProtocolError::Bad(_))));
+    }
+
+    /// waaagh#1017: `queue` got a field, and an older client refused the whole answer.
+    #[test]
+    fn a_client_passes_over_a_field_of_a_newer_daemon_but_not_an_unknown_op() {
+        let line = br#"{"v":1,"op":"queue","entries":[],"budget":19,"free":3,"daemon_cpu_ms":1,"daemon_rss_mb":2,"later":["x"]}"#;
+        let got = decode_server(line);
+        assert!(matches!(got, Ok(ServerMsg::Queue { budget: 19, free: 3, .. })), "{got:?}");
+        assert!(matches!(decode_server(br#"{"v":1,"op":"later"}"#), Err(ProtocolError::Bad(_))));
     }
 
     /// waaagh#871: 769 keys made a line over the limit, which no client reads.

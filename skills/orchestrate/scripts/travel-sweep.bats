@@ -188,6 +188,19 @@ added() { grep -c '^github-actions ' "$FX/log" || true; }
   sweep; [ "$(added)" -eq 0 ]; [[ "$output" == *"could not be read"* ]]
 }
 
+@test "sweep: a read that fails after a dispatch does not end the looks; three failed ones do" {
+  export EVENT=repository_dispatch
+  item prs 10; label 10 cloud-review; touch "$FX/graphql-fails"
+  # The first look can't read; the second can, and finds the label.
+  printf '#!/usr/bin/env bash\n[ "$(grep -c sleep "$FX/log")" -ne 2 ] || rm -f "$FX/graphql-fails"\n' >"$FX/meanwhile"; chmod +x "$FX/meanwhile"
+  sweep
+  [[ "$output" == *"could not be read"* ]]
+  [ "$(cat "$FX/log")" = $'sleep 125\nsleep 125\ngithub-actions cloud-review #10\nsleep 125' ]
+  rm "$FX/meanwhile"; touch "$FX/graphql-fails"
+  sweep
+  [ "$(cat "$FX/log")" = $'sleep 125\nsleep 125\nsleep 125' ]
+}
+
 @test "sweep: no pull request event, no checkout; the generator fills in the workflows, the broker and a minute" {
   run ! grep -qE 'pull_request(_target)?:|^  push:|actions/checkout|secrets\.' "$WF"
   d=$BATS_TEST_TMPDIR/co; mkdir -p "$d/.github/workflows"

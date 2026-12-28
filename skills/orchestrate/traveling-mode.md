@@ -68,10 +68,12 @@ An event can be lost: by the label events of 27 repositories from 2026-12-25 16:
 one worker label in a hundred was not claimed within a minute, and one waited over 10 minutes until it was added
 again by hand. Each repository carries `.github/workflows/travel-sweep.yml` (`routines.sh travel-sweep`):
 
-- **A label nobody took.** A worker's label older than two minutes, or a `cloud-tick` older than five, comes off
+- **A label nobody took.** A worker's label older than seven minutes, or a `cloud-tick` older than five, comes off
   and goes on again, a new event. If it is gone when the sweep takes it off, a worker has claimed it, and
-  nothing is added. At most three times in a row, after at least 2, 10 and 30 minutes (a tick 5, 25 and 75); then the stale rule has it.
-  In a quiet repository the 10 and 30 take longer: nothing but the schedule starts a sweep there.
+  nothing is added. At most three times in a row, after at least 7, 10 and 30 minutes (a tick 5, 25 and 75); then the stale rule has it.
+  The first wait is seven minutes because in some repositories a session often starts five or six minutes late (reseetz: 8 of 33
+  worker labels were claimed after 300 to 400 seconds, 2026-12-28), and a label added again then pays for a second session.
+  In a quiet repository the later waits take longer: nothing but the schedule starts a sweep there.
   A CI tick on top of one that no pass took counts as one of the three. The
   waits grow because sessions queue when many start at once: on 2026-12-28 pull requests in 26 repositories, opened within four minutes,
   brought about 20 starts in two minutes, and a label then waited up to 6.4 minutes for its claim. So don't open pull requests in every repository at once.

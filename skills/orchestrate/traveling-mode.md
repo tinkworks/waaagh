@@ -70,7 +70,8 @@ again by hand. Each repository carries `.github/workflows/travel-sweep.yml` (`ro
 
 - **A label nobody took.** A worker's label older than two minutes, or a `cloud-tick` older than five, comes off
   and goes on again, a new event. If it is gone when the sweep takes it off, a worker has claimed it, and
-  nothing is added. At most three times in a row, after 2, 10 and 30 minutes (a tick 5, 25 and 75); then the stale rule has it.
+  nothing is added. At most three times in a row, after at least 2, 10 and 30 minutes (a tick 5, 25 and 75); then the stale rule has it.
+  In a quiet repository the 10 and 30 take longer: nothing but the schedule starts a sweep there.
   A CI tick on top of one that no pass took counts as one of the three. The
   waits grow because sessions queue when many start at once: on 2026-12-28 pull requests in 26 repositories, opened within four minutes,
   brought about 20 starts in two minutes, and a label then waited up to 6.4 minutes for its claim. So don't open pull requests in every repository at once.

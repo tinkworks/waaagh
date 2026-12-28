@@ -52,8 +52,8 @@ moved: `same` reship, `small <n>` a delta review of its interdiff (`roles/review
 full review.
 
 From the second review on only a p1 holds the PR, and the other findings become issues
-(`roles/review.md`, "What holds the pull request"). `review-limits.sh` tells the reviewer its round, files the
-issues, and stops an `orchestrate/review` failure that the round doesn't allow.
+(`roles/review.md`, "What holds the pull request"). In a cloud review `review-limits.sh` prints the round and files the
+issues; in a local campaign the review prompt says that the PR was reviewed before, and at which commit. The script also stops an `orchestrate/review` failure that the round doesn't allow.
 
 ## 4. A round counter in the tick
 

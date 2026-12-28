@@ -78,7 +78,7 @@
 #               whose only blocker is unresolved review threads (no review-ship hold; only threads that
 #               count, _threads.sh: any other gets a "thread-ignored" line); and PRs whose
 #               App orchestrate/review at the head is failure (fix-first); with no worker's label
-#               or mark (a review's too), no repair in flight and none added in the last hour (all but the first kind:
+#               or mark (a review's too), no repair in flight and none added at this head in the last hour (all but the first kind:
 #               none ever at that head): add it and record the repair (review-ledger.sh repair).
 #               A Dependabot PR is never labelled: a conflict gets `@dependabot rebase` once per head
 #   7 dispatch  open --ready-label issues, main-red first, then by priority:p<0-9> label (none: last), then
@@ -311,13 +311,18 @@ if [[ "$op" == refill ]]; then
 fi
 if [[ "$dry" == no ]]; then
   # One merge starts both routines, and a skipped one would leave its work for an hour. Either waits for the
-  # other, never for its own kind.
+  # other. An event that comes during a pass started this run, and that pass may have read GitHub before it: run
+  # waits for its own kind too, but not for long, since a pass takes some 20 seconds and a dead one's lease 90 minutes.
   other=cloud-refill:; [[ "$op" == run ]] || other=cloud-run:
-  wait_until=$((SECONDS + ${ORCHESTRATE_LEASE_WAIT:-300}))
+  wait_until=$((SECONDS + ${ORCHESTRATE_LEASE_WAIT:-300})) own_until=$((SECONDS + ${ORCHESTRATE_LEASE_WAIT_OWN:-90}))
   while :; do
     rc=0; err=$(ts lease take --holder "$holder" 2>&1 >/dev/null) || rc=$?
     ((rc == 4 && SECONDS < wait_until)) || break
-    [[ "$(ts lease show 2>/dev/null || true)" == "holder=$other"* ]] || break
+    case "$(ts lease show 2>/dev/null || true)" in
+      "holder=$other"*) ;;
+      "holder=cloud-run:"*) ((SECONDS < own_until)) || break ;;
+      *) break ;;
+    esac
     sleep "${ORCHESTRATE_LEASE_POLL:-15}"
   done
   now=$(orch_now)
@@ -416,14 +421,18 @@ prs_all=yes; (($(jq length <<<"$prs") < 1000)) || { prs_all=no; say "open PRs no
 # with a BLOCK's reasons, so the repair step sees a held PR's conflict or failing check.
 # --answered-threads: a thread the PR's author answered (the repair worker cannot resolve it over
 # REST) no longer blocks; the review that follows judges each answer.
-ready_err=$(mktemp)
-rows=""
-[[ "$op" == refill ]] || rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --judged --answered-threads "${authors[@]}" 2>"$ready_err") || rows=""
-# Threads that don't count block nothing and start nothing: these lines are all that tells the owner.
-for_owner < <(orch_thread_lines "$ready_err")
-rm -f "$ready_err"
-for_owner < <(awk -F'\t' '$2 == "BLOCK" && $6 ~ /(^| )conversations=[0-9]/ { print "not mergeable #" $1 ": GitHub wants every conversation resolved, and only the owner can settle the ignored ones (" $6 ")" }' <<<"$rows")
-held=$(orch_run hold.sh prs --repo "$repo" 2>/dev/null || true)
+# read_rows: rows, and held, as they are now.
+rows="" held=""
+read_rows() {
+  local ready_err; ready_err=$(mktemp)
+  [[ "$op" == refill ]] || rows=$(orch_run pr-ready.sh --repo "$repo" --ignore-check orchestrate/review --judged --answered-threads "${authors[@]}" 2>"$ready_err") || rows=""
+  # Threads that don't count block nothing and start nothing: these lines are all that tells the owner.
+  for_owner < <(orch_thread_lines "$ready_err")
+  rm -f "$ready_err"
+  for_owner < <(awk -F'\t' '$2 == "BLOCK" && $6 ~ /(^| )conversations=[0-9]/ { print "not mergeable #" $1 ": GitHub wants every conversation resolved, and only the owner can settle the ignored ones (" $6 ")" }' <<<"$rows")
+  held=$(orch_run hold.sh prs --repo "$repo" 2>/dev/null || true)
+}
+read_rows
 has_label() { jq -e --argjson n "$1" --arg l "$2" '.[] | select(.number == $n) | any(.labels[]?; .name == $l)' <<<"$prs" >/dev/null 2>&1; }
 # A pull request has one worker at a time: with two workers' labels on it, each label added would start
 # both. pr_worker N: N carries a worker's label or mark, or got one in this pass.
@@ -477,6 +486,7 @@ while IFS=$'\t' read -r n session since; do
   say "repair on #$n ended (${age}h, label gone, no REPAIR-END)"
   journal repair-ended "item=$n idle_h=$age"
 done < <(orch_run review-ledger.sh inflight --repo "$repo" 2>/dev/null || true)
+shipped=no
 while IFS=$'\t' read -r n verdict head _; do
   [[ "$n" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{7,40}$ ]] || continue
   st=$(app_state "$head")
@@ -486,7 +496,11 @@ while IFS=$'\t' read -r n verdict head _; do
   if [[ "$dry" == yes ]]; then say "would review-ledger.sh record --pr $n --verdict $want --head $head"
   else orch_run review-ledger.sh record --repo "$repo" --pr "$n" --verdict "$want" --head "$head" --note "orchestrate/review from $app" >/dev/null 2>&1 || true; fi
   journal verdict-mirrored "pr=$n verdict=$want head=${head:0:9}"
+  [[ "$want" != ship || "$verdict" == READY ]] || shipped=yes
 done <<<"$rows"
+# A ship ends a repair's hold and an older fix-first, but the rows were read before it was recorded: read them
+# again, or the PR would show as SKIP here and merge only with the next pass.
+[[ "$shipped" == no || "$dry" == yes ]] || read_rows
 # Earlier merge requests that GitHub now shows merged.
 if [[ -f "$sdir/journal.tsv" ]]; then
   while read -r n; do
@@ -641,9 +655,11 @@ while IFS=$'\t' read -r n verdict head _ _ detail judged; do
 done <<<"$rows"
 
 # --- 6 repair --------------------------------------------------------------------------------------
-recent_repair() { # N: a cloud-repair label added in the last hour, per the journal
+# At the same head: a worker that died between the two steps of its claim shows no label for that hour. A head
+# that moved since is a repair that pushed; what CI or a review then finds there waits for nobody.
+recent_repair() { # N HEAD: a cloud-repair label added at HEAD in the last hour, per the journal
   [[ -f "$sdir/journal.tsv" ]] || return 1
-  awk -F'\t' -v n="item=$1 " -v since="$(orch_iso $((now - 3600)))" '$1 >= since && $3 == "label" && index($4 " ", n) == 1 && $4 ~ /label=cloud-repair/ { f = 1 } END { exit !f }' "$sdir/journal.tsv"
+  awk -F'\t' -v n="item=$1 label=cloud-repair head=${2:0:9} " -v since="$(orch_iso $((now - 3600)))" '$1 >= since && $3 == "label" && index($4 " ", n) == 1 { f = 1 } END { exit !f }' "$sdir/journal.tsv"
 }
 # head_repaired N HEAD [threads]: a repair of N at HEAD was started. A threads repair only answers
 # threads, so it counts for another threads repair alone: a review that finds the answer inadequate
@@ -717,7 +733,7 @@ while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
   total=$(starts "$n" cloud-repair "" "" all)
   ((total < repair_total)) || spent=total
   [[ -z "$(orch_run review-ledger.sh inflight --repo "$repo" --pr "$n" 2>/dev/null)" ]] || continue
-  recent_repair "$n" && continue
+  recent_repair "$n" "$head" && continue
   if [[ "$spent" != no ]]; then
     why=$detail; [[ "$kind" != judged ]] || why=$judged
     [[ "$kind" != fix-first ]] || why="the review's fix-first"

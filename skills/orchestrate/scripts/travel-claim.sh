@@ -19,7 +19,9 @@
 #          stands, and the line says which command must succeed before the worker pushes.
 #          Prints "claimed ...", with a note when the mark could not be added (the claim stands:
 #          travel-cycle.sh's journal keeps the item from a second worker for an hour).
-#   done   take the mark off, as the worker's last step. Not for cloud-dispatch.
+#   done   take the mark off, as the worker's last step. Not for cloud-dispatch. After a review or a repair
+#          it then adds cloud-tick: a verdict is a commit status and a comment, and neither starts a routine,
+#          so what follows (a merge, a repair, the next review) waited for another event or the hourly run.
 # Exit: 0 claimed, or done | 4 another worker has it: stop, change nothing | 5 GitHub did not answer,
 #   so nobody knows: stop (travel-cycle.sh frees a label left idle for --stale-hours) | 2 usage
 set -euo pipefail
@@ -69,7 +71,14 @@ rc=0
 if [[ "$op" == "done" ]]; then
   drop "$mark" || rc=$?
   ((rc != 5)) || { echo "$mark could not be taken off #$item: travel-cycle.sh removes it once it is idle"; exit 5; }
-  echo "done #$item"
+  said="done #$item"
+  case "$label" in cloud-repair | cloud-review)
+    # Off first, so that the add is a new labeled event even where CI has just ticked. The mark is gone by
+    # now: a pass never merges, reviews or repairs beside a worker it still sees.
+    drop cloud-tick 2>/dev/null || true
+    add cloud-tick || add cloud-tick || said+=" (cloud-tick could not be added: the next pass has it)" ;;
+  esac
+  echo "$said"
   exit 0
 fi
 drop "$label" || rc=$?

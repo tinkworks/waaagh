@@ -149,10 +149,11 @@ touched() { # N FILE: something just happened on item N
   run cyc
   [[ "$output" == *" reviews=0 repairs=0 "* ]]   # one worker at a time on a pull request
   [ "$(starts repair) $(starts review) $(starts orchestrator)" = "1 0 2" ]
-  finish repair 11
+  finish repair 11                               # its end starts the pass that asks for the review
+  [ "$(starts orchestrator)" -eq 3 ]
   run cyc
   [[ "$output" == *" reviews=1 "* ]]
-  [ "$(starts repair) $(starts review) $(starts orchestrator)" = "1 1 2" ]
+  [ "$(starts repair) $(starts review) $(starts orchestrator)" = "1 1 3" ]
 }
 
 @test "#904: a review starts one worker, though CI ticks while it runs" {
@@ -168,7 +169,56 @@ touched() { # N FILE: something just happened on item N
   [ "$(starts review) $(starts repair) $(starts orchestrator)" = "1 0 1" ]
   [ "$(labels_of 10)" = cloud-reviewing ]
   finish review 10
-  [ -z "$(labels_of 10)" ]
+  [ "$(labels_of 10)" = cloud-tick ]
+  [ "$(starts review) $(starts repair) $(starts orchestrator)" = "1 0 2" ]
+}
+
+@test "a verdict starts what follows it: the review's end is a pass, and a new head's fix-first is repaired within the hour" {
+  setup_burst
+  pr 11
+  printf '11\tBLOCK\t%s\tMERGEABLE\t2\tfail:lint\n' "${H40:0:9}" >"$FX/rows"
+  run cyc
+  claim repair 11; finish repair 11
+  # Ten minutes later the repair's push is READY and gets its review, which says fix-first.
+  later 600
+  printf '11\tREADY\t%s\tMERGEABLE\t3\t-\n' "${B40:0:9}" >"$FX/rows"
+  run cyc
+  [[ "$output" == *"review #11"* ]]
+  claim review 11
+  app_status "${B40:0:9}" failure
+  before=$(starts orchestrator)
+  # CI ticked just before the end: the end is still an event of its own.
+  ci_tick 11
+  finish review 11
+  [ "$(starts orchestrator)" -eq $((before + 2)) ]
+  [ "$(labels_of 11)" = cloud-tick ]
+  run cyc
+  [[ "$output" == *"repair #11"* ]]
+  [ "$(starts repair)" -eq 2 ]
+  # At that same head no second one follows, not even for a check that fails there.
+  claim repair 11; finish repair 11
+  printf '11\tBLOCK\t%s\tMERGEABLE\t2\tfail:lint\n' "${B40:0:9}" >"$FX/rows"
+  later 600
+  run cyc
+  [ "$(starts repair)" -eq 2 ]
+  later 3100
+  run cyc
+  [ "$(starts repair)" -eq 3 ]
+}
+
+@test "claim: done adds cloud-tick after a review or a repair only, also when the mark was never there, and never beside a mark" {
+  setup_burst
+  ready_issues 40 40
+  pr 10; pr 11
+  run -0 finish review 10                   # the mark could not be added at its claim
+  [ "$(labels_of 10)" = cloud-tick ]
+  run -0 finish triage 40
+  [ "$(labels_of 40)" = cloud-ready ]
+  gh api -X POST repos/o/r/issues/11/labels -f "labels[]=cloud-repairing"
+  touch "$FX/no-answer"
+  run -5 finish repair 11
+  rm "$FX/no-answer"
+  [ "$(labels_of 11)" = cloud-repairing ]
 }
 
 @test "#904: a red main starts one triage run, and its cloud-ready starts nothing" {

@@ -96,6 +96,7 @@ skills/orchestrate/scripts/reship.sh	80
 skills/orchestrate/scripts/review-followup.sh	96
 skills/orchestrate/scripts/review-gate.sh	96
 skills/orchestrate/scripts/review-ledger.sh	97
+skills/orchestrate/scripts/review-limits.sh	88
 skills/orchestrate/scripts/routines.sh	85
 skills/orchestrate/scripts/shared-build.sh	99
 skills/orchestrate/scripts/shepherd.sh	93

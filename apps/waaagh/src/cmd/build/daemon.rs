@@ -1013,7 +1013,7 @@ impl Daemon {
             self.sampler.clear();
         } else {
             match kae_spectra_proc::snapshot() {
-                Ok(table) => self.sampler.observe(now, table),
+                Ok(table) => self.sampler.observe(now, table, self.state.grants().filter_map(|g| g.pgid).collect()),
                 Err(e) => tracing::debug!(error = %e, "build.sample.process_table"),
             }
         }
@@ -1129,10 +1129,9 @@ impl Daemon {
     fn warn(&mut self) {
         match (self.state.crowded(), self.warning.is_some()) {
             (true, said) if !said || !self.warning_names => {
-                let held: BTreeSet<u32> = self.state.grants().filter_map(|g| g.pgid).collect();
                 let who: Vec<String> = self
                     .sampler
-                    .outside(&held)
+                    .outside()
                     .iter()
                     .map(|o| format!("{} ({} processes, {:.1} cores, group {})", o.command, o.processes, o.cores, o.pgid))
                     .collect();

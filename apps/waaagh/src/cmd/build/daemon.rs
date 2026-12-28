@@ -270,6 +270,8 @@ struct Daemon {
     warning: Option<String>,
     /// The warning names the programs.
     warning_names: bool,
+    /// The grants the log has said use far more cores than they were told of.
+    said_over: BTreeSet<GrantId>,
     exit_when_idle: bool,
     exit: bool,
 }
@@ -340,6 +342,7 @@ pub(super) async fn serve(paths: &Paths, args: Args) -> anyhow::Result<i32> {
         last_load_line: None,
         warning: None,
         warning_names: false,
+        said_over: BTreeSet::new(),
         exit_when_idle: false,
         exit: false,
     };
@@ -661,8 +664,9 @@ impl Daemon {
             free: self.state.free_cores(now),
             granted: self.state.granted(),
             used: self.state.used(),
-            outside: self.state.external(),
+            outside: self.state.outside(),
             warning: self.warning.clone(),
+            over: self.state.over_grants(now).map(|(g, over)| over_line(g, over, &self.state.cfg)).collect(),
             cpus: self.state.cfg.cpus,
             load1: kae_spectra_host::load_average().ok().map(|l| l.one),
             host_busy: self.state.host_busy(),
@@ -1009,7 +1013,7 @@ impl Daemon {
             self.sampler.clear();
         } else {
             match kae_spectra_proc::snapshot() {
-                Ok(table) => self.sampler.observe(now, table),
+                Ok(table) => self.sampler.observe(now, table, self.state.grants().filter_map(|g| g.pgid).collect()),
                 Err(e) => tracing::debug!(error = %e, "build.sample.process_table"),
             }
         }
@@ -1024,12 +1028,15 @@ impl Daemon {
             let r = self.sampler.group(pgid);
             let alive = self.sampler.group_alive(pgid).unwrap_or(true) || sys::group_alive(pgid);
             let rss_mb = r.rss_bytes.unwrap_or(0) >> 20;
-            obs.grants.insert(g.id.clone(), GrantObservation { group_alive: alive, live: r.live, rss_mb, fifo_bytes });
+            // No more than the host has: a child that ends while the table is read can be in it twice.
+            let ended = r.ended.min((f64::from(self.state.cfg.cpus) - r.live).max(0.0));
+            obs.grants.insert(g.id.clone(), GrantObservation { group_alive: alive, live: r.live, ended, rss_mb, fifo_bytes });
             if let Some(acc) = self.runs.get_mut(&g.id) {
-                acc.cpu_s += r.live * dt;
+                let used = r.live + ended;
+                acc.cpu_s += used * dt;
                 acc.held_core_s += f64::from(g.jobs(&self.state.cfg)) * dt;
                 acc.saw_memory(r.rss_bytes);
-                acc.peak_live = acc.peak_live.max(r.live);
+                acc.peak_live = acc.peak_live.max(used);
                 if let Some(program) = r.unread.filter(|_| acc.unread.is_none()) {
                     acc.unread = Some(program.clone());
                     tracing::warn!(id = %g.id, lane = %g.spec.lane, program, "build.sample.unread: its peak reads too low and is learned as a lower bound");
@@ -1059,6 +1066,7 @@ impl Daemon {
         self.admit(now);
         self.expire(now);
         self.warn();
+        self.warn_over(now);
         if idle {
             self.last_load_line = None;
         } else if self.last_load_line.is_none_or(|t| now.saturating_duration_since(t) >= LOAD_LINE) {
@@ -1089,10 +1097,30 @@ impl Daemon {
             "load",
             &json!({
                 "cores": self.state.cfg.cpus, "promised": self.state.cfg.budget(), "granted": self.state.granted(), "used": self.state.used(),
-                "busy": self.state.host_busy(), "outside": self.state.external(), "load1": self.load1(),
+                "busy": self.state.host_busy(), "outside": self.state.outside(), "load1": self.load1(),
                 "running": self.state.grants().count(), "waiting": self.state.waiters().len(),
             }),
         );
+    }
+
+    /// Says once of each grant that it uses far more cores than its command was told of. Nothing is
+    /// stopped or held back for it.
+    fn warn_over(&mut self, now: Instant) {
+        let over: BTreeMap<GrantId, (String, serde_json::Value)> = self
+            .state
+            .over_grants(now)
+            .map(|(g, (used, told))| {
+                let said = json!({ "id": g.id, "lane": g.spec.lane, "cores": told, "used": used });
+                (g.id.clone(), (over_line(g, (used, told), &self.state.cfg), said))
+            })
+            .collect();
+        for (id, (line, said)) in over {
+            if self.said_over.insert(id) {
+                tracing::warn!("build.over: {line}");
+                self.note("over", &said);
+            }
+        }
+        self.said_over.retain(|id| self.state.grant(id).is_some());
     }
 
     /// Says once that programs outside the grants crowd the host, and who; once more when it is over.
@@ -1101,10 +1129,9 @@ impl Daemon {
     fn warn(&mut self) {
         match (self.state.crowded(), self.warning.is_some()) {
             (true, said) if !said || !self.warning_names => {
-                let held: BTreeSet<u32> = self.state.grants().filter_map(|g| g.pgid).collect();
                 let who: Vec<String> = self
                     .sampler
-                    .outside(&held)
+                    .outside()
                     .iter()
                     .map(|o| format!("{} ({} processes, {:.1} cores, group {})", o.command, o.processes, o.cores, o.pgid))
                     .collect();
@@ -1328,6 +1355,12 @@ fn write_lines(file: &Path, lines: &[&str]) -> std::io::Result<()> {
     wrote.and_then(|()| std::fs::rename(&tmp, &file)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// What `queue` and the log say of a grant that uses far more cores than its command was told of.
+fn over_line(g: &sched::Held, (used, told): (f64, f64), cfg: &Config) -> String {
+    let secs = cfg.over_after.as_secs();
+    format!("{} ({}) used {used:.1} cores over the last {secs} s and was granted {told:.0}", g.spec.lane, g.id)
 }
 
 /// The daemon's own CPU time in ms and resident size in MB.

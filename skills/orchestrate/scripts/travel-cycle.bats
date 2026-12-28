@@ -35,6 +35,76 @@ load travel-cycle-common
   [[ "$output" == *"push failed"*"skipped=store-unwritable" ]]
 }
 
+@test "a pass that dies holds its lease for 10 minutes, not longer (#1009)" {
+  # Killed in the middle of the pass, with no chance to release: main-health.sh kills the pass that called it.
+  stub main-health.sh 'until [ -s "$FX/pid" ]; do sleep 0.05; done; kill -9 "$(cat "$FX/pid")"'
+  "$SCRIPTS/travel-cycle.sh" run --repo o/r --store "$T/store" --holder cloud-run:dead >/dev/null 2>&1 &
+  pid=$!
+  echo "$pid" >"$FX/pid"
+  rc=0; wait "$pid" || rc=$?
+  [ "$rc" -eq 137 ]
+  [[ "$(git -C "$T/store.git" show main:o__r/LEASE)" == "holder=cloud-run:dead expires=$((ORCHESTRATE_NOW + 600)) "* ]]
+  stub main-health.sh ''
+  ORCHESTRATE_LEASE_WAIT_OWN=0 ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 599)) run cyc
+  [[ "$output" == *"skipped=lease-held"* ]]
+  ORCHESTRATE_LEASE_WAIT_OWN=0 ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 600)) run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"main=green" ]]
+  [[ "$(git -C "$T/store.git" show main:o__r/journal.tsv)" == *$'\tlease-take\tfrom=cloud-run:dead expired=1'* ]]
+  [[ "$(git -C "$T/store.git" show main:o__r/LEASE)" == "holder=none "* ]]
+}
+
+mergeable_pr() { # PR 5: READY, App success, ledger ship
+  printf '5\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" >"$FX/rows"
+  jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-5.json"
+  app_status "$H40" success; app_status "${H40:0:9}" success
+  printf 'x\t5\tship\t%s\t-\n' "$H40" >"$FX/ledger-5"
+  pr 5
+}
+
+@test "a long pass renews its lease; a short one does not (#1009)" {
+  mergeable_pr
+  stub travel-store.sh 'exec "$REAL/travel-store.sh" "$@"'   # logs each call
+  export REAL="$SCRIPTS"
+  run cyc
+  [[ "$output" == *"pass merged=1 "* ]]
+  [ "$(calls 'travel-store.sh lease take')" -eq 1 ]
+  [ "$(calls 'travel-store.sh lease renew')" -eq 0 ]
+  # Every check finds a renewal due: one comes before main's health is read, and one between that and the merge.
+  : >"$FX/calls"
+  ORCHESTRATE_LEASE_RENEW=0 run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"pass merged=1 "*"main=green" ]]
+  order=$(awk '/^travel-store.sh lease renew --holder cloud-run:1 --ttl 600 / { r = 1 }
+    /^(main-health|app-broker).sh / { print $1, r + 0; r = 0 }' "$FX/calls")
+  [ "$order" = $'main-health.sh 1\napp-broker.sh 1' ]
+  [[ "$(git -C "$T/store.git" show main:o__r/LEASE)" == "holder=none "* ]]
+}
+
+@test "a pass whose lease another run took, or that cannot renew it, stops before it merges (#1009)" {
+  mergeable_pr
+  git clone -q "$T/store.git" "$T/other" 2>/dev/null
+  # The pass outlasts its lease in main-health.sh, and another run takes it there.
+  stub main-health.sh 'ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 700)) "$REAL/travel-store.sh" lease take --holder cloud-run:2 --store "$OTHER" --repo o/r >/dev/null'
+  REAL="$SCRIPTS" OTHER="$T/other" ORCHESTRATE_LEASE_RENEW=0 run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"pass merged=0 "*"store=lease-lost" ]]
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+  [[ "$(git -C "$T/store.git" show main:o__r/LEASE)" == "holder=cloud-run:2 "* ]]
+  "$SCRIPTS/travel-store.sh" lease release --holder cloud-run:2 --store "$T/other" --repo o/r >/dev/null
+  # The store takes no push: the pass goes on while its lease has time left, and stops in the last minute.
+  git -C "$T/store.git" config core.hooksPath "$T/store.git/hooks"   # test_helper turns hooks off
+  stub main-health.sh 'printf "#!/bin/sh\nexit 1\n" >"$BARE/hooks/pre-receive"; chmod +x "$BARE/hooks/pre-receive"'
+  BARE="$T/store.git" ORCHESTRATE_LEASE_RENEW=0 ORCHESTRATE_LEASE_TTL=60 run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the pass stops here: lease-not-renewed"*"pass merged=0 "*"store=lease-not-released" ]]
+  [ "$(calls 'app-broker.sh merge')" -eq 0 ]
+  rm "$T/store.git/hooks/pre-receive"
+  "$SCRIPTS/travel-store.sh" lease release --holder cloud-run:1 --store "$T/store" --repo o/r >/dev/null
+  BARE="$T/store.git" ORCHESTRATE_LEASE_RENEW=0 run cyc
+  [[ "$output" == *"pass merged=1 "*"store=lease-not-released" ]]
+}
+
 @test "merge: only READY, App success at the head, ledger ship, no repair, not held; then the lease is released" {
   # pr-ready.sh prints heads abbreviated to 9 characters; the merge reads the full SHA from the PR.
   printf '5\tREADY\t%s\tMERGEABLE\t3\t-\n6\tREADY\t%s\tMERGEABLE\t3\t-\n7\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" "${B40:0:9}" "${C40:0:9}" >"$FX/rows"
@@ -209,7 +279,7 @@ load travel-cycle-common
 @test "readiness ignores orchestrate/review, the status this pass requests and checks itself (#610)" {
   run cyc
   [ "$status" -eq 0 ]
-  grep -q -- '^pr-ready.sh --repo o/r --ignore-check orchestrate/review --judged --answered-threads --author me --author app/dependabot$' "$FX/calls"
+  grep -q -- '^pr-ready.sh --repo o/r --ignore-check orchestrate/review --judged --answered-threads --author me --author app/dependabot --author app/waaagh-bot$' "$FX/calls"
 }
 
 @test "a repaired PR held until review-ship is labelled for review; other holds are not" {

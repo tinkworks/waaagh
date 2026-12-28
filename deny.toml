@@ -34,6 +34,9 @@ exceptions = [
     # Our own CI tool (tinkworks/ci-verdict), under the license of our own crates since 0.4.3 (0.4.0 was
     # MIT OR Apache-2.0). waaagh-classify reads ci-verdict.toml with it, as a library. Only this crate.
     { crate = "ci-verdict", allow = ["FSL-1.1-ALv2"] },
+    # Our own model crates (tinkworks/tot), under the same license as ours. Only these two.
+    { crate = "tot-core", allow = ["FSL-1.1-ALv2"] },
+    { crate = "tot-model", allow = ["FSL-1.1-ALv2"] },
 ]
 
 # waaagh's own crates are FSL-1.1-ALv2, which isn't in `allow`: they set `publish = false`, so they are
@@ -78,5 +81,5 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # tear (property and model tests, dev-dependency only) is published from git, not crates.io.
 # kae-spectra-proc (the build scheduler's process table), kae-spectra-host (its host CPU load and
 # memory) and kae-spectra-sys (its FIFOs and launchd socket) are pinned to a commit until they are
-# published.
-allow-git = ["https://github.com/anomalyco/tear", "https://github.com/tinkworks/kae-spectra-host", "https://github.com/tinkworks/kae-spectra-proc", "https://github.com/tinkworks/kae-spectra-sys"]
+# published. tot-core and tot-model (the score of a lane-safety question) too.
+allow-git = ["https://github.com/anomalyco/tear", "https://github.com/tinkworks/kae-spectra-host", "https://github.com/tinkworks/kae-spectra-proc", "https://github.com/tinkworks/kae-spectra-sys", "https://github.com/tinkworks/tot"]

@@ -213,7 +213,7 @@ pub struct Entry {
     /// `granted`, `running`, `waiting` or `disconnected` (a waiter within its 120 s grace).
     pub state: String,
     pub cores: u32,
-    /// Cores a grant used at the last sample; it reads low for short processes.
+    /// Cores a grant used at the last sample, by processes that had ended too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,9 +236,10 @@ pub struct HistoryEntry {
     pub peak_at_least_mb: Option<u64>,
 }
 
-/// A message from the daemon to a client.
+/// A message from the daemon to a client. The daemon can be newer, so a client passes over a field it doesn't
+/// know (waaagh#1017): what it must not miss needs an `op` of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum ServerMsg {
     Hello {
         boot: String,
@@ -281,7 +282,7 @@ pub enum ServerMsg {
         /// The cores the grants' commands were told of.
         #[serde(default)]
         granted: u32,
-        /// The cores the grants used at the last sample.
+        /// The cores the grants used at the last sample, by processes that had ended too.
         #[serde(default)]
         used: f64,
         /// Cores other programs keep busy, averaged over the external-load window (10 s).
@@ -290,6 +291,9 @@ pub enum ServerMsg {
         /// Who crowds the host from outside the daemon, while it is crowded.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+        /// The grants that use far more cores than their commands were told of, one line each.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        over: Vec<String>,
         /// The host's logical cores.
         #[serde(default)]
         cpus: u32,
@@ -482,6 +486,15 @@ mod tests {
         assert_eq!(decode_client(br#"{"v":2,"op":"queue"}"#), Err(ProtocolError::Version(2)));
         assert!(matches!(decode_client(br#"{"op":"queue"}"#), Err(ProtocolError::Bad(_))));
         assert!(matches!(decode_client(br#"{"v":1,"op":"start","id":"a-1","pgid":1,"extra":1}"#), Err(ProtocolError::Bad(_))));
+    }
+
+    /// waaagh#1017: `queue` got a field, and an older client refused the whole answer.
+    #[test]
+    fn a_client_passes_over_a_field_of_a_newer_daemon_but_not_an_unknown_op() {
+        let line = br#"{"v":1,"op":"queue","entries":[],"budget":19,"free":3,"daemon_cpu_ms":1,"daemon_rss_mb":2,"later":["x"]}"#;
+        let got = decode_server(line);
+        assert!(matches!(got, Ok(ServerMsg::Queue { budget: 19, free: 3, .. })), "{got:?}");
+        assert!(matches!(decode_server(br#"{"v":1,"op":"later"}"#), Err(ProtocolError::Bad(_))));
     }
 
     /// waaagh#871: 769 keys made a line over the limit, which no client reads.

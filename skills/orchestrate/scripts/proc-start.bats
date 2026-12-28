@@ -225,6 +225,7 @@ SCRIPTS_WITH_LOCKS="hold lane guard shared device"
   printf '#!/bin/sh\ncp "%s/.lanes.lock/start" "%s/lane"; . "%s/_proc_start.sh"; read p <"%s/.lanes.lock/pid"; { proc_start $p; proc_id $p; } >"%s/lane-now"\necho "[]"\n' \
     "$ST" "$T" "$SCRIPTS" "$ST" "$T" >"$T/bin/gh"
   chmod +x "$T/bin/mv" "$T/bin/gh"
+  own_issues
   "$SCRIPTS/hold.sh" add --repo o/r --pr 12 --until owner
   rm "$T/bin/mv"
   cmp "$T/hold" "$T/hold-now"

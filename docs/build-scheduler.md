@@ -226,10 +226,23 @@ checks the bound and the return. Whether rustc's codegen units take tokens is no
 
 Once a second for as long as the daemon is up, idle or not (section 8, 2026-12-21): one pass over
 the process table (pid, ppid,
-pgid, CPU time, resident size); each grant's process group and its descendants; its CPU use as
-Δ CPU time / Δ wall time over 3 s; the tree's resident size. Host-wide: busy cores from
+pgid, CPU time, that of its ended children, resident size); each grant's process group and its descendants; its CPU use as
+Δ CPU time / Δ wall time over 3 s, and beside it that of processes that ended (below); the tree's resident size. Host-wide: busy cores from
 `kae-spectra-host` (`host_processor_info` on macOS, `/proc/stat` on Linux), available memory, free disk on each build volume. Not the
 1-minute load: it lags (#445). macOS only; a Linux sampler (`/proc`) is deferred.
+
+**Processes that ended** (waaagh#1014): a process that starts and ends between two tables is in neither. What
+it used is in the CPU time of the ended children its parent waited for (`proc_pid_rusage`'s `ri_child_*` on macOS,
+`cutime` and `cstime` on Linux), and a parent that ends passes that on to its own. A child's whole time
+arrives at once, so what the table 3 s before showed of it is taken off; where that one had a child
+whose time can't be read (another user's), nothing is added for its parent. Still missed: a child no one waits
+for, such as one that outlives its parent, a build's last second or two, and on macOS
+what a shell's children used in the 3 s before it calls `exec`. A child of a process that ignores
+`SIGCHLD` counts twice on macOS. The rest is the grant's in `used`, `queue` and `history`, and not
+other programs'. The rules that share out cores read what they did before: `g.live` below is without it, and `E`
+has it. A test's or a script's claim is the cores it holds, whatever it uses, so with that CPU out
+of `E` builds would start on cores that are busy. The crowding warning reads `used`, and the learned CPU time
+has all of it: so does the estimated run time, which orders the waiters and decides who may borrow.
 
 **Units:** `proc_pidinfo`'s `pti_total_user` and `pti_total_system` are Mach absolute-time ticks, not
 nanoseconds, and are multiplied by `mach_timebase_info`'s numer/denom (125/3 on Apple Silicon, 1/1 on
@@ -317,19 +330,25 @@ Then the daemon logs `build.crowded` once, and `queue` shows the same line until
 process table, so a warning that begins then names no one at first: the daemon reads the table until two samples
 show who it is, then renews the line and logs it once more (`build.crowded.named`, waaagh#876). It names the two
 programs outside the grants that use the most cores, and the two with the most processes, each with its
-count, cores and largest process group. The count is what finds a storm: each of its processes is too short
+count, cores and largest process group. A build's wrapper, or whoever waited for that, has no ended children counted
+while one of the tables of the last 3 s shows the build (waaagh#1017): their time was the build's. The count is what finds a storm: each of its processes is too short
 to be seen using a core. Nothing is killed. Outside load counts for at most `C`, so on 3 cores or more some
 promised cores are always left and builds still start; on fewer, one starts after 5 minutes (Overdue). `serve --halt-when-crowded` also holds starts and loans back while the load is over
 the limit and a grant runs; it is off by default because it saves few threads and costs much waiting
 ("Milestone 0 as measured").
 
+**A grant over its cores** is said, not acted on, either (waaagh#1014): one that used more than twice the cores its command
+was told of, and two more at least, on average over the last 60 s,
+each second against the cores it had then. The daemon logs `build.over` once with its lane, id and cores,
+and `queue` shows it in `over`, a line each, for as long as it does.
+
 **To compare with the simulation**, the daemon appends what happens to `build-daemon/events.jsonl`, in the state
 directory so that it outlives a restart of the host, a JSON line each with `at` in Unix seconds: `started`, `granted`
 (lane, key, cores, and the wait as below), `ended` (lane, key, cores, wall, wait, CPU, core-seconds held, peaks, exit status), `expired` (lane, key, wait, last reason), `gave_back`, `grew`,
-`crowded`, `crowded_named`, `crowded_over`, `unread`, `left_running`, `forgot`, and every 30 s while builds run or wait `load`: the host's cores, and the cores promised, granted, used, busy and used outside, the
+`crowded`, `crowded_named`, `crowded_over`, `over`, `unread`, `left_running`, `forgot`, and every 30 s while builds run or wait `load`: the host's cores, and the cores promised, granted, used, busy and used outside, the
 load, and how many run and wait. Past 10 MB it becomes `events.1.jsonl`. `replay live EVENTS` prints them in the
 simulation's numbers. `history.jsonl` has each run's end time, wait, lane and core-seconds held too. "Used" reads low
-for short builds, by about half for builds of 3 s.
+for short builds: by about half for builds of 3 s before waaagh#1014, which counts the processes that ended but not a build's last second.
 
 **How long builds waited, and for what** (waaagh#856): a `granted` line has `waited_s`; `waited_for_s`, its
 seconds by cause, which add up to it; and the `cause` that held it longest, with the last `reason` that
@@ -652,6 +671,8 @@ empty when no sampled process has its pgid, and a reused PID is told apart by it
 **Idle costs one sample a second:** the sampler runs at 1 Hz whenever the daemon is up (section 8,
 2026-12-21), so `E` is always over a full window and a build after an idle spell starts without
 waiting 10 s. The sample's measured cost (section 4) is 0.58 ms of CPU, under 0.1% of one core.
+Since waaagh#1014 macOS is asked twice for each process: kae-spectra-proc's README measured a table of some 1,430
+going from 1.70 to 2.44 ms, 0.24% of one core once a second.
 
 **The daemon's own budget:** under 1% of one core while busy and under 0.1% while idle (the sample),
 under 30 MB resident. It reads its own `getrusage` each tick and `queue` reports it. Checked by an
@@ -734,7 +755,7 @@ Each its own pull request, with its tests (fake clock, fake process table; the r
      with the cores they were told at their start; those don't grow, give nothing back and leave no history. If the old
      daemon had taken cores back, the last to come get fewer, one at least, and new builds wait until enough have ended.
   4. Waiting builds ask again by themselves and lose their place and their age. For 10 s nothing starts.
-  5. Point the callers at the new binary: an older one can't read the new `queue`. Its `run` still works.
+  5. Point the callers at the new binary: a binary from before waaagh#1017 can't read a `queue` with a field it doesn't know. Its `run` still works.
 
   Stopped, a hand-started daemon removes its socket; what stays is in `<state dir>/build-daemon/`
   only (`lock`, `history.jsonl`, `events.jsonl`, an empty `js/`). An agent installed earlier is untouched by the
@@ -1040,7 +1061,8 @@ So the model gets the waiting right for short, narrow builds. This run can't say
 overload: at most 8 threads ran on 16 cores, and the daemons were told the host was otherwise idle.
 It also measured the sampler: the daemon recorded 3.6 CPU seconds for cold builds that used 6.7, and
 1.5 for edited ones that used 3.4. It loses a process's last second and every process that starts and
-ends between two samples. The missing half reads as outside load, which makes the daemon admit less.
+ends between two samples. The missing half reads as outside load, which makes the daemon admit less. (Since waaagh#1014
+`used` and `history` have the processes that ended; `E` still counts them as outside load, on purpose: section 4.)
 
 **The live daemon.** 33 readings of `waaagh build queue --json` between 23:39 and 00:12 UTC, most
 before 23:48, found 17 builds waiting and 2.2 running on average, holding 8.0 cores, with 10.6 of the 16 busy. The model of 29 agents

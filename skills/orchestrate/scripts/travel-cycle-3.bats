@@ -10,7 +10,7 @@ load travel-cycle-common
   run cyc --workers 10 --route-low 15
   [ "$status" -eq 0 ]
   [ "$(grep -c 'labels\[\]=cloud-dispatch$' "$FX/calls")" -eq 10 ]
-  [ "$(grep -c '^gh ' "$FX/calls")" -eq 20 ]   # the ten dispatches, a mark and a label each, nothing else
+  [ "$(grep -c '^gh ' "$FX/calls")" -eq 21 ]   # the ten dispatches, a mark and a label each, and one request for a sweep
   [[ "$output" != *"route"* ]]
   [[ "$output" == *"pass merged=0 reviews=0 repairs=0 dispatched=10 main=green" ]]
   # The default --route-low is twice --busy: 15 left is low then.
@@ -148,7 +148,7 @@ load travel-cycle-common
   set_issue 41 '.assignees = [{login: "me"}]'
   set_issue 42 '.labels = [{name: "hold"}]'
   set_issue 43 '.labels = [{name: "cloud-dispatched"}]'
-  set_issue 44 'del(.author)'
+  set_issue 44 '.author = null'
   set_issue 47 '.author.login = "app/github-actions"'
   pr 90 "" work/90-x "Part of #45"
   run cyc

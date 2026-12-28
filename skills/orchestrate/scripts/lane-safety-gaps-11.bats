@@ -398,6 +398,34 @@ each() {
   done_
 }
 
+@test "a case pattern spelled like a closing or an opening word closes and opens no group (#768)" {
+  local c w
+  for c in 'rm -rf build; while :; do case $s in running) sleep 1;; done) break;; esac; done 2>/dev/null' \
+    'rm -f out.log; for f in a b; do case $f in a) echo 1;; b|done) echo 2;; esac; done 2>/dev/null' \
+    'rm -f out.log; for f in a b; do case $f in a) echo 1;; done|failed) echo 2;; esac; done 2>/dev/null' \
+    'rm -f out.log; if [ -f st ]; then case $s in new) ls;; fi) pwd;; esac; fi 2>/dev/null' \
+    'rm -rf ~/y; while :; do case $s in (a) ls;; (done) break;; esac; done 2>/dev/null' \
+    'rm -rf ~/y; while :; do case $s in (a|done) break;; esac; done 2>/dev/null' \
+    'rm -rf ~/y; { case $s in a) ls;; "}") pwd;; esac; } 2>/dev/null' 'rm -rf ~/y; { case $s in a) ls;; "esac") pwd;; esac; } 2>/dev/null' \
+    $'rm -rf ~/y\nwhile :; do\n  case $s in\n    done) break ;;\n    fi | done) break ;;\n  esac\ndone 2>/dev/null' \
+    'rm -rf ~/y; while :; do case $s in a) case $t in b) ls;; done) pwd;; esac;; done) break;; esac; done 2>/dev/null' \
+    'rm -rf ~/y; (while :; do case $s in a) ls;; done) break;; esac; done) 2>/dev/null' \
+    "sh -c 'rm -rf ~/y; while :; do case \$s in a) ls;; done) break;; esac; done 2>/dev/null'"; do
+    expect allow "$c" "$MAIN"
+  done
+  for w in 'done' fi '"}"' '"esac"' '(done)' 'b|done' while if '"{"' 'done|b'; do
+    expect ask 'while :; do case $s in a) ls;; '"$w"') rm -rf ~/y;; esac; done 2>/dev/null' "$MAIN" "[ls-silenced]"
+    expect ask 'while :; do rm -rf ~/y; case $s in a) ls;; '"$w"') break;; esac; done 2>/dev/null' "$MAIN" "[ls-silenced]"
+    expect ask '{ case $s in a) ls;; '"$w"') pwd;; esac; rm -rf ~/y; } 2>/dev/null' "$MAIN" "[ls-silenced]"
+  done
+  # An esac that ends the case still does, with the closing words after it.
+  expect ask '{ if x; then case $s in a) ls;; done) pwd;; esac fi; rm -rf ~/y; } 2>/dev/null' "$MAIN" "[ls-silenced]"
+  expect allow 'rm -rf ~/y; { if x; then case $s in a) ls;; done) pwd;; esac fi; ls; } 2>/dev/null' "$MAIN"
+  # An array may hold the words of a case: the group around it goes on.
+  expect ask '{ x=(case a in b | done); rm -rf ~/y; } 2>/dev/null' "$MAIN" "[ls-silenced]"
+  done_
+}
+
 @test "the ) of a case pattern does not end the subshell around it, and one that closes a ( does (#768)" {
   each deny "[ls-delete-outside]" '(cd ~ && case $x in a) rm -rf y;; esac)' '(cd ~ && ls; case $x in a|b) ls;; *) rm -rf build;; esac)' '(cd ~; (case $x in a) rm -rf y;; esac))'
   each deny "[ls-cwd-lost]" '(cd ~; case $x in a) cd "$q";; b) rm -rf y;; esac)' '(cd ~; case $x in a) ls;; esac; cd "$q"; case $x in a) rm -rf y;; esac)'

@@ -924,6 +924,7 @@ impl World {
                 GrantObservation {
                     group_alive: alive && !b.done,
                     live: if alive { live } else { 0.0 },
+                    ended: 0.0,
                     rss_mb: if alive && !b.done { b.rss_mb() } else { 0 },
                     fifo_bytes: b.spec.jobserver.then_some(b.fifo),
                 },

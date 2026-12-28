@@ -114,6 +114,7 @@ adb -s SERIAL emu kill
 simctl shutdown UDID
 rm PATH... 2>/dev/null
 kill $(cat PIDFILE) 2>/dev/null
+$(cat FILE)
 kill [-SIG] PID...
 ps -p
 rm -r "$VAR"
@@ -159,7 +160,7 @@ git -C <own checkout> diff -- <files> > <state dir>/stray-<lane>.patch
 git -C <lane worktree> apply
 git -C <own checkout> restore -- <files>
 <state root>/lane-safety-canary/
-@288 xargs rm
+@321 xargs rm
 git config alias.x ...
 X=lit; CMD "$X"
 CMD lit
@@ -176,6 +177,14 @@ for NAME in
 { ...; }
 [ ]
 [[ ]]
+waaagh lane hook
+waaagh lane guard 'COMMAND'
+waaagh lane guard --profile
+Operation not permitted
+eval "$(waaagh lane take CODE)"
+waaagh lane show CODE
+swift build
+python -c
 # The forms the hook reads or leaves alone (#768).
 brew shellenv
 pyenv init

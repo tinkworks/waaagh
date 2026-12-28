@@ -208,6 +208,9 @@ case "$cmd" in
       info=$(ghr issue view "$append" --repo "$repo" --json state,labels,comments) ||
         { echo "review-followup: issue $append could not be read" >&2; exit 4; }
       [[ "$(jq -r .state <<<"$info")" == OPEN ]] || refuse "issue $append is not open"
+      # Before the comment and the resolve: issue-route.sh would refuse to route it afterwards.
+      who=$(orch_issue_outside "$repo" "$append") || { echo "review-followup: who opened issue $append could not be read" >&2; exit 4; }
+      [[ -z "$who" ]] || refuse "issue $who: $ORCH_OUTSIDE_HOW"
       issue=$append verb=appended
       if jq -e --arg m "$marker" 'any(.comments[]?; .body | contains($m))' >/dev/null <<<"$info"; then
         verb=already-appended

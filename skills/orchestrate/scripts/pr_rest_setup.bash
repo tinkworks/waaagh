@@ -8,6 +8,7 @@ setup() {
   SCRIPTS="$(cd "$(dirname "$BATS_TEST_FILENAME")" && pwd)"
   stub_gh_router
   rest_wrap
+  own_issues
 }
 
 # both ARGS...: pr-ready.sh over GraphQL, then over REST (refused GraphQL, own state dir). The exit

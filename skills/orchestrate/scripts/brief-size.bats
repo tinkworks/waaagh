@@ -26,6 +26,7 @@ exit 9
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   export PATH="$BATS_TEST_TMPDIR/bin:$PATH" ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state"
+  own_issues
   export ORCHESTRATE_NOW=1790510400 GH_READ_JITTER=0
   # Long but realistic values, so the measure covers what a real repository fills in.
   GATES="shellcheck -S warning -x scripts/*.sh, bats tests/*.bats, npm run lint, npm test -- --ci, cargo test --workspace, ./gradlew check"

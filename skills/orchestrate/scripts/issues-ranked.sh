@@ -12,6 +12,8 @@
 # Output (TSV): rank  number  tier  in_pr  updated  labels  title
 #   tier:  P-bug | P | bug | other      in_pr: open PR that will close it, or "-"
 #   (only a PR that counts, orch_pr_counts in _lib.sh; a stranger's is named on stderr)
+# An outside issue (nobody trusted opened it: orch_mark_outside in _lib.sh) is never ranked: stderr has
+# its number and author, not its title.
 # --drop-blocked runs open-blockers.sh on the top --limit rows before anyone ranks them: a row with
 # an open blocker is dropped, and its blockers are ranked instead when routable (they pass this
 # list's filters): a blocker anywhere in the list moves up to the place of the first issue it
@@ -63,7 +65,9 @@ read_fail() { echo "issues-ranked.sh: $1 could not be read" >&2; exit 5; }
 prs=$("$here/gh-issues.sh" prs-open --repo "$repo" --limit 1000 --fields number,closingIssuesReferences,counts,who) ||
   read_fail "open pull requests"
 issues=$("$here/gh-issues.sh" issues --repo "$repo" --limit 1000 --since "$since" \
-  --fields number,title,labels,updatedAt) || read_fail "open issues"
+  --fields number,title,labels,updatedAt,author,outside) || read_fail "open issues"
+jq -r --arg how "$ORCH_OUTSIDE_HOW" '.[] | select(.outside != false) | "issues-ranked.sh: #\(.number) left out, opened by \(.author.login? // "an unknown author"): \($how)"' <<<"$issues" >&2
+issues=$(jq -c 'map(select(.outside == false))' <<<"$issues")
 # A stranger's open PR covers no issue (#898): named, and left out.
 orch_ignored_prs "$prs" "$(jq -c '[.[].number]' <<<"$issues")" | sed 's/^/issues-ranked.sh: /' >&2
 prs=$(jq -c 'map(select(.counts != false))' <<<"$prs")

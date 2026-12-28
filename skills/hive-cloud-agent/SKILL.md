@@ -104,7 +104,8 @@ the sign-in expired or was revoked under Settings → Developer → Connected ap
    "$SCRIPTS/open-blockers.sh" --repo OWNER/REPO <issue>
    "$SCRIPTS/lane-claim.sh" check --repo OWNER/REPO --issues <issue> --files <paths>
    ```
-   Skip the issue on `BLOCKED` or a `conflict:` line.
+   Skip the issue on `BLOCKED` or a `conflict:` line. One of those is an outsider's issue, which no
+   worker gets (`../orchestrate/outside-issues.md`).
 2. **Find the Brains.** `"$SCRIPTS/hive-brain.sh" status` prints the waaagh operations `brain_id`.
    When it says `stale=yes` or `never`, run the `hive-learnings` skill first so the worker gets
    current learnings. Any other Brains the owner keeps for every worker (an operating-model Brain)

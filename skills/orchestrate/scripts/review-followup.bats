@@ -48,6 +48,8 @@ case "$1 $2" in
     shift 2; while [ $# -gt 0 ]; do [ "$1" = --body ] && printf '%s' "$2" >"$FX/created-body"; shift; done
     echo "https://github.com/o/r/issues/101" ;;
   "issue list") cat "$FX/recent.json" ;;
+  "api repos/o/r/issues/40") if [ -f "$FX/author40" ]; then jq -n --rawfile a "$FX/author40" '{number: 40, user: {login: ($a | rtrimstr("\n"))}}'; else exit 9; fi ;;
+  "api repos/o/r/contents/.github/trusted-authors") echo "HTTP 404: Not Found" >&2; exit 1 ;;
   "issue view") issue_view ;;
   "issue comment")
     echo "comment" >>"$FX/writes"
@@ -67,6 +69,7 @@ case "$1 $2" in
 esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  own_issues
   echo 7 >"$FX/thread-pr"; echo '[]' >"$FX/replies.json"; echo OPEN >"$FX/istate"
   : >"$FX/labels"; echo '[]' >"$FX/icomments.json"; echo '[]' >"$FX/recent.json"; : >"$FX/calls"; : >"$FX/writes"
 }
@@ -252,6 +255,14 @@ JSON
   grep -q '^Follow-up from a later-round' "$FX/created-body"
   grep -q 'waaagh:followup pr=7 thread=PRRT_later' "$FX/created-body"
   [ "$(grep -cF -- "$key" "$FX/calls" || true)" -eq 0 ]
+}
+
+@test "file --append: an outsider's issue is refused before a comment, a reply or a resolve" {
+  echo stranger >"$FX/author40"
+  ORCHESTRATE_AUTHOR=me run rf file --pr 7 --thread PRRT_later --append 40
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"issue 40 by stranger: no session works on an outsider's issue"* ]]
+  [ ! -s "$FX/writes" ]
 }
 
 @test "file --append: a note with a key is held, then the released comment is posted (#759)" {

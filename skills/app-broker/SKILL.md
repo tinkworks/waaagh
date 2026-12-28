@@ -139,6 +139,7 @@ Each one wrote nothing.
 | `PR N comes from a fork` | The broker never acts on forks: the owner decides |
 | `no review of SHA on PR N` | Post the review comment with its `waaagh:review` line first, alone on its line, from a login in `APP_BROKER_ACTORS`. Write it only for a review you did |
 | `the newest review of SHA ... says V, not state S` | `--state` must match the comment: `ship` is `success`; `fix-first` and `rethink` are `failure` |
+| `refused: ...` before any dispatch (exit 6) | A `fix-first` needs the line `<!-- waaagh:findings p1=N p2=N p3=N -->` and, from the second review on, a p1. The message says what to file or post (`review-limits.sh`) |
 | `orchestrate/review at SHA is not success`, or `was posted by X, not` the App | No `ship` by the App at this head. A review comes first; a status posted under another login never counts |
 | `run ID is on attempt 2` | A second failure is a real red: fix it, don't re-run it |
 | `run ID is in_progress, not completed`, or `concluded success` | Wait for the run to end, or do nothing |

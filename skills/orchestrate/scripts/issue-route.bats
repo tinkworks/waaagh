@@ -53,6 +53,7 @@ case "$1 $2" in
 esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  own_issues
   : >"$FX/labels"; : >"$FX/comments"; : >"$FX/calls"
 }
 ir() { "$SCRIPTS/issue-route.sh" "$@" --repo o/r; }

@@ -20,7 +20,8 @@
 #           which must still be the PR's head when the run starts. The run refuses without proof of a
 #           review of SHA (#675): a comment on PR N by a broker caller with a line of its own
 #           `<!-- waaagh:review SHA VERDICT -->`, whose newest VERDICT matches STATE (success: ship;
-#           failure: fix-first or rethink). TEXT is public on the commit, so erk scans it first (#759);
+#           failure: fix-first or rethink). Nothing is dispatched (exit 6) for a fix-first that its review
+#           round may not hold the PR for (review-limits.sh). TEXT is public on the commit, so erk scans it first (#759);
 #           a cloud session (CLAUDE_CODE_REMOTE=true, or ORCHESTRATE_GH_API=rest) without erk sends
 #           it unscanned, with a note on stderr
 #   merge   dispatch op=merge: the run merges PR N at SHA only if the newest orchestrate/review on
@@ -421,6 +422,10 @@ else
     # The review routine sets no ORCHESTRATE_GH_API, and without its status nothing merges.
     if [[ "${CLAUDE_CODE_REMOTE:-}" == true ]]; then ORCHESTRATE_GH_API=${ORCHESTRATE_GH_API:-rest}; fi
     outgoing_refuse_cloud "status description" "$description" "give the description again without the secret" || exit $?
+  fi
+  # A review holds a PR for what its round allows, or its findings become issues (review-limits.sh).
+  if [[ "$op" == status && ("$state" == success || "$state" == failure) ]]; then
+    said=$("$here/review-limits.sh" check --repo "$repo" --pr "$pr" --sha "$sha" --state "$state") || { echo "app-broker.sh: $said" >&2; exit 6; }
   fi
   body=$(jq -cn --arg op "$op" --arg pr "$pr" --arg sha "$sha" --arg state "$state" --arg d "$description" --arg m "$method" '
     {event_type: "app-broker", client_payload: ({op: $op, pr: $pr, sha: $sha}

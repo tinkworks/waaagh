@@ -14,6 +14,7 @@ setup() {
   # Any gh call fails these tests unless a test installs its own stub.
   printf '#!/bin/sh\necho "unexpected gh call: $*" >&2\nexit 9\n' >"$BATS_TEST_TMPDIR/bin/gh"
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  own_issues
 }
 
 # issues N:LABEL[+LABEL][@MILESTONE] ...: write the fixture issue list.
@@ -24,7 +25,7 @@ issues() {
     [[ "$rest" != *@* ]] || { ms=${rest#*@}; rest=${rest%@*}; }
     labels=$rest
     jq -nc --argjson n "$n" --arg l "$labels" --arg m "$ms" \
-      '{number: $n, title: "t\($n)", labels: [$l | split("+")[] | select(length > 0) | {name: .}],
+      '{number: $n, title: "t\($n)", author: {login: "o"}, labels: [$l | split("+")[] | select(length > 0) | {name: .}],
         milestone: (if $m == "" then null else {title: $m} end)}'
   done | jq -sc . >"$FX/issues.json"
 }
@@ -165,7 +166,7 @@ lane() { printf '%s\twork/%s-x\t%s\t%s\t%s\t%s\n' "$1" "${2%%,*}" "$2" "$3" "$4"
 echo "$*" >>"$FX/calls"
 [ "${GH_FAIL:-0}" = 1 ] && { echo "HTTP 404: Not Found" >&2; exit 1; }
 case "$1 $2" in
-  "issue list") echo '[{"number":5,"title":"a","labels":[{"name":"cloud-ready"}],"milestone":null}]' ;;
+  "issue list") echo '[{"number":5,"title":"a","labels":[{"name":"cloud-ready"}],"milestone":null,"author":{"login":"o"}}]' ;;
   "pr list") echo '[{"number":6,"title":"b","body":"","closingIssuesReferences":[]}]' ;;
   *) echo "unexpected gh call: $*" >&2; exit 9 ;;
 esac

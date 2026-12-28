@@ -10,6 +10,7 @@
 #             count  <route|unrouted|multi|skipped>  N
 #             unrouted  number  labels  title     (actionable, no route label; oldest first)
 #             multi     number  routes  title     (more than one route label)
+#             outside   number  author            (nobody trusted opened it: orch_mark_outside in _lib.sh)
 #           At most --limit (default 200) unrouted and multi rows each; counts are always complete.
 #   labels  create each schema label the repository lacks (`gh label create`); existing labels
 #           are left alone. Schema: <state dir>/routes.tsv (`<label><TAB><color><TAB><description>`
@@ -29,12 +30,14 @@
 # are not actionable: not counted as unrouted, and `set` refuses them. Default skip labels:
 # physical-device, needs-human, blocked, desktop, epic, needs-decision, and the verify-on-main label
 # ($ORCHESTRATE_VERIFY_ON_MAIN_LABEL; verify-on-main.sh) (--skip-label replaces them).
+# An outside issue is never routed: status lists it apart, without its title and in no other count, and
+# set refuses it, whatever --skip-label says (../outside-issues.md).
 # The owner's routing exclusion is skipped too, whatever --skip-label says (#672): the label
 # `route:parked`, and each label listed in <state dir>/route-exclude (one per line; # comments). So are
 # `hold` and `hive: in progress` (another engine works on the issue, #904).
 # Reads at most 1000 open issues (over REST where GraphQL is refused). Writes append to <state dir>/route-actions.log.
 # Exit: 0 ok (or would change) | 2 usage | 3 refused | 4 issues or labels could not be read |
-#       5 write failed (rerun finishes it) | 9 outcome unknown (the issue could not be read back) |
+#       5 write failed (rerun finishes it) | 9 outcome unknown (the issue could not be read back, or its author not read) |
 #       11 erk found what looks like a secret in the comment | 12 the comment could not be scanned.
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).
@@ -96,11 +99,12 @@ schema() { # label<TAB>color<TAB>description
 case "$cmd" in
   status)
     # GraphQL, or REST where GitHub refuses GraphQL (gh-issues.sh); bounded like orch_read_retry.
-    issues=$("$here/gh-issues.sh" issues --repo "$repo" --limit 1000 --fields number,title,labels \
+    issues=$("$here/gh-issues.sh" issues --repo "$repo" --limit 1000 --fields number,title,labels,author,outside \
       --tries 3 --budget "${ORCHESTRATE_READ_BUDGET:-60}" 2>/dev/null) && jq -e 'type == "array"' <<<"$issues" >/dev/null ||
       { echo "issue-route.sh: open issues could not be read" >&2; exit 4; }
     known=$(schema | cut -f1 | jq -R . | jq -sc .)
     jq -r --argjson skip "$skip_json" --argjson known "$known" --argjson limit "$limit" "$is_route"'
+      map(select(.outside != false)) as $out | map(select(.outside == false)) |
       [.[] | {number, title, l: [.labels[].name]} | .r = [.l[] | select(is_route)]
        | .skipped = (any(.l[]; ascii_downcase as $x | $skip | index($x)))] as $all
       | ($all | map(select(.skipped | not))) as $act
@@ -109,10 +113,12 @@ case "$cmd" in
         ["count", "unrouted", ([$act[] | select(.r == [])] | length)],
         ["count", "multi", ([$act[] | select((.r | length) > 1)] | length)],
         ["count", "skipped", ([$all[] | select(.skipped)] | length)],
+        ["count", "outside", ($out | length)],
         ($act | map(select(.r == [])) | sort_by(.number) | .[0:$limit][]
           | ["unrouted", .number, (.l | join(",") | if . == "" then "-" else . end), .title]),
         ($act | map(select((.r | length) > 1)) | sort_by(.number) | .[0:$limit][]
-          | ["multi", .number, (.r | join(",")), .title])
+          | ["multi", .number, (.r | join(",")), .title]),
+        ($out | sort_by(.number) | .[0:$limit][] | ["outside", .number, (.author.login? // "unknown")])
       | @tsv' <<<"$issues"
     ;;
 
@@ -173,6 +179,8 @@ case "$cmd" in
     [[ "$(jq -r .state <<<"$info")" == OPEN ]] || refuse "issue $issue is not open"
     hit=$(jq -r --argjson skip "$skip_json" '[.labels[].name | select(ascii_downcase as $x | $skip | index($x))] | first // ""' <<<"$info")
     [[ -z "$hit" ]] || refuse "issue $issue is labelled $hit"
+    who=$(orch_issue_outside "$repo" "$issue") || { echo "unverified: who opened issue $issue could not be read"; exit 9; }
+    [[ -z "$who" ]] || refuse "issue $who: $ORCH_OUTSIDE_HOW"
     others=()
     while IFS= read -r l; do if [[ -n "$l" ]]; then others+=("$l"); fi; done < <(jq -r --arg r "$route" "$is_route"'
       .labels[].name | select(is_route and . != $r)' <<<"$info")

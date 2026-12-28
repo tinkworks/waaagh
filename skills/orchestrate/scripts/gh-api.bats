@@ -12,6 +12,7 @@ setup() {
   SCRIPTS="$(cd "$(dirname "$BATS_TEST_FILENAME")" && pwd)"
   stub_gh_router
   rest_wrap
+  own_issues
   MEMO="$ORCHESTRATE_STATE_DIR/gh-no-graphql"
 }
 

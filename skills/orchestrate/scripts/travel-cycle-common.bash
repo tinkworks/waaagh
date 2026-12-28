@@ -30,9 +30,12 @@ case "$op" in latest) cat "$FX/ledger-$pr" 2>/dev/null || exit 3 ;; inflight) ca
   export LIB="$SCRIPTS/_lib.sh"
   stub gh-issues.sh 'l=""; a=("$@"); for ((i = 0; i < ${#a[@]}; i++)); do [ "${a[i]}" != --label ] || l=${a[i+1]}; done
 case "$1" in prs-open) ( source "$LIB"; orch_pr_counts o/r <"$FX/prs.json" ) ;; issues) { cat "$FX/issues.json" 2>/dev/null || echo "[]"; } |
-  jq -c --arg l "$l" "map(select(\$l == \"\" or any(.labels[]?; .name == \$l)))" ;; esac'
+  jq -c --arg l "$l" "map(select(\$l == \"\" or any(.labels[]?; .name == \$l)) | if has(\"author\") then . else .author = {login: \"o\"} end)" ;; esac'
+  # An issue is by the owner unless its fixture says else; $FX/trusted is .github/trusted-authors.
   # gh-read: statuses at a head from $FX/statuses-<sha>.json, a PR from $FX/pull-<n>.json.
-  stub gh-read.sh 'r=${@: -1}; case "$r" in *"/statuses"*) s=${r#*commits/}; s=${s%%/*}; cat "$FX/statuses-$s.json" 2>/dev/null || echo "[]" ;;
+  stub gh-read.sh 'r=${@: -1}; case "$r" in */contents/.github/trusted-authors) [ ! -f "$FX/no-trusted" ] || exit 5; [ -f "$FX/trusted" ] || exit 3
+    jq -Rs "{content: @base64}" "$FX/trusted" ;;
+  *"/statuses"*) s=${r#*commits/}; s=${s%%/*}; cat "$FX/statuses-$s.json" 2>/dev/null || echo "[]" ;;
   *"/pulls/"*) cat "$FX/pull-${r##*/}.json" 2>/dev/null || echo "{}" ;;
   *"/pulls?state=closed&head=o:work/"*) h=${r#*head=o:work/}; cat "$FX/closed-${h%%-auto*}.json" 2>/dev/null || echo "[]" ;;
   *"/issues/"*"/comments?"*) i=${r#*issues/}; i=${i%%/*}; [ ! -f "$FX/no-comments-$i" ] || exit 5; cat "$FX/comments-$i.json" 2>/dev/null || echo "[]" ;;

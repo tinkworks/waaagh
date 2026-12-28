@@ -18,12 +18,15 @@ each one: **is this a regression of existing behaviour?** That is, does the PR b
 that worked on the base branch (a caller, a default, an ordering, a platform path), as opposed to a
 flaw in new code or a missed improvement?
 
-- **Yes:** hold the PR (no merge, no `follow-up #N`) and fix it on this PR first, even after the
-  fix pass is consumed and even in the fast path. This is the one exception to "one review round,
+- **Yes, and normal use meets it (p1, `roles/review.md`), or this is the first review:** hold the PR (no
+  merge, no `follow-up #N`) and fix it on this PR first, even after the fix pass is consumed and even in the fast path. This is the one exception to "one review round,
   then follow-up issues" (`review-followup.sh`, `roles/pr-doctor.md`). If the PR cannot be fixed
   in this pass, report it as held with the finding; never merge it.
+- **Yes, but only unusual input, timing or setup meets it (p2), after the first review:** file it as an issue.
+  By the owner's rule of 2026-12-28 only a p1 holds a PR from the second review on: over the 604 PRs
+  since 2026-12-24 in 27 repositories, 102 took three or more reviews, and used 349 of the 469 repairs.
 - **No:** handle it as usual: fix pass, follow-up issue, or a reasoned reply.
-- **Unsure:** treat it as yes until a read of the base branch's code path says otherwise.
+- **Unsure:** treat it as yes, and met in normal use, until a read of the base branch's code path says otherwise.
 
 The reviewer marks every finding `regression: yes|no` with the evidence (`roles/review.md`); the
 PR doctor checks the mark before it files or resolves any thread, first round or later.

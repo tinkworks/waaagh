@@ -6,7 +6,7 @@
 #
 # Usage: travel-cycle.sh run --repo OWNER/REPO --store DIR --holder ID [--app LOGIN]
 #                            [--merge-cap N] [--review-cap N] [--repair-cap N] [--busy N]
-#                            [--repair-total N] [--workers N] [--ready-label L] [--stale-hours H] [--route-low N] [--route-cap N]
+#                            [--repair-total N] [--fix-first-total N] [--workers N] [--ready-label L] [--stale-hours H] [--route-low N] [--route-cap N]
 #                            [--route-hours H] [--route-again-hours H] [--dry-run]
 #        travel-cycle.sh refill --repo OWNER/REPO --store DIR --holder cloud-refill:ID [--target N]
 #                            [--busy N] [--workers N] [the other options of run, --dry-run too]
@@ -17,6 +17,7 @@
 #   caps      merges per pass (8), cloud-review labels per pass (6), cloud-repair labels per pass
 #             (4), worker labels live at once before dispatch stops (10)
 #   --repair-total  automatic repairs of one PR in all, whatever its heads (6; 0 starts none)
+#   --fix-first-total  of those, repairs that a review's fix-first alone asked for (3; 0 starts none)
 #   --workers  implement workers in flight in this repository at once (#904). Default: the number in
 #              the store's <owner>__<repo>/workers file, else 3. 0 dispatches nothing
 #   --ready-label  issues a cloud worker may take (default cloud-ready)
@@ -102,7 +103,8 @@
 #   Steps 5 to 7 give up after 3 automatic starts: a review with no App status since, a repair of a failing
 #               check at one head (the other repairs: 1), a dispatch with no merged PR since. A PR gets
 #               --repair-total repairs in all: a repair that pushes one failing head after another
-#               never reaches the limit per head, and a push does not start this count again. A "gave
+#               never reaches the limit per head, and a push does not start this count again. At most
+#               --fix-first-total of them are for a review's fix-first alone. A "gave
 #               up" line for the owner says so; the worker's label added by hand starts one more. A label
 #               nobody took counts for none of these; from the third in a row an "untaken" line says so
 #   8 hygiene   strip Co-Authored-By and "Generated with" lines from bodies of PRs on work/*-auto
@@ -129,7 +131,7 @@ orch_gh_priority normal
 op=${1:-}
 [[ "$op" == run || "$op" == refill ]] || { [[ "${1:-}" == -h || "${1:-}" == --help ]] && { orch_usage; exit 0; }; orch_usage >&2; exit 2; }
 shift
-repo="" store="" holder="" app="" merge_cap=8 review_cap=6 repair_cap=4 repair_total=6 busy=10 wlimit="" ready_label=cloud-ready stale_h=3 dry=no
+repo="" store="" holder="" app="" merge_cap=8 review_cap=6 repair_cap=4 repair_total=6 fix_first_total=3 busy=10 wlimit="" ready_label=cloud-ready stale_h=3 dry=no
 route_low="" route_cap=10 route_h=6 route_again_h=72 target=""
 while (($#)); do
   case "$1" in
@@ -141,6 +143,7 @@ while (($#)); do
     --review-cap) review_cap=${2:-}; shift 2 ;;
     --repair-cap) repair_cap=${2:-}; shift 2 ;;
     --repair-total) repair_total=${2:-}; shift 2 ;;
+    --fix-first-total) fix_first_total=${2:-}; shift 2 ;;
     --busy) busy=${2:-}; shift 2 ;;
     --workers) wlimit=${2:-}; shift 2 ;;
     --target) target=${2:-}; shift 2 ;;
@@ -155,7 +158,7 @@ while (($#)); do
     *) echo "travel-cycle.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-for v in merge_cap review_cap repair_cap repair_total busy wlimit target stale_h route_low route_cap route_h route_again_h; do
+for v in merge_cap review_cap repair_cap repair_total fix_first_total busy wlimit target stale_h route_low route_cap route_h route_again_h; do
   [[ -n "${!v}" || "$v" != wlimit && "$v" != target && "$v" != route_low ]] || continue   # not given: set below
   [[ "${!v}" =~ ^[0-9]{1,9}$ ]] && printf -v "$v" %d "$((10#${!v}))" || { echo "travel-cycle.sh: caps and --stale-hours must be numbers" >&2; exit 2; }
 done
@@ -227,16 +230,17 @@ add_label() { write api -X POST "repos/$repo/issues/$1/labels" -f "labels[]=$2";
 remove_label() { write api -X DELETE "repos/$repo/issues/$1/labels/$2"; }
 # drop_label N L: remove_label where L may be gone already (a 404 is no failure).
 drop_label() { remove_label "$1" "$2" 2>/dev/null || true; }
-# starts ITEM LABEL [HEAD] [SINCE] [threads]: how many workers LABEL started for ITEM, per the journal: for a PR
+# starts ITEM LABEL [HEAD] [SINCE] [threads|all|fix-first]: how many workers LABEL started for ITEM, per the journal: for a PR
 # at HEAD since SINCE, for an issue since its last merged work/N-auto PR. A label that went stale was never
-# taken, so it started nobody. A threads repair fixes no check: it counts only when the last argument says so.
+# taken, so it started nobody. A threads repair fixes no check: it counts only when the last argument is
+# threads or all; with fix-first there, only the repairs a review's fix-first asked for count.
 starts() {
   local head=${3:-}
   [[ -f "$sdir/journal.tsv" ]] || { echo 0; return; }
   awk -F'\t' -v d="item=$1 label=$2 " -v h="${head:0:9}" -v since="${4:-}" -v t="${5:-}" -v m="item=$1 label=cloud-dispatched pr=" '
     $3 == "label-cleared" && h == "" && index($4, m) == 1 { c = last = 0 }
     index($4 " ", d) != 1 { next }
-    $3 == "label" { last = ((h == "" || index($4 " ", " head=" h " ")) && $1 >= since && (t != "" || $4 !~ / kind=threads$/)) ? 1 : 0; c += last }
+    $3 == "label" { last = ((h == "" || index($4 " ", " head=" h " ")) && $1 >= since && (t == "fix-first" ? $4 ~ / kind=fix-first$/ : (t != "" || $4 !~ / kind=threads$/))) ? 1 : 0; c += last }
     $3 == "label-stale" { c -= last; last = 0 }
     END { print c + 0 }' "$sdir/journal.tsv"
 }
@@ -732,6 +736,10 @@ while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
   # All its heads and kinds together: a repair that pushes, and fails again, has a new head each time.
   total=$(starts "$n" cloud-repair "" "" all)
   ((total < repair_total)) || spent=total
+  if [[ "$kind" == fix-first && "$spent" != total ]]; then
+    judged_total=$(starts "$n" cloud-repair "" "" fix-first)
+    ((judged_total < fix_first_total)) || spent=reviews
+  fi
   [[ -z "$(orch_run review-ledger.sh inflight --repo "$repo" --pr "$n" 2>/dev/null)" ]] || continue
   recent_repair "$n" "$head" && continue
   if [[ "$spent" != no ]]; then
@@ -739,6 +747,10 @@ while IFS=$'\t' read -r n verdict head mergeable _ detail judged; do
     [[ "$kind" != fix-first ]] || why="the review's fix-first"
     if [[ "$spent" == total ]]; then
       for_owner <<<"gave up repair #$n https://github.com/$repo/pull/$n: $total repairs in all and still $why at ${head:0:9}; cloud-repair by hand starts one more"
+      continue
+    fi
+    if [[ "$spent" == reviews ]]; then
+      for_owner <<<"gave up repair #$n https://github.com/$repo/pull/$n: $judged_total repairs for reviews and still a p1 at ${head:0:9}; cloud-repair by hand starts one more"
       continue
     fi
     for_owner <<<"gave up repair #$n https://github.com/$repo/pull/$n: repaired at ${head:0:9} and still $why; a push, or cloud-repair by hand, starts again"

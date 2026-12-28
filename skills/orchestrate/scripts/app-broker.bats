@@ -22,6 +22,7 @@ case "$*" in
   "api -X POST repos/o/r/dispatches --input -")
     [ ! -f "$FX/dispatch-fails" ] || { echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; } ;;
   "api --paginate repos/o/r/commits/"*"/statuses"*) cat "$FX/statuses.json" ;;
+  "api repos/o/r/issues/5/comments?per_page=100&page="*) echo "[]" ;;   # review-limits.sh: review-limits.bats
   "api repos/o/r/actions/workflows/post-merge.yml/runs?branch=work/7-auto&event=workflow_dispatch&per_page=1"*)
     [ ! -f "$FX/runs-fail" ] || { echo "HTTP 502" >&2; exit 1; }
     cat "$FX/runs.json" ;;

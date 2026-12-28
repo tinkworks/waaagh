@@ -1034,7 +1034,7 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
    needed a second review and 2% a third; a fourth round means the spec was wrong, so take it to a
    concept review rather than another repair.
    **Regression gates** (`regression-gates.md`): before resolving or filing any review finding,
-   check whether it is a regression of existing behaviour; if so, hold the PR and fix it first.
+   check whether it is a regression that normal use meets; if so, hold the PR and fix it first.
    A PR fixing a device-found regression carries `needs-device-recheck` until a device run on its
    head passes (`scripts/device-recheck.sh`).
 6. **Merge** per the policy table, through `pr-merge.sh`.

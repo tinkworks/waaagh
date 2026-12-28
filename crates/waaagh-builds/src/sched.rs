@@ -301,9 +301,9 @@ pub struct Held {
     pub given_back: u32,
     /// Since when it has needed fewer cores than it holds, and the most it needed since.
     idle: Option<(Instant, u32)>,
-    /// [`Held::used`] at each sample of the last [`Config::over_after`], the first at least that old once
+    /// [`Held::used`] and [`Held::told`] at each sample of the last [`Config::over_after`], the first at least that old once
     /// there is one: a job that is far over its cores dips under for a second on a busy host.
-    recent: VecDeque<(Instant, f64)>,
+    recent: VecDeque<(Instant, f64, f64)>,
 }
 
 impl Held {
@@ -327,19 +327,24 @@ impl Held {
 
     /// Adds the sample of `now` to `recent`.
     fn remember(&mut self, now: Instant, cfg: &Config) {
-        self.recent.push_back((now, self.used()));
-        while self.recent.get(1).is_some_and(|(t, _)| now.saturating_duration_since(*t) >= cfg.over_after) {
+        self.recent.push_back((now, self.used(), self.told(cfg)));
+        while self.recent.get(1).is_some_and(|(t, ..)| now.saturating_duration_since(*t) >= cfg.over_after) {
             self.recent.pop_front();
         }
     }
 
-    /// The cores it used on average over the last [`Config::over_after`], where that is far more than its
-    /// command was told of. Those it gave back count: it runs with the threads of its start.
-    pub fn over(&self, now: Instant, cfg: &Config) -> Option<f64> {
-        self.recent.front().filter(|(t, _)| now.saturating_duration_since(*t) >= cfg.over_after)?;
-        let mean = self.recent.iter().map(|(_, used)| used).sum::<f64>() / self.recent.len() as f64;
-        let told = f64::from(self.jobs(cfg).saturating_add(self.given_back));
-        (mean > (told * cfg.over_factor).max(told + 2.0)).then_some(mean)
+    /// The cores its command was told of. Those it gave back count: it runs with the threads of its start.
+    fn told(&self, cfg: &Config) -> f64 {
+        f64::from(self.jobs(cfg).saturating_add(self.given_back))
+    }
+
+    /// The cores it used and those it was told of, on average over the last [`Config::over_after`], where the
+    /// first is far more. Each sample has the cores of its time: a loan or its return changes them at once.
+    pub fn over(&self, now: Instant, cfg: &Config) -> Option<(f64, f64)> {
+        self.recent.front().filter(|(t, ..)| now.saturating_duration_since(*t) >= cfg.over_after)?;
+        let mean = |of: fn(&(Instant, f64, f64)) -> f64| self.recent.iter().map(of).sum::<f64>() / self.recent.len() as f64;
+        let (used, told) = (mean(|s| s.1), mean(|s| s.2));
+        (used > (told * cfg.over_factor).max(told + 2.0)).then_some((used, told))
     }
 
     fn borrowing(&self) -> bool {
@@ -678,9 +683,9 @@ impl State {
         self.grants.values().map(Held::used).sum()
     }
 
-    /// The grants that use far more cores than they were told of, and how many ([`Held::over`]), for a
+    /// The grants that use far more cores than they were told of, with both ([`Held::over`]), for a
     /// warning: nothing is held back or stopped for it.
-    pub fn over_grants(&self, now: Instant) -> impl Iterator<Item = (&Held, f64)> {
+    pub fn over_grants(&self, now: Instant) -> impl Iterator<Item = (&Held, (f64, f64))> {
         self.grants.values().filter_map(move |g| Some((g, g.over(now, &self.cfg)?)))
     }
 
@@ -2317,6 +2322,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_build_that_lent_or_repaid_cores_is_not_said_to_be_over_them() {
+        let clock = Fake::default();
+        let (mut s, l) = lending_setup(&clock);
+        s.start(&l, 100);
+        // `n` seconds of each grant's cores and FIFO tokens; whom the warning names in any of them.
+        let run = |s: &mut State, n: u64, seen: &[(&GrantId, f64, u32)]| {
+            let mut said = BTreeSet::new();
+            for _ in 0..n {
+                clock.advance(Duration::from_secs(1));
+                let mut o = obs(seen.iter().map(|x| x.1).sum());
+                for (id, live, bytes) in seen {
+                    let g = GrantObservation { group_alive: true, live: *live, ended: 0.0, rss_mb: 0, fifo_bytes: Some(*bytes) };
+                    o.grants.insert((*id).clone(), g);
+                }
+                s.observe(clock.now(), &o);
+                said.extend(s.over_grants(clock.now()).map(|(g, _)| g.id.clone()));
+            }
+            said
+        };
+        // `l` uses 14 of its 16 cores, then links on one, and `b` borrows the rest.
+        assert_eq!(run(&mut s, 70, &[(&l, 14.0, 0)]), BTreeSet::new());
+        assert_eq!(run(&mut s, 1, &[(&l, 1.0, 14)]), BTreeSet::new());
+        s.request(spec("b", "b"), clock.now());
+        let g = admit(&s, clock.now());
+        let b = s.apply_grant(&g[0], &g[0].loans, clock.now()).expect("granted").id;
+        s.start(&b, 200);
+        assert!(s.grant(&l).is_some_and(|g| g.allot() < 5), "it lent most of them");
+        assert_eq!(run(&mut s, 130, &[(&l, 1.0, 1), (&b, 12.0, 0)]), BTreeSet::new());
+        // `l` wants them again, and `b` repays.
+        run(&mut s, 1, &[(&l, 1.0, 0), (&b, 2.0, 11)]);
+        let had = s.grant(&b).expect("b").allot();
+        for m in rebalance(&s, clock.now()) {
+            s.apply_move(&m, m.n, clock.now());
+        }
+        assert!(s.grant(&b).is_some_and(|g| g.allot() < had), "it repaid some");
+        assert_eq!(run(&mut s, 70, &[(&l, 9.0, 0), (&b, 1.0, 0)]), BTreeSet::new());
+        // One that never kept to its cores is named, with those of the time.
+        run(&mut s, 70, &[(&l, 9.0, 0), (&b, 40.0, 0)]);
+        assert_eq!(s.over_grants(clock.now()).map(|(g, _)| g.id.clone()).collect::<Vec<_>>(), [b]);
+    }
+
     /// waaagh#1014: a job of 1 core ran 12 workers whose processes were too short to be seen, and its CPU read
     /// as other programs'.
     #[test]
@@ -2336,7 +2383,7 @@ mod tests {
                 s.observe(clock.now(), &Observation { grants: [(a.clone(), seen)].into(), ..obs(3.5 + ended) });
             }
             // To a tenth, so that they compare as written.
-            s.over_grants(clock.now()).map(|(g, used)| (g.id.clone(), (used * 10.0).round() / 10.0)).collect::<Vec<_>>()
+            s.over_grants(clock.now()).map(|(g, (used, _))| (g.id.clone(), (used * 10.0).round() / 10.0)).collect::<Vec<_>>()
         };
         assert_eq!(run(&mut s, 100, 1.5), [], "3 cores of 1: over twice, but by no more than two");
         // Of 61 samples in a minute: 11 of 10.5 cores and 50 of 3.

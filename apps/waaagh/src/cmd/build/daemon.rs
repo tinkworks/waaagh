@@ -666,7 +666,7 @@ impl Daemon {
             used: self.state.used(),
             outside: self.state.outside(),
             warning: self.warning.clone(),
-            over: self.state.over_grants(now).map(|(g, used)| over_line(g, used, &self.state.cfg)).collect(),
+            over: self.state.over_grants(now).map(|(g, over)| over_line(g, over, &self.state.cfg)).collect(),
             cpus: self.state.cfg.cpus,
             load1: kae_spectra_host::load_average().ok().map(|l| l.one),
             host_busy: self.state.host_busy(),
@@ -1028,9 +1028,11 @@ impl Daemon {
             let r = self.sampler.group(pgid);
             let alive = self.sampler.group_alive(pgid).unwrap_or(true) || sys::group_alive(pgid);
             let rss_mb = r.rss_bytes.unwrap_or(0) >> 20;
-            obs.grants.insert(g.id.clone(), GrantObservation { group_alive: alive, live: r.live, ended: r.ended, rss_mb, fifo_bytes });
+            // No more than the host has: a child that ends while the table is read can be in it twice.
+            let ended = r.ended.min((f64::from(self.state.cfg.cpus) - r.live).max(0.0));
+            obs.grants.insert(g.id.clone(), GrantObservation { group_alive: alive, live: r.live, ended, rss_mb, fifo_bytes });
             if let Some(acc) = self.runs.get_mut(&g.id) {
-                let used = r.live + r.ended;
+                let used = r.live + ended;
                 acc.cpu_s += used * dt;
                 acc.held_core_s += f64::from(g.jobs(&self.state.cfg)) * dt;
                 acc.saw_memory(r.rss_bytes);
@@ -1107,18 +1109,18 @@ impl Daemon {
         let over: BTreeMap<GrantId, (String, serde_json::Value)> = self
             .state
             .over_grants(now)
-            .map(|(g, used)| {
-                let said = json!({ "id": g.id, "lane": g.spec.lane, "cores": g.jobs(&self.state.cfg), "used": used });
-                (g.id.clone(), (over_line(g, used, &self.state.cfg), said))
+            .map(|(g, (used, told))| {
+                let said = json!({ "id": g.id, "lane": g.spec.lane, "cores": told, "used": used });
+                (g.id.clone(), (over_line(g, (used, told), &self.state.cfg), said))
             })
             .collect();
-        for (id, (line, said)) in &over {
-            if !self.said_over.contains(id) {
+        for (id, (line, said)) in over {
+            if self.said_over.insert(id) {
                 tracing::warn!("build.over: {line}");
-                self.note("over", said);
+                self.note("over", &said);
             }
         }
-        self.said_over = over.into_keys().collect();
+        self.said_over.retain(|id| self.state.grant(id).is_some());
     }
 
     /// Says once that programs outside the grants crowd the host, and who; once more when it is over.
@@ -1357,9 +1359,9 @@ fn write_lines(file: &Path, lines: &[&str]) -> std::io::Result<()> {
 }
 
 /// What `queue` and the log say of a grant that uses far more cores than its command was told of.
-fn over_line(g: &sched::Held, used: f64, cfg: &Config) -> String {
-    let (secs, cores) = (cfg.over_after.as_secs(), g.jobs(cfg));
-    format!("{} ({}) used {used:.1} cores over the last {secs} s and was granted {cores}", g.spec.lane, g.id)
+fn over_line(g: &sched::Held, (used, told): (f64, f64), cfg: &Config) -> String {
+    let secs = cfg.over_after.as_secs();
+    format!("{} ({}) used {used:.1} cores over the last {secs} s and was granted {told:.0}", g.spec.lane, g.id)
 }
 
 /// The daemon's own CPU time in ms and resident size in MB.

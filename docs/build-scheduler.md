@@ -239,9 +239,10 @@ whose time can't be read (another user's), nothing is added for its parent. Stil
 for, such as one that outlives its parent, a build's last second or two, and on macOS
 what a shell's children used in the 3 s before it calls `exec`. A child of a process that ignores
 `SIGCHLD` counts twice on macOS. The rest is the grant's in `used`, `queue` and `history`, and not
-other programs'. The scheduler's rules read what they did before: `g.live` below is without it, and `E`
+other programs'. The rules that share out cores read what they did before: `g.live` below is without it, and `E`
 has it. A test's or a script's claim is the cores it holds, whatever it uses, so with that CPU out
-of `E` builds would start on cores that are busy.
+of `E` builds would start on cores that are busy. The crowding warning reads `used`, and the learned CPU time
+has all of it: so does the estimated run time, which orders the waiters and decides who may borrow.
 
 **Units:** `proc_pidinfo`'s `pti_total_user` and `pti_total_system` are Mach absolute-time ticks, not
 nanoseconds, and are multiplied by `mach_timebase_info`'s numer/denom (125/3 on Apple Silicon, 1/1 on
@@ -336,7 +337,8 @@ the limit and a grant runs; it is off by default because it saves few threads an
 ("Milestone 0 as measured").
 
 **A grant over its cores** is said, not acted on, either (waaagh#1014): one that used more than twice the cores its command
-was told of, and two more at least, on average over the last 60 s. The daemon logs `build.over` once with its lane, id and cores,
+was told of, and two more at least, on average over the last 60 s,
+each second against the cores it had then. The daemon logs `build.over` once with its lane, id and cores,
 and `queue` shows it in `over`, a line each, for as long as it does.
 
 **To compare with the simulation**, the daemon appends what happens to `build-daemon/events.jsonl`, in the state
@@ -668,6 +670,8 @@ empty when no sampled process has its pgid, and a reused PID is told apart by it
 **Idle costs one sample a second:** the sampler runs at 1 Hz whenever the daemon is up (section 8,
 2026-12-21), so `E` is always over a full window and a build after an idle spell starts without
 waiting 10 s. The sample's measured cost (section 4) is 0.58 ms of CPU, under 0.1% of one core.
+Since waaagh#1014 macOS is asked twice for each process: kae-spectra-proc's README measured a table of some 1,430
+going from 1.70 to 2.44 ms, 0.24% of one core once a second.
 
 **The daemon's own budget:** under 1% of one core while busy and under 0.1% while idle (the sample),
 under 30 MB resident. It reads its own `getrusage` each tick and `queue` reports it. Checked by an

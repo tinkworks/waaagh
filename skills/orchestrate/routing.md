@@ -23,6 +23,9 @@ without that file the five above are the schema.
 `"$SCRIPTS/issue-route.sh" labels --dry-run`, then without `--dry-run`. It runs `gh label create`
 only for schema labels the repository lacks and never edits an existing label.
 
+**Issues from outside.** An issue that nobody trusted opened is never routed or dispatched, whatever its
+labels, until the owner takes it: `outside-issues.md`.
+
 **The owner's exclusion.** An issue labelled `route:parked`, or carrying a label listed in
 `<state dir>/route-exclude` (one per line, `#` comments), is never routed: `issue-route.sh` counts it
 as skipped and `set` refuses it, whatever `--skip-label` says. Traveling mode honours the same file

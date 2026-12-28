@@ -11,6 +11,7 @@ setup() {
   ROOT="$(cd "$SCRIPTS/../../.." && pwd)"
   export ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state" ORCHESTRATE_NOW=1790510400 ORCHESTRATE_GH_API=graphql
   stub_gh_routes
+  own_issues
   # A checkout whose main holds MAIN; SIDE is a commit that never reached main.
   CO="$BATS_TEST_TMPDIR/co"
   git init -q -b main "$CO"

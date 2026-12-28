@@ -149,6 +149,7 @@ JSON
 
 @test "lane-claim refuses a lane whose issue or files another lane or an open PR already has" {
   stub_gh_router
+  own_issues
   echo '[{"number":45,"title":"Fixes #12: login crash","body":"","closingIssuesReferences":[],"files":[{"path":"src/auth/login.ts"}]},
          {"number":46,"title":"Docs","body":"Fixes #30","closingIssuesReferences":[{"number":31}],"files":[{"path":"docs/a.md"}]}]' >"$FX/prs.json"
   lc() { run "$SCRIPTS/lane-claim.sh" "$@" --repo o/r; }
@@ -185,6 +186,7 @@ JSON
 
 @test "lane-claim: a passing #N mention warns on stderr; only closing phrases and references conflict (#530)" {
   stub_gh_router
+  own_issues
   echo '[{"number":529,"title":"Fix the break","body":"Closes #521. The race #520/#523 found; also #5200.","closingIssuesReferences":[{"number":521}],"files":[]},
          {"number":530,"title":"Part of #600","body":"CLOSES #601, fixes #602\nResolved #603 and RESOLVES #604","closingIssuesReferences":[],"files":[]},
          {"number":531,"title":"x","body":"","closingIssuesReferences":[{"number":700}],"files":[]}]' >"$FX/prs.json"
@@ -219,6 +221,7 @@ JSON
 
 @test "issues-ranked puts priority bugs first, then bugs, newest first, and marks issues in a PR" {
   stub_gh_router
+  own_issues
   echo '[{"number":50,"closingIssuesReferences":[{"number":3}]}]' >"$FX/prs.json"
   cat >"$FX/issues.json" <<'JSON'
 [{"number":1,"title":"docs typo","labels":[],"updatedAt":"2026-09-27T09:00:00Z"},

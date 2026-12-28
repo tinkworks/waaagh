@@ -86,7 +86,8 @@
 #               none ever at that head): add it and record the repair (review-ledger.sh repair).
 #               A Dependabot PR is never labelled: a conflict gets `@dependabot rebase` once per head
 #   7 dispatch  open --ready-label issues, main-red first, then by priority:p<0-9> label (none: last), then
-#               the oldest, with no worker or triage label, no open PR closing
+#               the oldest, opened by somebody trusted (orch_mark_outside in _lib.sh; any other gets an
+#               "outside" line and starts nothing), with no worker or triage label, no open PR closing
 #               them, no open blocker (open-blockers.sh), no `hold` label and not held by another engine
 #               (`hive: in progress`, hive-ready, an active lanes.tsv row, a cloud-sessions.tsv
 #               dispatch of the last 24 hours): add cloud-dispatched, then cloud-dispatch, until
@@ -827,6 +828,12 @@ issues=$(orch_run gh-issues.sh issues --repo "$repo" --limit 1000 --fields numbe
 # The dispatch labels step 3 removed count as gone, even where the list still shows them.
 issues=$(jq -c --arg c "$cleared" '($c | split(" ") | map(select(. != "") | tonumber)) as $c
   | map(if (.number as $n | $c | index($n)) then .labels |= map(select(.name != "cloud-dispatched" and .name != "cloud-dispatch")) else . end)' <<<"$issues" 2>/dev/null) || issues='[]'
+# Whose issues a worker may take. Unknown is null: nothing is then dispatched or routed.
+marked=$(ORCHESTRATE_APP_LOGIN="$app" orch_mark_outside "$repo" <<<"$issues") || {
+  marked=$(jq -c 'map(.outside = null)' <<<"$issues" 2>/dev/null) || marked='[]'
+  say "dispatch and routing: whose issues are trusted could not be read (../outside-issues.md): nothing started"
+}
+issues=$marked
 live=$((live + $(jq '[.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name == "cloud-dispatched"))] | length' <<<"$issues")))
 closed_by=$(jq -r '[.[] | .closingIssuesReferences[]?.number] | unique | .[]' <<<"$pr_ours")
 [[ "$prs_all" == yes ]] || busy=0
@@ -886,10 +893,12 @@ while read -r n; do
   if [[ -n "$who" ]]; then say "not dispatched #$n: held ($who)"; else candidates+=$n$'\n'; fi
 done < <(jq -r --arg l "$ready_label" --argjson t "$triage_asked" '
   def priority: [.labels[]?.name | ascii_downcase | capture("^priority:p(?<p>[0-9])$").p | tonumber] | min // 10;
-  [.[] | select(any(.labels[]?; .name == $l))
+  [.[] | select(.outside == false) | select(any(.labels[]?; .name == $l))
   | select(.number != $t and all(.labels[]?; .name | IN("cloud-dispatch", "cloud-dispatched", "cloud-triage", "cloud-triaging") | not))]
   | sort_by([all(.labels[]; .name != "main-red"), priority, .number]) | .[].number' <<<"$issues")
 candidates=${candidates%$'\n'}
+for_owner < <(jq -r --arg l "$ready_label" --arg r "$repo" --arg how "$ORCH_OUTSIDE_HOW" '.[] | select(.outside == true and any(.labels[]?; .name == $l))
+  | "outside #\(.number) https://github.com/\($r)/issues/\(.number) by \(.author.login? // "an unknown author") is labelled \($l), not dispatched: \($how)"' <<<"$issues" 2>/dev/null)
 for_owner < <(orch_ignored_prs "$prs" "$(jq -Rsc 'split("\n") | map(select(. != "") | tonumber)' <<<"$candidates")" | sed 's/^/pr-ignored /')
 unavailable=0   # candidates with an open PR closing them, given up on, answered, or found blocked
 while read -r n; do
@@ -963,16 +972,11 @@ if ((supply < route_low)); then
   # A request journaled "unlabelled" (comment posted, cloud-triage refused) never started a run: not asked.
   asked=$(awk -F'\t' -v t="$(orch_iso $((now - route_again_h * 3600)))" '$3 == "route-request" && $1 > t && $4 !~ / unlabelled=yes /{
       sub(/.*batch=/, "", $4); gsub(/,/, "\n", $4); print $4 }' "$sdir/journal.tsv" 2>/dev/null | jq -R 'tonumber? // empty' | jq -sc .) || asked='[]'
-  # Only issues we opened: on a public repository a stranger's issue must not reach a worker unattended.
-  ours=$(printf '%s\n' "$me" "${repo%%/*}" "$app" 'github-actions[bot]' | jq -R . | jq -sc .)
-  batch=$(jq -r --argjson ex "$ex_json" --argjson asked "$asked" --argjson retry "$retry" --argjson ours "$ours" \
+  batch=$(jq -r --argjson ex "$ex_json" --argjson asked "$asked" --argjson retry "$retry" \
       --argjson held "$(cut -f1 <<<"$held_by" | jq -R 'tonumber? // empty' | jq -sc .)" --slurpfile p <(printf '%s\n' "$pr_ours") '
-      # gh names an App `app/X` over GraphQL and `X[bot]` over REST; a plain user X is neither.
-      def who: (. // "") | ascii_downcase | if startswith("app/") then .[4:] + "[bot]" else . end;
-      ($ours | map(who) | map(select(. != ""))) as $ours
-      | ([$p[0][].closingIssuesReferences[]?.number] + [$p[0][] | select((.headRefName // "") | startswith("dependabot/") | not) | .body // "" | scan("(?:^|[^0-9A-Za-z_&])#([0-9]+)") | .[0] | tonumber]) as $claimed
+      ([$p[0][].closingIssuesReferences[]?.number] + [$p[0][] | select((.headRefName // "") | startswith("dependabot/") | not) | .body // "" | scan("(?:^|[^0-9A-Za-z_&])#([0-9]+)") | .[0] | tonumber]) as $claimed
       | [.[] | select(.number as $n | (($asked - $retry) + $claimed + $held) | index([$n]) | not)
-        | select((.author.login | who) as $a | $ours | index([$a])) | select((.assignees // []) == [])
+        | select(.outside == false) | select((.assignees // []) == [])
         | select(all(.labels[]?.name | ascii_downcase; . != "cloud-ready" and . != "hive-ready"
       and (startswith("needs-local:") | not) and (. as $x | $ex | index([$x]) | not))) | .number] | sort_by([(. as $n | $retry | index([$n]) != null), .]) | .[]' <<<"$issues" |
     head -n "$route_cap" | paste -sd, - || true)

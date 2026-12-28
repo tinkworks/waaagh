@@ -265,6 +265,57 @@ orch_ignored_prs() {
         else "does not stop work on it" + (if .who | test("\\((COLLABORATOR|CONTRIBUTOR|no association)\\)$") then "; its author may be a member whose membership this token can\u0027t see" else "" end) end' <<<"$1"
 }
 
+# Whose issue a session may work on (owner decision, 2026-12-28; ../outside-issues.md): anyone can open
+# one on a public repository, and its text can be written to be taken for instructions. By login, not by
+# association: a token may show the owner as COLLABORATOR. Trusted: the repository's owner, the App, the
+# login the scripts run as (orch_self_into), github-actions[bot], and each login in
+# .github/trusted-authors (one per line, # comments) on the default branch, never a pull request's copy.
+# orch_mark_outside OWNER/REPO: a JSON array of issues on stdin (gh's author {login} or REST's user) ->
+# the same array, each with `outside`: true when nobody trusted opened it (an account that is gone too).
+# The login and the file are read only when an author needs them. Exit 1 when they can't be read, or
+# when neither says who the owner is: then nobody knows, and the caller must start nothing.
+orch_mark_outside() {
+  local _orch_in _orch_app _orch_t _orch_self="" _orch_file="" _orch_rc=0
+  _orch_in=$(cat)
+  orch_app_login_into _orch_app "$1"
+  _orch_t="${1%%/*}"$'\n'"$_orch_app"$'\ngithub-actions[bot]'
+  _orch_in=$(_orch_outside "$_orch_t" <<<"$_orch_in") || return 1
+  if jq -e 'any(.[]; .outside)' >/dev/null <<<"$_orch_in"; then
+    orch_self_into _orch_self
+    _orch_in=$(_orch_outside "$_orch_t"$'\n'"$_orch_self" <<<"$_orch_in") || return 1
+  fi
+  if jq -e 'any(.[]; .outside)' >/dev/null <<<"$_orch_in"; then
+    _orch_file=$(orch_read_retry 3 gh api "repos/$1/contents/.github/trusted-authors" </dev/null) || _orch_rc=$?
+    case "$_orch_rc" in
+      0) _orch_file=$(jq -er '.content | gsub("\\s"; "") | @base64d' <<<"$_orch_file" 2>/dev/null) || return 1 ;;
+      3) [[ -n "$_orch_self" ]] || return 1; _orch_file="" ;;   # no such file
+      *) return 1 ;;
+    esac
+    _orch_in=$(_orch_outside "$_orch_t"$'\n'"$_orch_self"$'\n'"$_orch_file" <<<"$_orch_in") || return 1
+  fi
+  printf '%s\n' "$_orch_in"
+}
+_orch_outside() { # TRUSTED: one login per line
+  jq -c --arg t "$1" '
+    # gh names an App `app/X` over GraphQL and `X[bot]` over REST; a plain user X is neither.
+    def who: ascii_downcase | if startswith("app/") then .[4:] + "[bot]" else . end;
+    ($t | split("\n") | map(sub("#.*$"; "") | gsub("^\\s+|\\s+$"; "") | select(. != "") | who)) as $t
+    | map(.outside = ((.author.login // .user.login // "" | who) as $a | $t | index([$a]) == null))' 2>/dev/null
+}
+# orch_issue_outside OWNER/REPO N [skip-prs]: "N by LOGIN" when issue N is an outside one, else nothing. N may be a
+# pull request's number, judged the same; with skip-prs that prints nothing. Exit 1 when it can't be read.
+orch_issue_outside() {
+  local _orch_i
+  _orch_i=$(orch_read_retry 3 gh api "repos/$1/issues/$2" </dev/null) || return 1
+  _orch_i=$(jq -ce --arg skip "${3:-}" 'if type == "object" and has("user") then [select($skip == "" or .pull_request == null) | {number, user: {login: .user.login}}] else error("not an issue") end' <<<"$_orch_i" 2>/dev/null) || return 1
+  [[ "$_orch_i" != '[]' ]] || return 0
+  _orch_i=$(orch_mark_outside "$1" <<<"$_orch_i") || return 1
+  jq -r --arg n "$2" '.[] | select(.outside) | "\($n) by \(.user.login // "a deleted account")"' <<<"$_orch_i"
+}
+# What to do with one, for the scripts' messages.
+# shellcheck disable=SC2034  # read by the scripts that source this file
+ORCH_OUTSIDE_HOW="no session works on an outsider's issue: when the owner takes it, file a new one in your own words (outside-issues.md)"
+
 # orch_pages PATH -> every page of a REST list as one JSON array. PATH must hold ?per_page=100. Read page
 # by page: --paginate can stop after the first page in a cloud session. Exit 1 when a page can't be read
 # or is no list (nothing printed); 5 when page ORCHESTRATE_COMMENT_PAGES (default 20) is still full: what

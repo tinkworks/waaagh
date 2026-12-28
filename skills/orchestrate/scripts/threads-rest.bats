@@ -48,6 +48,7 @@ case "$1 $2" in
 esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  own_issues
   rest_wrap
   : >"$FX/calls"; : >"$FX/writes"
   write_fixtures

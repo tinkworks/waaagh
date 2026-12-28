@@ -27,6 +27,7 @@ cat "$FX/$f.json"
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   export FX PATH="$BATS_TEST_TMPDIR/bin:$PATH" ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state"
+  own_issues
   export ORCHESTRATE_NOW=1790510400 GH_READ_JITTER=0
   ST="$ORCHESTRATE_STATE_DIR/o__r"
   echo '[]' >"$FX/comments.json"
@@ -34,7 +35,7 @@ STUB
 }
 cd_() { "$SCRIPTS/cloud-dispatch.sh" "$@" --repo o/r --no-blocker-check; }   # blockers: cloud-blockers.bats
 issue() { # issue BODY [LABEL [ASSOCIATION]]
-  jq -n --arg b "$1" --arg l "${2:-}" --arg a "${3:-MEMBER}" '{number: 7, html_url: "https://github.com/o/r/issues/7", body: $b, author_association: $a, user: {login: "pal"},
+  jq -n --arg b "$1" --arg l "${2:-}" --arg a "${3:-MEMBER}" '{number: 7, html_url: "https://github.com/o/r/issues/7", body: $b, author_association: $a, user: {login: (if $a == "MEMBER" then "o" else "pal" end)},
     labels: (if $l == "" then [] else [{name: $l}] end)}' >"$FX/issue.json"
 }
 comment() { # comment ID BODY [ASSOCIATION] (appended)

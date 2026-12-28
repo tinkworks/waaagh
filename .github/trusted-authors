@@ -1,0 +1,7 @@
+# Whose issues a session may work on, and whose comments bind a worker: one GitHub login per line.
+#
+# waaagh's scripts and briefs read this file from the default branch, never from a pull request's own copy
+# (skills/orchestrate/outside-issues.md). Logins, not GitHub's author association, which can show the
+# owner as COLLABORATOR. A GitHub App's login ends in [bot], which no person's login can.
+kaeawc
+github-actions[bot]

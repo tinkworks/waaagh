@@ -207,14 +207,14 @@ bench_case triage-tick-50-open
 case_triage_tick_50_open() {
   graphql_allowed
   pr_rows 50
-  echo '[{"number":900,"labels":[]}]' >"$FX/issues.json"
+  echo '[{"number":900,"author":{"login":"o"},"labels":[]}]' >"$FX/issues.json"
   measure triage-tick-50-open "$here/triage-tick.sh" snapshot --repo o/r --branch main
 }
 bench_case triage-tick-rest-50-open
 case_triage_tick_rest_50_open() {
   graphql_refused
   pr_rows 50
-  echo '[{"number":900,"labels":[]}]' >"$FX/issues.json"
+  echo '[{"number":900,"user":{"login":"o"},"labels":[]}]' >"$FX/issues.json"
   measure triage-tick-rest-50-open "$here/triage-tick.sh" snapshot --repo o/r --branch main
 }
 # review-gate.sh check for one PR: its own reads, then with a fresh snapshot row for its head.

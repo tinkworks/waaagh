@@ -47,7 +47,7 @@ once):
 - **Competing version bumps.** A change that bumps a version or schema constant (a cache schema
   version, a migration number, a protocol version): list the other open PRs
   (`gh pr list --state open`) and grep their diffs for the same constant. When another open PR
-  also bumps it, flag it (should-fix): both are green alone, and whichever lands second needs the
+  also bumps it, flag it (p2): both are green alone, and whichever lands second needs the
   next value. Name the other PR and both values, and say which one must change after the other
   merges; `{{SCRIPTS}}/merge-sensitive.sh` holds the later PR `stale` when the constant is in
   `<state dir>/version-constants`, and keeps it `stale` after main is merged in (where the diff no
@@ -57,12 +57,48 @@ once):
 - **Every target platform.** Code under `cfg` or platform gates still compiles and is used on the
   other targets the repo builds (unused fields and imports under one `cfg` fail clippy there).
 
-Report only findings you verified by reading the exact code path: severity (blocker / should-fix /
-minor), `file:line`, the concrete failure scenario, the evidence, a one-sentence fix, and
+Report only findings you verified by reading the exact code path: priority (p1 / p2 / p3, next
+section), `file:line`, the concrete failure scenario, the evidence, a one-sentence fix, and
 `regression: yes|no` — yes when the change breaks behaviour that works on the base branch (read
-the base's code path to say so). A regression finding is always a blocker
-(`{{SCRIPTS}}/../regression-gates.md`), and so is a secret reaching a log or a policy bypass.
-Drop hunches; style and naming are out of scope; "No findings" is a valid result; at most 10.
+the base's code path to say so). Drop hunches; style and naming are out of scope; "No findings" is
+a valid result; at most 10.
+
+## What holds the pull request, and what becomes an issue
+
+Give each finding a priority by what happens to a user, not by how sure you are or how easy the fix is:
+- **p1**: lost or corrupted data; a silently wrong result; a security hole, a secret reaching a log
+  or a policy bypass; a crash or failure in normal use; a broken build or required check; not doing
+  what the issue asks, or going against an Owner decision. A regression is p1 when normal use meets
+  it. So is anything below that says "blocker".
+- **p2**: a real fault that needs unusual input, timing or setup, a regression there included; a test
+  that cannot fail; docs that mislead.
+- **p3**: everything else worth a line.
+
+Say in the finding what puts a p1 there. "It could, if" with no path that normal use takes is a p2.
+
+Then the round decides. In a cloud review `{{SCRIPTS}}/review-limits.sh round --repo {{REPO}} --pr N --sha SHA`
+prints it. In a local campaign don't run that: your prompt says so when the pull request was reviewed
+before, and at which commit; else it is review 1.
+
+| | Review 1 | Review 2 and later |
+|---|---|---|
+| Read | the whole change | only what changed since the last reviewed commit (`since=`): `git diff <since> <SHA>`, in the files the pull request changes, and whether each earlier p1 is fixed |
+| `fix-first` for | p1 and p2 | p1 only |
+| The other findings | in the review, for the one repair to take where the fix is small | filed as issues, whatever the verdict; with no p1 left it is `ship` |
+
+- Never search code you already reviewed for more in a later round. A p1 you come across there still counts.
+- An answer in a review thread that you find inadequate is a finding like any other: it holds the pull
+  request only at a priority that holds it in this round.
+- With `ship`, and in every later review, file what is left, earlier p2 and p3 findings that the repair did not take included:
+  one issue per p2, and all p3 together in one. Search the open issues for the same fault first.
+  `{{SCRIPTS}}/review-limits.sh file --repo {{REPO}} --pr N --sha SHA --priority p2 --title "<the fault>"
+  --body-file F`; F says where, what goes wrong and the smallest fix. Name the issues in your review.
+  In a local campaign you file nothing: list them, and the orchestrator does.
+- A review comment lists the findings under "Fix now", which is all a repair must do, and "Filed" (or "Take
+  if small", in review 1), and
+  has this line just above its last one, with the counts of this review:
+  `<!-- waaagh:findings p1=N p2=N p3=N -->`. For a `fix-first` that its round does not allow, or
+  without that line, `app-broker.sh status` posts nothing and says what to do (exit 6).
 
 ## Callers of changed functions (required when an input's meaning changes)
 
@@ -82,7 +118,7 @@ The inline label form (`Callers of changed functions:` or `**Callers of changed 
 Grep the whole repository for every caller of each changed function, internal ones included
 (tests, scripts, other platforms, call sites through a wrapper or a re-export), and list each one
 with whether it still passes the meaning the new code expects. A caller that passes the old meaning
-is a blocker finding with `regression: yes`. A focused brief ("check X, Y, Z") does not narrow this
+is a finding with `regression: yes`, p1 where normal use takes that call. A focused brief ("check X, Y, Z") does not narrow this
 section to the changed lines. A `ship` verdict without the section, when the meaning changed, is
 incomplete: the ledger records it as `incomplete` and the PR stays held.
 
@@ -148,7 +184,7 @@ bound or the budget.
 
 Write the findings to the findings path in your prompt, then reply in under 250 words with a
 verdict (ship / fix-first), the `input-meaning:` and `invariant-changed:` lines, each changed
-invariant, and the blocker and should-fix findings, one line each. The orchestrator records it
+invariant, and the p1 and p2 findings, one line each. The orchestrator records it
 (`{{SCRIPTS}}/review-ledger.sh record --findings <path>`): a
 `fix-first` verdict holds the PR from merging until a later review says `ship`. If the PR merged
 before you finished (its author merges on green), say so: your findings become follow-up issues.

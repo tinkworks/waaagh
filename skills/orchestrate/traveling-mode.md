@@ -117,7 +117,8 @@ request and ten workers in three minutes (#904). The order of the labels now kee
   with no merged PR since the first of them, a PR whose check still fails at the same head (its other
   repairs get 1), a PR whose review posted no status at that head. The issue's merged
   `work/<N>-auto` PR, a push or a posted status starts the count again. One count never restarts: a PR gets 6 automatic repairs in all
-  (`--repair-total`), since a repair that pushes one failing head after another is always at a new head. A label nobody took, which the
+  (`--repair-total`), since a repair that pushes one failing head after another is always at a new head, and at most 3 of them for a
+  review's fix-first alone (`--fix-first-total`). A label nobody took, which the
   stale rule removes, is no start: spent usage or a dropped event gives nothing up. The worker's label, added by hand, starts one more at any time.
 - **A worker that answers.** One that finds nothing it can do opens no PR and says why in a comment on the
   issue. That issue is not dispatched again: the pass lists it under `for the owner:` ("answered dispatch
@@ -266,6 +267,12 @@ The rule from `roles/review.md` and `review-ledger.sh` still applies: the latest
   - the description is `<verdict> <head9>: <one line>`;
   - the findings go in one PR comment, whose last line is
     `<!-- waaagh:review <head SHA> <ship|fix-first|rethink> -->`.
+- **What may hold a PR (owner, 2026-12-28).** The first review holds for p1 and p2 findings; every later one
+  reads only what changed and holds for p1 only. The rest become issues with a `priority:p2` or
+  `priority:p3` label, which triage routes, and the PR ships (`roles/review.md`). `app-broker.sh status` asks
+  `review-limits.sh check` first and sends no failure that the round doesn't allow. The limit: it goes by
+  the counts the reviewer writes, so a fault called p1 that isn't one still holds the PR. That is why three
+  fix-first repairs is the most a PR gets (`--fix-first-total`); then the owner sees it.
 - **The proof (#675).** Every cloud routine calls the broker with the same login, so being an allowed
   caller does not show that anyone reviewed. The broker posts the status only when that line is
   on the PR, in a comment by an allowed caller, with the whole SHA it is asked to post on; the
@@ -518,7 +525,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
      answers each thread with a change or a reason, and does not resolve it. Readiness here counts a thread started by someone else (a reviewer, a bot) whose last
      comment that counts is a reply from the PR's author as answered (`pr-ready.sh --answered-threads`); a
      thread the author's account started never counts, whoever replies. The PR goes READY and to
-     worker-review, which judges each answer: an inadequate one is fix-first. Such a PR merges
+     worker-review, which judges each answer: an inadequate one is a finding, fix-first if its priority holds a PR in that round. Such a PR merges
      only on an App `orchestrate/review` success newer than the newest answer (pr-ready.sh's
      `answered:<time>`, column 7); an older verdict, say from before a reply that pushed nothing,
      sends it to review again, and a newer failure is a fix-first like any other, with its own

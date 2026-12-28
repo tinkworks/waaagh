@@ -568,6 +568,26 @@ round() {
   [[ "$output" == *" repairs=2 "* ]]
 }
 
+@test "a fix-first gets three repairs in all, then the owner; a failing check still gets its own" {
+  setup_burst
+  pr 12
+  local i h
+  for i in 1 2 3 4; do
+    h=$(printf '%09x' "$((0xabc000 + i))")
+    printf '12\tSKIP\t%s\tMERGEABLE\t2\treview:fix-first\tREADY\n' "$h" >"$FX/rows"; app_status "$h" failure
+    run cyc
+    if ((i <= 3)); then [[ "$output" != *"gave up"* && "$output" == *" repairs=1 "* ]]; claim repair 12; finish repair 12; fi
+    later 3700
+  done
+  [ "$(starts repair)" -eq 3 ]
+  [[ "$output" == *"for the owner:"*"gave up repair #12 https://github.com/o/r/pull/12: 3 repairs for reviews and still a p1"* ]]
+  run cyc --fix-first-total 4 --dry-run
+  [[ "$output" == *"repair #12"* && "$output" != *"gave up"* ]]
+  printf '12\tBLOCK\t%s\tMERGEABLE\t2\tfail:lint\n' abc0000ff >"$FX/rows"
+  run cyc
+  [ "$(starts repair)" -eq 4 ]
+}
+
 @test "a held or fix-first PR whose one repair at that head changed nothing goes to the owner" {
   setup_burst
   pr 11; pr 12

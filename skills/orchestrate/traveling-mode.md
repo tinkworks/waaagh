@@ -82,7 +82,7 @@ again by hand. Each repository carries `.github/workflows/travel-sweep.yml` (`ro
 - **A new `cloud-ready` issue** ticks one open pull request that carries no worker's label, once the triage of
   every `cloud-ready` issue has ended (10 minutes at most). Issues routed within about 20 seconds share a tick. With no pull request open, the hourly pass finds the issue.
 
-A pass that adds a worker's label asks for a sweep at its end (`repository_dispatch`); so does every finished CI
+A pass that adds a worker's label asks for a sweep at its end, also when it stops early (`repository_dispatch`); so does every finished CI
 or App broker run, and a schedule of ten minutes. The schedule alone would not do: on 2026-12-25 to 2026-12-27 GitHub
 started this repository's nightly workflow 6 to 9 hours late. It has no `pull_request` or push trigger: such a run is
 a check on the pull request, which readiness would wait for, and the CI runs that a push starts already sweep.

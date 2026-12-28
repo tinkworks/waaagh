@@ -231,7 +231,17 @@ for_owner() {
     [[ $'\n'"$owner_lines" == *$'\n'"$l"$'\n'* ]] || owner_lines+=$l$'\n'
   done
 }
+# ask_sweep: once, however the pass ends, if it added a worker's label. travel-sweep.yml looks from now on whether the
+# labels were taken, and adds one again that nobody took in seven minutes: about one label event in a hundred never
+# reaches its routine. A repository without the workflow ignores this.
+asked_any=no   # a worker's label was added in this pass
+ask_sweep() {
+  [[ "$asked_any" == yes && "$dry" == no ]] || return 0
+  asked_any=no
+  gh api -X POST "repos/$repo/dispatches" -f event_type=travel-sweep >/dev/null 2>&1 </dev/null || true
+}
 finish() {
+  ask_sweep
   release
   [[ -z "$owner_lines" ]] || printf '%s' "$owner_lines" |
     sed -E "s|^(pr-ignored open PR #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|; s|^(not mergeable #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|" |
@@ -249,7 +259,6 @@ finish() {
 read_json() { orch_run gh-read.sh --json -- api "$1" 2>/dev/null; }
 # write ARGS...: a GitHub write (gh api ...), or its `would` line under --dry-run.
 write() { if [[ "$dry" == yes ]]; then say "would gh $*"; else gh "$@" >/dev/null; fi; }
-asked_any=no   # a worker's label was added in this pass
 add_label() {
   case "$2" in cloud-dispatch | cloud-repair | cloud-review | cloud-triage) asked_any=yes ;; esac
   write api -X POST "repos/$repo/issues/$1/labels" -f "labels[]=$2"
@@ -360,7 +369,7 @@ if [[ "$dry" == no ]]; then
   now=$(orch_now)
   case "$rc" in 0) ;; 4) finish lease-held ;; *) printf '%s\n' "$err" >&2; finish store-unwritable ;; esac
   leased=yes renew_at=$((lease_at + lease_renew))
-  trap release EXIT   # a pass that dies before finish
+  trap 'ask_sweep; release' EXIT   # a pass that dies before finish
   # The host may have come back while this pass waited.
   mode=$(ts mode) || { echo "travel-cycle.sh: the store could not be read" >&2; exit 3; }
   [[ "$mode" == traveling ]] || finish mode-local
@@ -1017,7 +1026,4 @@ done < <(jq -r '.[] | select((.headRefName // "") | test("^work/[0-9]+-auto")) |
 # --- 9 release -------------------------------------------------------------------------------------
 if [[ "$op" == run ]]; then journal pass "merged=$merged reviews=$reviews repairs=$repairs dispatched=$dispatched main=$main"
 else journal refill "dispatched=$dispatched supply=$supply pipeline=$pipeline target=$target${frees:+ frees=$frees} seen=$seen idle=$idle"; fi
-# travel-sweep.yml looks from now on whether the labels were taken, and adds one again that nobody took in seven
-# minutes: about one label event in a hundred never reaches its routine. A repository without the workflow ignores this.
-[[ "$asked_any" == no || "$dry" == yes ]] || gh api -X POST "repos/$repo/dispatches" -f event_type=travel-sweep >/dev/null 2>&1 || true
 finish

@@ -170,6 +170,34 @@ load travel-cycle-common
   [ "$(calls 'dispatches -f event_type=travel-sweep')" -eq 1 ]
 }
 
+@test "a pass that started a worker and then stops early still asks for one sweep (#1013)" {
+  printf '20\tREADY\t%s\tMERGEABLE\t3\t-\n' "$B40" >"$FX/rows"
+  pr 20
+  git clone -q "$T/store.git" "$T/other" 2>/dev/null
+  # Another run takes the lease right after the review label goes on.
+  cat >"$T/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "gh $*" >>"$FX/calls"
+case "$*" in *"labels[]=cloud-review"*)
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 700)) "$REAL/travel-store.sh" lease take --holder cloud-run:2 --store "$OTHER" --repo o/r >/dev/null ;; esac
+EOF
+  REAL="$SCRIPTS" OTHER="$T/other" ORCHESTRATE_LEASE_RENEW=0 run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the pass stops here: lease-lost"*"pass merged=0 reviews=1 "*"store=lease-lost" ]]
+  [ "$(calls 'labels[]=cloud-review')" -eq 1 ]
+  [ "$(calls 'dispatches -f event_type=travel-sweep')" -eq 1 ]
+}
+
+@test "a pass that asked for main's triage and then cannot read the PRs still asks for one sweep (#1013)" {
+  echo 1 >"$FX/main-rc"; echo "red ci (111)" >"$FX/health"
+  stub gh-issues.sh '[ "$1" != prs-open ] || exit 5; echo "[]"'
+  run cyc
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"main-red issue #77 runs=111"*"open PRs unreadable"* ]]
+  [ "$(calls 'dispatches -f event_type=travel-sweep')" -eq 1 ]
+  [[ "$(git -C "$T/store.git" show main:o__r/LEASE)" == "holder=none "* ]]
+}
+
 @test "the App login: tinkworks-bot[bot] on a tinkworks repository, waaagh-bot[bot] elsewhere, ORCHESTRATE_APP_LOGIN over both" {
   printf '5\tREADY\t%s\tMERGEABLE\t3\t-\t-\n' "${H40:0:9}" >"$FX/rows"
   jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-5.json"

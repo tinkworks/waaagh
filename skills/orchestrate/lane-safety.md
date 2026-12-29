@@ -182,7 +182,7 @@ needs.
   is judged as code: `xargs -I{} python3 -c 'print(f"copy {len(open("{}").read())}")'`.
 
 Refused: node's `appendFile` and `appendFileSync`; ruby's `File.delete` and `Dir.delete`, as in
-`xargs -I{} ruby -e 'File.delete("{}")'`, any `delete` in code that names `Pathname`, and `%x`; perl's `qx`. JavaScript's
+`xargs -I{} ruby -e 'File.delete("{}")'`, any `delete` in code that names `Pathname`, and `%x`; perl's `qx` and `readpipe`. JavaScript's
 `delete`, and ruby's on a string or a hash, are allowed.
 
 Still refused although it only reads:
@@ -194,7 +194,7 @@ Still refused although it only reads:
 - python: a bare `copy(x)` after `from copy import copy`, or `c.copy(x)` after `import copy as c`; a
   listed word in any string when an f-string cannot be followed (a quote in its format, a backslash or
   a comment in its braces) or the code can look a name up.
-- perl and php: a listed word anywhere, and perl's `qx` but in `$qx` and `@qx`.
+- perl and php: a listed word anywhere, and perl's `qx` and `readpipe` but as a variable (`$qx`, `@qx`).
 - any: more than 20 of the allowed uses in one piece of code.
 
 A session is "in a lane" when its working directory is inside a linked git worktree, or when

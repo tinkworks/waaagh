@@ -6296,8 +6296,9 @@ re_jstag='\$`|(^|[^A-Za-z0-9_])(zx|execa)([^A-Za-z0-9_]|$)'
 re_rbkey="([]A-Za-z0-9_)?!])\\[ *('[A-Za-z0-9_ -]+'|\"[A-Za-z0-9_ -]+\") *\\]"
 # re_rbcmd: ruby's %x and its delimiter, any character but a letter or a digit: a backquote (#1026).
 re_rbcmd='%x[^A-Za-z0-9]'
-# re_plcmd: perl's qx, a backquote too, and its delimiter (#1030). Not the variable $qx or @qx.
-re_plcmd='(^|[^A-Za-z0-9_$@])qx[^A-Za-z0-9_]'
+# re_plcmd: perl's qx, a backquote too, and its delimiter (#1030), or readpipe, the function both call,
+# which without an argument runs $_ (#1034). Not a variable: $qx, @qx, $readpipe.
+re_plcmd='(^|[^A-Za-z0-9_$@])(qx[^A-Za-z0-9_]|readpipe([^A-Za-z0-9_]|$))'
 # re_rbdel: ruby's File.delete and Dir.delete, by name or through method(:delete) and send; re_rbdelany:
 # any delete, which counts in code that names Pathname. Else a delete is a string's or a hash's.
 re_rbdel=$'(^|[^A-Za-z0-9_])(File|Dir)[ \t\r\n\035]*(\\.|::)[ \t\r\n\035]*((method|send|public_send|__send__)[^A-Za-z0-9_]+)?delete([^A-Za-z0-9_?!]|$)'

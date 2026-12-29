@@ -325,10 +325,13 @@ fn ruby_command(text: &str) -> bool {
     })
 }
 
-/// Perl's `qx(rm a)`, a backquote too, and not the variable `$qx`.
+/// Perl's `qx(rm a)`, a backquote too, or `readpipe`, the function both call, and not the variable `$qx`.
 fn perl_command(text: &str) -> bool {
     let c = Code::new(text);
-    names(&c).iter().any(|n| n.text == "qx" && !matches!(c.before(n.start), Some('$' | '@')) && c.at(n.end).is_some())
+    names(&c).iter().any(|n| {
+        let runs = n.text == "readpipe" || n.text == "qx" && c.at(n.end).is_some();
+        runs && !matches!(c.before(n.start), Some('$' | '@'))
+    })
 }
 
 /// A value, and no operator, can follow `before`. A `++` or a `}` can end a value, which a `/` divides.
@@ -802,6 +805,7 @@ mod tests {
             ("ruby", "puts 7 %x1, '%08x' % File.size('{}')"),
             ("ruby", "puts %w[a {}]"),
             ("perl", "$qx = '{}'; print $qx, @qx, qxa => 1"),
+            ("perl", "$readpipe = '{}'; print $readpipe, @readpipe, readpipes => 1"),
             ("perl", "open(F, '<', '{}'); print <F>"),
             ("perl", "open(F, '<{}'); print <F>"),
             ("php", "echo fgets(fopen('{}', 'r'));"),
@@ -825,6 +829,8 @@ mod tests {
             ("perl", "print qx(rm {})"),
             ("perl", "print qx\n(rm {})"),
             ("perl", "print 7 %qx/rm {}/"),
+            ("perl", "print readpipe('rm {}')"),
+            ("perl", "$_ = 'rm {}'; print readpipe"),
             ("perl", "open(F, '{}')"),
             ("perl", "open(F, '>', '{}')"),
             ("perl", "open(F, '+<', '{}')"),

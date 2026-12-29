@@ -410,6 +410,15 @@ each() {
   done_
 }
 
+@test "perl code under xargs: readpipe runs a command, as qx does (#1034)" {
+  local x='ls | xargs -I{}'
+  each deny "[ls-xargs-code]" "$x perl -e 'print readpipe(\"rm {}\")'" "$x perl -e 'readpipe \"rm {}\"'" "$x perl -e 'print CORE::readpipe(\"rm {}\")'" \
+    "$x perl -e '\$_ = \"rm {}\"; print readpipe'" "$x perl -e 'print \"@{[readpipe(q(rm {}))]}\"'"
+  each allow "" "$x perl -e '\$readpipe = \"{}\"; print \$readpipe'" "$x perl -e '@readpipe = (\"{}\"); print @readpipe'" \
+    "$x perl -e 'print readpipes => \"{}\"'" "$x perl -e 'print my_readpipe => \"{}\"'"
+  done_
+}
+
 @test "python code under xargs: the copy module and an f-string's text only read (#995)" {
   local x='ls | xargs -I{}'
   each allow "" "$x python3 -c \"import copy, json; d = json.load(open('{}'))\"" "$x python3 -c \"import json, copy; d = copy.deepcopy(json.load(open('{}')))\"" \

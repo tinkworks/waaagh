@@ -99,8 +99,8 @@ service and was not tried here.
 
 For waaagh's scripts:
 - **It does not answer the question asked.** #489 needs a test that replays *one* known trace,
-  the one TLC printed. These tools find a trace and then replay that, but they do not take a trace
-  as input. TLC already does the finding, against the model, in seconds.
+  the one the model checker printed. These tools find a trace and then replay that, but they do not take a trace
+  as input. tlala already does the finding, against the model, in seconds.
 - **The platform does not match.** It runs Linux containers. waaagh's lock code differs on macOS
   (bash 3.2, `ps -o lstart`, perl's `flock` on an inherited fd), and #470 and #475 were both
   Linux-only or bashcov-only. A hypervisor run would cover one platform. A bats test covers
@@ -134,7 +134,7 @@ as the counterexample harness.
 
 **Use (a), `orch_pause`, for ordering, and keep (b) for faults only.**
 
-How a TLC counterexample becomes a test:
+How a counterexample becomes a test:
 1. Give each model action that the trace switches processes at (each context switch) a pause point
    in the script, named after the action: `orch_pause lock.chk-pid` for `ChkPid` in
    `MkdirLock.tla`. A process runs freely between points, so only the actions where the trace
@@ -162,7 +162,7 @@ would hit the race.
 
 A lane that gets a new counterexample does this:
 
-1. **Print the trace.** `TLC_WORKERS=1 models/mkdir-lock/check.sh <cfg>` (any model's `.cfg`
+1. **Print the trace.** `TLALA_WORKERS=1 models/mkdir-lock/check.sh <cfg>` (any model's `.cfg`
    path works) prints one line per state: `State 13: <RcRm(1)>  pc = ...`. One worker makes the
    trace the same on every run, so the test's comment can cite step numbers.
 2. **Cut it at the context switches.** Group consecutive steps of the same process. Each place

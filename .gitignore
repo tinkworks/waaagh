@@ -3,7 +3,7 @@ scratch/
 coverage/
 coverage.log
 .tools/
-# TLC and Apalache run output
+# TLC and Apalache run output (models/mkdir-lock/check.sh runs tlala, which writes no files)
 models/**/*_TTrace_*
 models/**/states/
 models/**/_apalache-out/

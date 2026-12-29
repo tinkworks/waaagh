@@ -15,8 +15,9 @@
 #   3. models/stale-guard.sh over the range, with the range's commit messages as the PR body, so a
 #      `model-unaffected: <reason>` line in a commit message works as it does in a PR body
 #   4. models/check-all.sh --dir D --max-seconds 30 for each model directory whose covered script
-#      (models/coverage.tsv) or files changed; configurations over 30 s are left to CI. No
-#      tla2tools.jar (or no java) and no MODELS_CHECK_CMD: prints "skipped"
+#      (models/coverage.tsv) or files changed; configurations over 30 s are left to CI. The
+#      pinned tlala is downloaded once (models/tlala.sh); one that can't be downloaded, or isn't built
+#      for this platform, and no MODELS_CHECK_CMD: prints "skipped"
 #   5. dev/test.sh on the bats files of the changed scripts: X.sh in skills/orchestrate/scripts
 #      maps to X*.bats there, dev/X.sh to dev-X*.bats, models/*.sh to models.bats,
 #      skills/issue-triage/scripts/triage.py to issue-triage*.bats, and a changed .bats file runs itself
@@ -34,7 +35,7 @@
 #      WAAAGH_PREPUSH_CAP             the total cap in seconds (default 120)
 #      WAAAGH_PREPUSH_CACHE           the fingerprint cache (default <git common dir>/waaagh-prepush)
 #      WAAAGH_PREPUSH_VALIDATE_CMD    the command whose validate.sh receipt skips (default dev/test.sh)
-#      TLA2TOOLS, MODELS_CHECK_CMD    as for models/check-all.sh; BATS as for dev/test.sh
+#      TLALA, MODELS_CHECK_CMD        as for models/check-all.sh; BATS as for dev/test.sh
 # Exit: 0 passed, skipped or deferred | 1 a check failed | 2 usage
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -121,7 +122,7 @@ range_base() {
 }
 
 check_ref() {
-  local lref=$1 lsha=$2 rsha=$3 tree base src head changed f d stem model script mdir jar
+  local lref=$1 lsha=$2 rsha=$3 tree base src head changed f d stem model script mdir tlala rc
   tree=$(git -C "$root" rev-parse "$lsha^{tree}")
   echo "pre-push: $lref ${lsha:0:12} (tree ${tree:0:12})"
 
@@ -196,12 +197,18 @@ check_ref() {
   if ((${#models[@]} == 0)); then
     echo "  models: none affected"
   else
-    jar=${TLA2TOOLS:-$src/.tools/tla-1.8.0/tla2tools.jar}
-    if [[ -z "${MODELS_CHECK_CMD:-}" ]] && { [[ ! -r "$jar" ]] || ! command -v java >/dev/null 2>&1; }; then
-      skipped+=("models"); echo "  models (${models[*]}): skipped (no tla2tools.jar or no java; set TLA2TOOLS)"
+    # In the checkout's target/, so that a temporary worktree doesn't download it again.
+    tlala="" rc=0
+    if [[ -z "${MODELS_CHECK_CMD:-}" ]]; then
+      tlala=$(PINNED_DIR=${PINNED_DIR:-$root/target/tools} "$src/models/tlala.sh" 2>"$work/tlala.err") || rc=$?
+    fi
+    if ((rc == 2 || rc == 3)); then
+      skipped+=("models"); echo "  models (${models[*]}): skipped ($(tail -n 1 "$work/tlala.err"); set TLALA)"
+    elif ((rc)); then
+      failed+=("models"); sed 's/^/    /' "$work/tlala.err"; echo "  models (${models[*]}): FAIL (no tlala)"
     else
       for d in "${models[@]}"; do
-        run_step "models $d" "$src" models/check-all.sh --root "$src" --dir "$d" --max-seconds 30 --timeout "$((cap + 10))"
+        run_step "models $d" "$src" env TLALA="$tlala" models/check-all.sh --root "$src" --dir "$d" --max-seconds 30 --timeout "$((cap + 10))"
         while IFS= read -r f; do deferred+=("$f (over 30 s)"); done < <(awk '/^skip / { print $NF }' "$work/step.out")
       done
     fi

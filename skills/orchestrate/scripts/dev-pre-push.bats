@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 # dev/pre-push.sh and dev/githooks/pre-push (#642): the local pre-push check runs only what the
 # pushed range affects, under a total cap. A small repository holds copies of the real scripts, a
-# covered script with its model and suites, and a stub model checker; no java is needed.
+# covered script with its model and suites, and a stub model checker; no tlala is needed.
 
 setup() {
   BATS_TEST_TMPDIR=$(cd "$BATS_TEST_TMPDIR" && pwd -P)
@@ -10,13 +10,13 @@ setup() {
   ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/../../.." && pwd)"
   T=$BATS_TEST_TMPDIR
   export WAAAGH_PREPUSH_CACHE=$T/cache ORCHESTRATE_VALIDATE_DIR=$T/validate
-  unset WAAAGH_PREPUSH WAAAGH_PREPUSH_CAP WAAAGH_PREPUSH_VALIDATE_CMD TLA2TOOLS
+  unset WAAAGH_PREPUSH WAAAGH_PREPUSH_CAP WAAAGH_PREPUSH_VALIDATE_CMD TLALA PINNED_DIR
   R=$T/repo
   S=$R/skills/orchestrate/scripts
   mkdir -p "$R/dev/githooks" "$R/models/lock" "$R/models/other" "$S"
   cp "$ROOT/dev/pre-push.sh" "$ROOT/dev/test.sh" "$R/dev/"
   cp "$ROOT/dev/githooks/pre-push" "$R/dev/githooks/"
-  cp "$ROOT/models/check-all.sh" "$ROOT/models/stale-guard.sh" "$R/models/"
+  cp "$ROOT/models/check-all.sh" "$ROOT/models/stale-guard.sh" "$ROOT/models/tlala.sh" "$R/models/"
   local f
   for f in validate.sh fingerprint.sh excerpt.sh _lib.sh test_helper.bash; do cp "$ROOT/skills/orchestrate/scripts/$f" "$S/"; done
   printf 'models/lock\tskills/orchestrate/scripts/lock.sh\nmodels/other\tskills/orchestrate/scripts/other.sh\n' >"$R/models/coverage.tsv"
@@ -137,14 +137,45 @@ model-unaffected: test" skills/orchestrate/scripts/lock.sh
   [[ "$output" != *"passed the pre-push check before"* ]]
 }
 
-@test "no tla2tools.jar and no MODELS_CHECK_CMD: the models step prints skipped" {
+# no_tlala CODE: scripts/ci/pinned-binary.sh is a stub that finds none and exits CODE.
+no_tlala() {
   unset MODELS_CHECK_CMD
+  mkdir -p "$R/scripts/ci"
+  printf '#!/usr/bin/env bash\necho "tlala: stub says no" >&2\nexit %s\n' "$1" >"$R/scripts/ci/pinned-binary.sh"
+  chmod +x "$R/scripts/ci/pinned-binary.sh"
   commit $'lock\n\nmodel-unaffected: x' skills/orchestrate/scripts/lock.sh
-  TLA2TOOLS=$T/none.jar prepush
+}
+
+@test "no tlala to download and no MODELS_CHECK_CMD: the models step prints skipped" {
+  no_tlala 3
+  prepush
   [ "$status" -eq 0 ]
-  [[ "$output" == *"models (models/lock): skipped (no tla2tools.jar"* ]]
+  [[ "$output" == *"models (models/lock): skipped (tlala: stub says no; set TLALA)"* ]]
   [[ "$output" == *"skipped: models"* ]]
   [ ! -e "$T/checked" ]
+}
+
+@test "a tlala whose checksum is wrong, or a TLALA that isn't there, fails the push" {
+  no_tlala 1
+  prepush
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"stub says no"*"models (models/lock): FAIL (no tlala)"* ]]
+  TLALA=$T/none prepush
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"tlala not found (TLALA=$T/none)"* ]]
+}
+
+@test "the models step runs the tlala it found" {
+  no_tlala 1
+  mkdir -p "$R/models/mkdir-lock"
+  cp "$ROOT/models/mkdir-lock/check.sh" "$R/models/mkdir-lock/"
+  printf '#!/usr/bin/env bash\necho "$*" >>"%s/ran"\necho "No error has been found."\n' "$T" >"$T/tlala"
+  chmod +x "$T/tlala"
+  git -C "$R" add -A && git -C "$R" commit -q -m "the real checker"
+  TLALA=$T/tlala prepush
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"models models/lock: ok"* ]]
+  [[ "$(cat "$T/ran")" == "check --no-deadlock --config "*"/models/lock/Lock.cfg "*"/models/lock/Lock.tla" ]]
 }
 
 @test "a changed model file checks its model; an uncovered file runs nothing" {

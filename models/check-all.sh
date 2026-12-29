@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check every TLC configuration under models/ against models/expected.tsv (#487).
+# Check every TLA+ configuration under models/ against models/expected.tsv (#487).
 # Usage: check-all.sh [--tier ci|all] [--timeout SECONDS] [--root DIR] [--dir D] [--max-seconds N]
 #   --tier ci      the configurations whose tier is `ci` (default)
 #   --tier all     also the `slow` ones (a manual or occasional run)
@@ -15,12 +15,14 @@
 # `ci` or `slow`, the invariant or property a `violation` row must violate (`-` for a `pass` row),
 # the seconds one check took when measured (a whole number), a note. Lines starting with # and blank lines are skipped. A .cfg with no row, a row with no
 # .cfg, a repeated row or a malformed row is an error: nothing is run. A `violation` row passes
-# only when TLC's output says `Invariant X is violated` (or `... property X is violated`) for
+# only when the checker's output says `Invariant X is violated` (or `... property X is violated`) for
 # that X; a different one (TypeOK included) is a mismatch.
 # Env: MODELS_CHECK_CMD  the checker, called as `CMD /abs/path/to.cfg` (default models/mkdir-lock/
-#      check.sh, which needs java and TLA2TOOLS); its exit code is 0 no violation, 1 a violation
-#      found, 2 TLC could not run. Tests stub it.
-# Exit: 0 every run matched | 1 a mismatch, a TLC failure, a timeout or a table/cfg mismatch | 2 usage
+#      check.sh, which runs tlala); its exit code is 0 no violation, 1 a violation found, 2 the check
+#      could not run. Tests stub it.
+#      TLALA, TLALA_WORKERS  as for models/mkdir-lock/check.sh
+# Exit: 0 every run matched | 1 a mismatch, a check that could not run, no tlala, a timeout or a
+#   table/cfg mismatch | 2 usage
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
@@ -87,6 +89,7 @@ done <"$work/cfgs"
 for path in "${!seen[@]}"; do
   [[ -f "$root/$path" ]] || { echo "check-all.sh: models/expected.tsv names $path, which does not exist" >&2; errors=$((errors + 1)); }
 done
+((${#rows[@]})) || { echo "check-all.sh: models/expected.tsv has no row" >&2; errors=$((errors + 1)); }
 if ((errors)); then
   echo "check-all.sh: $errors problem(s) in the table or the configurations; nothing run" >&2
   exit 1
@@ -94,6 +97,12 @@ fi
 if [[ -n "$only" ]] && ! printf '%s\n' "${rows[@]}" | awk -v d="$only/" 'index($0, d) == 1 { f = 1 } END { exit !f }'; then
   echo "check-all.sh: no configuration under $only/ in models/expected.tsv" >&2
   exit 2
+fi
+
+# Once here, not once a configuration: a download that fails would be tried again for each.
+if [[ -z "${MODELS_CHECK_CMD:-}" ]]; then
+  TLALA=$("$here/tlala.sh") || { echo "check-all.sh: no tlala; nothing run" >&2; exit 1; }
+  export TLALA
 fi
 
 # Run one config in its own process group under the time limit; sets rc, and timed_out=1 on a kill.
@@ -137,7 +146,7 @@ for row in "${rows[@]}"; do
   if ((timed_out)); then
     verdict="FAIL timeout after ${timeout}s"
   elif ((rc == 2)); then
-    verdict="FAIL TLC could not run (exit 2)"
+    verdict="FAIL the check could not run (exit 2)"
   elif ((rc != want)); then
     verdict="FAIL expected $expected, checker exited $rc"
   elif [[ "$expected" == violation ]] && ! grep -Eq "(Invariant|[Pp]roperty) $rinv is violated" "$work/out"; then

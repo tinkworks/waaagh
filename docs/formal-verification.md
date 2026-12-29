@@ -6,6 +6,9 @@ piece: the directory lock of `skills/orchestrate/scripts/main-sync.sh`, modelled
 them are in [`models/README.md`](../models/README.md). The owner has since chosen TLA+ with TLC
 (#485); this write-up records the evidence.
 
+Since 2026-12-29 the models are checked with [tlala](https://github.com/tinkworks/tlala), which reads the same
+specs and configurations and gives TLC's answers without Java. What follows is the comparison as it was made, with TLC.
+
 Prior art from other agent skills (pstack's create and maintain formal verification skills,
 `statechart`, and `agent-formal-verify`), compared with waaagh's own gates, is in
 [`formal-verification-prior-art.md`](formal-verification-prior-art.md) (#484).
@@ -27,19 +30,17 @@ Checking real runs against these models (trace validation, #481) is designed in
 v1.7.4 checks the model fine, but its TLC rejects the `ALIAS` line that gives the one-line-per-step
 trace, so the models use v1.8.0.
 
-CI does not download upstream's v1.8.0: it is a rolling pre-release whose jar tlaplus rebuilds from
-master, so its checksum drifts. `.github/workflows/models.yml` downloads the same verified jar
-(sha256 `28db9aef…62d6f1b`) from the checksum-pinned pre-release `toolchain-tla2tools-1.8.0-20261206` of
-this repository and checks that sha256. To refresh it, upload a new jar to a new `toolchain-*`
-release and bump the URL and the sha256 there.
+Upstream's v1.8.0 is a rolling pre-release whose jar tlaplus rebuilds from master, so its checksum
+drifts. The jar used here is kept in this repository's pre-release `toolchain-tla2tools-1.8.0-20261206`.
+CI no longer uses it: it runs the tlala that `ci/tools.txt` pins.
 
 ## What the checkers found
 
 All three findings below are MutualExclusion violations: two processes between acquiring the
 lock and releasing it, which for main-sync.sh means two fetches and fast-forwards at once.
 
-The traces told below are the ones `TLC_WORKERS=1 check.sh <cfg>` prints. With several workers
-TLC may print a different counterexample of the same length.
+The traces told below are the ones `check.sh <cfg>` printed with TLC and one worker. With several workers,
+or with tlala, the checker may print a different counterexample of the same length.
 
 **Before #475 (SESSEE), 36 states.** The lock starts out held by a dead process. A finds it stale,
 reclaims it under the mutex and takes the lock. B, which also saw the dead holder, takes the mutex

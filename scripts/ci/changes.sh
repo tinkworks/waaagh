@@ -9,7 +9,7 @@
 # Prints and appends to $GITHUB_OUTPUT:
 #   rust=true|false     the Rust jobs' steps (ci.yml's `check`)
 #   scripts=true|false  the plugin's suites (test.yml's `scripts`)
-#   tla=true|false      TLC on the TLA+ safety configs (docs/verification.md)
+#   tla=true|false      tlala on the TLA+ safety configs (docs/verification.md)
 #   loom=true|false     the loom model tests
 #   kani=<crates>       the crates whose Kani harnesses to run (space-separated; empty: none)
 # All five come from ci-verdict.toml, through scripts/ci/verdict.sh: `ci-verdict plan` for the first

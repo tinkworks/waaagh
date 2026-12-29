@@ -6,11 +6,14 @@ traces) and #498 (checkable claims) build on. A prototype was run for it: a floc
 worker that emits events, and a trace spec over `models/mkdir-lock/FlockLock.tla` that TLC checks
 those events against. The numbers below come from that prototype.
 
+Since 2026-12-29 CI has [tlala](https://github.com/tinkworks/tlala) and no TLC jar. Its `check` reads `Json` files too, and
+`tlala trace` checks a run against a spec itself; the design below was made and measured with TLC.
+
 ## The answer in short
 
 1. **Approach: trace validation, checked by TLC** (Cirstea, Kuppe, Merz et al., 2024). The scripts
    append one JSON line per transition, and a small `Trace<Model>.tla` per model asks TLC whether
-   the log is a behaviour of the model. The tla2tools.jar that CI already pins (v1.8.0, sha256
+   the log is a behaviour of the model. The tla2tools.jar that CI pinned then (v1.8.0, sha256
    `28db9aef…62d6f1b`) bundles the `Json` module with `ndJsonDeserialize`, so this needs no new
    tool, jar or download.
 2. **Emitter: `orch_trace EVENT [KEY VALUE]...` in `_lib.sh`.** It does nothing unless

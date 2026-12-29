@@ -12,8 +12,8 @@
 #   - it is being re-run.
 # Output: per red workflow, oldest failure first, a tab-separated line
 #   red  <run id>  <conclusion>  <created at>  <workflow file>  <workflow name>
-# The name is the workflow's: a run's own can differ each time (`run-name:`), and two workflows can share one.
 # then one line: "schedules green checked=<n>" | "schedules red checked=<n> red=<n>" | "unknown <reason>"
+# The name is the workflow's: a run's own can differ each time (`run-name:`), and two workflows can share one.
 # Exit: 0 green | 1 red | 2 unknown (a list could not be read: no line says "red" then) or usage
 set -euo pipefail
 # This script's directory with no subshell or dirname process: every script start pays for it (#112).

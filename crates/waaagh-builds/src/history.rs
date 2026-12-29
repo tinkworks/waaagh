@@ -572,6 +572,16 @@ mod tests {
 
     /// The lines of a daemon before waaagh#871 mostly have `bash -c` alone; one after it writes the hash
     /// where an older daemon reads any other word.
+    /// waaagh#871: `timeout 600` was one key for all it ran, so one large run spoke for the others.
+    #[test]
+    fn a_large_run_under_a_time_limit_says_nothing_of_other_commands_under_it() {
+        let mut h = History::default();
+        h.record(script(&["timeout", "600", "just", "big"], 55_861));
+        let peak = |argv: &[&str]| h.peak(&script(argv, 0).key, 2_048);
+        assert_eq!(peak(&["timeout", "600", "just", "small"]), Peak { mb: 2_048, learned: false });
+        assert_eq!(peak(&["timeout", "60", "just", "big"]), Peak { mb: 67_034, learned: true });
+    }
+
     #[test]
     fn older_lines_teach_new_scripts_and_newer_lines_read_as_older_ones() {
         let old = r#"{"key":{"repo":"o/r","tool":"generic","kind":"other","argv":["bash","-c"],"cold":false},"wall_s":5.0,"cpu_s":9.0,"peak_rss_mb":4000,"peak_parallelism":2.0,"cores":4,"exit_code":0}"#;

@@ -4,6 +4,8 @@
 
 #[path = "e2e/build.rs"]
 mod build;
+#[path = "e2e/lane.rs"]
+mod lane;
 
 use serde_json::Value;
 use std::net::SocketAddr;

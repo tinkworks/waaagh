@@ -38,8 +38,9 @@ and a verdict anywhere else does not hold the PR.
    cloud repairs go to their engine as above, with the `red:` note as the findings; a local one is
    the PR doctor's CI step (`roles/pr-doctor.md`). It is not a review, so shepherd.sh never takes
    its head as the reviewed head.
-4. `follow-up` (the PR merged while its verdict was fix-first or rethink): file each blocker and
-   should-fix finding as a follow-up issue, a serious one (a policy or admission bypass) at once to
+4. `follow-up` (the PR merged while its verdict was fix-first or rethink): file each p1 and
+   p2 finding as a follow-up issue, with the line `Fixes-PR: {{REPO}}#N` alone in its body
+   (`{{SCRIPTS}}/../forward-fix.md`), a serious one (a policy or admission bypass) at once to
    a lane; then `"{{SCRIPTS}}/shepherd.sh" followed --repo {{REPO}} --pr N --issue M`. A
    `wait ... merged-mid-review` PR becomes a `follow-up` once its verdict is recorded.
 5. A new Hive or cloud PR: `"{{SCRIPTS}}/shepherd.sh" engine --repo {{REPO}} --pr N --engine

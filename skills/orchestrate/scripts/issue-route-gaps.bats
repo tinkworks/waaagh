@@ -24,6 +24,7 @@ case "$*" in
 esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  own_issues
 }
 
 @test "labels that cannot be read: exit 4 and nothing created" {

@@ -39,6 +39,10 @@ CFG
   unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
 }
 hermetic_git
+# A test's own `sort` is in byte order, so an expected list doesn't depend on the host's locale (#883):
+# under a UTF-8 one, sort ignores case and punctuation. Only the test process gets this: the scripts
+# it runs, and stubs, keep the host's locale, so one that depends on it still fails there.
+sort() { LC_ALL=C command sort "$@"; }
 # gh-read.sh in tests: log waits instead of sleeping, no jitter.
 export GH_READ_FAKE_SLEEP=1 GH_READ_JITTER=0
 # No suite reads or writes the user's real state directory (#292): _lib.sh falls back to
@@ -274,6 +278,34 @@ STUB
 }
 gh_route() { printf '%s\t%s\n' "$1" "$2" >>"$FX/routes.tsv"; }
 gh_routes() { cat >"$FX/routes.sh"; }
+# own_issues: wraps the gh stub on PATH, so an issue whose fixture names no author is the repository
+# owner's (orch_mark_outside in _lib.sh lets no other start work). It fills the author into `gh issue
+# list`'s answers and the user into REST's `issues/N`, and answers the latter itself when the stub has no
+# route for it. Call it after the stub is written; outside-issues.bats tests the rule itself.
+own_issues() {
+  local g
+  g=$(command -v gh)
+  cp "$g" "$g.unowned"   # not mv: a suite may stub that
+  { stub_shebang; cat <<'STUB'; } >"$g"
+u="$0.unowned" rc=0
+case "$*" in
+  "issue list "*author*)
+    o=$*; o=${o#*--repo }; o=${o%%/*}
+    out=$("$u" "$@") || exit $?
+    jq -c --arg o "$o" 'map(if has("author") then . else .author = {login: $o} end)' <<<"$out" ;;
+  "api repos/"*"/issues/"*)
+    o=${2#repos/}; o=${o%%/*}; n=${2##*/issues/}
+    case "$n" in *[!0-9]*) exec "$u" "$@" ;; esac
+    out=$("$u" "$@" 2>/dev/null) || rc=$?
+    if [ "$rc" = 0 ] && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$out"; then
+      jq -c --arg o "$o" 'if has("user") then . else .user = {login: $o} end' <<<"$out"
+    elif [ "$rc" = 0 ] || [ "$rc" = 9 ]; then printf '{"number": %s, "state": "open", "user": {"login": "%s"}}\n' "$n" "$o"
+    else exec "$u" "$@"; fi ;;
+  *) exec "$u" "$@" ;;
+esac
+STUB
+  chmod +x "$g"
+}
 # --- triage-tick.sh snapshot lines ----------------------------------------------------------
 # Tests name the snapshot lines they check instead of counting or indexing them (#201, #225), so a
 # new snapshot line needs no edit to any suite. The order is the one triage-tick.sh's header

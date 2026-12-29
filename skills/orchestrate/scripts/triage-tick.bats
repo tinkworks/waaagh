@@ -27,6 +27,7 @@ case "$*" in
 esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  own_issues
   cat >"$BATS_TEST_TMPDIR/bin/classify" <<'STUB'
 #!/usr/bin/env bash
 # classify --repo R --run ID -> the verdict written for that run id

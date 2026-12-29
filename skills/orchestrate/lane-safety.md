@@ -39,8 +39,9 @@ ownership (`scripts/device-lock.sh`, SKILL.md "Isolation and ownership").
    emu kill`; and `xcrun simctl shutdown <your udid>`. A liveness probe (`kill -0 PID`) is no kill.
    `rm [-rf] PATH... 2>/dev/null` may be quiet too (#569): stderr its only redirect, the `rm` at the
    top level (no `&`, xargs, pipe or wrapper), every PATH literal and absolute or `~/` (no variable,
-   brace, or glob except in its last part), and strictly below a temp dir, the state root or a
-   `$WAAAGH_QUIET_RM_OK` entry, or at least one level below a lane worktree root.
+   brace, or glob except in its last part), and strictly below a temp dir (in `/var/folders`, a
+   user's own `T`), the state root or a `$WAAAGH_QUIET_RM_OK` entry, or at least one level below a
+   registered lane's worktree root, its `.git` apart (#768).
 7. **Never change the orchestrator's checkout (`{{FORBIDDEN}}`).** A lane subagent starts in the
    orchestrator's working directory. You may read there; never edit, check out, pull, commit,
    stash or build there. Your first write is in your own worktree.
@@ -107,7 +108,7 @@ answers:
 | a script a shell reads from stdin (#594): `sh <<E`, `bash -s <<<'...'`, `sh /dev/stdin`, `source /dev/stdin <<<...`, also `0<<E`; a heredoc with a quoted delimiter, or with no backslash, backquote or expansion the hook cannot spell out, and a here-string with none, is judged as the script (as `eval` for `source` and `.`, whose `cd` moves the cwd) | as that script | as that script |
 | the same script from a heredoc or here-string holding such an expansion (`bash <<<"$X"`), a pipe (`curl ... \| sh`, `... \| bash -s`, `... \| (true; sh)`, a command substitution in a piped command), or a process substitution (`sh <(...)`, `. <(...)`, `source <(...)`, `sh < <(...)`); the script `xargs` hands a shell from its input (`... \| xargs -0 sh -c`, `... \| xargs -I{} sh -c '{}'`, any `sh -c` script whose command word is the input: also `"$@"` in a function the script defines, whose arguments the hook does not follow, and in `(( ))` or `[[ ]]` under `sh` or `dash`, which may run them as commands; input that is data, in an array, a `case` pattern, `$(( ))` or bash's `(( ))` and `[[ ]]`, is not refused; a word written on the line after the script (`... \| xargs sh -c '"$0" "$1"' ./tool`) is judged as the command instead, one past them (`... \| xargs sh -c '"$1"' ./tool`) is the input, as are `$1` and up and `$@` where the script uses `shift`, `set` with operands, a function or a heredoc); and a program `python`, `node`, `perl`, `ruby` or `php` reads from a pipe or process substitution (`... \| python3`, `... \| node -`, `... \| php -- ARGS`) or takes from `xargs` after its code option (`... \| xargs python3 -c`) (#890): one given a script, a module or code on the line (`... \| python3 x.py`, `... \| python3 -c '...'`) reads data there, a `<(...)` after `-` is only a file name (`python3 - <(...) < x.py`), and a syntax check (`php -l`, `ruby -c`, `node --check`; not `perl -c`, which runs `BEGIN` blocks) runs nothing. A script file (`sh x.sh`, `sh < x.sh`, `python3 - < x.py`) and an interpreter's heredoc are not read, as before | ask | deny |
 | a `-c` script (`sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`; also under `find -exec`, `xargs`, `watch`) or `eval` word holding an expansion the hook cannot spell out (`sh -c "$X"`, `bash -c "$(curl ...)"`, `sh -c "rm $X"`, `` eval "`cat f`" ``; not `$HOME`, `$PWD`, `$TMPDIR`, `$$`, `$?`, `$#`, `$!`, `$-`, nor the inner shell's own `'$1'`), which the shell runs as code (#594) | ask | deny |
-| `eval "$(CMD ...)"` (or `` eval `CMD` ``) where the substitution is one simple command of a known environment setup (`ssh-agent`, `gpg-agent`, `keychain`, `brew` (`shellenv`), `direnv`, `pyenv`, `rbenv`, `nodenv`, `goenv`, `jenv`, `plenv`, `fnm`, `mise`, `rtx`, `zoxide`, `starship`, `opam`, `conda`, `dircolors`, `luarocks`, `path_helper`) and nothing on the line writes or deletes: its output is unseen code, but these print environment settings (#594 decision) | allow | allow |
+| `eval "$(CMD ...)"` (or `` eval `CMD` ``) where the substitution is one simple command of a known environment setup (`ssh-agent`, `gpg-agent`, `keychain`, `brew` (`shellenv`), `direnv`, `pyenv`, `rbenv`, `nodenv`, `goenv`, `jenv`, `plenv`, `fnm`, `mise`, `rtx`, `zoxide`, `starship`, `opam`, `conda`, `dircolors`, `luarocks`, `path_helper`), in its setup form only (`ssh-agent` with no command, `brew shellenv`, `pyenv init`; #768), and nothing on the line writes or deletes: its output is unseen code, but these print environment settings (#594 decision) | allow | allow |
 | the same with a write or deletion anywhere on the line (`eval "$(ssh-agent -s)"; rm -rf build`): the unseen code can move the cwd or set the variables and functions the rest of the line uses; any other `eval "$(CMD)"` (`eval "$(echo rm -rf ~)"`, `eval "$(curl ...)"`) | ask | deny |
 | a script nested more than 3 levels deep (`sh -c 'sh -c "sh -c \"sh -c ...\""'`), which the hook does not follow (#594) | ask | deny |
 | `find -exec ... sh -c SCRIPT` whose SCRIPT runs `cd` (#594): a relative start is spelled as typed, so a match after the `cd` resolves from where it leads (`find . -exec sh -c 'cd /; rm -rf "$1"' sh {} \;` deletes `/MATCH`); with a `cd` to anywhere but a match (`cd "$1"`, `cd {}`) before a deletion or move, what lies below that directory is more than the hook judges; under `-execdir`/`-okdir` a `cd` leaves the match's directory | as judged; ask | as judged (deny outside the lane); ask |
@@ -153,16 +154,92 @@ environment setup. A command named by an expansion the hook cannot spell out (`$
 judged as `ls` unless IFS is set on the line, and `command -v` stays a lookup. Under xargs in a
 lane, `chmod/chown -R`, `tar -C {}` and `git -C {} reset --hard` are refused.
 
+**Also judged (#768).** Under xargs in a lane, an output, destination or link name that starts with
+the input is refused: `xargs -I{} curl -o {} URL`, `xargs sort -o`, `xargs -I{} unzip a.zip -d {}`,
+`xargs -I{} cp -R src {}`; `xargs -I{} cp {} build/` stays allowed, as does a literal directory before
+the input. The input as the command, whole or in its name (`xargs -I{} /bin/{} -rf x`, `xargs sudo`),
+or inside `-c` code that writes or deletes is refused; code that only reads it is allowed, an `open` by its mode: `xargs -I{} python3 -c "open('{}').read()"` is allowed, `xargs -I{} python3 -c "open('{}', 'w')"` is refused, as is a mode that is no literal, ruby's bare `open` and an `open` the hook does not know. Any other name counts when it is a whole one that writes (`remove`, not `removesuffix`), and not inside a python string (`compile(x, y, 'exec')`), unless the code can look a name up (`getattr`). git is judged after a `cd` to the input or to a
+name `read` filled (`while read d; do git -C "$d" reset --hard; done`); `xargs -I{} git -C {} reset --soft`
+is allowed, and so are listings and dry runs (`stash list`, `worktree list`, `submodule status` and `summary`, `clean -n`, `apply --check`, `rebase --show-current-patch`): `while read d; do git -C "$d" stash list; done`. In a lane, git reset --hard, checkout, restore, switch and stash whose git dir sends them to a
+work tree outside it are denied (a `core.worktree` git ignores, as in a linked worktree of a submodule, is not judged). A git clean or one of those after a `.git` or a `core.worktree` written
+on the same line is refused: `git config core.worktree ../x; git clean -fdx`.
+A git alias is looked up in the line's earlier `git config` and in the saved config, and followed through
+other aliases: `git config alias.x '!rm -rf ~'; git x` is denied. A shell with no script reads the stdin
+of the group, loop, `sh -c`, `exec` or function around it: `{ sh; } <<<'rm -rf ~'` is denied. A command
+word made by braces is judged (`{rm,-rf,~}`), zsh's `=rm -rf ~` as `rm`, and one named by a glob
+(`/bin/r? -rf x`) is refused, but not in arithmetic (`(( a*100/b > 90 ))`), unless `sh` runs it: dash reads `(( ))` as subshells, nor as the rest of a pattern: `[[ $b =~ ^(work|fix)/[0-9]+ ]]`, or `grep -n foo @(a|b)/*.rs -l` for a plain command that runs none of its operands. A function body or a `case` branch starts a command, so a `[[ ]]` there is a pattern too: `is_work() { [[ $1 =~ ^(work|fix)/[0-9]+ ]]; }`. A silenced group, loop, `sh -c` or `eval`, or a line after
+`exec 2>/dev/null`, silences what it runs: `{ rm -rf ~/y; } 2>/dev/null` is asked, and so is a kill by pidfile there, which alone may be quiet.
+
+Left as they are (#768): a literal `curl -o`, `sort -o` or `unzip -d` path is not judged, under xargs or
+not; nor is `git -C DIR reset --hard` for a DIR it names outside the lane, but under a forbidden root.
+A shell completion (`source <(kubectl completion bash)`) stays refused: its output is code no lane
+needs.
+
+**Code under xargs, by language (#995).** What only reads its input is allowed:
+- node: a template literal, and `.exec(` on a regular expression literal: `xargs -I{} node -p '/v(\d+)/.exec("{}")[1]'`.
+- ruby: a lookup by one quoted key: `xargs -I{} ruby -rjson -e 'puts JSON.parse(File.read("{}"))["system"]'`.
+- python: `import copy`, its `copy.copy` and `copy.deepcopy`, and the text of an f-string, whose `{...}`
+  is judged as code: `xargs -I{} python3 -c 'print(f"copy {len(open("{}").read())}")'`.
+
+Refused: node's `appendFile` and `appendFileSync`; ruby's `File.delete` and `Dir.delete`, as in
+`xargs -I{} ruby -e 'File.delete("{}")'`, and any `delete` in code that names `Pathname`. JavaScript's
+`delete`, and ruby's on a string or a hash, are allowed.
+
+Still refused although it only reads:
+- node: `.exec(` on a regular expression in a variable (`re.exec(s)`), or on a literal in code that
+  holds `/*`; a listed word in a string or a template's text; a template literal right after a `$`, or
+  in code that names `zx` or `execa`.
+- ruby: a listed word in any other string or symbol (`fetch("system")`, `h[:system]`); a string's
+  `delete` in code that names `Pathname`; backquotes.
+- python: a bare `copy(x)` after `from copy import copy`, or `c.copy(x)` after `import copy as c`; a
+  listed word in any string when an f-string cannot be followed (a quote in its format, a backslash or
+  a comment in its braces) or the code can look a name up.
+- perl and php: a listed word anywhere.
+- any: more than 20 of the allowed uses in one piece of code.
+
 A session is "in a lane" when its working directory is inside a linked git worktree, or when
 `WAAAGH_LANE_ROOT` names the lane root. The "In a lane" denials bind a **known lane**: a subagent's
 call (the payload carries `agent_id`), a session with `WAAAGH_LANE_ROOT` set, or a worktree with an
 `active` row in a `lanes.tsv` under the state root (`lane-claim.sh add`). Any other linked worktree
 is the owner's own session (the Claude desktop app runs every session in one), so the same rules
 **ask** there instead: the owner approves or declines in the permission prompt. Register every lane
-with `lane-claim.sh add` before it starts, or its out-of-worktree writes reach the owner as prompts
-rather than denials. A write to `~/.claude/skills/`, `~/.claude/commands/` or `~/.claude/agents/`
+with `lane-claim.sh add` before it starts, or its out-of-worktree writes are judged as the owner's:
+asked about, or left to the permission mode in a plain place. A write to `~/.claude/skills/`, `~/.claude/commands/` or `~/.claude/agents/`
 (user-level skills, commands, agents; #453) is **allowed** in the owner's own session and
-**denied** in a known lane; `rm` there is judged as before. Temp dirs are `/tmp`, `/private/tmp`,
+**denied** in a known lane; `rm` there is judged as before.
+
+**The owner's shell writes are judged by what is at the path**, not by whether it is in the worktree:
+a write to a plain place gets no decision, so the permission mode you chose decides (in auto mode its
+classifier, which an `ask` from a hook skips). It still **asks** for:
+
+- a path outside `$HOME`, and one that `xargs` hands to a tool that writes it;
+- a folder that exists, when the files written in it are not surely named: a copy of `.` or of a glob, one
+  with an option that is not a plain flag (`-S` takes a value in GNU's `cp` and none on a Mac) or an
+  expansion the hook cannot spell out, `rsync`, a `find` that edits below it. Of any other copy, the file it makes there is judged;
+- a relative path, when the command changes directory more than once, or in a loop or a function: which
+  directory it is written in is not sure. An absolute path is;
+- a link to a path the hook cannot spell out, which a later command could write through;
+- a file with a second name (a hard link), which can be a dotfile;
+- a hidden entry of `$HOME` (`~/.ssh`, `~/.zshrc`, `~/.config`) but `~/.cache`; `~/Library` but `Caches`,
+  `Logs` and Claude's `side-session-notes`; every other protected root;
+- a file directly in `~/.claude`, the folders Claude Code itself keeps there (`plugins`, `hooks`,
+  `rules`, `projects`, ...), and in any other folder there a file that is already executable or has no extension; so
+  notes in a triage folder there are plain;
+- any git directory, bare ones too, and this repository's other checkouts: the main one, the lanes'
+  worktrees and its jj workspaces.
+
+A link is judged by where it leads. Another repository's checkout is plain. **Left to the permission
+mode**, so not caught here: files that run or are read later and lie in a plain place, such as a
+dotfiles folder that `~/.zshrc` links to, `~/bin`, or another repository's `.env`, `.envrc` and
+`.claude/settings.json`; a link the same command copied there first; a repository or worktree the same
+command made there; a script it makes executable, as with a mode given to install; a path the hook cannot spell out, such as
+one from a variable set to a command's output or to `${X:-Y}`; and the campaign files below
+`~/.claude/orchestrate`, `lanes.tsv` among them, which orchestrators write. Deletions are judged as before, but what overwrites a file is a write: `truncate`,
+`shred` without `-u`, and a move or a forced link onto one. Why: from 2026-12-20 to 27 on the owner's Mac,
+1,032 of the hook's 1,548 asks were these writes, most of them lines added to a worklog and few to a whole folder. So many
+questions are approved unread, and then the ones that matter are too (`lane-safety-owner.bats`).
+
+Temp dirs are `/tmp`, `/private/tmp`,
 `/var/folders` and
 `$TMPDIR` (`WAAAGH_LANE_TEMP` overrides); `WAAAGH_LANE_ALLOW` adds roots (colon-separated).
 The hook follows `cd` the way the shell does: `..` in a `cd` argument is applied by text against
@@ -353,18 +430,18 @@ or rename an id.
 | `ls-adb-kill-server` | deny | adb kill-server |
 | `ls-adb-emu-kill` | deny | adb emu kill without -s |
 | `ls-control-chars` | deny | the command holds the hook's internal mark bytes |
-| `ls-silenced` | ask | a destructive command silenced to /dev/null; the reason names the rewrite |
+| `ls-silenced` | ask | a destructive command silenced to /dev/null, itself or by the group or shell around it; the reason names the rewrite |
 | `ls-backgrounded` | ask | a destructive command backgrounded with & |
-| `ls-xargs-code` | refuse | xargs running its input as code: sh -c or python3 -c with no script, or a script whose command word is the input |
+| `ls-xargs-code` | refuse | xargs running its input as code: sh -c or python3 -c with no script, a command word that is or holds the input, or -c code that writes or deletes and holds it |
 | `ls-xargs-rm-r` | deny | xargs rm -r |
 | `ls-xargs-delete` | refuse | xargs rm, unlink, rmdir, shred, rsync --delete, or an xargs/find script deleting its input; `xargs -I% find . -name % -delete` is `ls-rm-lane-root`, as a `*` in the input empties the lane |
 | `ls-read-delete` | refuse | rm, unlink or rmdir of a name that read, mapfile or a for loop over `$(...)` fills |
 | `ls-ln-again` | refuse | ln in a loop or under xargs -I, with a changing target and one link name, which the next run follows; a target of only the shell's PID and name characters, a lock, does not change; an earlier `mkdir` of that name in the same subshell is not read, so write `NAME/` |
-| `ls-xargs-write` | lane | xargs tee, truncate, dd, or another write of its input's paths |
+| `ls-xargs-write` | lane | xargs tee, truncate, dd, curl -o, cp to its input, or another write of its input's paths |
 | `ls-xargs-move` | refuse | xargs mv |
 | `ls-xargs-recursive` | lane | xargs chmod/chown/chgrp/chflags -R |
 | `ls-xargs-tar` | lane | xargs tar -C on its input |
-| `ls-xargs-git` | lane | xargs git rewriting a tree named by its input |
+| `ls-xargs-git` | lane | git rewriting a tree named by xargs's input or by a name read fills |
 | `ls-xargs-repl` | refuse | xargs -I with a replace string other than {} under sh -c |
 | `ls-xargs-sh-inword` | refuse | xargs sh -c whose script holds the input inside a longer word |
 | `ls-xargs-sh-pass` | refuse | xargs sh -c passing the input on through another expansion |
@@ -383,8 +460,8 @@ or rename an id.
 | `ls-heredoc` | refuse | a heredoc whose delimiter or body the hook cannot read as every shell does |
 | `ls-subst` | refuse | text not every shell reads alike |
 | `ls-unspelled` | refuse | a -c, eval, watch, parallel, mise or git-alias script holding an expansion the hook cannot spell out |
-| `ls-cmd-expansion` | refuse | a command, or a word of find or fd that may be an action, named by an expansion the hook cannot spell out |
-| `ls-unseen-setup` | refuse | eval "$(SETUP)" on a line that also writes or deletes |
+| `ls-cmd-expansion` | refuse | a command, or a word of find or fd that may be an action, named by an expansion or a glob the hook cannot spell out |
+| `ls-unseen-setup` | refuse | eval "$(SETUP)" on a line that also writes, deletes, or runs git reset --hard, git checkout -- or chmod -R |
 | `ls-eval-subst` | refuse | eval of a command's output |
 | `ls-stdin-expansion` | refuse | a shell reading a heredoc or here-string with an unseen expansion |
 | `ls-stdin-procsub` | refuse | a shell reading a process substitution |
@@ -395,8 +472,8 @@ or rename an id.
 | `ls-mise-opt` | refuse | a mise/rtx option the hook does not know, --cd, or no -- |
 | `ls-direnv` | refuse | direnv exec without a judgeable directory or command |
 | `ls-git-env-append` | refuse | GIT_WORK_TREE+= or GIT_DIR+= |
-| `ls-git-common-dir` | refuse | git clean with GIT_COMMON_DIR and no work tree given |
-| `ls-git-clean-tree` | refuse | git clean whose work tree the hook cannot tell |
+| `ls-git-common-dir` | refuse | git clean, or in a lane git reset --hard and the like, with GIT_COMMON_DIR and no work tree given |
+| `ls-git-clean-tree` | refuse | git clean, or in a lane git reset --hard and the like, whose work tree the hook cannot tell |
 | `ls-git-alias-env` | refuse | a git alias set from the environment |
 | `ls-git-alias-dir` | refuse | a ! git alias whose directory the hook cannot tell |
 | `ls-parallel-dir` | refuse | GNU parallel running in another directory |
@@ -449,6 +526,9 @@ count. `dev/lane-safety-ast-diff.sh` compares that with `shfmt --to-json` over
 `testdata/lane-safety/ast-cases.tsv` and the corpus (#639): a word split, joined or quoted
 differently, a parenthesis in quotes, or a `$NAME` the hook will not expand though shfmt finds `NAME`
 only in its assignment (the false asks #646 fixed; `--rev cd46b4f` shows them) is a finding.
+The corpus's `<lane>`, `<checkout>` and `<nl>` are read as its replay reads them. Where the hook
+counts `NAME` in quoted data on purpose (an assignment's value, `$_`, a quoted command word), the
+count is skipped and shown as `strict-count` in the summary.
 `dev-lane-safety-ast-diff.bats` runs it on every pull request with a pinned shfmt; locally shfmt is
 optional, and the check is skipped with a notice without it.
 
@@ -458,3 +538,49 @@ Device setup and cleanup involve improvised destructive commands. An agent that 
 emulators, AVDs or simulators runs on a stronger model: **Sonnet over Haiku** (or Opus; see the
 model table in `subagent-hygiene.md`). Haiku stays fine for roles that only read or run fixed
 scripts.
+
+## The Rust hook and the deletion guard (opt-in)
+
+`WAAAGH_LANE_HOOK=rust` makes `lane-safety-hook.sh` ask the `waaagh` binary (`waaagh lane hook`, from
+`$WAAAGH_LANE_BIN` or `PATH`) in place of `lane-safety.sh`, with the same self-check, limits and
+fail-closed answer. Without a binary the script judges. The rules are the same but not every answer:
+`testdata/lane-safety/rust-differs.txt` lists each row of the corpus it decides otherwise, and CI fails
+on one that is not there (`dev/lane-safety-rust.sh`). Most are variables the script refuses to follow
+and the binary follows; the rest are commands that cannot be read.
+
+- **The reader is strict** (`crates/waaagh-lane/src/shell.rs`): it reads the shell that agents write
+  and reports everything else as unread. It never guesses.
+- **In a lane or a subagent** an unread command is refused, as before.
+- **In the owner's own session** (macOS) it is not asked about. It runs as `waaagh lane guard 'COMMAND'`,
+  under a sandbox profile the kernel applies to the command and all it starts:
+  - `rm`, `mv`, `find` and the shells delete only in the worktree, the temp dirs, the state root and
+    `$WAAAGH_LANE_ALLOW`. A refused deletion says `Operation not permitted`. Other programs still replace their own files.
+  - Nothing removes or renames a protected root, a folder on the way to one, or the worktree itself.
+  - Shells and their writing tools write no hidden entry of `$HOME`, no protected root and not the main checkout.
+  - `pkill` and `killall` reach only what the command started. It does not hold `kill`, `git clean` or a disk device,
+    so an unread command that names one is asked about.
+
+  The hook gives no decision then, so the permission mode still judges the changed command.
+- **A question is one sentence**, first in the box, such as "Deletes ~/photos (312 files)." A command over 60 characters
+  or one line waits in a private file, and `eval "$(waaagh lane take CODE)"` stands for it; `waaagh lane show CODE` prints it
+  ([alert-model.md](../../docs/alert-model.md)).
+- **A command that names the guard itself** (`waaagh lane guard 'COMMAND'`) is judged by the command in it. After
+  a `cd` out of the worktree or a change to a variable the guard reads (`$HOME`, `$PATH`, `$WAAAGH_*`) it is asked about.
+- **The hook's own records** (the `lane-safety` folder of the state root: questions, answers, the model) are the owner's: a shell
+  write or deletion there asks (from a worktree also of a folder that holds it), an edit tool is refused, and marking an answer from a shell asks too.
+- **Still asked:** a deletion or write outside the worktree the hook can name, a silenced or
+  backgrounded deletion or kill, code from a pipe or a command's output, and an unread command that
+  names a device, Simulator, `curl`, `wget` or a tool with a sandbox of its own (`swift build`,
+  `xcodebuild`, `bazel`): sandboxes do not nest.
+
+- **A kill beside a process search** in one command needs a number, `$!`, or `$(cat FILE)` when nothing the command writes may hold the search: by an array, a function
+  or an expansion the hook does not follow what the search found.
+
+Not seen: a write to a path the hook cannot spell out, which passes as it does in the script. That is a variable the
+command never sets, an array, a function's operand, `$(...)` in the path, braces with one of these in them, or an expansion that changes a value. What a plain
+assignment or a `for` list gives a variable is judged, up to 32 texts.
+
+What the guard does not do: it knows deletion tools by their file, so a copy of `rm` under another
+name, or a program that deletes with its own code (`python -c`), is not held to the worktree, only
+kept from the protected roots' own names. It stops mistakes, not an attacker. `WAAAGH_LANE_GUARD=off`
+asks instead. `waaagh lane guard --profile` prints the profile.

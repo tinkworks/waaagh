@@ -10,7 +10,9 @@ build there. Your first write is in the lane worktree.
 
 Your prompt gives: the lane worktree (already at current `origin/{{BASE}}`), the issue text as a
 file path, the files in scope, the files owned by other lanes, and a line `Decision: <id>` for each
-owner decision the issue follows from (repeat it in your report: it goes in the pull request's body). You run on Sonnet for routine,
+owner decision the issue follows from (repeat it in your report: it goes in the pull request's body). When the
+work fixes or reverts a merged pull request, report that line too: `Fixes-PR: OWNER/REPO#N` or
+`Reverts: OWNER/REPO#N` (`{{SCRIPTS}}/../forward-fix.md`). You run on Sonnet for routine,
 fully specified work and on Opus for judgment work; the orchestrator chose the model.
 
 ## Before you start

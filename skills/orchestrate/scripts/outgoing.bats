@@ -12,6 +12,7 @@ setup() {
   printf '#!/usr/bin/env bash\necho "unexpected gh call: $*" >&2; exit 9\n' >"$BATS_TEST_TMPDIR/bin/gh"
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  own_issues
   # Put together here, so that no scanner takes this file for a leak.
   KEY="ghp_$(printf 'aB3d%.0s' 1 2 3 4 5 6 7 8 9)"
   MARK="[ERK:github-pat:0a1b2c3d]"

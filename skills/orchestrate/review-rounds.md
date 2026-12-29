@@ -36,7 +36,7 @@ circle (nit) and purple circle (pre-existing), the word "(optional)", or a
 - A cloud repair session cannot resolve (`thread-resolution.md`): it replies
   `Optional, not fixed: <reason>` with the last line `<!-- waaagh:answer -->`. `thread-sweep.sh` counts that reply on an optional thread as
   answered (`declined`), so the PR is `resolve-now` and the orchestrator resolves it.
-- A regression the PR itself introduces is never optional, whatever its marker
+- A p1 regression the PR itself introduces is never optional, whatever its marker
   (`regression-gates.md`).
 
 ## 3. Re-review only the delta, at once
@@ -50,6 +50,10 @@ does not invalidate it (`orch_review_covers`, #210). When the new head only merg
 hand (a conflict resolution), `review-ledger.sh delta --pr N` says how far the PR's own patch
 moved: `same` reship, `small <n>` a delta review of its interdiff (`roles/review.md`), `large` a
 full review.
+
+From the second review on only a p1 holds the PR, and the other findings become issues
+(`roles/review.md`, "What holds the pull request"). In a cloud review `review-limits.sh` prints the round and files the
+issues; in a local campaign the review prompt says that the PR was reviewed before, and at which commit. The script also stops an `orchestrate/review` failure that the round doesn't allow.
 
 ## 4. A round counter in the tick
 

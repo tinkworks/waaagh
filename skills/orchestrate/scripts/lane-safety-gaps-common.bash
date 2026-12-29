@@ -26,9 +26,10 @@ payload() { jq -cn --arg c "$1" --arg d "$2" '{tool_name: "Bash", tool_input: {c
 
 # expect VERDICT CMD [CWD] [REASON]: VERDICT is allow|deny|ask. Mismatches are collected in $FAILS,
 # so one table reports every failing row at once (done_ asserts there were none).
+# HOOK_BASH: the bash that runs the hook, when not the one its first line finds (old_bash).
 expect() {
   local want=$1 cmd=$2 cwd=${3:-$LANE} why=${4:-} out rc=0 got
-  out=$("$SCRIPTS/lane-safety.sh" <<<"$(payload "$cmd" "$cwd")") || rc=$?
+  out=$(${HOOK_BASH:+"$HOOK_BASH"} "$SCRIPTS/lane-safety.sh" <<<"$(payload "$cmd" "$cwd")") || rc=$?
   if ((rc != 0)); then FAILS="$FAILS
 [$cmd] exit $rc"; return 0; fi
   got=allow

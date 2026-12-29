@@ -44,19 +44,52 @@ Caps to plan around:
 A routine's schedule cannot be shorter than an hour (the API answers `cron interval too short`),
 so the orchestrator also has three GitHub event triggers (`routines.sh hook --role orchestrator`):
 
-- `pull_request.labeled` with `cloud-tick`. A routine has no trigger for CI finishing, so each
-  repository carries `.github/workflows/ci-tick.yml` (`routines.sh ci-tick`): when a run of one of
-  its pull-request workflows completes and none of the others is still running on that head, it removes and re-adds `cloud-tick` on that PR (never on a fork's, nor for a run that waits for
-  approval: anyone can open one, and each label starts a paid run). It leaves out a workflow that
-  `labeled` or `unlabeled` starts, which would tick without end. A pass
-  starts minutes after CI turns a PR READY or red.
+- `pull_request.labeled` with `cloud-tick`, which two things add:
+  - **A review or a repair that ends** (`travel-claim.sh done`). A verdict is a commit status and a comment,
+    and no routine trigger covers either. Until 2026-12-28 what follows a verdict waited for another event
+    or the hourly run: by the journals and label events of 27 repositories, 2026-12-25 16:00 to 2026-12-28 09:00 UTC, the median was 18
+    minutes from the end of a review to the merge request, and 39 from a fix-first to its repair, while
+    98% of the CI ticks had their pass within a minute.
+  - **CI that finishes.** A routine has no trigger for that, so each
+    repository carries `.github/workflows/ci-tick.yml` (`routines.sh ci-tick`): when a run of one of
+    its pull-request workflows completes and none of the others is still running on that head, it removes and re-adds `cloud-tick` on that PR (never on a fork's, nor for a run that waits for
+    approval: anyone can open one, and each label starts a paid run). It leaves out a workflow that
+    `labeled` or `unlabeled` starts, which would tick without end. A pass
+    starts minutes after CI turns a PR READY or red.
 - `pull_request.closed` when merged: main moved.
 - `pull_request_review.submitted`: new threads.
 
-No issue event starts it (#904): the hourly pass finds routed issues.
+No issue event starts it (#904): one on `cloud-ready` started a pass for every label the routing added.
+`travel-sweep.yml` ticks one open pull request instead.
 
-Any pass may start at any time: one that finds the lease held ends `skipped=lease-held`, and the
-hourly run catches what an event missed.
+### The sweep
+
+An event can be lost: by the label events of 27 repositories from 2026-12-25 16:00 to 2026-12-28 09:00 UTC about
+one worker label in a hundred was not claimed within a minute, and one waited over 10 minutes until it was added
+again by hand. Each repository carries `.github/workflows/travel-sweep.yml` (`routines.sh travel-sweep`):
+
+- **A label nobody took.** A worker's label older than seven minutes, or a `cloud-tick` older than five, comes off
+  and goes on again, a new event. If it is gone when the sweep takes it off, a worker has claimed it, and
+  nothing is added. At most three times in a row, after at least 7, 10 and 30 minutes (a tick 5, 25 and 75); then the stale rule has it.
+  The first wait is seven minutes because in some repositories a session often starts five or six minutes late (reseetz: 8 of 33
+  worker labels came off after 300 to 400 seconds, by its label events read on 2026-12-28, tinkworks/reseetz#163), and a label added again then pays for a second session.
+  Another 14 of those 33 came off later than 400 seconds, cause not known, so seven minutes may not cover every late start there.
+  In a quiet repository the later waits take longer: nothing but the schedule starts a sweep there.
+  A CI tick on top of one that no pass took counts as one of the three. The
+  waits grow because sessions queue when many start at once: on 2026-12-28 pull requests in 26 repositories, opened within four minutes,
+  brought about 20 starts in two minutes, and a label then waited up to 6.4 minutes for its claim. So don't open pull requests in every repository at once.
+  An item with a second worker's label or mark is left alone.
+- **A new `cloud-ready` issue** ticks one open pull request that carries no worker's label, once the triage of
+  every `cloud-ready` issue has ended (10 minutes at most). Issues routed within about 20 seconds share a tick. With no pull request open, the hourly pass finds the issue.
+
+A pass that adds a worker's label asks for a sweep at its end, also when it stops early (`repository_dispatch`); so does every finished CI
+or App broker run, and a schedule of ten minutes. The schedule alone would not do: on 2026-12-25 to 2026-12-27 GitHub
+started this repository's nightly workflow 6 to 9 hours late. It has no `pull_request` or push trigger: such a run is
+a check on the pull request, which readiness would wait for, and the CI runs that a push starts already sweep.
+
+Any pass may start at any time. One that finds another pass at work waits up to 90 seconds for it, since the
+event that started it may be newer than what that pass read; then, or when the host holds the lease, it ends
+`skipped=lease-held`, and the hourly run catches what it missed.
 
 ### One start per label
 
@@ -74,7 +107,8 @@ request and ten workers in three minutes (#904). The order of the labels now kee
 
 - **Claim.** A worker's first act is `travel-claim.sh take`: it takes its label off, then puts its mark
   on. GitHub takes a label off once, and answers 404 to the second worker, which stops. From then on
-  no label starts another worker there. `travel-claim.sh done` takes the mark off as its last act.
+  no label starts another worker there. `travel-claim.sh done` takes the mark off as its last act, and after a
+  review or a repair then adds `cloud-tick`.
 - **One writer per PR.** The session that opened a PR stays awake for its events and can push beside the
   repair. So a repair's claim also posts a `REPAIR-START` comment, a new one for each repair, and the
   briefs stop at it before a push: from the first repair on, only the latest repair writes to that branch.
@@ -84,13 +118,14 @@ request and ten workers in three minutes (#904). The order of the labels now kee
 - **A worker that dies.** With its mark on, or with its label never taken: the stale rule frees the item
   after 3 hours without activity. Between the two steps of its claim: an issue still has
   `cloud-dispatched`, so the same rule finds it and nobody is dispatched meanwhile. For a PR the
-  journal keeps a second worker away for an hour; then it is looked at like any other.
+  journal keeps a second worker away from that head for an hour; then it is looked at like any other.
 - **Giving up.** Every start is paid for, so a worker that gets nowhere is not started for ever. After
   3 automatic starts a pass stops and lists the item under `for the owner:` ("gave up ..."): an issue
   with no merged PR since the first of them, a PR whose check still fails at the same head (its other
   repairs get 1), a PR whose review posted no status at that head. The issue's merged
   `work/<N>-auto` PR, a push or a posted status starts the count again. One count never restarts: a PR gets 6 automatic repairs in all
-  (`--repair-total`), since a repair that pushes one failing head after another is always at a new head. A label nobody took, which the
+  (`--repair-total`), since a repair that pushes one failing head after another is always at a new head, and at most 3 of them for a
+  review's fix-first alone (`--fix-first-total`). A label nobody took, which the
   stale rule removes, is no start: spent usage or a dropped event gives nothing up. The worker's label, added by hand, starts one more at any time.
 - **A worker that answers.** One that finds nothing it can do opens no PR and says why in a comment on the
   issue. That issue is not dispatched again: the pass lists it under `for the owner:` ("answered dispatch
@@ -110,10 +145,10 @@ What starts no run any more, and how long the work waits:
 
 | Event | Before | Now |
 |---|---|---|
-| An issue gets `cloud-ready`: routed by triage, by hand, or the fix of a red main | a pass at once | the next pass: a merge, a finished CI run or a review anywhere in the repository, at most an hour. With a [refill](#refill) routine: a closed PR or its hourly start, also at most an hour |
+| An issue gets `cloud-ready`: routed by triage, by hand, or the fix of a red main | a pass at once | a pass within a minute or so, by way of the sweep, if a pull request is open; else the next pass, at most an hour. With a [refill](#refill) routine: a closed PR or its hourly start, also at most an hour |
 | Any label on a PR that still had `cloud-tick` | a pass, by accident | the next pass, at most an hour |
-| A PR that becomes ready while its repair's mark is on | a review at once | the first pass after the repair ends, at most an hour later |
-| A PR that turns red or gets threads while its review runs | a repair at once | the first pass after the review ends, at most an hour later |
+| A PR that becomes ready while its repair's mark is on | a review at once | the pass that the repair's end starts |
+| A PR that turns red or gets threads while its review runs | a repair at once | the pass that the review's end starts |
 | New red runs on main while triage works on the `main-red` issue | a second triage run beside the first | the first pass after it ends, at most an hour later |
 | A ready issue beyond the workers in flight | dispatched at once, up to 10 | when a PR merges (that starts a pass), or 3 hours after a dispatch whose PR is still open. With a refill routine: when a PR closes, or at its first hourly start after those 3 hours |
 | A routing run that dies | 6 hours | 6 hours; its issues 72 hours if it died between the two steps of its claim |
@@ -209,10 +244,13 @@ How the lease works:
   just before the summary line, under `for the owner:`, one line each with its link, those that hold a
   merge first, at most 20 and then `and <n> more`. The routine ends its report with that part.
 - The summary line ends in `store=…` when a write was lost, such as `store=lease-not-released`.
-- A run renews the lease before any step that might outlast it, and releases it (`holder=none`)
-  as its last push.
-- The expiry is longer than one run (90 minutes for an hourly routine), so a crashed run frees
-  the lease by the next hour but one.
+- The lease is for 10 minutes. Before each step, and each item in one, a run renews a lease it last
+  renewed 2 minutes ago or more, so at least 8 minutes are left for what comes next. A renewal also
+  pushes the journal rows so far. The run releases the lease (`holder=none`) as its last push.
+- A run that finds another holder has the lease stops there (`store=lease-lost`), and so does one that
+  could not renew it until its last minute (`store=lease-not-renewed`).
+- A run that dies leaves its lease to expire, so its repository stands still for 10 minutes at most,
+  and the next pass takes it.
 - Never force-push the store, and never delete its history.
 
 GitHub stays the source of truth for every fact it can hold. The store caches those facts and
@@ -239,6 +277,12 @@ The rule from `roles/review.md` and `review-ledger.sh` still applies: the latest
   - the description is `<verdict> <head9>: <one line>`;
   - the findings go in one PR comment, whose last line is
     `<!-- waaagh:review <head SHA> <ship|fix-first|rethink> -->`.
+- **What may hold a PR (owner, 2026-12-28).** The first review holds for p1 and p2 findings; every later one
+  reads only what changed and holds for p1 only. The rest become issues with a `priority:p2` or
+  `priority:p3` label, which triage routes, and the PR ships (`roles/review.md`). `app-broker.sh status` asks
+  `review-limits.sh check` first and sends no failure that the round doesn't allow. The limit: it goes by
+  the counts the reviewer writes, so a fault called p1 that isn't one still holds the PR. That is why three
+  fix-first repairs is the most a PR gets (`--fix-first-total`); then the owner sees it.
 - **The proof (#675).** Every cloud routine calls the broker with the same login, so being an allowed
   caller does not show that anyone reviewed. The broker posts the status only when that line is
   on the PR, in a comment by an allowed caller, with the whole SHA it is asked to post on; the
@@ -267,8 +311,8 @@ The rule from `roles/review.md` and `review-ledger.sh` still applies: the latest
 A PR merges only when all of these hold:
 
 - `pr-ready.sh` says READY, with the campaign's advisory-check list; the pass judges the owner's
-  PRs and Dependabot's (`--author <owner> --author app/dependabot`), by the same rule, with no
-  shortcut for either;
+  PRs, Dependabot's and the App's own, such as the version bump after a release (`--author <owner>
+  --author app/dependabot --author app/<the App>`), by the same rule, with no shortcut for any;
 - `orchestrate/review` is `success` at the head, and newer than any thread
   answer the PR's readiness counts (step 6);
 - the latest ledger verdict is `ship`, and no repair is in flight;
@@ -474,9 +518,10 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
 4. **Merge.** Ask the App broker to merge each PR that meets the rule above. Journal each request,
    and journal the merge once the next read confirms it.
 5. **Review.** Add `cloud-review` to READY PRs that have no verdict at their head, with a cap per
-   pass.
+   pass. So too a PR that is READY but for a repair's review-ship hold, or but for a ship verdict
+   its head has moved past (`review:stale`), as after a `cloud-repair` label added by hand.
 6. **Repair.** Add `cloud-repair` to PRs with a failing required check or a conflict, at most once
-   an hour per PR and at most 2 per stack. A fix-first verdict (the App's `orchestrate/review` is
+   an hour per PR at one head (a repair that pushed has a new head, and nothing there waits for the hour) and at most 2 per stack. A fix-first verdict (the App's `orchestrate/review` is
    `failure` at the head) counts too, even with every check green: once per head (#647). So do,
    once per head:
    - a PR review-flagged (`pr-ready.sh` SKIP `review:stale` or `review:fix-first`) or held
@@ -490,7 +535,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
      answers each thread with a change or a reason, and does not resolve it. Readiness here counts a thread started by someone else (a reviewer, a bot) whose last
      comment that counts is a reply from the PR's author as answered (`pr-ready.sh --answered-threads`); a
      thread the author's account started never counts, whoever replies. The PR goes READY and to
-     worker-review, which judges each answer: an inadequate one is fix-first. Such a PR merges
+     worker-review, which judges each answer: an inadequate one is a finding, fix-first if its priority holds a PR in that round. Such a PR merges
      only on an App `orchestrate/review` success newer than the newest answer (pr-ready.sh's
      `answered:<time>`, column 7); an older verdict, say from before a reply that pushed nothing,
      sends it to review again, and a newer failure is a fix-first like any other, with its own
@@ -506,6 +551,7 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
    last day in `cloud-sessions.tsv`), no PR that counts and no open blocker (`open-blockers.sh`: native links, body lines, and "Blocked by #N" in comments
    by an owner, a member or the App), up to the
    workers in flight (above).
+   Order: `main-red` first, then by `priority:p1`, `p2`, `p3` label (an issue with none comes last), then the oldest.
    A PR counts when its branch is in this repository (only someone with write access can push one;
    Dependabot's never counts) or its author is an `OWNER`, a `MEMBER`,
    the App or the login the scripts run as (unreadable: a `CONTRIBUTOR`'s counts too, as it may be the owner's). Anyone can open
@@ -529,8 +575,8 @@ unrouted backlog (#672). The orchestrator notices; worker-triage, where judgment
 - **Request.** It lists the oldest unrouted open issues, at most `--route-cap` (10): no route label
   (`cloud-ready`, `needs-local:*`, `hive-ready`), no skip label (`issue-route.sh`'s defaults), not
   excluded by the owner, not `main-red`, not claimed (assigned, a worker label, `hold`, another engine
-  as in step 7, or named by an open PR), and opened by the owner, the App or `github-actions[bot]`: a stranger's issue on a
-  public repository waits for the host. An issue in a request of the last `--route-again-hours`
+  as in step 7, or named by an open PR), and opened by somebody trusted (`outside-issues.md`): a stranger's
+  issue waits for the owner, here and in step 7. An issue in a request of the last `--route-again-hours`
   (72) is left out too, so issues triage leaves unrouted cannot fill every batch. One open `route-request` issue carries the batch: filed
   the first time and then labelled `cloud-triage`, after that a comment with the next batch and `cloud-triage` again.
   No new request within `--route-hours` (6) of the last (journal `route-request`). If

@@ -39,7 +39,7 @@
 #                  approved PR blocked by e.g. an unresolved thread (reason=threads=1) is named
 #                  here. pr-ready.sh runs only when such a PR is open; flags for it (--author ...)
 #                  come from ORCHESTRATE_PR_READY_ARGS. "unknown" when readiness could not be read.
-#       dispatch <n|unknown> next=#a,#b,#c [list=truncated@1000]     open issues (any --ready-label;
+#       dispatch <n|unknown> next=#a,#b,#c [outside=n] [list=truncated@1000]     open issues (any --ready-label;
 #                  none of --exclude-label, default "blocked"; never the verify-on-main label,
 #                  verify-on-main.sh) with no open PR closing them, no active
 #                  lane and no live cloud dispatch (cloud-dispatch.sh ledger; over REST a PR closes
@@ -397,7 +397,7 @@ if ((pr_rc == 0)); then
     $5 == "expired" { delete r[$1]; next } { r[$1] = $3 } END { for (k in r) print k, r[k] }' "$state/cloud-sessions.tsv")
   stale_cut=$(orch_iso "$((now - ${ORCHESTRATE_DISPATCH_STALE_HOURS:-6} * 3600))")
   # 1000, not 300: a limit under the open count hid the newest issues (#259); a full list says so.
-  if issues=$(orch_run gh-issues.sh issues --repo "$repo" --limit 1000 --fields number,labels 2>/dev/null); then
+  if issues=$(orch_run gh-issues.sh issues --repo "$repo" --limit 1000 --fields number,labels,author,outside 2>/dev/null); then
     q=$(jq -r --slurpfile prs <(printf '%s\n' "$prs") --rawfile lanes <(printf '%s' "$lanes_tsv") \
       --rawfile cloud <(printf '%s' "$cloud_live") --arg cut "$stale_cut" \
       --argjson ready "$(json_list ${ready[@]+"${ready[@]}"})" --argjson exclude "$(json_list "${exclude[@]}")" '
@@ -413,12 +413,15 @@ if ((pr_rc == 0)); then
       | [$live[] | select(.at < $cut) | .n
          | select(. as $n | ($open | index($n)) and ($in_pr | index($n) | not) and ($laned | index($n) | not))]
         as $suspect
+      # An outside issue (../outside-issues.md) is not to be dispatched: counted apart.
       | [.[] | ([(.labels // [])[].name]) as $l
          | select(($ready | length) == 0 or ($l | has_any($ready)))
          | select($l | has_any($exclude) | not)
-         | .number | select(. as $n | ($in_pr | index($n) | not) and ($laned | index($n) | not)
+         | select(.number as $n | ($in_pr | index($n) | not) and ($laned | index($n) | not)
              and ([$live[].n] | index($n) | not))]
-      | sort | "\(length) \(if length == 0 then "-" else (.[0:3] | map("#\(.)") | join(",")) end)"
+      | (map(select(.outside != false)) | length) as $outside
+      | map(select(.outside == false) | .number) | sort | "\(length) \(if length == 0 then "-" else (.[0:3] | map("#\(.)") | join(",")) end)"
+        + (if $outside > 0 then " outside=\($outside)" else "" end)
         + (if $full then " list=truncated@1000" else "" end)
         + "\t\($suspect | sort | map(tostring) | join(" "))"' <<<"$issues")
     suspect=${q#*$'\t'} q=${q%%$'\t'*}

@@ -84,6 +84,15 @@ label() { # N LABEL: issue N gets LABEL
   done
 }
 
+@test "dispatch: by priority, then age: a newer p1 goes before older p2, p3 and unlabelled issues" {
+  ready_issues 1 7
+  label 2 priority:p3; label 3 priority:p2; label 5 Priority:P1; label 6 priority:p1; label 7 main-red
+  label 4 priority:p3; label 4 priority:p2   # two labels: the higher one counts
+  run cyc --workers 7
+  [ "$status" -eq 0 ]
+  [ "$(started)" = 7,5,6,3,4,2,1 ]
+}
+
 @test "route: an issue on hold or held by another engine is neither asked for nor routed" {
   for n in 40 41 42 43; do unrouted "$n"; done
   label 40 "Hive: In Progress"; label 41 hold
@@ -93,7 +102,7 @@ label() { # N LABEL: issue N gets LABEL
   grep -q 'never route an issue carrying one): .*hold, hive: in progress, ' "$FX/calls"
   # issue-route.sh, which triage routes with, refuses them too.
   for l in hold "hive: in progress"; do
-    jq -n --arg l "$l" '{state: "open", labels: [{name: $l}]}' >"$FX/issue"
+    jq -n --arg l "$l" '{state: "open", user: {login: "o"}, labels: [{name: $l}]}' >"$FX/issue"
     printf '#!/usr/bin/env bash\ncase "$*" in *comments*) echo "[]" ;; *) cat "$FX/issue" ;; esac\n' >"$T/bin/gh"
     run env -u ORCHESTRATE_SCRIPTS_DIR ORCHESTRATE_GH_API=rest "$SCRIPTS/issue-route.sh" set --repo o/r --issue 40 --route cloud-ready
     [ "$status" -eq 3 ]

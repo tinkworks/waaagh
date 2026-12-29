@@ -1,11 +1,11 @@
 # Traveling-mode routines: create, refine, tear down
 
 Traveling mode (`traveling-mode.md`) runs a repository's delivery loop from Claude Code cloud
-routines while the owner's host is off. Each repository has six routines (and an optional seventh, the issue-triage routine below), and a `ci-tick.yml` workflow that starts the orchestrator when CI finishes:
+routines while the owner's host is off. Each repository has six routines (and an optional seventh, the issue-triage routine below), a `ci-tick.yml` workflow that starts the orchestrator when CI finishes, and a `travel-sweep.yml` workflow that adds a label again when no routine took it:
 
 | Role | Trigger | Model | Sources | What it does |
 |---|---|---|---|---|
-| orchestrator | hourly, `M * * * *`, and GitHub events: `cloud-tick` on a PR (ci-tick.yml), a merge, a review | Haiku | the repo, the state store, waaagh | one `travel-cycle.sh run` pass: lease, main health (files the `main-red` issue), settle, merge through the App broker, label work for the workers, journal |
+| orchestrator | hourly, `M * * * *`, and GitHub events: `cloud-tick` on a PR (ci-tick.yml, or a review or repair that ended), a merge, a review | Haiku | the repo, the state store, waaagh | one `travel-cycle.sh run` pass: lease, main health (files the `main-red` issue), settle, merge through the App broker, label work for the workers, journal |
 | worker-implement | GitHub `issues` events | Opus | the repo, waaagh | an issue labelled `cloud-dispatch`: implement it per `.claude/briefs/implement.md`; have the App broker run a post-merge workflow it touches on its branch (`app-broker.sh dispatch`, #659) |
 | worker-repair | `pull_request` events, label `cloud-repair` | Opus | the repo, waaagh | repair the PR per `.claude/briefs/repair.md`; same post-merge workflow run through the broker |
 | worker-review | `pull_request` events, label `cloud-review` | Sonnet | the repo, waaagh | review the head SHA, then have the App broker post `orchestrate/review` |
@@ -14,8 +14,8 @@ routines while the owner's host is off. Each repository has six routines (and an
 
 The orchestrator's event triggers come from `routines.sh hook --role orchestrator`, which prints
 three bodies, one per line: send each with `RemoteTrigger create_webhook_trigger`. The ci-tick
-workflow comes from `routines.sh ci-tick --dir <checkout>` and goes in by PR, like the broker
-workflow; regenerate it when a pull-request workflow is added or renamed. It leaves out a workflow
+workflow comes from `routines.sh ci-tick --dir <checkout>`, the sweep from `routines.sh travel-sweep --dir <checkout>`; both go in by PR, like the broker
+workflow; regenerate them when a pull-request workflow is added or renamed. Each leaves out a workflow
 that `labeled` or `unlabeled` starts, and says so: a pass takes `cloud-tick` off, so that workflow
 would run again and its end would start the next paid pass, without end. When such a workflow is the
 last to finish, the hourly run picks the pull request up.

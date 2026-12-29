@@ -1,6 +1,8 @@
 //! What a shell's or an interpreter's command runs, for its history key (docs/build-scheduler.md,
 //! section 4, History; waaagh#871): `bash -c` and `bash` alone say nothing of what a command needs.
 //!
+//! `timeout 600` and `env` say as little, so a command they start is keyed as if it ran alone.
+//!
 //! A command misread here only learns under another key: the key names it, nothing runs from it.
 
 /// A program whose arguments name what it runs.
@@ -48,6 +50,47 @@ impl Lang {
     fn option(self, a: &str) -> bool {
         a.len() > 1 && (a.starts_with('-') || (self == Lang::Shell && a.starts_with('+')))
     }
+}
+
+/// The options of `prog` that take the next word, if it is a program that only starts another.
+fn launcher(prog: &str) -> Option<&'static [&'static str]> {
+    Some(match prog {
+        "caffeinate" => &["-t", "-w"],
+        "env" => &["--chdir", "--unset", "-C", "-P", "-u"],
+        "gtime" | "time" => &["--format", "--output", "-f", "-o"],
+        "gtimeout" | "timeout" => &["--kill-after", "--signal", "-k", "-s"],
+        "nice" => &["--adjustment", "-n"],
+        "nohup" | "setsid" => &[],
+        "stdbuf" => &["--error", "--input", "--output", "-e", "-i", "-o"],
+        _ => return None,
+    })
+}
+
+/// The command `argv` runs in the end: without the launchers before it, their options, a time limit
+/// and `NAME=VALUE` words. All of `argv` where that leaves nothing, or where `env -S` holds the
+/// command in one word.
+pub(crate) fn launched(argv: &[String]) -> &[String] {
+    let mut cmd = argv;
+    while let Some((first, mut rest)) = cmd.split_first() {
+        let prog = first.rsplit('/').next().unwrap_or(first);
+        let Some(values) = launcher(prog) else { return cmd };
+        while let Some((a, after)) = rest.split_first().filter(|(a, _)| a.len() > 1 && a.starts_with('-')) {
+            if prog == "env" && (a.starts_with("-S") || a.starts_with("--split-string")) {
+                return argv;
+            }
+            rest = if values.contains(&a.as_str()) { after.get(1..).unwrap_or(&[]) } else { after };
+            if a == "--" {
+                break;
+            }
+        }
+        let own = match prog {
+            "env" => rest.iter().take_while(|a| a.contains('=')).count(),
+            "gtimeout" | "timeout" => 1,
+            _ => 0,
+        };
+        cmd = rest.get(own..).unwrap_or(&[]);
+    }
+    argv
 }
 
 /// FNV-1a, 64 bits: a short name for a long text, the same in every version of the daemon.
@@ -134,6 +177,40 @@ mod tests {
             (&["bash", "-c"], "bash -c".into()),
             (&["python3", "-"], "python3 -".into()),
             (&["pythonic", "x"], "pythonic x".into()),
+        ] {
+            assert_eq!(key(argv), want, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_launched_command_is_keyed_as_if_it_ran_alone() {
+        for (argv, alone) in [
+            (&["timeout", "600", "bash", "-c", "cargo test"][..], &["bash", "-c", "cargo test"][..]),
+            (&["/usr/bin/timeout", "-k", "5", "--signal=KILL", "60", "/w/a/all.sh", "quick"], &["all.sh", "quick"]),
+            (&["gtimeout", "--foreground", "--signal", "INT", "2m", "cargo", "test", "-p", "x"], &["cargo", "test", "-p", "x"]),
+            (&["env", "-i", "-u", "HOME", "TOKEN=t0ken", "A=b/c", "python3", "/x/run.py"], &["python3", "run.py"]),
+            (&["env", "--", "A=1", "just", "test"], &["just", "test"]),
+            (&["nice", "-n", "10", "make", "all"], &["make", "all"]),
+            (&["nice", "-10", "make", "all"], &["make", "all"]),
+            (&["nohup", "nice", "timeout", "9", "env", "A=1", "just", "test"], &["just", "test"]),
+            (&["time", "-o", "/tmp/t", "-p", "just", "test"], &["just", "test"]),
+            (&["stdbuf", "-oL", "-e", "0", "just", "test"], &["just", "test"]),
+            (&["caffeinate", "-is", "-t", "60", "just", "test"], &["just", "test"]),
+            (&["setsid", "-w", "just", "test"], &["just", "test"]),
+        ] {
+            assert_eq!(key(argv), key(alone), "{argv:?}");
+        }
+        assert_ne!(key(&["timeout", "600", "just", "a"]), key(&["timeout", "600", "just", "b"]));
+    }
+
+    #[test]
+    fn a_launcher_without_a_command_to_read_keeps_its_own_key() {
+        for (argv, want) in [
+            (&["env"][..], "env"),
+            (&["timeout", "5"], "timeout 5"),
+            (&["timeout", "-k"], "timeout -k"),
+            (&["nice", "-n"], "nice -n"),
+            (&["env", "-S", "just test"], "env -S just test"),
         ] {
             assert_eq!(key(argv), want, "{argv:?}");
         }

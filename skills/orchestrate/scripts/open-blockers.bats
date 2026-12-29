@@ -38,6 +38,7 @@ case "$all" in
 esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  own_issues
 }
 
 issue() { # n state [body]

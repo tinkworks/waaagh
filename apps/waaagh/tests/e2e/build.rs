@@ -386,6 +386,21 @@ fn an_alone_run_gets_the_real_cores_not_the_promised_ones() {
     assert_eq!(exit_code(t), Some(0));
 }
 
+/// waaagh#1014: work done in processes too short for the daemon's tables is the build's own. The daemon reads
+/// the real table: two shells do nothing but start others, one after the other, that spin for some 20 ms.
+#[test]
+fn what_a_builds_short_processes_use_is_counted_as_its_own() {
+    let h = Host::with("build-short", &["--cores", "8"]);
+    let script = "echo $$ > a.pid; for w in 1 2; do (n=0; while [ ! -e a.stop ] && [ $n -lt 2000 ]; do n=$((n + 1)); \
+        sh -c 'i=0; while [ $i -lt 6000 ]; do i=$((i + 1)); done'; done) & done; wait";
+    let a = h.run("a", &["--tool", "generic", "--cores-max", "1"], script);
+    // Of the two cores they use where they get them, the two shells that stay take a tenth.
+    let q = h.queue_until("the short processes to count", |q| entry(q, "a").is_some_and(|e| e["used"].as_f64() > Some(0.5)));
+    assert!(q["used"].as_f64() > Some(0.5), "{q}");
+    h.stop("a");
+    assert_eq!(exit_code(a), Some(0));
+}
+
 /// Other programs crowd the host: `queue` and the log say so and name them, also with no build to watch
 /// (waaagh#876), builds still start, and it is over when the load is. Every core is busy outside, and 10
 /// are promised on 8.
@@ -661,6 +676,28 @@ fn memory_admission_holds_on_a_known_shortfall_and_admits_on_cpu_alone_when_unkn
     assert_eq!(exit_code(b), Some(0));
 }
 
+/// waaagh#885: what the client prints when it starts to wait, and when its wait ends, names who holds
+/// the memory, though the daemon was idle, reading no process table, until the request.
+#[test]
+fn a_build_held_for_memory_is_told_which_processes_hold_it() {
+    let h = Host::new("build-mem-who");
+    let a = h.run("a", &["--tool", "generic"], "true");
+    assert_eq!(exit_code(a), Some(0), "granted, so the daemon has measured outside load");
+    std::fs::write(h.path("memory"), "10000").expect("memory");
+    h.queue_until("an idle tick to read 10000 MB", |q| q["mem_available_mb"] == 10000 && entries(q).is_empty());
+    let b = h.run("b", &["--tool", "generic", "--mem-peak-mb", "4000", "--wait", "1s"], "true");
+    assert_eq!(exit_code(b), Some(75));
+    let said = h.read("b.log").expect("b's log");
+    for start in ["waaagh build: waiting as", "waaagh build: not granted within"] {
+        let line = said.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start}: {said}"));
+        let (_, holders) = line.split_once("needs 4000; most held by ").unwrap_or_else(|| panic!("no one named: {said}"));
+        let first =
+            holders.split_once(" MB)").and_then(|(f, _)| f.rsplit_once(" (pid ")).and_then(|(name, n)| Some((name, n.split_once(", ")?)));
+        let (name, (pid, mb)) = first.unwrap_or_else(|| panic!("not `program (pid N, N MB)`: {holders}"));
+        assert!(!name.is_empty() && pid.parse::<u32>().is_ok() && mb.parse::<u64>().is_ok_and(|n| n > 0), "{holders}");
+    }
+}
+
 /// waaagh#871: a run recorded with far more memory than the host has keeps its key waiting. `history`
 /// prints 4,700 runs (it was one line over the protocol's limit), and `forget` starts the waiting build
 /// without a restart, leaving every other line of the file as it was.
@@ -754,6 +791,8 @@ fn a_build_whose_memory_cannot_all_be_read_says_so_and_is_learned_as_a_lower_bou
 
     let b = h.run("b", &["--tool", "generic"], &child("b"));
     h.env_of("b");
+    // One that ends before a sample has no peak at all.
+    wait("a sample of b", || entry(&h.queue(), "b").filter(|e| e["used"].as_f64() > Some(0.0)).map(|_| ()));
     h.stop("b");
     assert_eq!(exit_code(b), Some(0));
     assert_eq!(wait("b's end", || event("ended", "b")).get("unread"), None);

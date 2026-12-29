@@ -18,8 +18,11 @@
 #          its events, and their briefs stop at that comment before a push. If it can't be posted the claim
 #          stands, and the line says which command must succeed before the worker pushes.
 #          Prints "claimed ...", with a note when the mark could not be added (the claim stands:
-#          travel-cycle.sh's journal keeps the item from a second worker for an hour).
-#   done   take the mark off, as the worker's last step. Not for cloud-dispatch.
+#          travel-cycle.sh's journal keeps the item from a second worker for an hour, a PR while its head stays).
+#   done   take the mark off, as the worker's last step. Not for cloud-dispatch. After a review or a repair
+#          it then adds cloud-tick: a verdict is a commit status and a comment, and neither starts a routine,
+#          so what follows (a merge, a repair, the next review) waited for another event or the hourly run.
+#          Not on a pull request that is closed by now: a pass can merge once the verdict is posted.
 # Exit: 0 claimed, or done | 4 another worker has it: stop, change nothing | 5 GitHub did not answer,
 #   so nobody knows: stop (travel-cycle.sh frees a label left idle for --stale-hours) | 2 usage
 set -euo pipefail
@@ -69,7 +72,16 @@ rc=0
 if [[ "$op" == "done" ]]; then
   drop "$mark" || rc=$?
   ((rc != 5)) || { echo "$mark could not be taken off #$item: travel-cycle.sh removes it once it is idle"; exit 5; }
-  echo "done #$item"
+  said="done #$item"
+  case "$label" in cloud-repair | cloud-review)
+    # Off first, so that the add is a new labeled event even where CI has just ticked. The mark is gone by
+    # now: a pass starts no review or repair beside a worker it still sees.
+    if [[ "$(gh api "repos/$repo/pulls/$item" --jq .state 2>/dev/null)" != closed ]]; then
+      drop cloud-tick 2>/dev/null || true
+      add cloud-tick || add cloud-tick || said+=" (cloud-tick could not be added: the next pass has it)"
+    fi ;;
+  esac
+  echo "$said"
   exit 0
 fi
 drop "$label" || rc=$?

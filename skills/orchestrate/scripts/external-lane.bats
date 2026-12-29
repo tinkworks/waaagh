@@ -19,6 +19,7 @@ if [ -f "$BATS_TEST_TMPDIR/prs" ]; then cat "$BATS_TEST_TMPDIR/prs"; else echo '
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  own_issues
 }
 
 # A test that failed while a reserve waited on its gate ($T/go): let it go, so nothing outlives it.
@@ -209,6 +210,7 @@ if [ -p "$T/go" ]; then
 fi
 echo '[]'
 STUB
+  own_issues
   ORCHESTRATE_NOW=1800007201 "$SCRIPTS/external-lane.sh" reserve --issues 7 --branch work/7-x --repo o/r \
     >"$T/reserve.out" 2>&1 3>&- &
   rpid=$!
@@ -237,6 +239,7 @@ cat "$STATE/external-dispatch.log" >"$T/log-at-claim"
 if [ -f "$T/gh-fails" ]; then exit 1; fi
 echo '[]'
 STUB
+  own_issues
   reserve 7 --agent bot --cap 1
   [ "$(cat "$T/log-at-claim")" = $'1800000000\tbot\t7' ]
   # A reserve killed during that claim leaves the row and its counted dispatch.

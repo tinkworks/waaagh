@@ -99,6 +99,23 @@ load travel-cycle-common
   grep -qx "app-broker.sh merge --repo o/r --pr 95 --sha $H40" "$FX/calls"
 }
 
+@test "the App's own PRs get rows, and merge only after a review says ship" {
+  # tinkworks/release-plan#152: the bump after a release, opened by the App, reviewed and green, sat for hours.
+  stub pr-ready.sh 'case "$* " in *"--author app/waaagh-bot "*) cat "$FX/rows" ;; esac'
+  printf '97\tREADY\t%s\tMERGEABLE\t3\t-\n98\tREADY\t%s\tMERGEABLE\t3\t-\n' "${H40:0:9}" "${B40:0:9}" >"$FX/rows"
+  pr 97 "" release-bump; pr 98 "" release-bump-2
+  by 97 app/waaagh-bot NONE; by 98 app/waaagh-bot NONE
+  for p in 97:$H40 98:$B40; do jq -n --arg s "${p#*:}" '{head: {sha: $s}}' >"$FX/pull-${p%%:*}.json"; done
+  app_status "$H40" success; app_status "${H40:0:9}" success
+  printf 'x\t97\tship\t%s\t-\n' "$H40" >"$FX/ledger-97"
+  run cyc
+  [ "$status" -eq 0 ]
+  grep -qx "app-broker.sh merge --repo o/r --pr 97 --sha $H40" "$FX/calls"
+  # 98 has no verdict: a review is asked for, and it does not merge.
+  grep -qxF 'gh api -X POST repos/o/r/issues/98/labels -f labels[]=cloud-review' "$FX/calls"
+  [ "$(calls 'app-broker.sh merge')" -eq 1 ]
+}
+
 @test "pin: a READY PR with App success and a ship verdict merges exactly as before" {
   printf '5\tREADY\t%s\tMERGEABLE\t3\t-\t-\n' "${H40:0:9}" >"$FX/rows"
   jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-5.json"
@@ -111,6 +128,74 @@ load travel-cycle-common
   grep -qx "app-broker.sh merge --repo o/r --pr 5 --sha $H40" "$FX/calls"
   [ "$(calls 'labels[]=')" -eq 0 ]
   [[ "$output" == *"pass merged=1 reviews=0 repairs=0 dispatched=0 main=green" ]]
+}
+
+@test "a ship that ends a repair's hold merges in the pass that records it, not in the next" {
+  printf '20\tSKIP\t%s\tMERGEABLE\t3\thold ready-but-skipped\tREADY\n' "$H40" >"$FX/rows"
+  echo 20 >"$FX/held"; printf '20\treview-ship\t2026-11-21T00:00:00Z\t0\treview repairing\n' >"$FX/holds"
+  pr 20
+  jq -n --arg s "$H40" '{head: {sha: $s}}' >"$FX/pull-20.json"
+  app_status "$H40" success
+  # The real ledger's record releases the hold; the stub does what that shows here.
+  stub review-ledger.sh 'case "$1" in
+  record) printf "x\t20\tship\t%s\t-\n" "$H" >"$FX/ledger-20"; rm -f "$FX/held" "$FX/holds"; printf "20\tREADY\t%s\tMERGEABLE\t3\t-\n" "$H" >"$FX/rows" ;;
+  latest) cat "$FX/ledger-20" 2>/dev/null || exit 3 ;; esac'
+  H=$H40 run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"merge requested #20"*"pass merged=1 "* ]]
+  [ "$(calls pr-ready.sh)" -eq 2 ]
+  # No worker was started, so nothing asks for a sweep.
+  [ "$(calls event_type=travel-sweep)" -eq 0 ]
+  # With nothing newly shipped the rows are read once.
+  : >"$FX/calls"
+  H=$H40 run cyc
+  [ "$(calls pr-ready.sh)" -eq 1 ]
+}
+
+@test "a second read of the rows that fails keeps the first; a pass that starts a worker asks for one sweep" {
+  printf '20\tREADY\t%s\tMERGEABLE\t3\t-\n21\tSKIP\t%s\tMERGEABLE\t3\thold ready-but-skipped\tREADY\n' "$B40" "$H40" >"$FX/rows"
+  pr 20; pr 21
+  app_status "$H40" success
+  # The mirrored ship asks for the second read, and that one fails.
+  stub review-ledger.sh 'case "$1" in
+  record) printf "x\t21\tship\t%s\t-\n" "$H" >"$FX/ledger-21"; touch "$FX/rows-fail" ;;
+  latest) [[ "$*" == *"--pr 21"* ]] && cat "$FX/ledger-21" 2>/dev/null || exit 3 ;; esac'
+  stub pr-ready.sh '[ ! -f "$FX/rows-fail" ] || exit 1; cat "$FX/rows"'
+  H=$H40 run cyc
+  [ "$status" -eq 0 ]
+  [ "$(calls pr-ready.sh)" -eq 2 ]
+  [[ "$output" == *"review #20"* ]]
+  [ "$(calls 'dispatches -f event_type=travel-sweep')" -eq 1 ]
+  H=$H40 run cyc --dry-run
+  [ "$(calls 'dispatches -f event_type=travel-sweep')" -eq 1 ]
+}
+
+@test "a pass that started a worker and then stops early still asks for one sweep (#1013)" {
+  printf '20\tREADY\t%s\tMERGEABLE\t3\t-\n' "$B40" >"$FX/rows"
+  pr 20
+  git clone -q "$T/store.git" "$T/other" 2>/dev/null
+  # Another run takes the lease right after the review label goes on.
+  cat >"$T/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "gh $*" >>"$FX/calls"
+case "$*" in *"labels[]=cloud-review"*)
+  ORCHESTRATE_NOW=$((ORCHESTRATE_NOW + 700)) "$REAL/travel-store.sh" lease take --holder cloud-run:2 --store "$OTHER" --repo o/r >/dev/null ;; esac
+EOF
+  REAL="$SCRIPTS" OTHER="$T/other" ORCHESTRATE_LEASE_RENEW=0 run cyc
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the pass stops here: lease-lost"*"pass merged=0 reviews=1 "*"store=lease-lost" ]]
+  [ "$(calls 'labels[]=cloud-review')" -eq 1 ]
+  [ "$(calls 'dispatches -f event_type=travel-sweep')" -eq 1 ]
+}
+
+@test "a pass that asked for main's triage and then cannot read the PRs still asks for one sweep (#1013)" {
+  echo 1 >"$FX/main-rc"; echo "red ci (111)" >"$FX/health"
+  stub gh-issues.sh '[ "$1" != prs-open ] || exit 5; echo "[]"'
+  run cyc
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"main-red issue #77 runs=111"*"open PRs unreadable"* ]]
+  [ "$(calls 'dispatches -f event_type=travel-sweep')" -eq 1 ]
+  [[ "$(git -C "$T/store.git" show main:o__r/LEASE)" == "holder=none "* ]]
 }
 
 @test "the App login: tinkworks-bot[bot] on a tinkworks repository, waaagh-bot[bot] elsewhere, ORCHESTRATE_APP_LOGIN over both" {

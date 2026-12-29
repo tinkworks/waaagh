@@ -132,8 +132,32 @@ of() { awk -F'\t' -v k="$1" '$1 == k { sub(".*/", "", $3); print $3 }' <<<"$outp
   [ "$(wc -l <<<"$output" | tr -d ' ')" = 5 ]
 }
 
+# artifact K ATTEMPT ROW...: what shard K's job uploaded in that attempt, as `scripts` downloads it.
+artifact() { local d="dl/timings-$1-$2" f="timings-$1.tsv"; mkdir -p "$d"; shift 2; printf '%s\n' "$@" >"$d/$f"; }
+
+@test "newest: each shard's file is its highest attempt's, and a shard not run again keeps its own (#916)" {
+  artifact 1 1 "a.bats 1"
+  artifact 2 1 "b.bats 1"
+  artifact 2 2 "b.bats 2"
+  artifact 3 9 "c.bats 9"
+  artifact 3 10 "c.bats 10"
+  artifact 10 3 "d.bats 3" # not shard 1's, and above N: from an attempt that dealt more shards
+  run "$SH" newest 3 dl
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf '%s\n' dl/timings-1-1/timings-1.tsv dl/timings-2-2/timings-2.tsv dl/timings-3-10/timings-3.tsv)" ]
+}
+
+@test "newest names a shard with no file in any attempt and fails (#916)" {
+  artifact 1 1 "a.bats 1"
+  artifact 1 2 "a.bats 1"
+  artifact 3 1 "c.bats 1"
+  run "$SH" newest 3 dl
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"shard 2 has no timings file"* ]]
+}
+
 @test "usage errors exit 2" {
-  for bad in "" nope "deal" "deal 0" "deal x" "plan" "deal 2 --timings" "deal 2 --timings nope.tsv" "deal 2 --bogus" "plan 5 --max 0" "merge" "merge --last" "merge --last nope.tsv t.tsv" "merge --last t.tsv"; do
+  for bad in "" nope "deal" "deal 0" "deal x" "plan" "deal 2 --timings" "deal 2 --timings nope.tsv" "deal 2 --bogus" "plan 5 --max 0" "merge" "merge --last" "merge --last nope.tsv t.tsv" "merge --last t.tsv" "newest" "newest 2" "newest 0 ." "newest x ." "newest 2 nope"; do
     # shellcheck disable=SC2086 # the words are the point
     run "$SH" $bad
     [ "$status" -eq 2 ] || { echo "accepted: '$bad' ($status)"; false; }

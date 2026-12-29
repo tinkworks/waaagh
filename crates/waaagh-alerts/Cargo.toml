@@ -1,0 +1,27 @@
+[package]
+name = "waaagh-alerts"
+description = "Which lane-safety questions are worth asking: past answers as a tot dataset, and a tot model's score for a new question."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tot-core.workspace = true
+tot-model.workspace = true
+waaagh-lane.workspace = true
+
+[dev-dependencies]
+waaagh-testkit.workspace = true
+
+[lints]
+workspace = true

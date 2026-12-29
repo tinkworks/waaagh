@@ -16,7 +16,7 @@
 #              hive=auto asks the account's Hive pool (#718): `hive-pool.sh free --repo` with
 #              --hive-workers (a saved hive_workers answer) or --hive-running (owner/repo=N,...), and
 #              --hive-pool passed through; one of those two is then required (skills/orchestrate/hive-pool.md)
-#   --issues   a JSON array in the shape of `gh issue list --json number,title,labels,milestone`
+#   --issues   a JSON array in the shape of `gh issue list --json number,title,labels,milestone,author`
 #              (milestone: {title} or null) instead of reading the open issues from GitHub
 #   --prs      a JSON array in the shape of `gh pr list --json number,title,body,closingIssuesReferences`
 #              instead of reading the open PRs from GitHub. Read from GitHub, a PR holds its issue only when it
@@ -31,6 +31,8 @@
 #              (default 20), each later one --stagger seconds after the one before
 #   --limit    open issues read from GitHub (default 300)
 # Rules, checked in this order for each issue:
+#   0. an outside issue (orch_mark_outside in _lib.sh: nobody trusted opened it, or it has no author):
+#      held, whatever its labels. Its title is never printed.
 #   1. not actionable: a label from issue-route.sh's skip list (physical-device, needs-human,
 #      blocked, desktop, epic, needs-decision, the verify-on-main label), route:parked, hold,
 #      `hive: in progress`, or a label in <state dir>/route-exclude. Held.
@@ -124,8 +126,9 @@ trap 'rm -rf "$work"' EXIT
 
 # Inputs, each as a file: a repository-sized list never travels as a jq argument (#121).
 if [[ -n "$issues_file" ]]; then
-  cp "$issues_file" "$work/issues.json"
-elif ! "$here/gh-issues.sh" issues --repo "$repo" --fields number,title,labels,milestone --limit "$limit" >"$work/issues.json"; then
+  { jq -e 'type == "array"' "$issues_file" >/dev/null 2>&1 && orch_mark_outside "$repo" <"$issues_file" >"$work/issues.json"; } ||
+    { echo "engine-route.sh: the issues list is not a JSON array, or whose issues are trusted could not be read" >&2; exit 5; }
+elif ! "$here/gh-issues.sh" issues --repo "$repo" --fields number,title,labels,milestone,author,outside --limit "$limit" >"$work/issues.json"; then
   echo "engine-route.sh: the open issues could not be read" >&2; exit 5
 fi
 if [[ -n "$prs_file" ]]; then
@@ -161,7 +164,7 @@ jq -rn --slurpfile issues "$work/issues.json" --slurpfile prs "$work/prs.json" \
   --rawfile skip "$work/skip" --rawfile order "$work/order" --rawfile registry "$work/registry" \
   --rawfile lanes "$state/lanes.tsv" --rawfile cloud "$work/cloud" --rawfile files "$state/issue-files.tsv" \
   --argjson local "$f_local" --argjson hive "$f_hive" --argjson cloudn "$f_cloud" \
-  --argjson now "$(orch_now)" --argjson lead "$lead" --argjson stagger "$stagger" '
+  --arg how "$ORCH_OUTSIDE_HOW" --argjson now "$(orch_now)" --argjson lead "$lead" --argjson stagger "$stagger" '
   def lines: split("\n") | map(sub("\r$"; "")) | map(select(length > 0));
   def list: split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0));
   def overlaps($a; $b): $a == $b or ($a | endswith("/") and ($b | startswith($a))) or ($b | endswith("/") and ($a | startswith($b)));
@@ -206,7 +209,8 @@ jq -rn --slurpfile issues "$work/issues.json" --slurpfile prs "$work/prs.json" \
           | "file \($f) claimed by " + (if $w.wt then "lane \($w.wt) (\($w.agent))" else "#\($w.n) in this plan (\($w.agent))" end)) // null) as $clash
       | (if ($loc | length) > 0 then "local"
          elif .free.hive >= .free.cloud then "hive" else "cloud" end) as $engine
-      | (if $skipped then "hold #\($n) not actionable (\($skipped))"
+      | (if $i.outside != false then "hold #\($n) outside: opened by \($i.author.login? // "an unknown author"), so \($how)"
+         elif $skipped then "hold #\($n) not actionable (\($skipped))"
          elif ($loc | length) == 0 and ($cr | not) then "hold #\($n) unrouted: route it first (issue-route.sh)"
          elif ($loc | length) > 0 and $cr then "hold #\($n) two routes (\(($loc + ["cloud-ready"]) | join(","))): issue-route.sh set one"
          elif ($order | length) > 0 and $current == null then "hold #\($n) every milestone in the order is done: ask the owner for the next"

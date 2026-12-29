@@ -44,7 +44,7 @@ An issue a Hive worker or local lane holds is not dispatched: check `lane-claim.
    2. `cloud-dispatch.sh payload --issue N --env ENV --source SOURCE [--model MODEL] --gates
       "GATES"` prints the create object: `run_once_at` staggered 20 s after the last dispatched
       run (and at least 60 s out), `job_config.ccr.environment_id`, `session_context.sources` and
-      `model`, and the brief as `events[0].data.message.content`. Exit 3: already dispatched, skip it.
+      `model`, and the brief as `events[0].data.message.content`. Exit 3: already dispatched, or an outsider's issue (stderr says which; `outside-issues.md`): skip it, and `queue drop` an outsider's.
       Exit 11: erk found what looks like a secret in the brief, so it is held (#759): show the owner the
       report, then `outgoing.sh release --id hN` and run `payload` again with `--released hN`. Exit
       12: it was not scanned (no erk); dispatch nothing until `erk` runs.

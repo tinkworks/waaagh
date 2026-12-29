@@ -46,7 +46,8 @@ issue is the one fix lane's claim, and every READY PR keeps merging. `MAIN_RED` 
      orchestrator gives exactly one lane the fix: the lane that holds the tracking issue, or the
      first free lane when none does yet. File the failure on the tracking issue, or append the
      run and the classifier verdict to it, once per run id: a second red cause joins the same
-     issue and the same lane.
+     issue and the same lane. When you name the pull request that broke it, add the line
+     `Fixes-PR: {{REPO}}#<that PR>`, alone on its line (`{{SCRIPTS}}/../forward-fix.md`).
    - `main-unknown`: change nothing.
    - `merge-loop-<state>` (`absent`, `stale`, `dead`, `expired`, `ended`) while PRs are open: the
      merge loop is not running. Report it first; do not restart it yourself (see below).

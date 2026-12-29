@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::history::{Estimate, default_time_s};
 use crate::protocol::{Adopt, Entry, GrantId, Kind, Priority};
+use crate::sample::MemHolder;
 
 /// The rules' settings. [`Config::new`] gives the doc's values for a host of `cpus` cores.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +62,10 @@ pub struct Config {
     /// It is too once, for this long, a build waited while the grants used under a quarter of the
     /// busy cores.
     pub crowded_after: Duration,
+    /// A grant is over its cores ([`State::over_grants`]) once it has used more than this many times what
+    /// its command was told of, and two cores more at least, on average over the last [`Config::over_after`].
+    pub over_factor: f64,
+    pub over_after: Duration,
     /// Whether nothing starts and no loan is made while the load is over [`Config::crowded_load`]. Off:
     /// it saves few threads and costs much waiting (docs/build-scheduler.md, "Milestone 0 as measured").
     pub halt: bool,
@@ -103,6 +108,8 @@ impl Config {
             e_window: Duration::from_secs(10),
             crowded_load: 2.5,
             crowded_after: Duration::from_secs(60),
+            over_factor: 2.0,
+            over_after: Duration::from_secs(60),
             halt: false,
             idle_after: Some(Duration::from_secs(30)),
             alone_max_external: 1.0,
@@ -276,8 +283,11 @@ pub struct Held {
     pub adopted: bool,
     /// Bytes last seen in its FIFO.
     pub fifo_bytes: u32,
-    /// Cores in use, last sample.
+    /// Cores in use, last sample, by processes that still ran.
     pub live: f64,
+    /// Cores used beside `live` by processes that had ended (`GroupReading::ended`). No rule reads it: only what is
+    /// reported of the grant does.
+    pub ended: f64,
     pub rss_mb: u64,
     /// Whether the last sample found a process in its group.
     pub group_alive: bool,
@@ -291,6 +301,9 @@ pub struct Held {
     pub given_back: u32,
     /// Since when it has needed fewer cores than it holds, and the most it needed since.
     idle: Option<(Instant, u32)>,
+    /// [`Held::used`] and [`Held::told`] at each sample of the last [`Config::over_after`], the first at least that old once
+    /// there is one: a job that is far over its cores dips under for a second on a busy host.
+    recent: VecDeque<(Instant, f64, f64)>,
 }
 
 impl Held {
@@ -305,6 +318,33 @@ impl Held {
     /// that nothing starts beside it and gets the host's real cores.
     pub fn jobs(&self, cfg: &Config) -> u32 {
         if self.spec.alone { self.allot().min(cfg.cpus) } else { self.allot() }
+    }
+
+    /// Every core it used at the last sample, by processes that had ended too.
+    pub fn used(&self) -> f64 {
+        self.live + self.ended
+    }
+
+    /// Adds the sample of `now` to `recent`.
+    fn remember(&mut self, now: Instant, cfg: &Config) {
+        self.recent.push_back((now, self.used(), self.told(cfg)));
+        while self.recent.get(1).is_some_and(|(t, ..)| now.saturating_duration_since(*t) >= cfg.over_after) {
+            self.recent.pop_front();
+        }
+    }
+
+    /// The cores its command was told of. Those it gave back count: it runs with the threads of its start.
+    fn told(&self, cfg: &Config) -> f64 {
+        f64::from(self.jobs(cfg).saturating_add(self.given_back))
+    }
+
+    /// The cores it used and those it was told of, on average over the last [`Config::over_after`], where the
+    /// first is far more. Each sample has the cores of its time: a loan or its return changes them at once.
+    pub fn over(&self, now: Instant, cfg: &Config) -> Option<(f64, f64)> {
+        self.recent.front().filter(|(t, ..)| now.saturating_duration_since(*t) >= cfg.over_after)?;
+        let mean = |of: fn(&(Instant, f64, f64)) -> f64| self.recent.iter().map(of).sum::<f64>() / self.recent.len() as f64;
+        let (used, told) = (mean(|s| s.1), mean(|s| s.2));
+        (used > (told * cfg.over_factor).max(told + 2.0)).then_some((used, told))
     }
 
     fn borrowing(&self) -> bool {
@@ -451,7 +491,10 @@ pub struct Observation {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GrantObservation {
     pub group_alive: bool,
+    /// [`Held::live`].
     pub live: f64,
+    /// [`Held::ended`].
+    pub ended: f64,
     pub rss_mb: u64,
     /// Bytes in its FIFO, read without blocking; `None` for a grant without one.
     pub fifo_bytes: Option<u32>,
@@ -503,6 +546,17 @@ pub enum Cancelled {
     Running(GrantId),
 }
 
+/// The host's cores at one sample.
+#[derive(Debug, Clone, Copy)]
+struct HostSample {
+    at: Instant,
+    /// Busy cores less [`Held::live`] of the grants: what `E` averages.
+    external: f64,
+    /// Busy cores less [`Held::used`] of the grants.
+    outside: f64,
+    busy: f64,
+}
+
 /// The scheduler's whole state. In memory only (section 5).
 #[derive(Debug, Clone)]
 pub struct State {
@@ -516,8 +570,8 @@ pub struct State {
     grants: BTreeMap<GrantId, Held>,
     /// In arrival order.
     waiters: Vec<Waiter>,
-    /// External load and host-wide busy cores at each sample of the window.
-    e_samples: VecDeque<(Instant, f64, f64)>,
+    /// The host's busy cores, and those beside the grants, at each sample of the window.
+    e_samples: VecDeque<HostSample>,
     /// A full window was seen since this daemon started.
     e_ready: bool,
     first_sample: Option<Instant>,
@@ -531,6 +585,8 @@ pub struct State {
     crowded: bool,
     last_start: Option<Instant>,
     mem_available_mb: Option<u64>,
+    /// Who holds the most memory, for the reasons alone: no rule reads it.
+    mem_holders: Vec<MemHolder>,
     /// RSS of the grants freed since the last sample: it has left the grants but the sample's
     /// `available` doesn't have it back yet, so it still counts in `mem_room` until the next one.
     freed_rss_mb: u64,
@@ -563,6 +619,7 @@ impl State {
             crowded: false,
             last_start: None,
             mem_available_mb: None,
+            mem_holders: Vec::new(),
             freed_rss_mb: 0,
             disk: BTreeMap::new(),
         }
@@ -620,10 +677,21 @@ impl State {
         self.grants.values().map(|g| g.jobs(&self.cfg)).sum()
     }
 
-    /// Cores the grants used at the last sample. It reads low for short builds: a process that starts
-    /// and ends between two samples is not seen.
+    /// Cores the grants used at the last sample. It reads low for a build in its last second, and where
+    /// a process ended that no one waited for.
     pub fn used(&self) -> f64 {
-        self.grants.values().map(|g| g.live).sum()
+        self.grants.values().map(Held::used).sum()
+    }
+
+    /// The grants that use far more cores than they were told of, with both ([`Held::over`]), for a
+    /// warning: nothing is held back or stopped for it.
+    pub fn over_grants(&self, now: Instant) -> impl Iterator<Item = (&Held, (f64, f64))> {
+        self.grants.values().filter_map(move |g| Some((g, g.over(now, &self.cfg)?)))
+    }
+
+    /// The mean of `f` over the window; `None` before any sample.
+    fn mean(&self, f: fn(&HostSample) -> f64) -> Option<f64> {
+        (!self.e_samples.is_empty()).then(|| self.e_samples.iter().map(f).sum::<f64>() / self.e_samples.len() as f64)
     }
 
     fn new_id(&mut self) -> GrantId {
@@ -631,25 +699,42 @@ impl State {
         GrantId::new(self.boot.clone(), self.next_seq)
     }
 
-    /// External load `E`, averaged over the window; 0 before any sample.
+    /// External load `E`, averaged over the window; 0 before any sample. It holds what the grants' ended
+    /// processes used too ([`Held::ended`]): `free` takes a grant for the cores it claims, so without them a
+    /// grant that uses more than that would leave room that isn't there. [`State::outside`] is without.
     pub fn external(&self) -> f64 {
-        if self.e_samples.is_empty() {
-            return 0.0;
-        }
-        self.e_samples.iter().map(|(_, e, _)| e).sum::<f64>() / self.e_samples.len() as f64
+        self.mean(|s| s.external).unwrap_or(0.0)
+    }
+
+    /// Cores other programs keep busy, averaged over the window; 0 before any sample.
+    pub fn outside(&self) -> f64 {
+        self.mean(|s| s.outside).unwrap_or(0.0)
     }
 
     /// Host-wide busy cores, averaged over the window; `None` before any sample.
     pub fn host_busy(&self) -> Option<f64> {
-        if self.e_samples.is_empty() {
-            return None;
-        }
-        Some(self.e_samples.iter().map(|(_, _, b)| b).sum::<f64>() / self.e_samples.len() as f64)
+        self.mean(|s| s.busy)
     }
 
     /// Available memory at the last sample, in MB; `None` when unknown or before any sample.
     pub fn mem_available_mb(&self) -> Option<u64> {
         self.mem_available_mb
+    }
+
+    /// The processes that hold the most memory, as last set; empty when no process table was read.
+    pub fn mem_holders(&self) -> &[MemHolder] {
+        &self.mem_holders
+    }
+
+    /// Sets who the reasons of waiters that memory holds name (waaagh#885).
+    pub fn set_mem_holders(&mut self, holders: Vec<MemHolder>) {
+        self.mem_holders = holders;
+    }
+
+    /// `; most held by e2e (pid 13, 40000 MB), ...`, or nothing where no one is known.
+    fn held_by(&self) -> String {
+        let who: Vec<String> = self.mem_holders.iter().map(|h| format!("{} (pid {}, {} MB)", h.command, h.pid, h.rss_mb)).collect();
+        if who.is_empty() { String::new() } else { format!("; most held by {}", who.join(", ")) }
     }
 
     /// A request: a new waiter at the back, or, when a disconnected waiter of the same `(lane, key)`
@@ -705,6 +790,7 @@ impl State {
             adopted: true,
             fifo_bytes: 0,
             live: 0.0,
+            ended: 0.0,
             rss_mb: 0,
             group_alive: true,
             last_repaid: None,
@@ -712,6 +798,7 @@ impl State {
             grew: None,
             given_back: 0,
             idle: None,
+            recent: VecDeque::new(),
         };
         self.grants.insert(adopt.id.clone(), held);
         self.quiet_since = None;
@@ -793,25 +880,34 @@ impl State {
         }
         self.observe_grants(obs);
         self.observe_idle(now);
+        for g in self.grants.values_mut() {
+            g.remember(now, &self.cfg);
+        }
         let live: f64 = self.grants.values().map(|g| g.live).sum();
-        self.e_samples.push_back((now, sub_f(obs.host_busy, live), obs.host_busy.max(0.0)));
-        while self.e_samples.front().is_some_and(|(t, _, _)| now.saturating_duration_since(*t) >= self.cfg.e_window) {
+        let used = self.used();
+        self.e_samples.push_back(HostSample {
+            at: now,
+            external: sub_f(obs.host_busy, live),
+            outside: sub_f(obs.host_busy, used),
+            busy: obs.host_busy.max(0.0),
+        });
+        while self.e_samples.front().is_some_and(|s| now.saturating_duration_since(s.at) >= self.cfg.e_window) {
             self.e_samples.pop_front();
         }
         if now.saturating_duration_since(first) >= self.cfg.e_window {
             self.e_ready = true;
         }
-        self.observe_crowd(now, obs, live);
+        self.observe_crowd(now, obs, used);
         self.observe_memory(obs);
     }
 
-    fn observe_crowd(&mut self, now: Instant, obs: &Observation, live: f64) {
+    fn observe_crowd(&mut self, now: Instant, obs: &Observation, used: f64) {
         self.load1 = obs.load1;
         let c = f64::from(self.cfg.cpus);
         let most = self.cfg.crowded_load * c;
         self.overloaded = obs.load1.is_some_and(|l| l > if self.overloaded { 0.8 * most } else { most });
         let waiting = self.waiters.iter().any(|w| w.left_at.is_none());
-        if waiting && obs.host_busy >= c / 2.0 && live < obs.host_busy / 4.0 {
+        if waiting && obs.host_busy >= c / 2.0 && used < obs.host_busy / 4.0 {
             self.squeezed_since.get_or_insert(now);
         } else {
             self.squeezed_since = None;
@@ -846,6 +942,7 @@ impl State {
             if let Some(g) = self.grants.get_mut(id) {
                 g.group_alive = o.group_alive;
                 g.live = o.live.max(0.0);
+                g.ended = o.ended.max(0.0);
                 g.rss_mb = o.rss_mb;
                 if let Some(b) = o.fifo_bytes {
                     g.fifo_bytes = b;
@@ -1040,6 +1137,7 @@ impl State {
             adopted: false,
             fifo_bytes: 0,
             live: 0.0,
+            ended: 0.0,
             rss_mb: 0,
             group_alive: false,
             last_repaid: None,
@@ -1047,6 +1145,7 @@ impl State {
             grew: None,
             given_back: 0,
             idle: None,
+            recent: VecDeque::new(),
         };
         let bytes = held.jobs(&self.cfg).saturating_sub(1);
         self.grants.insert(w.id.clone(), Held { fifo_bytes: bytes, ..held });
@@ -1066,7 +1165,7 @@ impl State {
                 lane: g.spec.lane.clone(),
                 state: if g.pgid.is_some() { "running" } else { "granted" }.to_owned(),
                 cores: g.jobs(&self.cfg),
-                used: Some(g.live),
+                used: Some(g.used()),
                 position: None,
                 reason: None,
             })
@@ -1134,7 +1233,7 @@ impl State {
     /// Whether every sample of `E`'s window was taken with no grant held, so `E` is outside load
     /// alone. While one runs, the CPU of its processes that the sampler misses reads as outside load.
     fn quiet(&self) -> bool {
-        self.quiet_since.is_some_and(|q| self.e_samples.front().is_some_and(|(t, _, _)| *t > q))
+        self.quiet_since.is_some_and(|q| self.e_samples.front().is_some_and(|s| s.at > q))
     }
 
     /// `mem_room = min(available + Σ g.rss + freed, total) − floor_mem`: what `mem_free` would be once every
@@ -1310,7 +1409,7 @@ pub fn admit_reasoned(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gran
             && d.id != w.id
             && !state.beside(d, since, w)
         {
-            say(w, Cause::Memory, format!("behind {}, which memory holds and {} builds passed", d.id, d.mem_passed));
+            say(w, Cause::Memory, format!("behind {}, which memory holds and {} builds passed{}", d.id, d.mem_passed, state.held_by()));
             continue;
         }
         if alone_held {
@@ -1390,7 +1489,7 @@ pub fn admit_reasoned(state: &State, now: Instant) -> (Vec<Grant>, BTreeMap<Gran
             && !fits(w)
         {
             let from = if w.spec.learned_peak { " as its earlier runs did" } else { "" };
-            let short = format!("memory: {} MB free beside the floor, needs {}{from}", mem_free.max(0), w.spec.peak_mb);
+            let short = format!("memory: {} MB free beside the floor, needs {}{from}{}", mem_free.max(0), w.spec.peak_mb, state.held_by());
             let room = room.unwrap_or(0).max(0);
             if room < i128::from(w.spec.peak_mb) {
                 let what = if w.spec.learned_peak {
@@ -1949,7 +2048,8 @@ mod tests {
         o.mem_available_mb = Some(available);
         for (id, rss_mb) in rss {
             o.host_busy += 1.0;
-            o.grants.insert((*id).clone(), GrantObservation { group_alive: true, live: 1.0, rss_mb: *rss_mb, fifo_bytes: None });
+            o.grants
+                .insert((*id).clone(), GrantObservation { group_alive: true, live: 1.0, ended: 0.0, rss_mb: *rss_mb, fifo_bytes: None });
         }
         s.observe(now, &o);
     }
@@ -2159,6 +2259,25 @@ mod tests {
         assert!(why[&id].starts_with("disk"), "{}", why[&id]);
     }
 
+    /// waaagh#885: one orphan held the memory for hours, and no reason said which process it was.
+    #[test]
+    fn a_reason_for_memory_names_who_holds_it() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let mut w = spec("a", "k");
+        w.peak_mb = 60_000;
+        let id = s.request(w, clock.now());
+        let why = |s: &State| admit_explained(s, clock.now()).1.get(&id).cloned().unwrap_or_default();
+        assert!(!why(&s).contains("held by"), "no process table: {}", why(&s));
+        let holder = |pid, rss_mb, command: &str| MemHolder { pid, rss_mb, command: command.into() };
+        s.set_mem_holders(vec![holder(4242, 40_000, "e2e"), holder(77, 900, "rustc")]);
+        let said = why(&s);
+        assert!(said.contains("needs 60000; most held by e2e (pid 4242, 40000 MB), rustc (pid 77, 900 MB); with every"), "{said}");
+        assert_eq!(s.entries(clock.now()).first().and_then(|e| e.reason.clone()), Some(said), "`queue` and `status` say it too");
+        s.set_mem_holders(Vec::new());
+        assert!(!why(&s).contains("held by"), "{}", why(&s));
+    }
+
     /// Memory the host could not read is unknown, not zero: the waiter goes on CPU alone. Known
     /// and short, it holds; known and enough, it goes (the owner's decision of 2026-12-21).
     #[test]
@@ -2203,6 +2322,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_build_that_lent_or_repaid_cores_is_not_said_to_be_over_them() {
+        let clock = Fake::default();
+        let (mut s, l) = lending_setup(&clock);
+        s.start(&l, 100);
+        // `n` seconds of each grant's cores and FIFO tokens; whom the warning names in any of them.
+        let run = |s: &mut State, n: u64, seen: &[(&GrantId, f64, u32)]| {
+            let mut said = BTreeSet::new();
+            for _ in 0..n {
+                clock.advance(Duration::from_secs(1));
+                let mut o = obs(seen.iter().map(|x| x.1).sum());
+                for (id, live, bytes) in seen {
+                    let g = GrantObservation { group_alive: true, live: *live, ended: 0.0, rss_mb: 0, fifo_bytes: Some(*bytes) };
+                    o.grants.insert((*id).clone(), g);
+                }
+                s.observe(clock.now(), &o);
+                said.extend(s.over_grants(clock.now()).map(|(g, _)| g.id.clone()));
+            }
+            said
+        };
+        // `l` uses 14 of its 16 cores, then links on one, and `b` borrows the rest.
+        assert_eq!(run(&mut s, 70, &[(&l, 14.0, 0)]), BTreeSet::new());
+        assert_eq!(run(&mut s, 1, &[(&l, 1.0, 14)]), BTreeSet::new());
+        s.request(spec("b", "b"), clock.now());
+        let g = admit(&s, clock.now());
+        let b = s.apply_grant(&g[0], &g[0].loans, clock.now()).expect("granted").id;
+        s.start(&b, 200);
+        assert!(s.grant(&l).is_some_and(|g| g.allot() < 5), "it lent most of them");
+        assert_eq!(run(&mut s, 130, &[(&l, 1.0, 1), (&b, 12.0, 0)]), BTreeSet::new());
+        // `l` wants them again, and `b` repays.
+        run(&mut s, 1, &[(&l, 1.0, 0), (&b, 2.0, 11)]);
+        let had = s.grant(&b).expect("b").allot();
+        for m in rebalance(&s, clock.now()) {
+            s.apply_move(&m, m.n, clock.now());
+        }
+        assert!(s.grant(&b).is_some_and(|g| g.allot() < had), "it repaid some");
+        assert_eq!(run(&mut s, 70, &[(&l, 9.0, 0), (&b, 1.0, 0)]), BTreeSet::new());
+        // One that never kept to its cores is named, with those of the time.
+        run(&mut s, 70, &[(&l, 9.0, 0), (&b, 40.0, 0)]);
+        assert_eq!(s.over_grants(clock.now()).map(|(g, _)| g.id.clone()).collect::<Vec<_>>(), [b]);
+    }
+
+    /// waaagh#1014: a job of 1 core ran 12 workers whose processes were too short to be seen, and its CPU read
+    /// as other programs'.
+    #[test]
+    fn what_ended_processes_used_is_the_grants_and_leaves_no_more_room() {
+        let clock = Fake::default();
+        let mut s = ready(&clock);
+        let mut w = spec("a", "k");
+        (w.jobserver, w.cores_min, w.cores_max) = (false, 1, 1);
+        let a = s.request(w, clock.now());
+        grant_all(&mut s, clock.now());
+        s.start(&a, 1);
+        // `n` seconds of 1.5 cores seen, `ended` not, and 2 of other programs.
+        let run = |s: &mut State, n: u64, ended: f64| {
+            for _ in 0..n {
+                clock.advance(Duration::from_secs(1));
+                let seen = GrantObservation { group_alive: true, live: 1.5, ended, ..GrantObservation::default() };
+                s.observe(clock.now(), &Observation { grants: [(a.clone(), seen)].into(), ..obs(3.5 + ended) });
+            }
+            // To a tenth, so that they compare as written.
+            s.over_grants(clock.now()).map(|(g, (used, _))| (g.id.clone(), (used * 10.0).round() / 10.0)).collect::<Vec<_>>()
+        };
+        assert_eq!(run(&mut s, 100, 1.5), [], "3 cores of 1: over twice, but by no more than two");
+        // Of 61 samples in a minute: 11 of 10.5 cores and 50 of 3.
+        assert_eq!(run(&mut s, 11, 9.0), [(a.clone(), 4.4)]);
+        assert_eq!(run(&mut s, 60, 9.0), [(a.clone(), 10.5)]);
+        assert!((s.used() - 10.5).abs() < 1e-9 && (s.outside() - 2.0).abs() < 1e-9, "{} used, {} outside", s.used(), s.outside());
+        assert_eq!(s.entries(clock.now()).first().and_then(|e| e.used), Some(10.5));
+        // The grant claims its one core, so the nine that nothing claims stay out of `free`.
+        assert!((s.external() - 11.0).abs() < 1e-9, "{}", s.external());
+        assert_eq!(s.free_cores(clock.now()), s.cfg.budget() - 12);
+        assert_eq!(run(&mut s, 5, 0.0), [(a.clone(), 9.8)], "a dip of seconds ends nothing");
+        assert_eq!(run(&mut s, 60, 0.0), [], "over it");
+        // One told of 12 cores that gave 11 back runs with the threads of its start.
+        s.grants.get_mut(&a).expect("a").given_back = 11;
+        assert_eq!(run(&mut s, 100, 9.0), []);
+    }
+
     /// The live daemon on 2026-12-21: programs outside kept most cores busy, one build ran for
     /// minutes and a dozen waited, at a load that never reached 2.5 threads a core.
     #[test]
@@ -2213,7 +2411,7 @@ mod tests {
             for _ in 0..secs {
                 clock.advance(Duration::from_secs(1));
                 let ids: Vec<GrantId> = s.grants().map(|g| g.id.clone()).collect();
-                let seen = GrantObservation { group_alive: true, live, rss_mb: 0, fifo_bytes: Some(0) };
+                let seen = GrantObservation { group_alive: true, live, ended: 0.0, rss_mb: 0, fifo_bytes: Some(0) };
                 let grants = ids.into_iter().map(|id| (id, seen)).collect();
                 s.observe(clock.now(), &Observation { grants, load1: Some(20.0), ..obs(busy) });
             }
@@ -2308,7 +2506,7 @@ mod tests {
             clock.advance(Duration::from_secs(1));
             let bytes = fifo.map(|f| f.min(s.grant(id).expect("held").allot().saturating_sub(1)));
             let mut o = obs(live);
-            o.grants.insert(id.clone(), GrantObservation { group_alive: true, live, rss_mb: 0, fifo_bytes: bytes });
+            o.grants.insert(id.clone(), GrantObservation { group_alive: true, live, ended: 0.0, rss_mb: 0, fifo_bytes: bytes });
             s.observe(clock.now(), &o);
             for m in rebalance(s, clock.now()) {
                 s.apply_move(&m, m.n, clock.now());
@@ -2461,7 +2659,7 @@ mod tests {
         clock.advance(Duration::from_secs(12));
         let mut o = obs(2.0);
         // 16 tokens: one implicit, 15 bytes, 13 of them idle in the FIFO.
-        o.grants.insert(l.clone(), GrantObservation { group_alive: true, live: 2.0, rss_mb: 0, fifo_bytes: Some(13) });
+        o.grants.insert(l.clone(), GrantObservation { group_alive: true, live: 2.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(13) });
         for _ in 0..10 {
             s.observe(clock.now(), &o);
             clock.advance(Duration::from_secs(1));
@@ -2522,8 +2720,8 @@ mod tests {
         clock.advance(Duration::from_secs(1));
         // The lender's FIFO is empty: it wants. The borrower has 5 idle bytes.
         let mut o = obs(8.0);
-        o.grants.insert(l.clone(), GrantObservation { group_alive: true, live: 4.0, rss_mb: 0, fifo_bytes: Some(0) });
-        o.grants.insert(b.clone(), GrantObservation { group_alive: true, live: 4.0, rss_mb: 0, fifo_bytes: Some(5) });
+        o.grants.insert(l.clone(), GrantObservation { group_alive: true, live: 4.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(0) });
+        o.grants.insert(b.clone(), GrantObservation { group_alive: true, live: 4.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(5) });
         s.observe(clock.now(), &o);
         let moves = rebalance(&s, clock.now());
         assert_eq!(moves, vec![TokenMove { from: Holder::Grant(b.clone()), to: Holder::Grant(l.clone()), n: 5, why: Why::Repay }]);
@@ -2532,8 +2730,8 @@ mod tests {
         assert_eq!(s.grant(&b).map(|g| g.borrowed.values().sum::<u32>()), Some(7));
         // Idle again a few seconds later, but repaid 3 s ago: it lends nothing.
         clock.advance(Duration::from_secs(3));
-        o.grants.insert(l.clone(), GrantObservation { group_alive: true, live: 1.0, rss_mb: 0, fifo_bytes: Some(6) });
-        o.grants.insert(b.clone(), GrantObservation { group_alive: true, live: 7.0, rss_mb: 0, fifo_bytes: Some(0) });
+        o.grants.insert(l.clone(), GrantObservation { group_alive: true, live: 1.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(6) });
+        o.grants.insert(b.clone(), GrantObservation { group_alive: true, live: 7.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(0) });
         s.observe(clock.now(), &o);
         assert!(rebalance(&s, clock.now()).iter().all(|m| m.why != Why::Lend), "within 10 s of its repayment");
     }
@@ -2584,8 +2782,8 @@ mod tests {
         assert_eq!(s.grant(&b).map(Held::allot), Some(6));
         clock.advance(Duration::from_secs(11));
         let mut o = obs(4.0);
-        o.grants.insert(a.clone(), GrantObservation { group_alive: true, live: 1.0, rss_mb: 0, fifo_bytes: Some(9) });
-        o.grants.insert(b.clone(), GrantObservation { group_alive: true, live: 3.0, rss_mb: 0, fifo_bytes: Some(0) });
+        o.grants.insert(a.clone(), GrantObservation { group_alive: true, live: 1.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(9) });
+        o.grants.insert(b.clone(), GrantObservation { group_alive: true, live: 3.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(0) });
         s.observe(clock.now(), &o);
         let moves = rebalance(&s, clock.now());
         assert_eq!(moves, vec![TokenMove { from: Holder::Grant(a), to: Holder::Grant(b), n: 2, why: Why::Lend }]);
@@ -2603,11 +2801,11 @@ mod tests {
         assert_eq!(g(&s).claim(clock.now(), &cfg), 16, "young");
         clock.advance(Duration::from_secs(10));
         let mut o = obs(2.5);
-        o.grants.insert(a.clone(), GrantObservation { group_alive: true, live: 2.5, rss_mb: 0, fifo_bytes: Some(12) });
+        o.grants.insert(a.clone(), GrantObservation { group_alive: true, live: 2.5, ended: 0.0, rss_mb: 0, fifo_bytes: Some(12) });
         s.observe(clock.now(), &o);
         // 15 bytes, 12 idle: 3 in use; ceil(2.5) + 1 = 4.
         assert_eq!(g(&s).claim(clock.now(), &cfg), 4);
-        o.grants.insert(a.clone(), GrantObservation { group_alive: true, live: 2.5, rss_mb: 0, fifo_bytes: Some(0) });
+        o.grants.insert(a.clone(), GrantObservation { group_alive: true, live: 2.5, ended: 0.0, rss_mb: 0, fifo_bytes: Some(0) });
         s.observe(clock.now(), &o);
         assert_eq!(g(&s).claim(clock.now(), &cfg), 16, "an empty FIFO claims its allot");
     }
@@ -2619,7 +2817,7 @@ mod tests {
         let id = GrantId::new("old", 3);
         s.adopt(spec("a", "a"), &Adopt { id: id.clone(), pgid: 9, cores: 10 }, clock.now()).expect("adopted");
         let mut o = obs(1.0);
-        o.grants.insert(id.clone(), GrantObservation { group_alive: true, live: 1.0, rss_mb: 0, fifo_bytes: Some(9) });
+        o.grants.insert(id.clone(), GrantObservation { group_alive: true, live: 1.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(9) });
         s.observe(clock.now(), &o);
         assert_eq!(s.grant(&id).map(|g| g.claim(clock.now(), &s.cfg)), Some(10));
         assert_eq!(s.pool(), 6);
@@ -2726,7 +2924,7 @@ mod tests {
         s.start(&g, 10);
         let w = s.request(spec("w", "w"), clock.now());
         let mut o = obs(0.0);
-        o.grants.insert(g.clone(), GrantObservation { group_alive: true, live: 21.0, rss_mb: 1000, fifo_bytes: None });
+        o.grants.insert(g.clone(), GrantObservation { group_alive: true, live: 21.0, ended: 0.0, rss_mb: 1000, fifo_bytes: None });
         halt(&mut s, &clock, &mut o);
         assert!(s.external() < 1e-9);
         assert_eq!(s.free_cores(clock.now()), 12);
@@ -2754,8 +2952,8 @@ mod tests {
         let b = s.apply_grant(&g[0], &g[0].loans, clock.now()).expect("granted").id;
         s.start(&b, 200);
         let mut o = obs(0.0);
-        o.grants.insert(l.clone(), GrantObservation { group_alive: true, live: 4.0, rss_mb: 0, fifo_bytes: Some(0) });
-        o.grants.insert(b.clone(), GrantObservation { group_alive: true, live: 4.0, rss_mb: 0, fifo_bytes: Some(5) });
+        o.grants.insert(l.clone(), GrantObservation { group_alive: true, live: 4.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(0) });
+        o.grants.insert(b.clone(), GrantObservation { group_alive: true, live: 4.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(5) });
         halt(&mut s, &clock, &mut o);
         assert_eq!(rebalance(&s, clock.now()), vec![TokenMove { from: Holder::Grant(b), to: Holder::Grant(l), n: 5, why: Why::Repay }]);
 
@@ -2775,8 +2973,8 @@ mod tests {
         s.start(&b, 2);
         clock.advance(Duration::from_secs(11));
         let mut o = obs(4.0);
-        o.grants.insert(a, GrantObservation { group_alive: true, live: 1.0, rss_mb: 0, fifo_bytes: Some(9) });
-        o.grants.insert(b, GrantObservation { group_alive: true, live: 3.0, rss_mb: 0, fifo_bytes: Some(0) });
+        o.grants.insert(a, GrantObservation { group_alive: true, live: 1.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(9) });
+        o.grants.insert(b, GrantObservation { group_alive: true, live: 3.0, ended: 0.0, rss_mb: 0, fifo_bytes: Some(0) });
         s.observe(clock.now(), &o);
         assert_eq!(rebalance(&s, clock.now()).iter().map(|m| m.why).collect::<Vec<_>>(), [Why::Lend], "a loan without the halt");
         halt(&mut s, &clock, &mut o);
@@ -3192,7 +3390,7 @@ mod tests {
         assert_eq!(w.s.grant(&long).map(Held::allot), Some(1));
         let fifo = |s: &State, bytes: u32, busy: f64, id: &GrantId| {
             let live = f64::from(s.grant(id).map_or(0, Held::allot) - bytes);
-            let g = GrantObservation { group_alive: true, live, rss_mb: 0, fifo_bytes: Some(bytes) };
+            let g = GrantObservation { group_alive: true, live, ended: 0.0, rss_mb: 0, fifo_bytes: Some(bytes) };
             Observation { grants: [(id.clone(), g)].into(), ..obs(busy + live) }
         };
         let grow = |w: &mut Stream, bytes: u32, busy: f64| {

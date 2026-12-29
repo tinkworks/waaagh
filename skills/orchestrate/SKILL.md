@@ -245,6 +245,8 @@ The tick report carries its `hive:` line (`hive-pool.md`).
   resumed on a monitor expiry alone. Before any `adb` or `simctl` command a lane runs
   `device-lock.sh check` against the serial or UDID its claim recorded. Check blockers before dispatch:
   `open-blockers.sh <n>...` (planners: `issues-ranked.sh --drop-blocked`).
+- **An outsider's issue starts no work** until the owner takes it, in words. A session then files a new
+  issue in its own words and works from that one (`outside-issues.md`).
 - With many lanes the host saturates and whole-suite gates hit their wall caps. Lanes run targeted
   suites; CI's clean runners carry the full suite. Say so in the PR. Never pipe a gate into `tail`
   before a push: the pipe's exit status hides a failing gate.
@@ -279,7 +281,9 @@ repository's own name for it), the brief says to put it on the pull request too 
 Every pull request body, a lane's or yours, starts with `Fixes #N`, or `Part of #N` when it is one of several for
 the issue; the merge bot reports one with neither (`issue-ref.sh`).
 When `"$SCRIPTS/decision-line.sh" of-issue --issue N` prints a line `Decision: <id>`, give the brief that line for
-the pull request's body, and put it there yourself when you open the pull request.
+the pull request's body, and put it there yourself when you open the pull request. The same goes for
+`Fixes-PR: OWNER/REPO#N` (or `Reverts: OWNER/REPO#N`) when the work fixes or reverts a merged pull
+request (`forward-fix.md`, "The line that names what a fix is for").
 **Merge authority:** a subagent
 refuses to push or merge on a coordinator's say-so. A brief that grants it must quote the user's
 grant verbatim; otherwise the role's contract is to hand back ready-to-run commands. A spec you cannot finish writing means
@@ -294,7 +298,7 @@ result if the tree changed during the run. Return per command the one-line verdi
 path and, for FAIL/VOID, the excerpt it printed. No diagnosis, no fixes. Nobody edits that checkout
 while validation runs.
 
-**Review brief** (`roles/review.md`): goal, acceptance criteria, risk surface, and the diff as a
+**Review brief** (`roles/review.md`): whether the pull request was reviewed before, and at which commit (from then on only a p1 holds it), goal, acceptance criteria, risk surface, and the diff as a
 path — never pasted inline. Verified findings only, with `file:line` and a failure scenario.
 When a PR changes what an input means (units, coordinate space, encoding, default), the verdict
 must carry a written-out "Callers of changed functions" section listing every caller, internal
@@ -1034,7 +1038,7 @@ Keep the loop running through ordinary trouble. Stop refilling and report when:
    needed a second review and 2% a third; a fourth round means the spec was wrong, so take it to a
    concept review rather than another repair.
    **Regression gates** (`regression-gates.md`): before resolving or filing any review finding,
-   check whether it is a regression of existing behaviour; if so, hold the PR and fix it first.
+   check whether it is a regression that normal use meets; if so, hold the PR and fix it first.
    A PR fixing a device-found regression carries `needs-device-recheck` until a device run on its
    head passes (`scripts/device-recheck.sh`).
 6. **Merge** per the policy table, through `pr-merge.sh`.

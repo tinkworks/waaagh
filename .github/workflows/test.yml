@@ -165,12 +165,13 @@ jobs:
       - name: Self-test (this shard's suites, in parallel, with bashcov's SHELLOPTS)
         run: dev/test.sh -j "$(nproc)" --bashcov-shellopts --timings "$RUNNER_TEMP/timings-${{ matrix.shard }}.tsv" ${{ matrix.suites }}
       # What each passing suite took, for the `scripts` job: it checks every suite has a row, and
-      # saves them as the next run's timings.
+      # saves them as the next run's timings. The attempt is in the name: a re-run keeps the artifacts of
+      # the attempts before it, and of two with one name `scripts` could download the older (#916).
       - name: Upload this shard's timings
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: timings-${{ matrix.shard }}
+          name: timings-${{ matrix.shard }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/timings-${{ matrix.shard }}.tsv
           if-no-files-found: warn
           retention-days: 7
@@ -281,15 +282,16 @@ jobs:
           pattern: timings-*
           path: timings
       # A suite that did not run, or failed, has no row in any shard's file: it is named, and the job
-      # fails. This is what makes a skipped shard a failure and never a pass.
+      # fails. This is what makes a skipped shard a failure and never a pass. Each shard counts with its
+      # newest attempt's file: a re-run of the failed jobs runs only the shards that failed (#916).
       - name: Every suite has a passing row
         if: ${{ needs.plan.outputs.scripts != 'false' }}
         env:
           SHARDS: ${{ needs.plan.outputs.shards }}
         run: |
-          rows=(timings/*/*.tsv)
-          echo "${#rows[@]} timings file(s) for $SHARDS shard(s)"
-          if [ "${#rows[@]}" != "$SHARDS" ]; then echo "::error::a shard wrote no timings"; exit 1; fi
+          if ! dev/shard.sh newest "$SHARDS" timings >"$RUNNER_TEMP/rows.txt"; then echo "::error::a shard wrote no timings"; exit 1; fi
+          cat "$RUNNER_TEMP/rows.txt"
+          mapfile -t rows <"$RUNNER_TEMP/rows.txt"
           if ! dev/shard.sh missing "${rows[@]}"; then echo "::error::the suites above have no passing row"; exit 1; fi
       # The seconds main saved last: the new ones are averaged with them, so that one slow runner
       # doesn't move the next split (#796).
@@ -303,15 +305,16 @@ jobs:
       - name: Merge the timings
         if: ${{ needs.plan.outputs.scripts != 'false' }}
         run: |
+          mapfile -t rows <"$RUNNER_TEMP/rows.txt"
           last=()
           if [ -f "$RUNNER_TEMP/timings.tsv" ]; then mv "$RUNNER_TEMP/timings.tsv" "$RUNNER_TEMP/last.tsv"; last=(--last "$RUNNER_TEMP/last.tsv"); fi
-          dev/shard.sh merge "${last[@]}" dev/test-timings.tsv timings/*/*.tsv >"$RUNNER_TEMP/timings.tsv"
+          dev/shard.sh merge "${last[@]}" dev/test-timings.tsv "${rows[@]}" >"$RUNNER_TEMP/timings.tsv"
           {
             echo '### Self-test CPU-seconds by shard'
             echo
             echo '| Shard | Suites | CPU-seconds |'
             echo '|---|---|---|'
-            for f in timings/*/*.tsv; do
+            for f in "${rows[@]}"; do
               n=${f##*/}; n=${n#timings-}
               echo "| ${n%.tsv} | $(grep -c . "$f") | $(awk -F'\t' '{ s += $2 } END { print s + 0 }' "$f") |"
             done

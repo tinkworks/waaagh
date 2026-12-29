@@ -35,7 +35,7 @@
 # S is " " pending, ">" asked, "x" answered, "-" dropped. STATUS is "asked (DATE, rN)" or
 # "asked (DATE, here)", then "answered (DATE)" or "dropped (DATE): WHY". No field holds " — ",
 # ends in " —" or starts with "— " (or is "—"); no option holds " | " or ends in " |", and an
-# option's NAME holds no ":". RANK is the number of issues in REFS: how much work the answer
+# option's NAME is not empty and holds no ":". RANK is the number of issues in REFS: how much work the answer
 # unblocks. Every write puts the open decisions first (asked, then pending by RANK, most first,
 # then by id), then the closed ones by id.
 # Exit: 0 ok | 2 usage | 3 refused | 4 malformed queue (nothing written) | 7 another run holds the
@@ -92,8 +92,8 @@ case "$cmd" in
     field_ok "$question" "${options[@]}" || usage
     [[ -z "$meanwhile" ]] || field_ok "$meanwhile" || usage
     for o in "${options[@]}"; do
-      [[ "$o" == ?*": "?* && "${o%%: *}" != *:* && "$o" != *" | "* && "$o" != *" |" ]] ||
-        { echo "decision-queue.sh: --option is \"NAME: what it costs\": no \":\" in NAME, no \" | \", not ending in \" |\": $o" >&2; exit 2; }
+      [[ "$o" == *": "?* && -n "${o%%: *}" && "${o%%: *}" != *:* && "$o" != *" | "* && "$o" != *" |" ]] ||
+        { echo "decision-queue.sh: --option is \"NAME: what it costs\": NAME not empty and with no \":\", no \" | \", not ending in \" |\": $o" >&2; exit 2; }
     done
     refs=""
     for r in ${blocks//,/ }; do

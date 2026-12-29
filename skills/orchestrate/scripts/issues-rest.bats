@@ -57,6 +57,7 @@ STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   export REST_CALLS="$FX/calls"
   rest_wrap
+  own_issues
   touch "$FX/rest-mode"
   echo '[]' >"$FX/pulls.json"; echo '[]' >"$FX/merged.json"; echo '[]' >"$FX/issues.json"
 }

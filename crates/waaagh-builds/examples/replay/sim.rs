@@ -771,7 +771,7 @@ impl Daemon {
             resident += r.rss_mb();
             if let Some(name) = self.names.get(id) {
                 let fifo_bytes = r.tokens.then_some(r.fifo);
-                obs.grants.insert(name.clone(), GrantObservation { group_alive: true, live, rss_mb: r.rss_mb(), fifo_bytes });
+                obs.grants.insert(name.clone(), GrantObservation { group_alive: true, live, ended: 0.0, rss_mb: r.rss_mb(), fifo_bytes });
             }
         }
         obs.host_busy = busy.min(f64::from(m.cpus));

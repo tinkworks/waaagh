@@ -11,6 +11,7 @@ setup() {
   printf '#!/usr/bin/env bash\necho "unexpected gh call: $*" >&2; exit 9\n' >"$BATS_TEST_TMPDIR/bin/gh"
   chmod +x "$BATS_TEST_TMPDIR/bin/gh"
   export PATH="$BATS_TEST_TMPDIR/bin:$PATH" ORCHESTRATE_STATE_DIR="$BATS_TEST_TMPDIR/state"
+  own_issues
   export ORCHESTRATE_NOW=1790510400   # 2026-09-27T12:00:00Z
   ST="$ORCHESTRATE_STATE_DIR/o__r"
 }

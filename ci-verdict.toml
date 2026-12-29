@@ -16,6 +16,7 @@ nothing = [
     ".editorconfig",
     ".github/**/*.md",
     ".github/dependabot.yml",
+    ".github/trusted-authors",
     ".simplecov",
     "LICENSE*",
     "_typos.toml",

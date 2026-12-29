@@ -28,8 +28,9 @@
 #         resolve it (thread-resolve.sh), then put the issue in the cloud dispatch queue
 #         (issue-route.sh set --route cloud-ready). An appended issue that already has a route
 #         keeps it; --route none skips routing. The issue text quotes the finding and links the
-#         thread; --note adds the filer's own line (e.g. the shared root cause). Refused, like decline,
-#         for a thread that `list` calls ignored: a stranger's text must not become a queued issue.
+#         thread; --note adds the filer's own line (e.g. the shared root cause). It names the PR in the
+#         line "Fixes-PR: OWNER/REPO#N" (_fix_line.sh, #850), for the pull request that fixes it.
+#         Refused, like decline, for a thread that `list` calls ignored: a stranger's text must not become a queued issue.
 #         erk scans the title and text first (#759). A finding holds them (exit 11): once the owner
 #         released them (outgoing.sh), the same command with --released hN posts the redacted text.
 #   decline  answer ONE optional finding without fixing it (#257): reply "Optional, not fixed:
@@ -53,6 +54,10 @@ source "$here/_lib.sh"
 source "$here/_threads.sh"
 # shellcheck source=_outgoing.sh
 source "$here/_outgoing.sh"
+# shellcheck source=_decision_line.sh
+source "$here/_decision_line.sh"
+# shellcheck source=_fix_line.sh
+source "$here/_fix_line.sh"
 orch_gh_priority low
 
 usage() { orch_usage >&2; exit 2; }
@@ -189,6 +194,8 @@ case "$cmd" in
       | "- Thread: \($c.url // "-")\n- File: `\(.path):\(.line // .originalLine // "-")`\n- Reviewer: `\($c.author.login // "-")`\n\n"
         + ($c.body // "" | split("\n") | map("> " + .) | join("\n"))' <<<"$t")
     pr_title=$(jq -r '.[0].title' <<<"$t")
+    # Above the finding and the note, whose text could hide it from the parser (an open code block).
+    fixes=$(fix_lines fixes "$repo#$pr")
     issue="" verb=""
     # outgoing_text WHAT TEXT: sets post to TEXT once erk finds nothing in it, or to the released one.
     outgoing_text() {
@@ -201,6 +208,9 @@ case "$cmd" in
       info=$(ghr issue view "$append" --repo "$repo" --json state,labels,comments) ||
         { echo "review-followup: issue $append could not be read" >&2; exit 4; }
       [[ "$(jq -r .state <<<"$info")" == OPEN ]] || refuse "issue $append is not open"
+      # Before the comment and the resolve: issue-route.sh would refuse to route it afterwards.
+      who=$(orch_issue_outside "$repo" "$append") || { echo "review-followup: who opened issue $append could not be read" >&2; exit 4; }
+      [[ -z "$who" ]] || refuse "issue $who: $ORCH_OUTSIDE_HOW"
       issue=$append verb=appended
       if jq -e --arg m "$marker" 'any(.comments[]?; .body | contains($m))' >/dev/null <<<"$info"; then
         verb=already-appended
@@ -208,6 +218,8 @@ case "$cmd" in
         echo "would append thread $thread to #$append"
       else
         outgoing_text "comment on #$append about thread $thread" "Same root cause, from a later-round review thread on #$pr ($pr_title).
+
+$fixes
 
 $finding${note:+
 
@@ -233,6 +245,8 @@ $marker" >/dev/null 2>&1 || { echo "review-followup: comment on issue $append fa
           outgoing_text "follow-up issue for thread $thread" "${title//$'\n'/ }
 
 Follow-up from a later-round review thread on #$pr ($pr_title). The PR keeps its one review round; this finding is tracked here instead of blocking the merge.
+
+$fixes
 
 $finding${note:+
 

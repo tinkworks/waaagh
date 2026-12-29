@@ -130,15 +130,15 @@ public, because the line would name it. A lane copies it into its pull request's
 
 `backfill` writes nothing: show the owner its list, and after their yes run the command it ends with.
 
-Only a comment whose `author_association` is OWNER or MEMBER counts as a decision, for the scripts
-(`issue-close.sh`, `decision.sh steps`) and for a worker (the briefs say how to read the field over
-REST): on a public repository anyone can write the same words. One exception: until 2026-12-13 the
+Only a comment whose `author_association` is OWNER or MEMBER counts as a decision for the scripts
+(`issue-close.sh`, `decision.sh steps`). A worker goes by the login instead, its own or one in
+`.github/trusted-authors` (`outside-issues.md`). On a public repository anyone can write the same words. One exception: until 2026-12-13 the
 `waaagh-bot` App recorded decisions, so a comment by `waaagh-bot[bot]` (user type Bot) in the form
 above still counts when it was created and last edited before 2026-12-14. No later comment by an App
 counts: record a decision with the owner's or a member's account. A token that can't see a private
 organization membership gets another value (COLLABORATOR, or CONTRIBUTOR for someone with commits in the repository), and the
-decision then doesn't count (a worker reports it, asks and stops; the scripts name the author): make the owner's membership public if cloud workers must
-see it.
+decision then doesn't count for the scripts, which name the author: make the owner's membership public
+if scripts in a cloud session must see it.
 
 The record is what `issue-close.sh --as completed` accepts as the owner's yes under `owner-only`, so
 record only an actual yes-to-close as a closing decision; a "not yet" is recorded too, with the

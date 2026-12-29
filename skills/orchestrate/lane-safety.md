@@ -175,6 +175,28 @@ not; nor is `git -C DIR reset --hard` for a DIR it names outside the lane, but u
 A shell completion (`source <(kubectl completion bash)`) stays refused: its output is code no lane
 needs.
 
+**Code under xargs, by language (#995).** What only reads its input is allowed:
+- node: a template literal, and `.exec(` on a regular expression literal: `xargs -I{} node -p '/v(\d+)/.exec("{}")[1]'`.
+- ruby: a lookup by one quoted key: `xargs -I{} ruby -rjson -e 'puts JSON.parse(File.read("{}"))["system"]'`.
+- python: `import copy`, its `copy.copy` and `copy.deepcopy`, and the text of an f-string, whose `{...}`
+  is judged as code: `xargs -I{} python3 -c 'print(f"copy {len(open("{}").read())}")'`.
+
+Refused: node's `appendFile` and `appendFileSync`; ruby's `File.delete` and `Dir.delete`, as in
+`xargs -I{} ruby -e 'File.delete("{}")'`, and any `delete` in code that names `Pathname`. JavaScript's
+`delete`, and ruby's on a string or a hash, are allowed.
+
+Still refused although it only reads:
+- node: `.exec(` on a regular expression in a variable (`re.exec(s)`), or on a literal in code that
+  holds `/*`; a listed word in a string or a template's text; a template literal right after a `$`, or
+  in code that names `zx` or `execa`.
+- ruby: a listed word in any other string or symbol (`fetch("system")`, `h[:system]`); a string's
+  `delete` in code that names `Pathname`; backquotes.
+- python: a bare `copy(x)` after `from copy import copy`, or `c.copy(x)` after `import copy as c`; a
+  listed word in any string when an f-string cannot be followed (a quote in its format, a backslash or
+  a comment in its braces) or the code can look a name up.
+- perl and php: a listed word anywhere.
+- any: more than 20 of the allowed uses in one piece of code.
+
 A session is "in a lane" when its working directory is inside a linked git worktree, or when
 `WAAAGH_LANE_ROOT` names the lane root. The "In a lane" denials bind a **known lane**: a subagent's
 call (the payload carries `agent_id`), a session with `WAAAGH_LANE_ROOT` set, or a worktree with an

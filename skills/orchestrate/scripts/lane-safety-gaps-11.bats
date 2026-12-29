@@ -353,6 +353,52 @@ each() {
   done_
 }
 
+@test "node code under xargs: a template literal and a regex's exec only read (#995)" {
+  local x='ls | xargs -I{}'
+  each allow "" "$x node -e 'const p = require(\"./{}/package.json\"); console.log(\`\${p.name}@\${p.version}\`)'" \
+    "$x node -p '\`\${require(\"./{}/package.json\").name}\`'" "ls *.js | xargs -I{} node -e \"console.log(/v(\\d+)/.exec(fs.readFileSync('{}', 'utf8'))[1])\"" \
+    "$x node -e 'console.log(/[/\"](\\w+)\\/x/gi.exec(\"{}\"), /a|b/.exec(\"{}\"))'" "$x node -e 'const f = s => /x\\*/.exec(s); f(\"{}\")'" \
+    "$x node -e 'const o = require(\"./{}\"); delete o.key; console.log(o)'"
+  each deny "[ls-xargs-code]" "$x node -e \"fs.appendFileSync('{}', 'x')\"" "$x node -e \"fs.appendFile('{}', 'x', f)\"" \
+    "$x node -e \"child_process.exec('{}')\"" "$x node -e \"require('child_process').exec('{}')\"" "$x node -e \"cp.exec('{}')\"" "$x node -e \"re.exec('{}')\"" \
+    "$x node -e 'console.log(\`\${fs.unlinkSync(\"{}\")}\`)'" "$x node -e 'fs[\`unlinkSync\`](\"{}\")'" "$x node -e 'cp.execSync(\`rm {}\`)'" \
+    "$x node -e '\$\`rm {}\`'" "$x node -e 'import(\"zx\").then(z => z.\$({})\`rm {}\`)'" "$x node -e 'cp/**/.exec(\"{}\")'" "$x node -e 'cp /* =/a*/.exec(\"{}\")'" \
+    "$x node -e 'a = 1 / cp.exec(\"{}\")'" "$x node -e '/x/.exec(\"a\"); cp.exec(\"{}\")'" "$x node -e '/x/.exec(fs.unlinkSync(\"{}\"))'"
+  done_
+}
+
+@test "long code under xargs is decided well inside the deadline (#995)" {
+  local x='ls | xargs -I{}' s=$SECONDS
+  each deny "[ls-xargs-code]" "$x node -e '$(printf '/a/.exec(x);%.0s' $(seq 1500)) \"{}\"'" "$x ruby -e '$(printf 'x["system"];%.0s' $(seq 1500)) \"{}\"'" \
+    "$x python3 -c '$(printf 'import copy;%.0s' $(seq 1500)) \"{}\"'"
+  ((SECONDS - s < 15))
+  done_
+}
+
+@test "ruby code under xargs: a quoted key reads, File.delete deletes (#995)" {
+  local x='ls *.json | xargs -I{}'
+  each allow "" "$x ruby -rjson -e \"puts JSON.parse(File.read('{}'))['system']\"" "$x ruby -rjson -e 'puts JSON.parse(File.read(\"{}\"))[\"a\"][\"copy\"]'" \
+    "$x ruby -e \"puts '{}'.delete('x')\"" "$x ruby -rjson -e \"h = JSON.parse(File.read('{}')); h.delete('k'); puts h\"" "$x ruby -e \"puts Pathname('{}').basename\""
+  each deny "[ls-xargs-code]" "$x ruby -e \"File.delete('{}')\"" "$x ruby -e \"File.delete '{}'\"" "$x ruby -e \"File::delete('{}')\"" "$x ruby -e \"Dir.delete('{}')\"" \
+    "$x ruby -e \"Dir['{}/*'].each(&File.method(:delete))\"" "$x ruby -e \"File.send(:delete, '{}')\"" "$x ruby -rpathname -e \"Pathname.new('{}').delete\"" \
+    "$x ruby -rpathname -e \"Pathname('{}').children.each(&:delete)\"" "$x ruby -e 'puts \`rm {}\`'" "$x ruby -e \"send('system', '{}')\"" "$x ruby -e \"send(*['system', '{}'])\"" \
+    "$x ruby -e \"send ['system'][0], '{}'\"" "$x ruby -e \"a['system']; system('{}')\""
+  done_
+}
+
+@test "python code under xargs: the copy module and an f-string's text only read (#995)" {
+  local x='ls | xargs -I{}'
+  each allow "" "$x python3 -c \"import copy, json; d = json.load(open('{}'))\"" "$x python3 -c \"import json, copy; d = copy.deepcopy(json.load(open('{}')))\"" \
+    "$x python3 -c \"import copy; print(copy.copy(['{}']))\"" "$x python3 -c \"from copy import deepcopy; print(deepcopy(['{}']))\"" \
+    "$x python3 -c \"print(f'copy {len(open(\\\"{}\\\").read())}')\"" "$x python3 -c \"print(f'remove {{x}} {1:#x} {{{}}}')\"" "$x python3 -c \"print(rf'move\\d {len('{}'):>{3}}')\""
+  each deny "[ls-xargs-code]" "$x python3 -c \"from shutil import copy; copy('a', '{}')\"" "$x python3 -c \"import shutil as copy; copy.copy('a', '{}')\"" \
+    "$x python3 -c \"import copy, shutil; shutil.copy('a', '{}')\"" "$x python3 -c \"import copy, os; os.remove('{}')\"" \
+    "$x python3 -c \"import os; print(f'{x:{os.remove(\\\"{}\\\")}}')\"" "$x python3 -c \"import os; print(f'\\{os.remove(\\\"{}\\\")}')\"" "$x python3 -c \"import os; print(f'{{{os.remove(\\\"{}\\\")}}}')\"" \
+    "$x python3 -c \"import os; print(f'{f\\\"{os.remove(1)}\\\"}{}')\"" "$x python3 -c \"import os; print(f\\\"{x:'>9}\\\"); os.remove('{}'); print('')\"" \
+    "$x python3 -c \"import os; print(f'{1}'); os.remove('{}')\"" "$x python3 -c \"import os; print(f'''{\\\"a\\\"}'''); os.remove('{}')\"" "$x python3 -c \"import os; print(f'{{}os.remove(1)}')\""
+  done_
+}
+
 @test "more git that changes nothing passes in a loop over directories (#768)" {
   local l='while read -r d; do git -C "$d"'
   each allow "" "$l submodule; done < l" "$l submodule --quiet status; done < l" "$l submodule summary; done < l" "$l submodule -q; done < l" \

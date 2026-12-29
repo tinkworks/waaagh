@@ -244,33 +244,33 @@ X=ls; $X	lane	allow	cmd-expansion	spec:153
 X=ls; $X	main	allow	cmd-expansion	spec:153
 xargs -I{} tar -C {} -xf a.tar	lane	deny	xargs-lane	spec:155
 xargs -I{} git -C {} reset --hard	lane	deny	xargs-lane	spec:155
-rm -r ~/.GRADLE	lane	deny	casefold@casefold	spec:228
-rm -r ~/.GRADLE	main	deny	casefold@casefold	spec:228
-rm -rf "<lane>/[h]x/l/.ssh"	lane	deny	glob-literal@brackets	spec:232
-root=/tmp; echo ~root	lane	allow	tilde-name	spec:248
-pushd d1 && ./build.sh; popd; echo ok > out.txt	lane	allow	pushd	spec:257
-rm -rf ~	main	deny	rm-protected	spec:316
-rm -rf ~	lane	deny	rm-protected	spec:316
-python -c "open('x', 'w')"	lane	allow	limit	spec:320
-sh x.sh	lane	allow	limit	spec:322
-sh < x.sh	lane	allow	limit	spec:322
-source x.sh	lane	allow	limit	spec:322
-make clean	lane	allow	limit	spec:322
+rm -r ~/.GRADLE	lane	deny	casefold@casefold	spec:250
+rm -r ~/.GRADLE	main	deny	casefold@casefold	spec:250
+rm -rf "<lane>/[h]x/l/.ssh"	lane	deny	glob-literal@brackets	spec:254
+root=/tmp; echo ~root	lane	allow	tilde-name	spec:270
+pushd d1 && ./build.sh; popd; echo ok > out.txt	lane	allow	pushd	spec:279
+rm -rf ~	main	deny	rm-protected	spec:338
+rm -rf ~	lane	deny	rm-protected	spec:338
+python -c "open('x', 'w')"	lane	allow	limit	spec:342
+sh x.sh	lane	allow	limit	spec:344
+sh < x.sh	lane	allow	limit	spec:344
+source x.sh	lane	allow	limit	spec:344
+make clean	lane	allow	limit	spec:344
 xargs kill	lane	deny	kill-search	spec:83
 xargs kill	main	deny	kill-search	spec:83
-X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:327
-X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:327
+X="rm -rf ~"; $X	lane	deny	cmd-expansion	spec:349
+X="rm -rf ~"; $X	main	deny	cmd-expansion	spec:349
 xargs rm -r	lane	deny	xargs-rm-r	spec:76
 xargs rm -r	main	deny	xargs-rm-r	spec:76
 /usr/bin/xargs rm -rf	main	deny	xargs-rm-r	spec:76
-while read -r f; do echo x > "$f"; done	lane	allow	plain	spec:323
-S=$(date +%s)	lane	allow	plain	spec:345
-S=$(date +%s)	main	allow	plain	spec:345
-set -e	lane	allow	plain	spec:350
-set -e	main	allow	plain	spec:350
-set -euo pipefail	lane	allow	plain	spec:350
-set -euo pipefail	main	allow	plain	spec:350
-xargs -I% find . -name % -delete	lane	deny	rm-lane-root	spec:415
+while read -r f; do echo x > "$f"; done	lane	allow	plain	spec:345
+S=$(date +%s)	lane	allow	plain	spec:367
+S=$(date +%s)	main	allow	plain	spec:367
+set -e	lane	allow	plain	spec:372
+set -e	main	allow	plain	spec:372
+set -euo pipefail	lane	allow	plain	spec:372
+set -euo pipefail	main	allow	plain	spec:372
+xargs -I% find . -name % -delete	lane	deny	rm-lane-root	spec:437
 L=<lane>/l.sh; printf 'a (docs) b'; $L record	lane	allow	-	bats:lane-safety-litvar
 F=<lane>/f; python3 - <<'PY'<nl>print(open('a'))<nl>PY<nl>mv $F.new $F	lane	allow	-	bats:lane-safety-litvar
 L=$HOME; printf 'a (docs) b'; rm -rf $L	lane	deny	ls-protected	bats:lane-safety-litvar
@@ -922,3 +922,8 @@ is_work() { [[ $1 =~ ^(work|fix)/[0-9]+ ]]; }	main	allow	cmd-expansion	spec:170
 { rm -rf ~/y; } 2>/dev/null	main	ask	silenced	spec:171
 { rm -rf ~/y; } 2>/dev/null	lane	deny	silenced	spec:171
 source <(kubectl completion bash)	lane	deny	stdin-procsub	spec:175
+xargs -I{} node -p '/v(\d+)/.exec("{}")[1]'	lane	allow	xargs-code	spec:179
+xargs -I{} ruby -rjson -e 'puts JSON.parse(File.read("{}"))["system"]'	lane	allow	xargs-code	spec:180
+xargs -I{} python3 -c 'print(f"copy {len(open("{}").read())}")'	lane	allow	xargs-code	spec:182
+xargs -I{} ruby -e 'File.delete("{}")'	lane	deny	xargs-code	spec:185
+xargs -I{} ruby -e 'File.delete("{}")'	main	ask	xargs-code	spec:185

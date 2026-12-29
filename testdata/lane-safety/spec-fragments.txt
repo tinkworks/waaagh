@@ -160,7 +160,7 @@ git -C <own checkout> diff -- <files> > <state dir>/stray-<lane>.patch
 git -C <lane worktree> apply
 git -C <own checkout> restore -- <files>
 <state root>/lane-safety-canary/
-@321 xargs rm
+@343 xargs rm
 git config alias.x ...
 X=lit; CMD "$X"
 CMD lit
@@ -201,3 +201,6 @@ clean -n
 apply --check
 compile(x, y, 'exec')
 rebase --show-current-patch
+import copy
+from copy import copy
+import copy as c

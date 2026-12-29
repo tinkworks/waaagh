@@ -91,9 +91,9 @@ DEFAULTS = {
     "bot_labels": ["bench-regression", "ci:mac", "ci:windows", "cloud-dispatch*", "cloud-repair*", "cloud-review*",
                    "cloud-tick", "cloud-triage", "cloud-triaging", "dependencies", "docker", "fleet-pause", "github_actions",
                    "hive-*", "hive: *", "javascript", "main-red*", "orchestrate-pause", "red-from-main",
-                   "route-request", "rust", "rust_toolchain_package_manager", "superseded-candidate",
+                   "route-request", "rust", "rust_toolchain_package_manager", "schedule-red", "superseded-candidate",
                    "verify-on-main"],
-    # Issues a workflow opens and closes.
+    # Issues a workflow opens and closes. Not schedule-red: nothing closes those by itself, so they are triaged like others.
     "skip_labels": ["main-red"],
     # An open issue with one of these is about speed or size, so research leaves its repository alone.
     "speed_labels": ["performance", "bench-regression"],

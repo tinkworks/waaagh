@@ -18,6 +18,7 @@ setup() {
   H40=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa B40=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb C40=cccccccccccccccccccccccccccccccccccccccc
   stub() { printf '#!/usr/bin/env bash\necho "%s $*" >>"$FX/calls"\n%s\n' "$1" "$2" >"$S/$1"; chmod +x "$S/$1"; }
   stub main-health.sh 'cat "$FX/health" 2>/dev/null || true; exit "$(cat "$FX/main-rc" 2>/dev/null || echo 0)"'
+  stub schedule-health.sh 'echo "schedules green checked=1"'
   stub pr-ready.sh 'cat "$FX/rows" 2>/dev/null || true'
   stub hold.sh 'case "$1" in list) cat "$FX/holds" 2>/dev/null || true ;; *) cat "$FX/held" 2>/dev/null || true ;; esac'
   stub open-blockers.sh 'n=${@: -1}; [ ! -f "$FX/blocked-$n" ] || { echo "$n BLOCKED by #1"; exit 3; }; echo "$n clear"'

@@ -276,7 +276,7 @@ EOF
   run cyc --route-cap 5
   [ "$status" -eq 0 ]
   [[ "$output" == *"route-request issue #77 supply=0 batch=43,44"* ]]
-  grep -q 'never route an issue carrying one): .*route:parked, main-red, route-request, .*, p3\.' "$FX/calls"
+  grep -q 'never route an issue carrying one): .*route:parked, main-red, schedule-red, route-request, .*, p3\.' "$FX/calls"
   # Everything excluded or routed: no request at all.
   unrouted 45 p3; jq 'map(select(.number != 44))' "$FX/issues.json" >"$FX/i" && mv "$FX/i" "$FX/issues.json"
   printf 'p3\nlint-parity\n' >"$T/store/o__r/route-exclude"; : >"$FX/calls"

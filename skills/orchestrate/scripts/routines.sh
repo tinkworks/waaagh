@@ -83,7 +83,7 @@ done
 bad() { echo "routines.sh: $1" >&2; exit 2; }
 slug='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
 roles="orchestrator implement repair review triage refill"
-labels="cloud-ready cloud-dispatch cloud-dispatched cloud-repair cloud-repairing cloud-review cloud-reviewing cloud-tick cloud-triage cloud-triaging main-red route-request route:parked"
+labels="cloud-ready cloud-dispatch cloud-dispatched cloud-repair cloud-repairing cloud-review cloud-reviewing cloud-tick cloud-triage cloud-triaging main-red schedule-red route-request route:parked"
 
 if [[ "$op" == roles ]]; then tr ' ' '\n' <<<"$roles"; exit 0; fi
 if [[ "$op" == ci-tick || "$op" == travel-sweep ]]; then

@@ -182,7 +182,7 @@ needs.
   is judged as code: `xargs -I{} python3 -c 'print(f"copy {len(open("{}").read())}")'`.
 
 Refused: node's `appendFile` and `appendFileSync`; ruby's `File.delete` and `Dir.delete`, as in
-`xargs -I{} ruby -e 'File.delete("{}")'`, and any `delete` in code that names `Pathname`. JavaScript's
+`xargs -I{} ruby -e 'File.delete("{}")'`, any `delete` in code that names `Pathname`, and `%x`. JavaScript's
 `delete`, and ruby's on a string or a hash, are allowed.
 
 Still refused although it only reads:
@@ -190,7 +190,7 @@ Still refused although it only reads:
   holds `/*`; a listed word in a string or a template's text; a template literal right after a `$`, or
   in code that names `zx` or `execa`.
 - ruby: a listed word in any other string or symbol (`fetch("system")`, `h[:system]`); a string's
-  `delete` in code that names `Pathname`; backquotes.
+  `delete` in code that names `Pathname`; backquotes and `%x`, also where `%x` is a number's format.
 - python: a bare `copy(x)` after `from copy import copy`, or `c.copy(x)` after `import copy as c`; a
   listed word in any string when an f-string cannot be followed (a quote in its format, a backslash or
   a comment in its braces) or the code can look a name up.

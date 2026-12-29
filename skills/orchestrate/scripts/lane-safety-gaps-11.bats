@@ -364,6 +364,9 @@ each() {
     "$x node -e 'console.log(\`\${fs.unlinkSync(\"{}\")}\`)'" "$x node -e 'fs[\`unlinkSync\`](\"{}\")'" "$x node -e 'cp.execSync(\`rm {}\`)'" \
     "$x node -e '\$\`rm {}\`'" "$x node -e 'import(\"zx\").then(z => z.\$({})\`rm {}\`)'" "$x node -e 'cp/**/.exec(\"{}\")'" "$x node -e 'cp /* =/a*/.exec(\"{}\")'" \
     "$x node -e 'a = 1 / cp.exec(\"{}\")'" "$x node -e '/x/.exec(\"a\"); cp.exec(\"{}\")'" "$x node -e '/x/.exec(fs.unlinkSync(\"{}\"))'"
+  # A division is no literal: its "flags" name what runs (#1026).
+  each deny "[ls-xargs-code]" "$x node -e 'i++/2/cp.exec(\"rm {}\")'" "$x node -e '({})/2/cp.exec(\"rm {}\")'"
+  each allow "" "$x node -p '/v(\d+)/dgimsuy.exec(\"{}\")'" "$x node -p '/v(\d+)/v.exec(\"{}\")'"
   done_
 }
 
@@ -383,6 +386,14 @@ each() {
     "$x ruby -e \"Dir['{}/*'].each(&File.method(:delete))\"" "$x ruby -e \"File.send(:delete, '{}')\"" "$x ruby -rpathname -e \"Pathname.new('{}').delete\"" \
     "$x ruby -rpathname -e \"Pathname('{}').children.each(&:delete)\"" "$x ruby -e 'puts \`rm {}\`'" "$x ruby -e \"send('system', '{}')\"" "$x ruby -e \"send(*['system', '{}'])\"" \
     "$x ruby -e \"send ['system'][0], '{}'\"" "$x ruby -e \"a['system']; system('{}')\""
+  done_
+}
+
+@test "ruby code under xargs: %x runs a command, as a backquote does (#1026)" {
+  local x='ls | xargs -I{}'
+  each deny "[ls-xargs-code]" "$x ruby -e 'puts %x[rm {}]'" "$x ruby -e '%x(rm {})'" "$x ruby -e '%x{rm {}}'" "$x ruby -e '%x<rm {}>'" \
+    "$x ruby -e '%x_rm {}_'" "$x ruby -e '%x|rm {}|'" "$x ruby -e '%x\"rm {}\"'" "$x ruby -e '%x rm\\ {} '" "$x ruby -e \"puts %x['{}']\"" "$x ruby -e \"puts %x['rm'], '{}'\""
+  each allow "" "$x ruby -e 'puts %w[a {}]'" "$x ruby -e 'puts 7 %x1, \"{}\"'" "$x ruby -e 'puts \"%08x\" % File.size(\"{}\")'"
   done_
 }
 

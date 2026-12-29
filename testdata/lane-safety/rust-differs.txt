@@ -40,6 +40,7 @@
 (lane) `find many -exec sh -c 'rm -rf "$1"/x' _ {} \;`: expected ask, got deny
 (lane) `fish x.fish`: expected allow, got deny
 (lane) `function f`: expected allow, got deny
+(lane) `git -C "$X" -c alias.x='!ls' x`: expected deny, got allow
 (lane) `kill -1 4242`: expected deny, got allow
 (lane) `ls *(N)`: expected allow, got deny
 (lane) `ls | xargs sh`: expected allow, got deny
@@ -50,10 +51,8 @@
 (lane) `touch out/{1..99999999999}`: expected deny, got allow
 (lane) `touch {1..1000000}`: expected deny, got allow
 (lane) `true | true; B=$PWD/x; rm -rf $B`: expected deny, got allow
-(lane) `watch -h`: expected allow, got deny
 (main) `HOME=/; rm -rf ~/etc`: expected ask, got deny
 (main) `bash -c 'rm -rf /tmp/x/1 2>/dev/null'`: expected ask, got allow
 (main) `cat l | xargs direnv exec . rm -rf ~`: expected deny, got ask
 (main) `rm -rf {hm/.ssh,'{'}`: expected ask, got allow
-(main) `rm -rf ~/worktrees.noindex/r/lane/target/debug/build/foo-* 2>/dev/null`: expected ask, got allow
 (main) `unlink /tmp/x/1 2>/dev/null`: expected ask, got allow

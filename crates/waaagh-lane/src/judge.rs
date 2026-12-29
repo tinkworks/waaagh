@@ -1,6 +1,8 @@
 //! The lane rules, applied to a command the reader read.
 
 mod find;
+mod git;
+mod input;
 mod places;
 mod tools;
 
@@ -67,13 +69,14 @@ pub fn judge(text: &str, cwd: &str, places: &Places) -> Verdict {
         places,
         findings: Vec::new(),
         scripts: 0,
-        git_env: false,
+        outer: Outer::default(),
         guard_env: false,
-        fed: false,
         listed: false,
         listed_file: false,
         inherit: HashMap::new(),
         seen: HashSet::new(),
+        git_made: None,
+        aliases: Vec::new(),
         start: cwd.to_owned(),
     };
     j.script(text, vec![cwd.to_owned()]);
@@ -185,8 +188,8 @@ pub(crate) struct Val {
     kept: bool,
     /// It is `$(cat FILE)` for this file.
     cat: Option<String>,
-    /// It is `$(NAME ...)`, the output of this one command, which runs no other.
-    runs: Option<String>,
+    /// It is the output of this one command, written out: `$(brew shellenv)`.
+    runs: Option<Vec<String>>,
     /// Unknown because the command sets a name the shell itself keeps, such as `$HOME`.
     moved: bool,
     /// It stands for everything below its folder: a match of `find`.
@@ -195,6 +198,10 @@ pub(crate) struct Val {
     splits: bool,
     /// Not known, but these are texts it may have: its variable was given each of them.
     maybe: Vec<String>,
+    /// It holds what the command reads from a list: a name `read` sets, or an item of `xargs`.
+    input: bool,
+    /// It starts with that.
+    leads: bool,
 }
 
 impl Val {
@@ -226,18 +233,31 @@ pub(crate) struct At {
     top: bool,
     /// Only `cd` and commands that read ran before it.
     reads_before: bool,
+    /// The working directory is not known since a `cd` to what a list named.
+    lost_to_input: bool,
+    git: git::Env,
+}
+
+/// What a script has from the command that runs it.
+#[derive(Debug, Clone, Default)]
+struct Outer {
+    git: git::Env,
+    /// Its stdin may be a pipe.
+    fed: bool,
+    /// Its stdin, when that is a heredoc, a here-string or a command's output.
+    stdin: Option<Val>,
+    /// As in [`At`].
+    silent: bool,
+    errors_only: bool,
 }
 
 pub(crate) struct Judge<'a> {
     pub(crate) places: &'a Places,
     pub(crate) findings: Vec<Finding>,
     scripts: usize,
-    /// The script being read was given a `GIT_*` variable.
-    git_env: bool,
+    outer: Outer,
     /// The command sets a variable the guard reads.
     guard_env: bool,
-    /// The script being read may have a pipe as its stdin.
-    fed: bool,
     /// Variables a handler (`trap`) sees that hold a process this command started or recorded.
     inherit: HashMap<String, Var>,
     /// The command lists processes, and may write what it found to a file.
@@ -245,6 +265,10 @@ pub(crate) struct Judge<'a> {
     listed_file: bool,
     /// What was judged as a text some variable may have, with where: once is enough.
     seen: HashSet<String>,
+    /// The step that may have changed which work tree git uses.
+    git_made: Option<String>,
+    /// Each `git config alias.NAME VALUE` so far.
+    aliases: Vec<(String, Val)>,
     /// The directory of the call.
     start: String,
 }
@@ -445,7 +469,7 @@ struct Run<'s> {
     /// Set before the script, to anything: `$X` of the calling shell.
     cwds: Vec<String>,
     /// The scopes entered, each with the directories at its start.
-    stack: Vec<(Scope, Vec<String>)>,
+    stack: Vec<(Scope, Vec<String>, Option<usize>)>,
     list: usize,
     /// Where the script changes directory.
     cds: Vec<usize>,
@@ -454,8 +478,13 @@ struct Run<'s> {
     /// The directories before a `cd` of this list that may not have happened.
     before_cd: Option<Vec<String>>,
     /// What `pushd` left, for `popd`.
-    pushed: Vec<Vec<String>>,
+    pushed: Vec<(Vec<String>, Option<usize>)>,
     reads_only: bool,
+    /// How far below a folder that a list named the last `cd` went, when it is in one, and the one before.
+    to_input: Option<usize>,
+    was_input: Option<usize>,
+    /// After `exec >/dev/null` or `exec <<E`: what the commands in these subshells have from it.
+    exec: Option<(Vec<Scope>, Outer)>,
 }
 
 impl Judge<'_> {
@@ -526,6 +555,9 @@ impl Judge<'_> {
             before_cd: None,
             pushed: Vec::new(),
             reads_only: true,
+            to_input: None,
+            was_input: None,
+            exec: None,
         };
         for (i, cmd) in script.cmds.iter().enumerate() {
             self.step(&mut run, i, cmd);
@@ -544,11 +576,13 @@ impl Judge<'_> {
         }
         let mut at = At {
             cwds: run.cwds.clone(),
-            piped_in: cmd.fed || self.fed,
+            piped_in: cmd.fed || self.outer.fed,
             background: cmd.background,
             top: cmd.scope.is_empty() && !cmd.piped_in && !cmd.piped_out,
             reads_before: run.reads_only && !cmd.after_or && !cmd.piped_out,
             stdin: cmd.herestring.as_ref().map(|w| run.value(w, self.places)),
+            lost_to_input: run.to_input.is_some() && run.cwds.is_empty(),
+            git: self.outer.git.clone(),
             ..At::default()
         };
         if let Some(doc) = cmd.heredoc.and_then(|h| run.script.heredocs.get(h)) {
@@ -579,13 +613,24 @@ impl Judge<'_> {
             }
             return;
         }
-        for (name, _) in &cmd.assigns {
+        for name in run.names.count.keys().filter(|n| n.starts_with("GIT_")) {
+            at.git.add(name, run.lookup(name, self.places));
+        }
+        for (name, value) in &cmd.assigns {
             if name.starts_with("GIT_") {
-                run.names.count.insert(name.clone(), 1);
+                at.git.add(name, value.as_ref().map_or_else(Val::default, |w| run.value(w, self.places)));
             }
             self.guard_env |= guard_reads(name);
         }
+        at.git.set |= run.names.blind;
+        self.inherited(run, cmd, &mut at);
         let vals = run.values(&cmd.words, self.places);
+        if matches!(vals.as_slice(), [one] if one.is("exec")) {
+            // `exec 9>/dev/null` hides nothing.
+            let silent = nulls.iter().any(|fd| fd.is_none_or(|n| n == 1 || n == 2));
+            let kept = Outer { stdin: at.stdin.clone(), silent, errors_only: at.errors_only, ..Outer::default() };
+            run.exec = Some((cmd.scope.iter().copied().filter(|s| s.sub).collect(), kept));
+        }
         self.listed_file |= vals.iter().any(|v| v.search) && cmd.redirects.iter().any(|r| r.kind == RedirKind::Write);
         self.shell_builtin(run, cmd, &vals);
         if vals.first().is_some_and(|v| v.is("trap")) {
@@ -600,11 +645,23 @@ impl Judge<'_> {
                 .map(|(n, v)| (n.clone(), own(v)))
                 .collect();
         }
-        let git_env = self.git_env || run.names.blind || run.names.count.keys().any(|n| n.starts_with("GIT_"));
-        self.command(&vals, &at, git_env);
+        self.command(&vals, &at);
         self.inherit.clear();
         if !tools::reads(&vals) {
             run.reads_only = false;
+        }
+    }
+
+    /// Adds to `at` what `cmd` has from the script it is in: its stdin, and where its output goes.
+    fn inherited(&self, run: &Run<'_>, cmd: &Cmd, at: &mut At) {
+        let exec = run.exec.as_ref().filter(|(s, _)| s.iter().all(|s| cmd.scope.contains(s))).map(|(_, o)| o);
+        let own = cmd.fed || cmd.heredoc.is_some() || cmd.herestring.is_some() || cmd.redirects.iter().any(|r| r.kind == RedirKind::Read);
+        if !own {
+            at.stdin = exec.and_then(|o| o.stdin.clone()).or_else(|| self.outer.stdin.clone());
+        }
+        for o in exec.into_iter().chain([&self.outer]).filter(|o| o.silent) {
+            at.errors_only = o.errors_only && (at.errors_only || !at.silent);
+            at.silent = true;
         }
     }
 
@@ -647,7 +704,7 @@ impl Judge<'_> {
             }
             "pushd" => match vals.get(1..) {
                 Some([dir]) if !dir.starts("-") && !dir.starts("+") => {
-                    run.pushed.push(run.cwds.clone());
+                    run.pushed.push((run.cwds.clone(), run.to_input));
                     run.cd(cmd, Some(dir), false, self.places);
                 }
                 _ => {
@@ -668,12 +725,15 @@ impl Judge<'_> {
             "read" | "mapfile" | "readarray" => {
                 let names = vals.iter().skip(1).filter_map(|v| v.text.clone()).chain(["REPLY".to_owned()]);
                 for name in names.filter(|n| shell::is_name(n)) {
-                    let val = Val { search: run.search, output: run.search, many: true, ..Val::default() };
+                    let val = Val { search: run.search, output: run.search, many: true, input: true, ..Val::default() };
                     run.vars.insert(name, Var { val, scope: cmd.scope.clone() });
                 }
             }
             "popd" => {
-                let back = run.pushed.pop().filter(|_| vals.len() == 1 && cmd.scope.is_empty() && !cmd.piped_in && !cmd.piped_out);
+                let back = run.pushed.pop();
+                // With nothing pushed it goes nowhere.
+                run.to_input = back.as_ref().map_or(run.to_input, |(_, input)| *input);
+                let back = back.map(|(b, _)| b).filter(|_| vals.len() == 1 && cmd.scope.is_empty() && !cmd.piped_in && !cmd.piped_out);
                 match (back, run.cwds.clone()) {
                     // After a `pushd` that failed it goes nowhere or further back.
                     (Some(b), now) => {
@@ -711,15 +771,20 @@ impl Run<'_> {
                 self.either(before);
             }
         }
-        let common = self.stack.iter().zip(&cmd.scope).take_while(|((a, _), b)| a == *b).count();
+        let common = self.stack.iter().zip(&cmd.scope).take_while(|((a, ..), b)| a == *b).count();
         while self.stack.len() > common {
-            if let Some((scope, before)) = self.stack.pop() {
+            if let Some((scope, before, input)) = self.stack.pop() {
                 // A subshell's `cd` ends with it; a loop's or condition's may not have happened.
-                if scope.sub { self.cwds = before } else { self.either(before) }
+                if scope.sub {
+                    self.cwds = before;
+                    self.to_input = input;
+                } else {
+                    self.either(before);
+                }
             }
         }
         for (depth, s) in cmd.scope.iter().enumerate().skip(common) {
-            self.stack.push((*s, self.cwds.clone()));
+            self.stack.push((*s, self.cwds.clone(), self.to_input));
             if s.runs != Runs::Here {
                 let around = cmd.scope.get(..depth).unwrap_or_default();
                 self.cwds = Self::also(self.cwds.clone(), self.moves(i, around, Some(*s), places));
@@ -812,6 +877,24 @@ impl Run<'_> {
 
     fn cd(&mut self, cmd: &Cmd, target: Option<&Val>, physical: bool, places: &Places) {
         let before = self.cwds.clone();
+        let to_input = match target {
+            Some(v) if v.input => Some(0),
+            Some(v) if v.is("-") => self.was_input,
+            // `cd "$PWD"`, or to the top of the repository.
+            Some(v) if v.lost || v.runs.as_deref().is_some_and(|w| w.starts_with(&["git".to_owned(), "rev-parse".to_owned()])) => {
+                self.to_input
+            }
+            // `..` can leave it. A variable does, most often.
+            Some(v) => v.text.as_deref().filter(|t| !t.starts_with('/')).and_then(|t| {
+                t.split('/').try_fold(self.to_input?, |below, part| match part {
+                    "" | "." => Some(below),
+                    ".." => below.checked_sub(1),
+                    _ => below.checked_add(1),
+                })
+            }),
+            None => None,
+        };
+        self.was_input = std::mem::replace(&mut self.to_input, to_input);
         let text = match target {
             None if self.names.blind || self.names.count.contains_key("HOME") => self.lookup("HOME", places).text,
             None => Some(places.home.clone()),
@@ -872,7 +955,7 @@ impl Run<'_> {
             return Val { moved: self.names.count.contains_key(name), search, ..Val::default() };
         }
         if let Some(v) = self.vars.get(name) {
-            let here = self.stack.iter().map(|(s, _)| *s);
+            let here = self.stack.iter().map(|(s, ..)| *s);
             // Outside the subshell that set it, it has another value.
             if v.scope.iter().copied().filter(|s| s.sub).all(|s| here.clone().any(|h| h == s)) {
                 return v.val.clone();
@@ -1050,6 +1133,8 @@ impl Run<'_> {
                     val.search |= v.search;
                     val.output |= v.output;
                     val.many |= v.many;
+                    val.input |= v.input;
+                    val.leads |= v.input && i == 0;
                     val.lost |= v.lost;
                     val.own_pid |= v.own_pid && names_process(word);
                     // The shell acts on these in an unquoted value: bash splits and globs it.
@@ -1064,11 +1149,7 @@ impl Run<'_> {
                     val.output = true;
                     let inner = self.script.cmds.get(*from..*to).unwrap_or_default();
                     if let ([one], Some(_)) = (inner, word.only()) {
-                        // `$(mise exec -- ./gen.sh)` prints what gen.sh does.
-                        let words: Option<Vec<String>> = one.words.iter().map(Word::literal).collect();
-                        val.runs = words
-                            .filter(|w| !w.iter().any(|t| matches!(t.as_str(), "exec" | "x" | "run" | "--")))
-                            .and_then(|w| w.into_iter().next());
+                        val.runs = one.words.iter().map(Word::literal).collect();
                         val.cat = match (one.words.as_slice(), one.redirects.as_slice()) {
                             ([cat, file], _) if cat.literal().as_deref() == Some("cat") => {
                                 // Not what is piped to it.

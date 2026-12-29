@@ -1,13 +1,14 @@
 //! `find` and `xargs`, which run other commands on paths they come up with.
 
-use super::{At, Judge, Val, Weight, tools};
+use super::{At, Judge, Val, Weight, input, tools};
+use crate::code;
 
 /// A name below a start that stands for any match.
 const MATCH: &str = ".match";
 
 impl Judge<'_> {
     #[expect(clippy::too_many_lines, reason = "find's arguments in the order it reads them: starts, tests, actions")]
-    pub(crate) fn find_command(&mut self, args: &[Val], at: &At, git_env: bool) {
+    pub(crate) fn find_command(&mut self, args: &[Val], at: &At) {
         let mut i = 0;
         let mut follow = false;
         while let Some(v) = args.get(i) {
@@ -122,7 +123,7 @@ impl Judge<'_> {
                         .unwrap_or(rest.len());
                     let cmd: Vec<Val> = rest.iter().take(len).cloned().collect();
                     i = i.saturating_add(len);
-                    self.on_match(&cmd, &starts, at, &Match { itself, follow, dir: here.ends_with("dir"), git_env });
+                    self.on_match(&cmd, &starts, at, &Match { itself, follow, dir: here.ends_with("dir") });
                 }
                 _ => {}
             }
@@ -175,14 +176,14 @@ impl Judge<'_> {
                             None => v.clone(),
                         })
                         .collect();
-                    self.command(&words, at, m.git_env);
+                    self.command(&words, at);
                 }
             }
         }
     }
 
     #[expect(clippy::too_many_lines, reason = "xargs's options, then one arm per command it may run")]
-    pub(crate) fn xargs(&mut self, args: &[Val], at: &At, git_env: bool) {
+    pub(crate) fn xargs(&mut self, args: &[Val], at: &At) {
         let mut i = 0;
         let mut replace: Option<String> = None;
         while let Some(v) = args.get(i) {
@@ -218,15 +219,30 @@ impl Judge<'_> {
                 }
             }
         }
-        let inner = args.get(i..).unwrap_or_default();
-        let inner = tools::unwrap_simple(inner);
-        let Some(first) = inner.first() else { return };
-        let input = |v: &Val| replace.as_deref().is_some_and(|r| v.show.contains(r));
+        let holds = |v: &Val| replace.as_deref().is_some_and(|r| v.show.contains(r));
+        let inner: Vec<Val> = args
+            .get(i..)
+            .unwrap_or_default()
+            .iter()
+            .map(|v| Val { input: holds(v), leads: replace.as_deref().is_some_and(|r| v.show.starts_with(r)), ..v.clone() })
+            .collect();
+        let whole = inner.as_slice();
+        let inner = tools::unwrap_simple(whole);
+        let Some(first) = inner.first() else {
+            // `xargs sudo`: the input is the command. `xargs command -v` only looks one up.
+            if whole.last().is_some_and(|v| !["-v", "-V", "--help", "--version"].iter().any(|f| v.is(f))) {
+                self.find("ls-xargs-code", Weight::Code, "xargs runs its input as a command");
+            }
+            return;
+        };
+        let input = |v: &Val| v.input;
         let Some(name) = Some(first).filter(|v| v.text.is_some() && !input(v)).and_then(tools::name) else {
             self.find("ls-xargs-code", Weight::Code, "xargs runs its input as a command");
             return;
         };
-        let rec = inner.iter().skip(1).any(tools::recursive_flag);
+        let args = inner.get(1..).unwrap_or_default();
+        let rec = args.iter().any(tools::recursive_flag);
+        let bound = self.places.known_lane || self.places.agent;
         match name.as_str() {
             "kill" | "pkill" | "killall" => {
                 self.find("ls-xargs-kill", Weight::Deny, "xargs kill: kill only the PIDs you recorded, by number");
@@ -242,7 +258,8 @@ impl Judge<'_> {
                     format!("xargs {name}: it deletes the paths read from its input; list them and delete literal paths"),
                 );
             }
-            "rsync" | "find" | "fd" if !tools::reads(inner) => {
+            // Into a folder that is named, and nothing deleted, it is judged as any `rsync`.
+            "rsync" | "find" | "fd" if !(tools::reads(inner) || name == "rsync" && replace.is_some() && copies_to_a_name(args)) => {
                 self.find("ls-xargs-delete", Weight::Unread, format!("xargs {name}: it may delete the paths read from its input"));
             }
             "tee" | "truncate" | "dd" | "touch" if self.places.lane.is_none() => {}
@@ -269,34 +286,54 @@ impl Judge<'_> {
                 }
             }
             _ if tools::reads(inner) => {}
-            "git"
-                if inner
-                    .iter()
-                    .skip(1)
-                    .zip(inner.iter().skip(2))
-                    .any(|(o, v)| (o.is("-C") || o.is("--git-dir") || o.is("--work-tree")) && input(v)) =>
-            {
-                self.find("ls-xargs-git", Weight::Lane, "xargs git: it changes the repositories its input names");
-            }
-            "tar" | "bsdtar" | "gtar" if inner.last().is_some_and(|v| input(v) || v.is("-C")) => {
+            "tar" | "bsdtar" | "gtar" if input::names_tar_dir(args, replace.as_deref()) => {
                 self.find("ls-xargs-tar", Weight::Lane, "xargs tar: it unpacks into the folders its input names");
             }
             // The input is the last path, where it writes, and `..` in it leads out of a folder that is named.
-            "cp" | "install" | "ln" | "ditto"
-                if !self.places.known_lane && !self.places.agent && (replace.is_none() || inner.last().is_some_and(input)) =>
+            "cp" | "install" | "ln" | "ditto" if !bound && (replace.is_none() || inner.last().is_some_and(input)) => {
+                self.find("ls-xargs-write", Weight::Unread, format!("xargs {name}: it writes the paths read from its input"));
+            }
+            "cp" | "install" | "ln" | "ditto" | "curl" | "wget" | "sort" | "unzip"
+                if bound && input::names_output(&name, args, replace.as_deref()) =>
             {
                 self.find("ls-xargs-write", Weight::Unread, format!("xargs {name}: it writes the paths read from its input"));
             }
+            n if tools::interprets(n) && runs_input(n, args, replace.as_deref()) => {
+                self.find("ls-xargs-code", Weight::Code, format!("xargs {n}: code made with its input may write, delete or run something"));
+            }
             _ => {
                 // The input is one more operand, or stands where the replace string is.
-                let mut words: Vec<Val> =
-                    inner.iter().map(|v| if input(v) { Val { show: v.show.clone(), ..Val::default() } } else { v.clone() }).collect();
+                let mut words: Vec<Val> = whole
+                    .iter()
+                    .map(|v| if input(v) { Val { show: v.show.clone(), input: true, leads: v.leads, ..Val::default() } } else { v.clone() })
+                    .collect();
                 if replace.is_none() {
-                    words.push(Val { show: "(its input)".to_owned(), ..Val::default() });
+                    words.push(Val { show: "(its input)".to_owned(), input: true, leads: true, ..Val::default() });
                 }
-                self.command(&words, at, git_env);
+                self.command(&words, at);
             }
         }
+    }
+}
+
+/// `rsync ARGS` under `xargs` deletes nothing, writes only to its last operand, and has its input only
+/// as what is copied.
+fn copies_to_a_name(args: &[Val]) -> bool {
+    let also = ["--backup-dir", "--del", "--log-file", "--only-write", "--partial-dir", "--remove", "--temp-dir", "--write-batch", "-T"];
+    let ops = tools::operands(args, tools::RSYNC_VALUES);
+    let given = args.iter().filter(|v| v.input).count();
+    ops.last().is_some_and(|v| v.text.is_some() && !v.input)
+        && given == ops.iter().filter(|v| v.input).count()
+        && !args.iter().any(|v| also.iter().any(|o| v.starts(o)))
+}
+
+/// Under `xargs` the interpreter `name` runs code that is its input, or that its input is put into and
+/// that may do more than read.
+fn runs_input(name: &str, args: &[Val], replace: Option<&str>) -> bool {
+    match (input::code(name, args), replace) {
+        (input::Code::Missing, None) => true,
+        (input::Code::Is(c), Some(r)) => c.starts_with(r) || c.contains(r) && code::writes(name, c),
+        _ => false,
     }
 }
 
@@ -305,5 +342,4 @@ struct Match {
     itself: bool,
     follow: bool,
     dir: bool,
-    git_env: bool,
 }

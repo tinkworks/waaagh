@@ -78,13 +78,20 @@ pub fn places(cwd: &str, agent: bool, env: Env<'_>) -> Places {
 
     let common_dir = here.as_ref().map(|c| c.common.clone());
     let main = common_dir.as_deref().and_then(Path::parent).and_then(Path::to_str).map(str::to_owned);
-    let known_lane = lane.as_ref().is_some_and(|l| agent || root.is_some() || registered(l, main.as_deref(), &state, &home));
+    let (lanes, all_read) = live_lanes(main.as_deref(), &state, &home);
+    // One that cannot be read counts.
+    let row = |l: &String| {
+        let l = [Some(l.clone()), path::real(l)];
+        !all_read || lanes.iter().any(|r| l.iter().flatten().any(|l| path::inside(l, r) || path::inside(r, l)))
+    };
+    let known_lane = lane.as_ref().is_some_and(|l| agent || root.is_some() || row(l));
     let mut p = Places {
         tmpdir: set("TMPDIR"),
         lane,
         common_dir,
         known_lane,
         agent,
+        lanes,
         forbidden,
         allowed,
         records: Some(format!("{}/lane-safety", path::norm(&state, cwd))),
@@ -97,33 +104,39 @@ pub fn places(cwd: &str, agent: bool, env: Env<'_>) -> Places {
     p
 }
 
-/// `lane` has a live row in a `lanes.tsv` under the state root. A file that cannot be read counts.
-fn registered(lane: &str, main: Option<&str>, state: &str, home: &str) -> bool {
+/// The worktrees with a live row in a `lanes.tsv` under the state root, as written and resolved, and
+/// whether every such file could be read.
+fn live_lanes(main: Option<&str>, state: &str, home: &str) -> (Vec<String>, bool) {
     let mut files = vec![PathBuf::from(state).join("lanes.tsv")];
     if let Ok(dirs) = std::fs::read_dir(state) {
         files.extend(dirs.flatten().map(|d| d.path().join("lanes.tsv")));
     }
-    let lanes = [Some(lane.to_owned()), path::real(lane)];
     let live = |row: &str| {
         let cols: Vec<&str> = row.trim_end_matches('\r').split('\t').collect();
         if row.starts_with('#') || cols.len() < 2 || cols.get(5).is_some_and(|s| matches!(*s, "done" | "merged" | "closed" | "abandoned")) {
-            return false;
+            return None;
         }
         let at = cols.first().copied().unwrap_or_default();
         let at = match (at.strip_prefix('~'), main) {
             (Some(rest), _) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
             _ if at.starts_with('/') => at.to_owned(),
             (_, Some(m)) => format!("{m}/{at}"),
-            _ => return false,
+            _ => return None,
         };
-        let at = path::norm(&at, "/");
-        [Some(at.clone()), path::real(&at)]
-            .iter()
-            .flatten()
-            .any(|r| lanes.iter().flatten().any(|l| path::inside(l, r) || path::inside(r, l)))
+        Some(path::norm(&at, "/"))
     };
-    files.iter().any(|f| match std::fs::read(f) {
-        Ok(text) => String::from_utf8_lossy(&text).lines().any(live),
-        Err(e) => f.exists() && e.kind() != std::io::ErrorKind::NotFound,
-    })
+    let mut out = Vec::new();
+    let mut all_read = true;
+    for f in &files {
+        match std::fs::read(f) {
+            Ok(text) => {
+                for at in String::from_utf8_lossy(&text).lines().filter_map(live) {
+                    out.extend(path::real(&at).filter(|r| *r != at));
+                    out.push(at);
+                }
+            }
+            Err(e) => all_read &= !f.exists() || e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    (out, all_read)
 }

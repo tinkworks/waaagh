@@ -137,7 +137,7 @@ request and ten workers in three minutes (#904). The order of the labels now kee
   held up this way. By the journals and comments of `tinkworks` (2026-12-24 23:40 to 2026-12-25 15:30 UTC) this
   would have stopped 38 dispatches; of the 24 of them that had ended, 1 led to a merged PR.
 - **Triage and the fix lane take turns.** No issue is dispatched while `cloud-triage` or
-  `cloud-triaging` is on it. Left on the `main-red` issue by a dead run, they go after 3 hours.
+  `cloud-triaging` is on it. Left on a `main-red` or `schedule-red` issue by a dead run, they go after 3 hours.
 - **What is left.** A label added by somebody else, or by a CI tick, in the minute between the start and
   the claim still starts a second session. It finds the label gone and stops.
 
@@ -152,6 +152,22 @@ What starts no run any more, and how long the work waits:
 | New red runs on main while triage works on the `main-red` issue | a second triage run beside the first | the first pass after it ends, at most an hour later |
 | A ready issue beyond the workers in flight | dispatched at once, up to 10 | when a PR merges (that starts a pass), or 3 hours after a dispatch whose PR is still open. With a refill routine: when a PR closes, or at its first hourly start after those 3 hours |
 | A routing run that dies | 6 hours | 6 hours; its issues 72 hours if it died between the two steps of its claim |
+
+### Red scheduled workflows
+
+`main-health.sh` reads push runs, so until 2026-12-29 nothing in a pass saw a nightly fail: on that day seven were red in
+27 repositories (the newest scheduled run of each workflow, by `gh run list --event schedule`), two of them for six days, and none had
+an issue. Owner decision of that day: a red one gets an issue that a cloud worker takes.
+
+- **What is red.** `schedule-health.sh`: the newest scheduled run on the default branch failed. A workflow that runs more than once
+  in 6 hours needs 3 failures in a row; a run over 35 days old counts for nothing.
+- **One issue per workflow**, "Scheduled workflow is red: <name>", labelled `schedule-red` and `cloud-triage`, at most 3 a pass.
+  worker-triage reads the run and decides as for a red main: a re-run, `cloud-ready`, or the owner.
+- **No second start for the same failure.** While the issue is open, a new red run is a comment with `cloud-triage` again only
+  after 7 days, and only when nobody has the issue. A triage run that died is asked for again at the next look. A closed issue is
+  followed by a new one only when the workflow has failed again since.
+- **No hurry.** Unlike `main-red`, the fix has no priority over other issues, waits for the refill's target, and an answer holds it up.
+- It closes nothing: a workflow that turned green by itself leaves its issue open.
 
 ### Refill
 
@@ -505,7 +521,8 @@ on its next pass (`check`, or a read of the PR): on `absent`, send it again.
 2. **Main health.** Run `main-health.sh` and report it (`main=<state>`); it holds no merge. On red,
    file one `main-red` issue naming the red runs, then label it `cloud-triage` (worker-triage diagnoses
    it), or comment on the open one and re-add the label, once per set of red runs (journal
-   `main-red`).
+   `main-red`). Every 6 hours (`--schedule-hours`) also read the scheduled workflows, which `main-health.sh` doesn't
+   ("Red scheduled workflows").
 3. **Settle.** Run `review-ledger.sh settle` and mirror new statuses into the ledger. A worker
    label or mark older than 3 hours with no activity is a stalled run: remove it, journal it,
    and dispatch the issue again. `cloud-dispatched` (on the issue since its dispatch) is settled by the issue's `work/<N>-auto` PR: while it is open the label
@@ -655,6 +672,7 @@ force-pushes.
 | A forged verdict | Only a status posted by the App counts. The broker posts one only with a review comment for that head and verdict (#675), and checks the head and the App's status again before it merges |
 | The App key leaks | The key stays in each repository's Actions secret. No session, prompt or store file ever holds the key or a token |
 | Main red | One `main-red` issue, one fix lane (worker-triage, then a `cloud-ready` fix); merges go on (`forward-fix.md`) |
+| A scheduled workflow fails | One `schedule-red` issue for that workflow, then worker-triage ("Red scheduled workflows") |
 | The `cloud-ready` queue drains | The route step: one `route-request` issue, a capped batch for worker-triage, the owner's exclusion honoured |
 | A blocker stated only in a comment | `open-blockers.sh` reads "Blocked by #N" in comments by the App or an author whose `author_association` is OWNER or MEMBER (the App: `tinkworks-bot[bot]` on tinkworks, else `waaagh-bot[bot]`; #672). One by a COLLABORATOR or CONTRIBUTOR, or with no association, may be a member's: it leaves the issue unverified, so not dispatched. Anyone else's is ignored. The pass names both (`blocker-ignored`, `not dispatched`). An issue whose comments can't all be read is not dispatched either |
 | Quota spent | `gh-budget.sh` reserves; skip the step |

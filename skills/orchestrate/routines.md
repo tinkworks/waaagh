@@ -5,11 +5,11 @@ routines while the owner's host is off. Each repository has six routines (and an
 
 | Role | Trigger | Model | Sources | What it does |
 |---|---|---|---|---|
-| orchestrator | hourly, `M * * * *`, and GitHub events: `cloud-tick` on a PR (ci-tick.yml, or a review or repair that ended), a merge, a review | Haiku | the repo, the state store, waaagh | one `travel-cycle.sh run` pass: lease, main health (files the `main-red` issue), settle, merge through the App broker, label work for the workers, journal |
+| orchestrator | hourly, `M * * * *`, and GitHub events: `cloud-tick` on a PR (ci-tick.yml, or a review or repair that ended), a merge, a review | Haiku | the repo, the state store, waaagh | one `travel-cycle.sh run` pass: lease, main health (files the `main-red` issue, and one per red scheduled workflow), settle, merge through the App broker, label work for the workers, journal |
 | worker-implement | GitHub `issues` events | Opus | the repo, waaagh | an issue labelled `cloud-dispatch`: implement it per `.claude/briefs/implement.md`; have the App broker run a post-merge workflow it touches on its branch (`app-broker.sh dispatch`, #659) |
 | worker-repair | `pull_request` events, label `cloud-repair` | Opus | the repo, waaagh | repair the PR per `.claude/briefs/repair.md`; same post-merge workflow run through the broker |
 | worker-review | `pull_request` events, label `cloud-review` | Sonnet | the repo, waaagh | review the head SHA, then have the App broker post `orchestrate/review` |
-| worker-triage | `issues` events, label `cloud-triage` | Sonnet | the repo, waaagh | diagnose the red runs the `main-red` issue names: have the App broker re-run a flake once (`app-broker.sh rerun`, #648), mark a clear fix `cloud-ready`, or leave it for the owner |
+| worker-triage | `issues` events, label `cloud-triage` | Sonnet | the repo, waaagh | diagnose the red runs that the `main-red` issue or a `schedule-red` one names: have the App broker re-run a flake once (`app-broker.sh rerun`, #648), mark a clear fix `cloud-ready`, or leave it for the owner |
 | refill | hourly, `M * * * *` (default minute 37), and every closed PR | Haiku | the repo, the state store, waaagh | one `travel-cycle.sh refill` pass: dispatch ready issues up to the target, ask for routing when they run short (`traveling-mode.md`, "Refill") |
 
 The orchestrator's event triggers come from `routines.sh hook --role orchestrator`, which prints

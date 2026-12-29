@@ -7,7 +7,7 @@
 # Usage: travel-cycle.sh run --repo OWNER/REPO --store DIR --holder ID [--app LOGIN]
 #                            [--merge-cap N] [--review-cap N] [--repair-cap N] [--busy N]
 #                            [--repair-total N] [--fix-first-total N] [--workers N] [--ready-label L] [--stale-hours H] [--route-low N] [--route-cap N]
-#                            [--route-hours H] [--route-again-hours H] [--dry-run]
+#                            [--route-hours H] [--route-again-hours H] [--schedule-hours H] [--dry-run]
 #        travel-cycle.sh refill --repo OWNER/REPO --store DIR --holder cloud-refill:ID [--target N]
 #                            [--busy N] [--workers N] [the other options of run, --dry-run too]
 #   --store   a checkout of the state store; its <owner>__<repo>/ folder is the state dir
@@ -25,6 +25,7 @@
 #   --route-low    fewer dispatchable --ready-label issues than this asks for routing (default twice
 #                  --busy); --route-cap issues per request (10); --route-hours between requests (6);
 #                  --route-again-hours before an issue still unrouted is asked for again (72)
+#   --schedule-hours  at most this often, the scheduled workflows are read (6; 0 never)
 #   --target   refill only: open non-draft PRs that count, plus workers in flight with no open PR, that
 #              it fills up to (#666). Default: the number in the store's <owner>__<repo>/refill-target
 #              file, else 6
@@ -56,11 +57,16 @@
 #               a red main is one worklane's job while the rest keep merging). Red: file the
 #               main-red issue (or comment on the open one) with cloud-triage, once per set of red
 #               runs (again when GitHub refused the label); that issue is the one fix lane's claim
+#   2b schedules  every --schedule-hours, schedule-health.sh: a red scheduled workflow gets an issue of its own,
+#               labelled schedule-red, with cloud-triage; at most 3 a pass. While that issue is open a new red run
+#               is a comment on it with cloud-triage again, but only when 7 days have gone by and nothing on it
+#               says that somebody has it (cloud-ready, a worker's label, hold, a decision or a person needed). Its
+#               fix is an issue like any other: no priority over them, and it waits for a slot
 #   3 settle    review-ledger.sh settle; end a repair --stale-hours old whose PR carries neither
 #               cloud-repair nor cloud-repairing (its worker ended without a REPAIR-END comment): the PR stays held until
 #               a review says ship; mirror the App's orchestrate/review statuses into the
 #               ledger; confirm earlier merge requests that GitHub shows merged; remove worker
-#               labels and marks (triage's only on the main-red issue) older than --stale-hours with no
+#               labels and marks (triage's only on main-red and schedule-red issues) older than --stale-hours with no
 #               activity since; remove cloud-dispatched
 #               from an issue whose work/<N>-auto PR merged after its latest dispatch (a "Part of
 #               #N" PR leaves the issue open, cloud-ready kept), or that has no open PR on that
@@ -137,7 +143,7 @@ op=${1:-}
 [[ "$op" == run || "$op" == refill ]] || { [[ "${1:-}" == -h || "${1:-}" == --help ]] && { orch_usage; exit 0; }; orch_usage >&2; exit 2; }
 shift
 repo="" store="" holder="" app="" merge_cap=8 review_cap=6 repair_cap=4 repair_total=6 fix_first_total=3 busy=10 wlimit="" ready_label=cloud-ready stale_h=3 dry=no
-route_low="" route_cap=10 route_h=6 route_again_h=72 target=""
+route_low="" route_cap=10 route_h=6 route_again_h=72 schedule_h=6 target=""
 while (($#)); do
   case "$1" in
     --repo) repo=${2:-}; shift 2 ;;
@@ -158,12 +164,13 @@ while (($#)); do
     --route-cap) route_cap=${2:-}; shift 2 ;;
     --route-hours) route_h=${2:-}; shift 2 ;;
     --route-again-hours) route_again_h=${2:-}; shift 2 ;;
+    --schedule-hours) schedule_h=${2:-}; shift 2 ;;
     --dry-run) dry=yes; shift ;;
     -h | --help) orch_usage; exit 0 ;;
     *) echo "travel-cycle.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-for v in merge_cap review_cap repair_cap repair_total fix_first_total busy wlimit target stale_h route_low route_cap route_h route_again_h; do
+for v in merge_cap review_cap repair_cap repair_total fix_first_total busy wlimit target stale_h route_low route_cap route_h route_again_h schedule_h; do
   [[ -n "${!v}" || "$v" != wlimit && "$v" != target && "$v" != route_low ]] || continue   # not given: set below
   [[ "${!v}" =~ ^[0-9]{1,9}$ ]] && printf -v "$v" %d "$((10#${!v}))" || { echo "travel-cycle.sh: caps and --stale-hours must be numbers" >&2; exit 2; }
 done
@@ -388,7 +395,7 @@ fi
 # worker-triage routine (Sonnet). A new set of red runs comments on that issue and re-adds the
 # label; the same runs seen again do nothing, so frequent passes file nothing twice.
 keep_lease
-triage_asked=0   # the main-red issue, once this pass asked for its triage: step 7 leaves it alone
+triage_asked='[]'   # main-red and schedule-red issues whose triage this pass asked for: step 7 leaves them alone
 if [[ "$main" == red ]]; then
   red_runs=$(grep -oE '\([0-9]+\)' <<<"$health" | tr -d '()' | sort -u | paste -sd, - || true)
   # mek's verdict (#755) names a commit, not a run: that commit's checks, and mek's reason, stand for the runs.
@@ -433,7 +440,7 @@ if [[ "$main" == red ]]; then
     if [[ "$dry" == yes || -z "$red_runs" ]]; then :
     elif [[ ! "$issue" =~ ^[0-9]+$ ]]; then say "main-red: the issue could not be filed; the next pass tries again"
     else
-      triage_asked=$issue
+      triage_asked="[$issue]"
       if add_label "$issue" cloud-triage 2>/dev/null; then
         journal main-red "issue=$issue runs=$red_runs"; say "main-red issue #$issue runs=$red_runs"
       else
@@ -442,6 +449,61 @@ if [[ "$main" == red ]]; then
       fi
     fi
   fi
+fi
+
+# --- 2b schedules ----------------------------------------------------------------------------------
+# main-health.sh reads push runs: a red nightly would be seen by nobody. One issue per workflow, since each has a
+# cause and a fix of its own; its title is what finds it again. worker-triage reads the run, as for a red main.
+schedules_at=$(awk -F'\t' '$3 == "schedules" { t = $1 } END { print t }' "$sdir/journal.tsv" 2>/dev/null || true)
+if [[ "$op" == run ]] && ((schedule_h > 0)) && [[ ! "$schedules_at" > "$(orch_iso $((now - schedule_h * 3600)))" ]]; then
+  keep_lease
+  rc=0; schedules=$(orch_run schedule-health.sh --repo "$repo" 2>/dev/null) || rc=$?
+  # An unreadable issue list is not "no issue": that would file a second one.
+  open='[]'
+  if ((rc == 1)); then
+    open=$(orch_run gh-issues.sh issues --repo "$repo" --label schedule-red --fields number,title,labels --limit 100 2>/dev/null | jq -ce 'arrays') || rc=2
+  fi
+  say "$(tail -n 1 <<<"$schedules")"
+  if ((rc > 1)); then say "schedules: unreadable; the next pass tries again"
+  else journal schedules "red=$(grep -c $'^red\t' <<<"$schedules" || true)"; fi
+  asked=0
+  while ((rc == 1)) && IFS=$'\t' read -r _ run conclusion at name; do
+    keep_lease
+    [[ "$run" =~ ^[0-9]+$ ]] || continue
+    title="Scheduled workflow is red: $name"
+    text=$(printf 'A scheduled workflow failed on the default branch (schedule-health.sh, traveling mode). The branch itself may be green, and no pull request waits for this.\n\nWorkflow: %s\nRed runs (%s, %s):\n- https://github.com/%s/actions/runs/%s\n\nworker-triage reads this run and comments with a diagnosis. This issue is for this workflow alone. Its fix closes it.' \
+      "$name" "$conclusion" "$at" "$repo" "$run")
+    issue=$(jq -r --arg t "$title" '[.[] | select(.title == $t)] | sort_by(.number) | first // empty | .number' <<<"$open")
+    if [[ -z "$issue" ]]; then
+      # A run that had its issue already: closed since, and the workflow has not run again.
+      ! awk -F'\t' -v r="run=$run" '$3 == "schedule-red" && $4 ~ (" " r "$") { f = 1 } END { exit !f }' "$sdir/journal.tsv" 2>/dev/null || continue
+    else
+      ! jq -e --argjson n "$issue" '.[] | select(.number == $n) | any(.labels[]?.name | ascii_downcase; IN("cloud-ready", "cloud-dispatch", "cloud-dispatched",
+        "cloud-triage", "cloud-triaging", "hold", "hive-ready", "hive: in progress", "needs-decision", "needs-human", "route:parked") or startswith("needs-local:"))' <<<"$open" >/dev/null || continue
+      # What this pass or an earlier one did last for its triage: "<time> <run>", or "stale" for one nobody finished.
+      last=$(awk -F'\t' -v i="issue=$issue " -v l="item=$issue label=cloud-triag" '$3 == "schedule-red" && index($4, i) == 1 { d = $4; sub(/.* run=/, "", d); r = $1 " " d }
+        $3 == "label-stale" && index($4, l) == 1 { r = "stale" } END { print r }' "$sdir/journal.tsv" 2>/dev/null || true)
+      case "$last" in
+        "" | stale) ;;
+        *" $run") continue ;;
+        *) [[ ! "${last%% *}" > "$(orch_iso $((now - 7 * 86400)))" ]] || continue ;;
+      esac
+    fi
+    ((asked < 3)) || { say "schedule-red: more than 3 are red; the rest wait for the next look"; break; }
+    asked=$((asked + 1))
+    if [[ "$dry" == yes ]]; then say "would ${issue:+comment on #$issue and }file or label the schedule-red issue for run $run ($name)"; continue; fi
+    if [[ -z "$issue" ]]; then
+      # cloud-triage on its own, after the issue exists: see main-red.
+      issue=$(gh api -X POST "repos/$repo/issues" -f title="$title" -f body="$text" -f "labels[]=schedule-red" --jq .number 2>/dev/null || true)
+    elif [[ "$last" == *" "* ]]; then
+      gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1 || true
+    fi
+    if [[ ! "$issue" =~ ^[0-9]+$ ]]; then say "schedule-red: the issue for $name could not be filed; the next look tries again"; continue; fi
+    triage_asked=$(jq -c --argjson n "$issue" '. + [$n]' <<<"$triage_asked")
+    # Without its row, an issue whose label GitHub refused is asked for again at the next look.
+    if add_label "$issue" cloud-triage 2>/dev/null; then journal schedule-red "issue=$issue run=$run"; say "schedule-red issue #$issue run=$run ($name)"
+    else say "schedule-red: cloud-triage could not be added to #$issue; the next look tries again"; fi
+  done <<<"$schedules"
 fi
 
 # --- reads shared by every step ------------------------------------------------------------------
@@ -574,12 +636,12 @@ has_open_pr() { # N: an open PR that counts is on work/N-auto or names #N
 # Worker labels and marks with no activity for --stale-hours: remove them, once. An issue nobody took is
 # free again at once, so its cloud-dispatched goes too; but not when cloud-dispatch is gone already:
 # then a worker has just claimed it; nor when a PR is open for it (or not all were read): its worker ran.
-# A triage label counts only on the main-red issue, whose fix it holds up; step 7b retries a routing request.
+# A triage label counts only on a main-red or schedule-red issue, whose fix it holds up; step 7b retries a routing request.
 cleared=""
 for label in cloud-dispatch cloud-repair cloud-repairing cloud-review cloud-reviewing cloud-triage cloud-triaging; do
   keep_lease
   items=$(orch_run gh-issues.sh issues --repo "$repo" --label "$label" --fields number,labels,updatedAt --limit 100 2>/dev/null || echo '[]')
-  [[ "$label" != cloud-triag* ]] || items=$(jq -c --argjson t "$triage_asked" 'map(select(.number != $t and any(.labels[]?; .name == "main-red")))' <<<"$items" 2>/dev/null || echo '[]')
+  [[ "$label" != cloud-triag* ]] || items=$(jq -c --argjson t "$triage_asked" 'map(select((.number | IN($t[]) | not) and any(.labels[]?; .name | IN("main-red", "schedule-red"))))' <<<"$items" 2>/dev/null || echo '[]')
   items=$(jq -c --argjson p "$(jq -c --arg l "$label" '[.[] | select(any(.labels[]?; .name == $l)) | {number, updatedAt}]' <<<"$prs")" '. + $p | unique_by(.number)' <<<"$items" 2>/dev/null || echo '[]')
   while IFS=$'\t' read -r n upd; do
     keep_lease
@@ -894,7 +956,7 @@ while read -r n; do
 done < <(jq -r --arg l "$ready_label" --argjson t "$triage_asked" '
   def priority: [.labels[]?.name | ascii_downcase | capture("^priority:p(?<p>[0-9])$").p | tonumber] | min // 10;
   [.[] | select(.outside == false) | select(any(.labels[]?; .name == $l))
-  | select(.number != $t and all(.labels[]?; .name | IN("cloud-dispatch", "cloud-dispatched", "cloud-triage", "cloud-triaging") | not))]
+  | select((.number | IN($t[]) | not) and all(.labels[]?; .name | IN("cloud-dispatch", "cloud-dispatched", "cloud-triage", "cloud-triaging") | not))]
   | sort_by([all(.labels[]; .name != "main-red"), priority, .number]) | .[].number' <<<"$issues")
 candidates=${candidates%$'\n'}
 for_owner < <(jq -r --arg l "$ready_label" --arg r "$repo" --arg how "$ORCH_OUTSIDE_HOW" '.[] | select(.outside == true and any(.labels[]?; .name == $l))
@@ -955,7 +1017,7 @@ if ((supply < route_low)); then
   # Not routable: routed already (hive-ready too), a skip label (issue-route.sh's defaults), the
   # owner's exclusion, or the orchestrator's own issues.
   exclude=(physical-device needs-human blocked desktop epic needs-decision "${ORCHESTRATE_VERIFY_ON_MAIN_LABEL:-verify-on-main}"
-    route:parked main-red route-request hold "hive: in progress" cloud-dispatch cloud-dispatched cloud-triage cloud-triaging)
+    route:parked main-red schedule-red route-request hold "hive: in progress" cloud-dispatch cloud-dispatched cloud-triage cloud-triaging)
   if [[ -s "$sdir/route-exclude" ]]; then
     while IFS= read -r l; do exclude+=("$l"); done < <(sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' "$sdir/route-exclude" | awk 'NF')
   fi

@@ -91,7 +91,7 @@ DEFAULTS = {
     "bot_labels": ["bench-regression", "ci:mac", "ci:windows", "cloud-dispatch*", "cloud-repair*", "cloud-review*",
                    "cloud-tick", "cloud-triage", "cloud-triaging", "dependencies", "docker", "fleet-pause", "github_actions",
                    "hive-*", "hive: *", "javascript", "main-red*", "orchestrate-pause", "red-from-main",
-                   "route-request", "rust", "rust_toolchain_package_manager", "superseded-candidate",
+                   "route-request", "rust", "rust_toolchain_package_manager", "schedule-red", "superseded-candidate",
                    "verify-on-main"],
     # Issues a workflow opens and closes.
     "skip_labels": ["main-red"],

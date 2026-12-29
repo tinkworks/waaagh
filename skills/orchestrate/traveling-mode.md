@@ -161,11 +161,13 @@ an issue. Owner decision of that day: a red one gets an issue that a cloud worke
 
 - **What is red.** `schedule-health.sh`: the newest scheduled run on the default branch failed. A workflow that runs more than once
   in 6 hours needs 3 failures in a row; a run over 35 days old counts for nothing.
-- **One issue per workflow**, "Scheduled workflow is red: <name>", labelled `schedule-red` and `cloud-triage`, at most 3 a pass.
-  worker-triage reads the run and decides as for a red main: a re-run, `cloud-ready`, or the owner.
+- **One issue per workflow**, "Scheduled workflow is red: <name> (<file>)", found again by the file, labelled `schedule-red` and `cloud-triage`, at most 3 a pass.
+  worker-triage reads the run and decides as for a red main: a re-run, `cloud-ready`, or the owner (it adds `needs-human`, so
+  the issue is not asked for again).
 - **No second start for the same failure.** While the issue is open, a new red run is a comment with `cloud-triage` again only
-  after 7 days, and only when nobody has the issue. A triage run that died is asked for again at the next look. A closed issue is
-  followed by a new one only when the workflow has failed again since.
+  after 7 days, and only when nobody has the issue. A triage run that died is asked for again at the next look, 3 starts at most for
+  one red run or in 7 days; then the pass says so under `for the owner:`. A closed issue is followed by a new one only for a run that
+  started after it was closed.
 - **No hurry.** Unlike `main-red`, the fix has no priority over other issues, waits for the refill's target, and an answer holds it up.
 - It closes nothing: a workflow that turned green by itself leaves its issue open.
 

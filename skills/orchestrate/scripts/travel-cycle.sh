@@ -61,7 +61,8 @@
 #               labelled schedule-red, with cloud-triage; at most 3 a pass. While that issue is open a new red run
 #               is a comment on it with cloud-triage again, but only when 7 days have gone by and nothing on it
 #               says that somebody has it (cloud-ready, a worker's label, hold, a decision or a person needed). Its
-#               fix is an issue like any other: no priority over them, and it waits for a slot
+#               fix is an issue like any other: no priority over them, and it waits for a slot. A triage run that
+#               died is asked for again, 3 starts in all for a red run or in 7 days, then the owner is told
 #   3 settle    review-ledger.sh settle; end a repair --stale-hours old whose PR carries neither
 #               cloud-repair nor cloud-repairing (its worker ended without a REPAIR-END comment): the PR stays held until
 #               a review says ship; mirror the App's orchestrate/review statuses into the
@@ -458,6 +459,8 @@ schedules_at=$(awk -F'\t' '$3 == "schedules" { t = $1 } END { print t }' "$sdir/
 if [[ "$op" == run ]] && ((schedule_h > 0)) && [[ ! "$schedules_at" > "$(orch_iso $((now - schedule_h * 3600)))" ]]; then
   keep_lease
   rc=0; schedules=$(orch_run schedule-health.sh --repo "$repo" 2>/dev/null) || rc=$?
+  # Exit 1 is also what a script that broke leaves: red is what its last line says.
+  ((rc != 1)) || [[ "${schedules##*$'\n'}" == "schedules red "* ]] || rc=2
   # An unreadable issue list is not "no issue": that would file a second one.
   open='[]'
   if ((rc == 1)); then
@@ -466,23 +469,33 @@ if [[ "$op" == run ]] && ((schedule_h > 0)) && [[ ! "$schedules_at" > "$(orch_is
   say "$(tail -n 1 <<<"$schedules")"
   if ((rc > 1)); then say "schedules: unreadable; the next pass tries again"
   else journal schedules "red=$(grep -c $'^red\t' <<<"$schedules" || true)"; fi
-  asked=0
-  while ((rc == 1)) && IFS=$'\t' read -r _ run conclusion at name; do
+  asked=0 closed=""
+  while ((rc == 1)) && IFS=$'\t' read -r _ run conclusion at file name; do
     keep_lease
     [[ "$run" =~ ^[0-9]+$ ]] || continue
-    title="Scheduled workflow is red: $name"
-    text=$(printf 'A scheduled workflow failed on the default branch (schedule-health.sh, traveling mode). The branch itself may be green, and no pull request waits for this.\n\nWorkflow: %s\nRed runs (%s, %s):\n- https://github.com/%s/actions/runs/%s\n\nworker-triage reads this run and comments with a diagnosis. This issue is for this workflow alone. Its fix closes it.' \
-      "$name" "$conclusion" "$at" "$repo" "$run")
-    issue=$(jq -r --arg t "$title" '[.[] | select(.title == $t)] | sort_by(.number) | first // empty | .number' <<<"$open")
+    title="Scheduled workflow is red: $name ($file)"
+    text=$(printf 'A scheduled workflow failed on the default branch (schedule-health.sh, traveling mode). The branch itself may be green, and no pull request waits for this.\n\nWorkflow: %s (%s)\nRed runs (%s, %s):\n- https://github.com/%s/actions/runs/%s\n\nworker-triage reads this run and comments with a diagnosis. This issue is for this workflow alone. Its fix closes it.' \
+      "$name" "$file" "$conclusion" "$at" "$repo" "$run")
+    issue=$(jq -r --arg f " ($file)" '[.[] | select((.title // "") | endswith($f))] | sort_by(.number) | first // empty | .number' <<<"$open")
     if [[ -z "$issue" ]]; then
-      # A run that had its issue already: closed since, and the workflow has not run again.
+      # Not a run that had its issue already, nor one older than the end of this workflow's last issue: a run of the
+      # night before the fix merged says nothing about the fix.
       ! awk -F'\t' -v r="run=$run" '$3 == "schedule-red" && $4 ~ (" " r "$") { f = 1 } END { exit !f }' "$sdir/journal.tsv" 2>/dev/null || continue
+      [[ -n "$closed" ]] || closed=$(read_json "repos/$repo/issues?state=closed&labels=schedule-red&sort=updated&direction=desc&per_page=100" | jq -ce 'arrays') ||
+        { say "schedules: the closed schedule-red issues are unreadable; the next look tries again"; break; }
+      ! jq -e --arg f " ($file)" --arg at "$at" 'any(.[]; ((.title // "") | endswith($f)) and (.closed_at // "") >= $at)' <<<"$closed" >/dev/null || continue
     else
       ! jq -e --argjson n "$issue" '.[] | select(.number == $n) | any(.labels[]?.name | ascii_downcase; IN("cloud-ready", "cloud-dispatch", "cloud-dispatched",
         "cloud-triage", "cloud-triaging", "hold", "hive-ready", "hive: in progress", "needs-decision", "needs-human", "route:parked") or startswith("needs-local:"))' <<<"$open" >/dev/null || continue
       # What this pass or an earlier one did last for its triage: "<time> <run>", or "stale" for one nobody finished.
       last=$(awk -F'\t' -v i="issue=$issue " -v l="item=$issue label=cloud-triag" '$3 == "schedule-red" && index($4, i) == 1 { d = $4; sub(/.* run=/, "", d); r = $1 " " d }
         $3 == "label-stale" && index($4, l) == 1 { r = "stale" } END { print r }' "$sdir/journal.tsv" 2>/dev/null || true)
+      # Triage runs that die are started again, but not without end: this many for one run, or in 7 days.
+      if [[ "$last" == stale ]] && (($(awk -F'\t' -v i="issue=$issue " -v r="issue=$issue run=$run" -v t="$(orch_iso $((now - 7 * 86400)))" '
+          $3 == "schedule-red" && index($4, i) == 1 { same += $4 == r; week += $1 > t } END { print (same > week ? same : week) + 0 }' "$sdir/journal.tsv") >= max_starts)); then
+        for_owner <<<"gave up triage #$issue https://github.com/$repo/issues/$issue: $max_starts workers ended without a diagnosis; cloud-triage by hand starts one more"
+        continue
+      fi
       case "$last" in
         "" | stale) ;;
         *" $run") continue ;;

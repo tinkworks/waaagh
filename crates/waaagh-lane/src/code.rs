@@ -58,12 +58,17 @@ pub(crate) fn writes(program: &str, code: &str) -> bool {
             }
         }
         Lang::Ruby => {
-            if ruby_deletes(&text) {
+            if ruby_command(&text) || ruby_deletes(&text) {
                 return true;
             }
             text = without_keys(&text);
         }
-        Lang::Perl | Lang::Php => {}
+        Lang::Perl => {
+            if perl_command(&text) {
+                return true;
+            }
+        }
+        Lang::Php => {}
     }
     let c = Code::new(&text);
     let all = names(&c);
@@ -312,10 +317,27 @@ fn without_matches(text: &str) -> String {
     out
 }
 
-/// A value, and no operator, can follow `before`.
+/// Ruby's `%x[rm a]`, which is a backquote by another name. `%x1` is a remainder.
+fn ruby_command(text: &str) -> bool {
+    text.match_indices("%x").any(|(i, m)| {
+        let after = text.get(i.saturating_add(m.len())..).and_then(|t| t.chars().next());
+        after.is_some_and(|c| !c.is_ascii_alphanumeric())
+    })
+}
+
+/// Perl's `qx(rm a)`, a backquote too, and not the variable `$qx`.
+fn perl_command(text: &str) -> bool {
+    let c = Code::new(text);
+    names(&c).iter().any(|n| n.text == "qx" && !matches!(c.before(n.start), Some('$' | '@')) && c.at(n.end).is_some())
+}
+
+/// A value, and no operator, can follow `before`. A `++` or a `}` can end a value, which a `/` divides.
 fn value_starts(before: &str) -> bool {
     let t = before.trim_end_matches(' ');
-    t.is_empty() || t.ends_with(['(', ',', '=', ':', '!', '&', '|', '?', '{', '}', ';', '>', '+', '[']) || before.ends_with("return ")
+    t.is_empty()
+        || t.ends_with(['(', ',', '=', ':', '!', '&', '|', '?', '{', ';', '>', '['])
+        || t.ends_with('+') && !t.ends_with("++")
+        || before.ends_with("return ")
 }
 
 /// Where `.exec` ends after the regular expression that starts at `i`, when a call follows.
@@ -342,7 +364,8 @@ fn regex_exec(c: &Code, i: usize) -> Option<usize> {
         }
         at = at.checked_add(1)?;
     }
-    let end = c.past(at.checked_add(1)?, |c| c.is_ascii_lowercase());
+    // Its flags, and no name that is divided by.
+    let end = c.past(at.checked_add(1)?, |c| "dgimsuvy".contains(c));
     let call = end.checked_add(5)?;
     (c.text(end, call) == ".exec" && c.called(call)).then_some(call)
 }
@@ -737,6 +760,8 @@ mod tests {
             "console.log(/[/\"](\\w+)\\/x/gi.exec(\"{}\"), /a|b/.exec(\"{}\"))",
             "const f = s => /x\\*/.exec(s); f(\"{}\")",
             "const o = require(\"./{}\"); delete o.key; console.log(o)",
+            "1 + +/v(\\d+)/s.exec(\"{}\")[1]",
+            "/v(\\d+)/dgimsuy.exec(\"{}\")",
         ];
         assert_eq!(wrong("node", false, &reads), Vec::<&str>::new());
         let writes = [
@@ -757,6 +782,10 @@ mod tests {
             "a = 1 / cp.exec(\"{}\")",
             "/x/.exec(\"a\"); cp.exec(\"{}\")",
             "/x/.exec(fs.unlinkSync(\"{}\"))",
+            "i++/2/cp.exec(\"rm {}\")",
+            "i++ /2/s.exec(\"rm {}\")",
+            "x = {}/2/s.exec(\"rm {}\")",
+            "x = 1 + a /2/cp.exec(\"rm {}\")",
         ];
         assert_eq!(wrong("node", true, &writes), Vec::<&str>::new());
     }
@@ -770,6 +799,9 @@ mod tests {
             ("ruby", "puts JSON.parse(File.read(\"{}\"))[\"a\"][\"copy\"]"),
             ("ruby", "h = JSON.parse(File.read('{}')); h.delete('k'); puts h"),
             ("ruby", "puts Pathname('{}').basename"),
+            ("ruby", "puts 7 %x1, '%08x' % File.size('{}')"),
+            ("ruby", "puts %w[a {}]"),
+            ("perl", "$qx = '{}'; print $qx, @qx, qxa => 1"),
             ("perl", "open(F, '<', '{}'); print <F>"),
             ("perl", "open(F, '<{}'); print <F>"),
             ("php", "echo fgets(fopen('{}', 'r'));"),
@@ -787,6 +819,12 @@ mod tests {
             ("ruby", "puts `rm {}`"),
             ("ruby", "send ['system'][0], '{}'"),
             ("ruby", "a['system']; system('{}')"),
+            ("ruby", "puts %x[rm {}]"),
+            ("ruby", "%x_rm {}_"),
+            ("ruby", "puts %x['rm'], '{}'"),
+            ("perl", "print qx(rm {})"),
+            ("perl", "print qx\n(rm {})"),
+            ("perl", "print 7 %qx/rm {}/"),
             ("perl", "open(F, '{}')"),
             ("perl", "open(F, '>', '{}')"),
             ("perl", "open(F, '+<', '{}')"),

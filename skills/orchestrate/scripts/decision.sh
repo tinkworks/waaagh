@@ -115,8 +115,8 @@
 #           --keep-blocked: the answer holds the work back ("not yet"). Each issue that waited keeps `blocked` and
 #           its links, and gets the label when it has none, also when it can't be linked. So does the decision's
 #           own issue while it is open, before label L goes (exit 5 when that fails). That is kept in decisions.log: neither a rerun
-#           without the flag nor another decision takes `blocked` off, until a later decision on the same
-#           issue says --lift-hold. That one frees the issues it names, or without any all that are held there; the
+#           without the flag nor another decision takes `blocked` off, and either adds it where it is missing,
+#           until a later decision on the same issue says --lift-hold. That one frees the issues it names, or without any all that are held there; the
 #           decision's own issue goes free with the last of the others.
 #           `blocked` also stays while the issue's text says "blocked by" something that is no issue of its
 #           repository (open-blockers.sh --unnamed), such as an upstream release: the line quotes it.
@@ -782,14 +782,16 @@ held_here() { grep -qxF -- "$1"$'\t'"#$issue" < <(held_rows "$state/decisions.lo
 
 # hold_own: with --keep-blocked, the decision's own issue is held too while it is open: logged once for a
 # decision, and labelled `blocked` before drop_label takes needs-decision off, so that it is never without
-# a label that holds it. A pull request, or the record --new-issue makes and closes, holds no work.
+# a label that holds it. Without the flag nothing is logged, but an issue that the log holds still gets a missing
+# label (#1031). A pull request, or the record --new-issue makes and closes, holds no work.
 hold_own() {
-  [[ "$keep" == yes && "$new_issue" == no ]] || return 0
+  [[ "$new_issue" == no ]] || return 0
   touch "$state/decisions.log"
+  [[ "$keep" == yes ]] || held_here "#$issue" || return 0
   [[ -n "$d_info" ]] || read_decision ||
     { echo "decision recorded on $issue but the issue could not be read to hold it back; rerun to finish"; exit 5; }
   [[ "$d_state" == open ]] && jq -e 'has("pull_request") | not' <<<"$d_info" >/dev/null || return 0
-  grep -qxF -- "#$issue" < <(hold_logged held) ||
+  [[ "$keep" == no ]] || grep -qxF -- "#$issue" < <(hold_logged held) ||
     printf '%s\theld\tissue=%s\tkey=%s\t#%s\n' "$(orch_iso "$(orch_now)")" "$issue" "$hold_key" "$issue" >>"$state/decisions.log"
   held_here "#$issue" || return 0 # an old decision again: a later one let it go
   jq -e '[.labels[]?.name] | index("blocked")' <<<"$d_info" >/dev/null ||
@@ -949,7 +951,7 @@ link_decision() {
   # Before the link: the hold must not depend on whether there can be one.
   if [[ -n "$held" ]]; then
     note="; held back by the decision on $held: when the owner lets it start, record that there with --lift-hold"
-    if [[ "$keep" == yes ]] && ! jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null; then
+    if ! jq -e '[.labels[]?.name] | index("blocked")' <<<"$info" >/dev/null; then
       if gh issue edit "$wn" --repo "$wrp" --add-label blocked >/dev/null 2>&1 8>&-; then note+="; labelled \`blocked\`"
       else note+="; \`blocked\` could not be added; run this again"; fi
     fi

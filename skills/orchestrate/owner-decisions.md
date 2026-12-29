@@ -80,7 +80,8 @@ other repositories too (#848), and print what holds now for each:
 - An answer that holds the work back ("not yet, after the release") needs `--keep-blocked`, on `record` or
   `answer`: the script can't tell it from a "go". The issue keeps `blocked`, or gets it, and stays held whatever
   else is answered. The decision's own issue, while it is open, is held the same way: it gets `blocked` before
-  `needs-decision` goes. When the owner lets it start, record that on the same issue with `--lift-hold`; the
+  `needs-decision` goes. A later run without the flag still adds `blocked` where it is missing on a held issue.
+  When the owner lets it start, record that on the same issue with `--lift-hold`; the
   decision's own issue goes free with the last of the others.
 - Otherwise the answer unblocks it. `blocked` comes off when no open question names it and
   `open-blockers.sh` finds nothing else. A `blocked_by` link to the decision's issue comes off when that

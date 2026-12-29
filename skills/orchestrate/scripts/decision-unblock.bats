@@ -563,6 +563,34 @@ issue edit 12 --repo o/r --remove-label needs-decision" ]
   [ "$(writes)" = "$before" ]
 }
 
+@test "a rerun without --keep-blocked after a failed label write still labels what is held (#1031)" {
+  no() { run d record --issue 12 --text "not yet, after the release" "$@"; }
+  touch "$FX/no-label-12" "$FX/no-label-32"
+  no --keep-blocked
+  [ "$status" -eq 5 ]
+  # While it can't be labelled, needs-decision stays, with or without the flag.
+  no
+  [ "$status" -eq 5 ]
+  [[ "$output" == *"adding blocked failed; rerun to finish"* ]]
+  grep -q needs-decision "$FX/labels-12"
+  rm "$FX/no-label-12" "$FX/edits"
+  no
+  [ "$status" -eq 0 ]
+  [ "$(head -n 2 "$FX/edits")" = "issue edit 12 --repo o/r --add-label blocked
+issue edit 12 --repo o/r --remove-label needs-decision" ]
+  [ "$(jq -r '.[].name' "$FX/labels-12")" = blocked ]
+  # An issue that waited: its label failed after the hold was logged.
+  run d record --issue 13 --text "not yet" --blocks "#32" --keep-blocked
+  [[ "$output" == *'- #32: '*'held back by the decision on #13'*'`blocked` could not be added; run this again'* ]]
+  rm "$FX/no-label-32"
+  run d record --issue 13 --text "not yet" --blocks "#32"
+  [[ "$output" == *'- #32: '*'held back by the decision on #13'*'; labelled `blocked`'* ]]
+  on 32
+  before=$(writes)
+  run d record --issue 13 --text "not yet" --blocks "#32"
+  [ "$(writes)" = "$before" ]
+}
+
 @test "a relayed not yet holds its own issue too, and the go that names the other frees both (#848)" {
   name_it
   echo '[{"name":"needs-decision"}]' >"$FX/labels-14"

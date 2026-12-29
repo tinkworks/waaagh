@@ -56,7 +56,9 @@ jobs:
         if: steps.token.outputs.set == 'true'
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-        run: flyctl deploy --app waaagh --remote-only --ha=false
+        # watch-public.sh asks the public address for as long as this runs and fails on any failed
+        # request: a deploy must take nothing down.
+        run: scripts/ci/watch-public.sh https://waaagh.fly.dev/healthz flyctl deploy --app waaagh --remote-only --ha=false
       - name: The public address answers
         if: steps.token.outputs.set == 'true'
         run: |

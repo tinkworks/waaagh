@@ -730,6 +730,9 @@ fn hosting_files_agree() {
         "Fly routes to the port waaagh listens on"
     );
     assert!(fly.contains("path = \"/healthz\""), "the check Fly polls leaves the database alone");
+    // No downtime: the new machine is healthy before the old one stops. Fly refuses this with a volume.
+    assert!(fly.contains("strategy = \"bluegreen\"") && !fly.contains("[mounts]"), "a deploy takes nothing down");
+    assert!(deploy.contains("scripts/ci/watch-public.sh https://waaagh.fly.dev/healthz flyctl deploy"), "a deploy is watched");
     // The internal listener is reachable only inside Fly's network: no service maps its port.
     assert!(fly.contains("WAAAGH_INTERNAL_ADDR = \"[::]:9091\"") && fly.contains("[metrics]\nport = 9091\npath = \"/metrics\""), "metrics");
     assert_eq!((fly.matches("internal_port").count(), fly.matches("[[services").count()), (1, 0), "one public port");

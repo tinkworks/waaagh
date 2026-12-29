@@ -34,7 +34,7 @@ change of its own. It states:
   invariants and temporal properties, or a Lean theorem statement, verbatim;
 - the allowed assumptions (`kani::assume`, TLA+ constants and `ASSUME`s, Lean hypotheses), and
   nothing else may be assumed;
-- for each harness, model or theorem, a **minimum bound** (Kani unwind or input size N, TLC
+- for each harness, model or theorem, a **minimum bound** (Kani unwind or input size N, TLA+
   constants, Lean has none) and a **time budget** beside it, in seconds, for one checker run at
   that bound;
 - who owns it: the only person who may revise a bound, an assumption or a budget.
@@ -63,8 +63,8 @@ the same at the end.
    the largest N that passed and its time, and move on to the next harness. Revising the bound or
    budget is a decision for the property's owner.
 4. **Time each run in two parts:** the time spent building the formula (Kani's
-   "Generated ... VCCs" or CBMC's "Runtime Symex/Postprocess", TLC's parse and initial-states
-   phase, Lean elaboration) and the time spent solving (CBMC's "Runtime Solver", TLC's
+   "Generated ... VCCs" or CBMC's "Runtime Symex/Postprocess", tlala's or TLC's parse and initial-states
+   phase, Lean elaboration) and the time spent solving (CBMC's "Runtime Solver", tlala's or TLC's
    state search, Lean's kernel check). The owner uses the split to decide whether a bound or the
    harness is at fault.
 5. **A counterexample is a finding, not something to work around.** If the checker reports a

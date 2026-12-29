@@ -10,10 +10,10 @@ either don't finish or need a proof project nobody maintains.
 | Tool | Aim it at | Example here | Pull requests | By hand |
 | --- | --- | --- | --- | --- |
 | Unit, property and model tests (tear) | every parser, codec and state machine | `props`/`model` modules ([development.md](development.md#property-and-model-tests)) | every Rust change, fixed seed | 50,000 cases, random seed |
-| TLA+ (TLC) | a design with several actors and crash exits, before its code | [`JobLease.tla`](verification/JobLease.tla): waaagh-jobs' claim, rescue and finish | safety config, when a spec changes | every config, liveness included |
+| TLA+ (`tlala check`) | a design with several actors and crash exits, before its code | [`JobLease.tla`](verification/JobLease.tla): waaagh-jobs' claim, rescue and finish | safety config, when a spec changes | every config, liveness included |
 | loom | a lock-free protocol's atomic steps, in one dependency-free module | `waaagh_core::quota`: `waaagh loadgen`'s request budget | when that module changes | every loom test |
 
-Climb only as far as the bug needs. Tests and fuzzing cover what can be run; TLC covers a design
+Climb only as far as the bug needs. Tests and fuzzing cover what can be run; a TLA+ spec covers a design
 that has no code yet; loom covers interleavings no test run will hit; Kani covers every value of a
 few bytes where a test samples some.
 
@@ -38,14 +38,15 @@ run the slow configurations by hand when you change what they check:
 
 | Check | Job in `ci.yml` | Runs on a PR when | Pushes to main | By hand |
 | --- | --- | --- | --- | --- |
-| TLC, `<Spec>.cfg` | `policy` | `docs/verification/`, `scripts/verify.sh`, `ci.yml` or the tool pins change | yes | every `*.cfg` |
+| `tlala check`, `<Spec>.cfg` | `policy` | `docs/verification/`, `scripts/verify.sh`, `ci.yml` or the tool pins change | yes | every `*.cfg` |
 | loom | `check` | a file with `cfg(loom)` tests, its crate's manifest, the lockfile, `scripts/verify.sh` or `ci.yml` changes | yes | |
 | Kani | none: no crate has harnesses yet | | | every harness |
 
-The same commands run locally. A missing tool prints what was skipped (CI passes `--require`):
+The same commands run locally. A missing tool prints what was skipped (CI passes `--require`),
+but for `tla`, which downloads the pinned tlala and fails without it:
 
 ```bash
-scripts/verify.sh tla                # TLC on each <Spec>.cfg (needs java; fetches the pinned jar)
+scripts/verify.sh tla                # tlala on each <Spec>.cfg (fetches the pinned tlala)
 scripts/verify.sh tla-all            # every config, liveness included
 scripts/verify.sh loom               # each crate's loom_tests, under --cfg loom
 scripts/verify.sh kani [crate...]    # Kani harnesses (default: every crate with one)
@@ -55,14 +56,14 @@ git diff --name-only --no-renames origin/main... | scripts/ci/changes.sh --stdin
 ## TLA+: designs before code
 
 A design with several actors that can crash, retry or time out has interleavings no test run
-covers. Write a small spec of the design before the code, let TLC check every interleaving of a
+covers. Write a small spec of the design before the code, let `tlala check` search every interleaving of a
 small model in seconds, and settle the design while it is still cheap to change.
 
 [`docs/verification/JobLease.tla`](verification/JobLease.tla) models waaagh-jobs: one job row,
 competing workers that claim it (`fetch`), finish it (`complete`, `fail`, `snooze`) or crash, and
 the rescuer that makes a running row available again. It models the code as it is; time is left
 out, because without a heartbeat a live worker can always be slower than `rescue_after`. The specs
-sit under `docs/` because they are design documents: a spec change runs TLC and none of the Rust
+sit under `docs/` because they are design documents: a spec change runs tlala and none of the Rust
 jobs.
 
 | Config | Checks | Runs |
@@ -73,24 +74,25 @@ jobs.
 
 Conventions: `<Spec>.cfg` is the safety config PRs run and stays at seconds; `<Spec>.<name>.cfg`
 runs by hand. Bound an unbounded model with a `CONSTRAINT`, and spell out the final state (`Quiet`
-in `JobLease.tla`) so that TLC's deadlock check still flags any other stuck state. Check that a
+in `JobLease.tla`) so that the deadlock check still flags any other stuck state. Check that a
 property has teeth: drop the fairness it relies on, or the guard it protects, and watch it fail
 (without `WF_vars(Rescue)`, a crashed worker's job never finishes).
 
-TLC is pinned to the 1.7.4 release (`ci/tools.txt`, checksum in `ci/tools.sha256`): the TLA+
-project's `v1.8.0` download is a pre-release rebuilt every day, so it can't be checksummed.
+[tlala](https://github.com/tinkworks/tlala) is pinned (`ci/tools.txt`, checksums in `ci/tools.sha256`), for the
+models of `models/` too. It is one binary and needs no Java. It took TLC's place on 2026-12-29. The three
+configurations here took 0.02 s or less each that day (tlala 0.1.7, `scripts/verify.sh tla-all`, an Apple M3 Max).
 
 ### The known gap
 
 `complete`, `fail` and `snooze` update a row `WHERE id = $1 AND state = 'running'`. After a
 rescue and a new claim, the row is running again, so a worker still holding the old run decides
-the new one. TLC finds it in four steps: worker A claims the job, the rescuer makes it available,
+the new one. tlala finds it in four steps: worker A claims the job, the rescuer makes it available,
 worker B claims it, and A's `complete` marks it completed while B still runs it. A stale `fail`
 can discard B's run or make the job available beside it, and a stale `snooze` refunds B's attempt.
 
 `OnlyTheCurrentRunDecides` states the rule; uncomment it in `JobLease.cfg` to see the trace.
 `JobLease.fenced.cfg` checks the fix before it is written: with the guard also matching the attempt
-the worker was handed (`Fence = "attempt"`, `AND attempt = $2`), TLC finds no stale outcome in its
+the worker was handed (`Fence = "attempt"`, `AND attempt = $2`), tlala finds no stale outcome in its
 model (three workers, up to ten claims), though `snooze` makes attempt numbers repeat; no new
 column would be needed. waaagh-jobs does not have that fence yet; the spec records the gap rather than
 failing a check on it.

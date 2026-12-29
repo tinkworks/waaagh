@@ -2,7 +2,7 @@ name: Model guard
 
 # A change to a script a TLA+ model covers must come with a change to the model, or a PR body line
 # `model-unaffected: <reason>` (models/stale-guard.sh, models/coverage.tsv; #487). This is its own
-# workflow so that editing the PR body (`edited`) re-runs only this check, not the TLC job.
+# workflow so that editing the PR body (`edited`) re-runs only this check, not the Models job.
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]

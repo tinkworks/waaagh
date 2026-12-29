@@ -164,24 +164,10 @@ jobs:
 
   models:
     runs-on: ubuntu-latest
-    # The all tier: the ci tier (estimated 10 to 16 min on a runner, models.yml) plus MkdirLock_round2.
+    # 41 s on an Apple M3 Max; not measured on a runner yet (models.yml).
     timeout-minutes: 45
-    env:
-      # The same toolchain as models.yml (the pinned jar and its checksum; refresh both together).
-      TLA2TOOLS_URL: https://github.com/tinkworks/waaagh/releases/download/toolchain-tla2tools-1.8.0-20261206/tla2tools.jar
-      TLA2TOOLS_SHA256: 28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: '21'
-      - name: Install TLC (checksum checked)
-        run: |
-          d="$RUNNER_TEMP/tla" && mkdir -p "$d"
-          curl -fsSL -o "$d/tla2tools.jar" "$TLA2TOOLS_URL"
-          echo "$TLA2TOOLS_SHA256  $d/tla2tools.jar" | sha256sum -c -
-          echo "TLA2TOOLS=$d/tla2tools.jar" >>"$GITHUB_ENV"
       - name: Check every model configuration
         run: |
           rc=0

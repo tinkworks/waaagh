@@ -66,10 +66,10 @@ paths = [
 ]
 
 # The job `scripts` of test.yml: the plugin's bats suites, ShellCheck, the manifests and the spectra
-# contract. Besides the plugin's own files, the suites read README.md, two docs, the specs under docs/
-# (models.bats checks that models/README.md lists each), the settings,
+# contract. Besides the plugin's own files, the suites read README.md, two docs, the settings,
 # .mcp.json, the plugin manifests, .gitattributes and every workflow (lint-workflow.bats checks the
-# pins of each); its first step runs the planner.
+# pins of each); its first step runs the planner. No suite reads the specs
+# under docs/ (models.yml parses them), but a change to one still runs this job.
 [check.scripts]
 paths = [
     ".claude-plugin/**",
@@ -95,7 +95,7 @@ paths = [
     "testdata/**",
 ]
 
-# TLC on the TLA+ safety configs, a step of `policy` (docs/verification.md).
+# tlala on the TLA+ safety configs, a step of `policy` (docs/verification.md).
 [check.tla]
 paths = [
     ".github/workflows/ci.yml",

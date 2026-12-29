@@ -1,6 +1,7 @@
 #!/usr/bin/env bats
 # models/check-all.sh and models/stale-guard.sh (#487): the model checker as a CI gate and the
-# stale-model guard; models/parse-all.sh (#840). Temp git repos and stubs stand in for TLC and tlala.
+# stale-model guard; models/parse-all.sh (#840); models/tlala.sh and mkdir-lock/check.sh, which run the
+# checker. Temp git repos and stubs stand in for tlala.
 # Run: bats models.bats
 
 setup() {
@@ -228,7 +229,7 @@ ENTRY='## Changed invariants
 
 # A models/ tree with two cfgs, a table for both, and a stub checker: exit code from the first line
 # of the cfg file (the cfg's text is the code the stub returns; `sleep` makes it hang); the rest of
-# the file is what the stub prints, as TLC would.
+# the file is what the stub prints, as check.sh would.
 all_repo() {
   A=$T/a
   mkdir -p "$A/models/m"
@@ -333,11 +334,11 @@ all() { run "$REPO/models/check-all.sh" --root "$A" "$@"; }
   [[ "$output" == *"the invariant column"* ]]
 }
 
-@test "check-all: exit 2 from the checker (TLC could not run) fails even when 2 is not expected" {
+@test "check-all: exit 2 from the checker (it could not run) fails even when 2 is not expected" {
   all_repo; printf '2\n' >"$A/models/m/Good.cfg"
   all
   [ "$status" -eq 1 ]
-  [[ "$output" == *"TLC could not run"* ]]
+  [[ "$output" == *"the check could not run"* ]]
 }
 
 @test "check-all: a checker over the timeout is killed and fails" {
@@ -473,26 +474,17 @@ parse_all() { TLALA=$T/tlala run "$REPO/models/parse-all.sh" --root "$P"; }
   [ "$status" -eq 0 ]
   [[ "$output" == *"exit 0 models/a/A.tla"* ]]
   [[ "$output" == *"exit 0 docs/b/B.tla"* ]]
-  [[ "$output" == *"PASS: 2 specs, 0 not read by tlala yet, 0 failed"* ]]
+  [[ "$output" == *"PASS: 2 specs, 0 failed"* ]]
 }
 
-@test "parse-all: exit 4 is reported with tlala's message, not failed (#840)" {
-  parse_root; echo 4 >"$P/models/a/A.tla"
-  parse_all
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"unread exit 4 models/a/A.tla"* ]]
-  [[ "$output" == *"| models/a/A.tla: stub says"* ]]
-  [[ "$output" == *"1 not read by tlala yet, 0 failed"* ]]
-}
-
-@test "parse-all: any other exit fails, and the other specs still run (#840)" {
+@test "parse-all: any exit but 0 fails with its message, and the other specs still run (#840)" {
   parse_root
   local rc
-  for rc in 1 2 3 101; do
+  for rc in 1 2 3 4 101; do
     echo "$rc" >"$P/docs/b/B.tla"
     parse_all
     [ "$status" -eq 1 ]
-    [[ "$output" == *"FAIL   exit $rc docs/b/B.tla"* ]]
+    [[ "$output" == *"FAIL exit $rc docs/b/B.tla"*"| docs/b/B.tla: stub says"*"1 failed"* ]]
     [[ "$output" == *"exit 0 models/a/A.tla"* ]]
   done
 }
@@ -510,16 +502,90 @@ parse_all() { TLALA=$T/tlala run "$REPO/models/parse-all.sh" --root "$P"; }
   [ "$status" -eq 2 ]
 }
 
-@test "parse-all: models/README.md lists exactly the repo's specs, at the workflow's tlala version (#840)" {
-  local version
-  (cd "$REPO" && find models docs -name '*.tla' | LC_ALL=C sort) >"$T/specs"
-  sed -n 's/^| `\([^`]*\.tla\)` | [04] | .*/\1/p' "$REPO/models/README.md" | LC_ALL=C sort >"$T/rows"
-  diff "$T/specs" "$T/rows"
-  # An exit 4 needs its tlala issue.
-  run awk -F'|' '/^\| `[^`]*\.tla` / && $3 + 0 == 4 && $4 !~ /tinkworks\/tlala/' "$REPO/models/README.md"
+# --- the checker: tlala.sh and mkdir-lock/check.sh ---------------------------------------------
+
+# A model M with one config, and a stub tlala: it logs its arguments, prints $SAY and exits $CODE.
+check_root() {
+  C=$T/c
+  mkdir -p "$C"
+  touch "$C/M.tla" "$C/M_one.cfg"
+  cat >"$T/tlala" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >"$0.args"
+printf '%b\n' "$SAY"
+exit "$CODE"
+STUB
+  chmod +x "$T/tlala"
+}
+check() { SAY=$1 CODE=$2 TLALA=$T/tlala run "$REPO/models/mkdir-lock/check.sh" "$C/M_one.cfg"; }
+
+@test "check.sh: no error is 0, and tlala gets the spec, the config and no deadlock check" {
+  check_root
+  check 'Model checking completed. No error has been found.\n9 states generated, 5 distinct states found.' 0
   [ "$status" -eq 0 ]
-  [ -z "$output" ]
-  version=$(sed -n 's/^ *TLALA_VERSION: //p' "$REPO/.github/workflows/models.yml")
-  [ -n "$version" ]
-  grep -qF "Exit codes with tlala $version," "$REPO/models/README.md"
+  [[ "$output" == *"No error has been found"*"9 states generated"* ]]
+  [ "$(cat "$T/tlala.args")" = "check --no-deadlock --config $C/M_one.cfg $C/M.tla" ]
+  TLALA_WORKERS=3 check 'No error has been found.' 0
+  [ "$(cat "$T/tlala.args")" = "check --no-deadlock --config $C/M_one.cfg --workers 3 $C/M.tla" ]
+}
+
+@test "check.sh: a violated invariant or property is 1, with one line for each state" {
+  check_root
+  check 'Error: Invariant Mutex is violated.\nState 1: <Initial predicate>\n/\\ a = 1\n/\\ b = 2\n\nState 2: <Go(p = 1)>\n/\\ a = 2\n/\\ b = 2' 12
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Invariant Mutex is violated."* ]]
+  [[ "$output" == *$'State 1: <Initial predicate>  a = 1  b = 2\nState 2: <Go(p = 1)>  a = 2  b = 2' ]]
+  check 'Error: Action property Final is violated.' 13
+  [ "$status" -eq 1 ]
+}
+
+@test "check.sh: every other end is 2, never a violation or a pass, whatever it prints" {
+  check_root
+  local code
+  for code in 1 2 3 4 5 10 11 101 137; do
+    check 'Error: Invariant Mutex is violated. No error has been found.' "$code"
+    [ "$status" -eq 2 ] || { echo "exit $code gave $status"; false; }
+    [[ "$output" == *"tlala exited $code"* ]]
+  done
+  check 'nothing' 0
+  [ "$status" -eq 2 ]
+  check 'nothing' 12
+  [ "$status" -eq 2 ]
+}
+
+@test "check.sh and check-all.sh: no tlala fails, and is no violation" {
+  check_root; all_repo
+  TLALA=$T/none run "$REPO/models/mkdir-lock/check.sh" "$C/M_one.cfg"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"tlala not found (TLALA=$T/none)"* ]]
+  unset MODELS_CHECK_CMD
+  TLALA=$T/none all
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no tlala; nothing run"* && "$output" != *PASS* ]]
+}
+
+@test "check-all: a table without a row fails" {
+  all_repo; rm "$A/models/m/"*.cfg; echo '# header' >"$A/models/expected.tsv"
+  all
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"has no row"* && "$output" != *PASS* ]]
+}
+
+@test "tlala.sh: TLALA as an absolute path, else the pinned binary" {
+  check_root
+  (cd "$T" && TLALA=./tlala "$REPO/models/tlala.sh") >"$T/found"
+  [[ "$(cat "$T/found")" == /*/tlala ]]
+  local want
+  case "$(uname -sm)" in
+    "Linux x86_64") want=x86_64-unknown-linux-musl ;;
+    "Linux aarch64") want=aarch64-unknown-linux-musl ;;
+    "Darwin arm64") want=aarch64-apple-darwin ;;
+    *) skip "no prebuilt tlala" ;;
+  esac
+  want=$(awk -v n="tlala-$want-v$(awk '$1 == "tlala" { print $2 }' "$REPO/ci/tools.txt").tar.gz" '$2 == n { print $1 }' "$REPO/ci/tools.sha256")
+  [ -n "$want" ]
+  mkdir "$T/pins" && cp "$T/tlala" "$T/pins/tlala-$want"
+  TLALA='' PINNED_DIR=$T/pins run "$REPO/models/tlala.sh"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$T/pins/tlala-$want" ]
 }

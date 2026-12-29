@@ -138,9 +138,8 @@ blocked one, and `scripts/approval-refresh.sh` clears it.
 
 The TLA+ models under `models/` (#478) are a gate, in `.github/workflows/models.yml` (#487):
 
-- **Every configuration is checked.** `models/check-all.sh` runs TLC (a pinned `tla2tools.jar`
-  kept as an asset of a `toolchain-*` pre-release of this repository, checksum checked: upstream's
-  v1.8.0 is rolling) on each `.cfg` and compares the result with `models/expected.tsv`: `pass` for
+- **Every configuration is checked.** `models/check-all.sh` runs [tlala](https://github.com/tinkworks/tlala)
+  (pinned in `ci/tools.txt`, checksum checked) on each `.cfg` and compares the result with `models/expected.tsv`: `pass` for
   the designs that must hold (the fixes, and the pre-fix design where it is shown to hold),
   `violation` for the old designs whose counterexample is the evidence. A `violation` row names
   the invariant it must violate, and a different one (TypeOK included) fails. A configuration
@@ -148,9 +147,8 @@ The TLA+ models under `models/` (#478) are a gate, in `.github/workflows/models.
   `ci` (pushes to main, and PRs that touch `models/`, a covered script or the workflow) or `slow`
   (`--tier all`, the workflow's manual run). A `.cfg` with no row, or a row with no `.cfg`, fails
   the job.
-- **Every spec is parsed by tlala too** (#840). `models/parse-all.sh` runs a pinned `tlala parse` on
-  each `.tla` under `models/` and `docs/`. Exit 4, TLA+ tlala doesn't read yet, is reported only; the
-  table in `models/README.md` lists each spec's exit code.
+- **Every spec parses** (#840), those without a configuration too. `models/parse-all.sh` runs
+  `tlala parse` on each `.tla` under `models/` and `docs/`; any exit code but 0 fails.
 - **A model must not go stale.** `models/coverage.tsv` maps each model directory to the scripts it
   models. `models/stale-guard.sh` fails a PR that changes a covered script while nothing under its
   model directory changed. Either update the model (and its `expected.tsv` rows), or, when the

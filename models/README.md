@@ -1,7 +1,7 @@
 # Models
 
-Formal models of waaagh's concurrency protocols (epic #478). TLA+ checked with TLC is the chosen
-language (#485); the Quint twin of the lock model is kept for the #479 comparison only.
+Formal models of waaagh's concurrency protocols (epic #478). TLA+ is the chosen
+language (#485), checked with [tlala](#the-checker-tlala); the Quint twin of the lock model is kept for the #479 comparison only.
 
 ## Checking every model in CI (#487)
 
@@ -9,14 +9,14 @@ language (#485); the Quint twin of the lock model is kept for the #479 compariso
 |---|---|
 | `expected.tsv` | one row per `.cfg` under `models/`: path from the repo root, `pass` or `violation`, tier `ci` or `slow`, the invariant or property a `violation` row must violate (`-` for `pass`), the seconds one check took when measured (a whole number), a note. `pass` is a design that must hold; `violation` is an old design (or a documented residual) whose counterexample is the evidence |
 | `check-all.sh` | `check-all.sh [--tier ci\|all] [--timeout SECONDS] [--dir D] [--max-seconds N]`: `--dir` keeps one model directory, `--max-seconds` skips the rows measured over N seconds (a `skip` line each; `dev/pre-push.sh` uses `--max-seconds 30` and leaves the rest to CI, #642); runs `mkdir-lock/check.sh` on each row of the tier, compares its exit code (0 for `pass`, 1 for `violation`; 2, a timeout or any other mismatch fails) and, for `violation`, the `Invariant X is violated` line against the row's invariant (a different one, TypeOK included, fails), prints one line per configuration and a summary. A `.cfg` with no row or a row with no `.cfg` fails before anything runs. `MODELS_CHECK_CMD` replaces the checker (the bats suite stubs it); the default timeout is 600 s a configuration |
-| `parse-all.sh` | parses every `.tla` under `models/` and `docs/` with `tlala` (see below) |
+| `parse-all.sh` | runs `tlala parse` on every `.tla` under `models/` and `docs/`, those without a configuration too (#840); any exit code but 0 fails |
+| `tlala.sh` | prints the path of the pinned tlala, downloaded once (see below) |
 | `coverage.tsv` | model directory to the scripts it models |
 | `stale-guard.sh` | `stale-guard.sh --base REF --head REF [--body-file FILE]`: fails (exit 1) when a script in `coverage.tsv` changed in `base...head` while nothing under its model directory did, or when the body says `invariant-changed: yes` and a model file it lists did not change (#496) |
 
 Tiers: `ci` is every configuration that finishes in under about 3 minutes with 4 workers; `slow`
-is the rest, today only `MkdirLock_round2.cfg` (about 200 s; `_mutexage`, about 140 s, and `_fix`,
-about 80 s, are `ci`). The `ci` tier took about 6.5 min with 4 workers on an Apple-silicon laptop;
-`--tier all` adds about 4 minutes. CI runs `ci` on pushes to main and on PRs that touch `models/`,
+is the rest, none today. All 95 took 41 s with `TLALA_WORKERS=4 models/check-all.sh --tier all` (tlala 0.1.7,
+2026-12-29, an Apple M3 Max in use by other builds), none over 6 s. CI runs `ci` on pushes to main and on PRs that touch `models/`,
 a covered script or the workflow; `--tier all` is the workflow's manual run (`workflow_dispatch`).
 The stale-model guard is its own workflow, `model-guard.yml`, on every PR, re-run when the body is edited. Adding a configuration
 means adding its row to `expected.tsv`.
@@ -29,32 +29,15 @@ start with a `- ` or `* ` bullet; the key is case-sensitive. An empty reason, or
 `invariant-changed: yes` (#496): that one lists each changed invariant under `## Changed invariants`
 as ``- `models/<dir>/<file>` `<Invariant>`: <what it says>``, and each listed file must have changed.
 
-## Parsing the specs with tlala (#840)
+## The checker: tlala
 
-[tlala](https://github.com/tinkworks/tlala) is a TLA+ parser and checker in Rust, planned to take TLC's
-place (tinkworks/tlala#14). The Models job runs `parse-all.sh`, which is `tlala parse` on each spec, from a
-pinned release. Exit 0 is a spec it reads; exit 4, valid TLA+ it doesn't read yet, is reported and
-doesn't fail the job; any other exit fails it. A new spec needs a row here, and an exit 4 a
-tinkworks/tlala issue in its row.
+[tlala](https://github.com/tinkworks/tlala) checks TLA+ specs as a TLC configuration says, with TLC's answers.
+It is one binary and needs no Java. `ci/tools.txt` pins its version and `ci/tools.sha256` its
+checksums, for these models and for `scripts/verify.sh`; `tlala.sh` downloads it once into `target/tools/`
+and prints its path, or uses the one that `TLALA` names. To move to a new version, change both files.
 
-Exit codes with tlala v0.1.4, run 2026-12-26 on x86-64 Linux with `TLALA=<path> models/parse-all.sh`:
-
-| Spec | Exit code | tlala issue |
-|---|---|---|
-| `docs/spec-review/blind-main-sync/MainSyncLock.tla` | 0 | - |
-| `docs/verification/JobLease.tla` | 0 | - |
-| `models/approval-refresh-lock/ApprovalRefreshFlock.tla` | 0 | - |
-| `models/approval-refresh-lock/ApprovalRefreshLock.tla` | 0 | - |
-| `models/approval-refresh-rollback/ApprovalRollback.tla` | 0 | - |
-| `models/device-lock/DeviceClaims.tla` | 0 | - |
-| `models/device-lock/DeviceLock.tla` | 0 | - |
-| `models/hold-lock/HoldLock.tla` | 0 | - |
-| `models/lane-claim-lock/LaneClaimLock.tla` | 0 | - |
-| `models/merge-sensitive-lock/MergeSensitiveLock.tla` | 0 | - |
-| `models/mkdir-lock/FlockLock.tla` | 0 | - |
-| `models/mkdir-lock/MkdirLock.tla` | 0 | - |
-| `models/shared-build-lock/SharedBuildLock.tla` | 0 | - |
-| `models/slots-lock/SlotsLock.tla` | 0 | - |
+It took the place of TLC 1.8.0 on 2026-12-29. Where a section below gives a time, or names `TLC_WORKERS`,
+it was measured with TLC; the state counts are the same with both.
 
 ## Lock-taking scripts and their models (#507)
 
@@ -105,8 +88,8 @@ models, `approval-refresh-lock/` and `device-lock/` (below).
 | File | What |
 |---|---|
 | `mkdir-lock/MkdirLock.tla` | the TLA+ model; `Fixed` picks before or after #475 |
-| `mkdir-lock/*.cfg` | one TLC configuration per question (below) |
-| `mkdir-lock/check.sh` | runs TLC on one configuration (of any model here: pass its path) and prints a counterexample one line per step |
+| `mkdir-lock/*.cfg` | one configuration per question (below) |
+| `mkdir-lock/check.sh` | runs tlala on one configuration (of any model here: pass its path) and prints a counterexample one line per step |
 | `mkdir-lock/FlockLock.tla` | the kernel flock that replaces it; `Inherit` gives children the fd |
 | `mkdir-lock/mkdir_lock.qnt` | the Quint twin (no PID reuse, no 1 min lock age) |
 
@@ -121,26 +104,16 @@ counterexample to a test"). When a model action moves, move its point too.
 | `main-sync.locked` | `main-sync.sh`, right after the lock is taken | `FlockLock` `Try(p)` into `cs`; `kill -9` here is `Die(p)` in `cs` | `main-sync.bats`: SESSEE (`MkdirLock.cfg`), and its dead-holder variant |
 | `main-sync.busy` | `main-sync.sh`, after a failed try, once per pass of the wait loop | `FlockLock` `Try(p)` not enabled (the lock is held); in `MkdirLock` the waiter's `ChkDir` to `ChkLive` | `main-sync.bats`: SESSEE |
 
-### Running TLC
-
-Needs Java 11 or later and `tla2tools.jar` v1.8.0 or later (the `ALIAS` trace view needs 1.8).
-CI uses the jar kept as the asset of this repository's pre-release
-`toolchain-tla2tools-1.8.0-20261206` (sha256 `28db9aef…62d6f1b`), because upstream's v1.8.0 is a
-rolling pre-release whose jar changes; locally, any 1.8.0 or later jar works:
+### Running a check
 
 ```sh
-mkdir -p .tools/tla-1.8.0
-gh release download toolchain-tla2tools-1.8.0-20261206 --repo tinkworks/waaagh --pattern tla2tools.jar --dir .tools/tla-1.8.0
-models/mkdir-lock/check.sh MkdirLock.cfg      # or TLA2TOOLS=/path/to/tla2tools.jar
+models/mkdir-lock/check.sh MkdirLock.cfg      # downloads the pinned tlala, or TLALA=/path/to/tlala
 ```
 
 `check.sh` takes a config name (looked up next to it) or a path, and exits 0 when no property is
-violated, 1 with a counterexample, 2 when TLC could not run. The round-1 and flock configurations
-take about a second each; `MkdirLock_round2.cfg` takes 1 to 2.5 min, `_mutexage` about a
-minute, `_fix` about 30 s, and the other round-2 ones a few seconds (16 workers). With more than
-one worker, two runs may print different counterexamples of the same length;
-`TLC_WORKERS=1` prints the same one every time, but is much slower: about 19 min for
-`MkdirLock_round2.cfg`, 10.5 min for `_mutexage` and 6 min for `_fix`.
+violated, 1 with a counterexample, 2 when the check could not run: no tlala, or a spec that it can't
+read or work out. With more than one worker, two runs may print different counterexamples of the same
+length; `TLALA_WORKERS=1` prints the same one every time.
 
 | Configuration | Question | Result |
 |---|---|---|

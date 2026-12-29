@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Parse every TLA+ spec under models/ and docs/ with tlala (#840), beside TLC's checks (check-all.sh).
+# Parse every TLA+ spec under models/ and docs/ with tlala (#840), those no configuration checks too.
 # Usage: parse-all.sh [--root DIR]
 #   --root DIR     the repository root (default: the one this script is in)
-# Valid TLA+ that tlala doesn't read yet (its exit 4) is reported, not failed: file the construct in
-# tinkworks/tlala and link it from the table in models/README.md. Any other exit but 0 fails.
-# Env: TLALA  the tlala binary (default: tlala on PATH)
-# Exit: 0 every spec parsed or was reported | 1 a spec failed to parse | 2 usage, no tlala or no specs
+# Env: TLALA  the tlala binary (default: the pinned one, tlala.sh)
+# Exit: 0 every spec parsed | 1 one didn't, also when it is valid TLA+ that tlala doesn't read (its exit 4) |
+#   2 usage, no tlala or no specs
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+root=$here/..
 while (($#)); do
   case "$1" in
     --root) root=${2:-}; shift 2 || break ;;
@@ -16,8 +16,7 @@ while (($#)); do
   esac
 done
 [[ -n "$root" && -d "$root/models" ]] || { echo "parse-all.sh: no models/ under $root" >&2; exit 2; }
-tlala=${TLALA:-tlala}
-command -v "$tlala" >/dev/null 2>&1 || { echo "parse-all.sh: tlala not found (TLALA=$tlala)" >&2; exit 2; }
+tlala=$("$here/tlala.sh") || { echo "parse-all.sh: no tlala" >&2; exit 2; }
 cd "$root"
 
 dirs=(models)
@@ -25,20 +24,17 @@ dirs=(models)
 specs=$(find "${dirs[@]}" -name '*.tla' | LC_ALL=C sort)
 [[ -n "$specs" ]] || { echo "parse-all.sh: no .tla files under $root" >&2; exit 2; }
 
-ran=0 unread=0 bad=0
+ran=0 bad=0
 while IFS= read -r spec; do
   ran=$((ran + 1)) rc=0
   out=$("$tlala" parse "$spec" 2>&1 </dev/null) || rc=$?
-  case $rc in
-    0) verdict=ok ;;
-    4) verdict=unread unread=$((unread + 1)) ;;
-    *) verdict=FAIL bad=$((bad + 1)) ;;
-  esac
-  printf '%-6s exit %s %s\n' "$verdict" "$rc" "$spec"
+  verdict=ok
+  ((rc == 0)) || { verdict=FAIL; bad=$((bad + 1)); }
+  printf '%-4s exit %s %s\n' "$verdict" "$rc" "$spec"
   [[ $rc == 0 ]] || printf '%s\n' "$out" | sed 's/^/     | /'
 done <<<"$specs"
 
 status=PASS
 ((bad == 0)) || status=FAIL
-printf '%s: %s specs, %s not read by tlala yet, %s failed\n' "$status" "$ran" "$unread" "$bad"
+printf '%s: %s specs, %s failed\n' "$status" "$ran" "$bad"
 ((bad == 0))

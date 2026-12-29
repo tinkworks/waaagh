@@ -2,25 +2,65 @@
 //! git is not started.
 
 use crate::path;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// How deep files that include others are followed.
+/// How deep files that include others are followed, how many are read, and how large each may be.
 const MAX_INCLUDES: usize = 4;
+const MAX_FILES: usize = 64;
+const MAX_SIZE: u64 = 1 << 20;
 
 /// One setting: its key in lower case, as `core.worktree` or `include.path`, and its value.
 type Setting = (String, String);
+
+/// The text of the configuration file `file`: `Err` for one that cannot be read, or is no plain file, such
+/// as a pipe that never ends.
+fn text(file: &Path) -> std::io::Result<String> {
+    let info = std::fs::metadata(file)?;
+    if !info.is_file() || info.len() > MAX_SIZE {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    std::fs::read(file).map(|t| String::from_utf8_lossy(&t).into_owned())
+}
+
+/// The alias that `key`, in lower case, sets: `alias.NAME`, or `alias.NAME.command` since git 2.54.
+pub(crate) fn alias_name(key: &str) -> Option<&str> {
+    let name = key.strip_prefix("alias.")?;
+    Some(name.strip_suffix(".command").unwrap_or(name))
+}
+
+/// The section a line opens, after its `[`, in lower case and with its subsection, and what follows the
+/// `]`. Which condition an `includeIf` has does not matter here.
+fn header(line: &str) -> Option<(String, &str)> {
+    let end = line.find([']', '"'])?;
+    let (name, rest) = line.split_at(end);
+    let name = name.trim_end().to_ascii_lowercase();
+    if let Some(after) = rest.strip_prefix(']') {
+        return Some((name, after));
+    }
+    let mut sub = String::new();
+    let mut chars = rest.strip_prefix('"')?.chars();
+    loop {
+        match chars.next()? {
+            '"' => break,
+            '\\' => sub.push(chars.next()?),
+            c => sub.push(c),
+        }
+    }
+    let after = chars.as_str().trim_start().strip_prefix(']')?;
+    Some((if name == "includeif" { name } else { format!("{name}.{}", sub.to_ascii_lowercase()) }, after))
+}
 
 /// The settings in the text of a configuration file, in order. A line it cannot read is left out.
 fn settings(text: &str) -> Vec<Setting> {
     let mut out = Vec::new();
     let mut section = String::new();
-    let mut lines = text.lines();
+    let mut lines = text.strip_prefix('\u{feff}').unwrap_or(text).lines();
     while let Some(line) = lines.next() {
         let mut rest = line.trim_start();
         if let Some(head) = rest.strip_prefix('[') {
-            let Some((name, after)) = head.split_once(']') else { continue };
-            // `[includeIf "gitdir:x"]`: what the condition is does not matter here.
-            section = name.split([' ', '\t', '"']).next().unwrap_or_default().to_ascii_lowercase();
+            let Some((name, after)) = header(head) else { continue };
+            section = name;
             rest = after.trim_start();
         }
         if rest.is_empty() || rest.starts_with(['#', ';']) {
@@ -80,17 +120,21 @@ fn value<'t>(first: &'t str, lines: &mut impl Iterator<Item = &'t str>) -> Strin
     out
 }
 
-/// The settings of `file` and of the files it includes; none when it is not there.
-fn read(file: &Path, home: &str, depth: usize) -> Vec<Setting> {
-    let Ok(text) = std::fs::read(file) else { return Vec::new() };
+/// The settings of `file` and of the files it includes, but those of `seen`; none when it is not there.
+fn read(file: &Path, home: &str, depth: usize, seen: &mut HashSet<PathBuf>) -> Vec<Setting> {
+    // An include of itself says nothing new.
+    if seen.len() >= MAX_FILES || !seen.insert(file.canonicalize().unwrap_or_else(|_| file.to_owned())) {
+        return Vec::new();
+    }
+    let Ok(text) = text(file) else { return Vec::new() };
     let mut out = Vec::new();
-    for (key, value) in settings(&String::from_utf8_lossy(&text)) {
+    for (key, value) in settings(&text) {
         if matches!(key.as_str(), "include.path" | "includeif.path") && depth < MAX_INCLUDES {
             let to = match value.strip_prefix("~/") {
                 Some(rest) => Path::new(home).join(rest),
                 None => file.parent().unwrap_or(file).join(&value),
             };
-            out.extend(read(&to, home, depth.saturating_add(1)));
+            out.extend(read(&to, home, depth.saturating_add(1), seen));
         } else {
             out.push((key, value));
         }
@@ -112,7 +156,7 @@ fn dirs(at: &Path) -> Option<Dirs> {
     } else {
         at.to_owned()
     };
-    let common = std::fs::read_to_string(git.join("commondir")).map_or_else(|_| git.clone(), |c| git.join(c.trim()));
+    let common = text(&git.join("commondir")).map_or_else(|_| git.clone(), |c| git.join(c.trim()));
     git.is_dir().then_some(Dirs { git, common })
 }
 
@@ -148,8 +192,9 @@ pub(crate) fn trees(cwd: &str, git_dir: Option<&str>) -> Option<Trees> {
     };
     let d = dirs(&found)?;
     let linked = d.git.join("commondir").exists();
-    let own = |file: PathBuf| match std::fs::read(&file) {
-        Ok(t) => Some(settings(&String::from_utf8_lossy(&t))),
+    // For `core.worktree` git reads these two alone, and no file they include.
+    let own = |file: PathBuf| match text(&file) {
+        Ok(t) => Some(settings(&t)),
         Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then(Vec::new),
     };
     let last = |s: &[Setting], key: &str| s.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone());
@@ -181,8 +226,10 @@ pub(crate) fn alias(name: &str, dir: &str, home: &str) -> Vec<String> {
     if let Some(d) = find(dir).and_then(|g| dirs(&g)) {
         files.extend([d.common.join("config"), d.git.join("config.worktree")]);
     }
-    let key = format!("alias.{}", name.to_ascii_lowercase());
-    let mut out: Vec<String> = files.iter().flat_map(|f| read(f, home, 0)).filter(|(k, _)| *k == key).map(|(_, v)| v).collect();
+    let name = name.to_ascii_lowercase();
+    let mut seen = HashSet::new();
+    let all = files.iter().flat_map(|f| read(f, home, 0, &mut seen));
+    let mut out: Vec<String> = all.filter(|(k, _)| alias_name(k) == Some(&name)).map(|(_, v)| v).collect();
     out.sort();
     out.dedup();
     out
@@ -214,6 +261,46 @@ pub(crate) fn words(value: &str) -> Option<Vec<String>> {
 mod tests {
     use super::*;
     use waaagh_testkit::Scratch;
+
+    /// Checked against git 2.54.
+    #[test]
+    fn a_setting_is_found_in_each_spelling() {
+        let get = |text: &str| settings(text).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";");
+        for (text, want) in [
+            ("[alias \"x\"]\ncommand = !a", "alias.x.command=!a"),
+            ("[alias \"a]\\\"b\"] command = !a", "alias.a]\"b.command=!a"),
+            ("[alias.x]\ncommand = !a", "alias.x.command=!a"),
+            ("[core \"x\"]\nworktree = /a", "core.x.worktree=/a"),
+            ("\u{feff}[core]\nworktree = /a", "core.worktree=/a"),
+            ("[includeIf \"gitdir:~/a/\"]\npath = b", "includeif.path=b"),
+        ] {
+            assert_eq!(get(text), want, "{text}");
+        }
+        assert_eq!(alias_name("alias.x"), Some("x"));
+        assert_eq!(alias_name("alias.x.command"), Some("x"));
+        assert_eq!(alias_name("core.x"), None);
+    }
+
+    /// Without a limit this reads 40 to the fourth files.
+    #[test]
+    fn a_file_that_includes_itself_is_read_once() {
+        let dir = Scratch::new("gitconfig-loop");
+        let text = format!("[alias]\n\tz = log\n{}", "[include]\n\tpath = .gitconfig\n".repeat(40));
+        std::fs::write(dir.join(".gitconfig"), text).expect("config");
+        let home = dir.to_str().expect("utf-8");
+        let mut seen = HashSet::new();
+        assert_eq!(read(&dir.join(".gitconfig"), home, 0, &mut seen).len(), 1);
+        assert_eq!(alias("z", home, home), ["log"]);
+    }
+
+    /// A folder stands for what is no plain file, such as a pipe, whose reading would not end.
+    #[test]
+    fn what_is_no_plain_file_is_not_read() {
+        let dir = Scratch::new("gitconfig-kind");
+        std::fs::create_dir(dir.join("d")).expect("dir");
+        assert!(text(&dir.join("d")).is_err());
+        assert!(text(std::path::Path::new("/dev/zero")).is_err());
+    }
 
     #[test]
     fn a_file_is_read_as_git_reads_it() {

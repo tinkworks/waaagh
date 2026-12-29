@@ -166,7 +166,8 @@ fn names_tree(text: &str) -> bool {
 }
 
 fn names_alias(text: &str) -> bool {
-    text.to_ascii_lowercase().contains("alias.")
+    let t = text.to_ascii_lowercase();
+    ["alias.", "include.", "includeif."].iter().any(|k| t.contains(k))
 }
 
 /// A git command taken apart.
@@ -186,6 +187,8 @@ struct Call<'v> {
     trees: Vec<Val>,
     /// `--config-env` names a setting that moves the work tree.
     moved_by_env: bool,
+    /// A `-c` includes a file, which can hold any setting.
+    includes: bool,
     /// Each `-c alias.NAME=VALUE`.
     aliases: Vec<(String, Val)>,
     /// The input of a loop or of `xargs` says which tree it works in.
@@ -206,12 +209,28 @@ fn loses_work(sub: &str, rest: &[Val]) -> bool {
         })
     };
     match sub {
+        "reset" => rewrites(sub, rest),
+        "rm" => !rest.iter().any(|v| v.is("--cached")),
         "checkout" | "switch" | "submodule" => forced(),
         "worktree" => rest.iter().any(|v| v.is("remove")),
         "stash" => rest.iter().any(|v| v.is("drop") || v.is("clear")),
         "am" | "cherry-pick" | "merge" | "rebase" | "revert" => rest.iter().any(|v| v.is("--abort") || v.is("--skip")),
         "pull" | "update-index" => false,
         _ => true,
+    }
+}
+
+/// `git SUB REST` drops commits, here or at the remote, that no branch may hold after it.
+fn drops_commits(sub: &str, rest: &[Val]) -> bool {
+    let has = |names: &[&str]| rest.iter().any(|v| names.iter().any(|n| v.is(n)));
+    match sub {
+        "branch" => has(&["-D", "-M", "-f", "--force"]),
+        "push" => has(&["-f", "--force", "-d", "--delete", "--mirror", "--prune"]) || rest.iter().any(|v| v.starts("+") || v.starts(":")),
+        "gc" => rest.iter().any(|v| v.starts("--prune")),
+        "update-ref" => has(&["-d", "--stdin"]),
+        "reflog" => has(&["expire", "delete"]),
+        "filter-branch" | "filter-repo" => true,
+        _ => false,
     }
 }
 
@@ -232,7 +251,8 @@ impl Judge<'_> {
         let in_lane = self.places.lane.is_some();
         let soft = sub == "reset" && rest.iter().any(|v| v.is("--soft"));
         let bound = self.places.known_lane || self.places.agent;
-        if in_lane && call.from_input && CHANGES_TREE.contains(&sub) && !soft && !reads(sub, rest) && (bound || loses_work(sub, rest)) {
+        let changes = CHANGES_TREE.contains(&sub) && !soft && !reads(sub, rest) && (bound || loses_work(sub, rest));
+        if in_lane && call.from_input && (changes || drops_commits(sub, rest)) {
             let text = format!("git {sub}: it changes the repositories read from the input; name each literal path");
             self.find("ls-xargs-git", Weight::Lane, text);
             return;
@@ -264,6 +284,7 @@ impl Judge<'_> {
             namespace: false,
             trees: Vec::new(),
             moved_by_env: false,
+            includes: false,
             aliases: Vec::new(),
             from_input: ["GIT_WORK_TREE", "GIT_DIR"].iter().any(|n| at.git.get(n).is_some_and(|v| v.input)),
         };
@@ -324,8 +345,10 @@ impl Judge<'_> {
                     let value = || after(set, &format!("{key}="));
                     if set.text.is_none() && (key.contains('$') || !text.contains('=')) {
                         self.find("ls-unspelled", Weight::Unread, "git -c: a setting the hook cannot spell out, which can be an alias");
-                    } else if let Some(name) = key.to_ascii_lowercase().strip_prefix("alias.") {
+                    } else if let Some(name) = gitconfig::alias_name(&key.to_ascii_lowercase()) {
                         c.aliases.push((name.to_owned(), value()));
+                    } else if key.to_ascii_lowercase().starts_with("include") {
+                        c.includes = true;
                     } else if key.eq_ignore_ascii_case("core.worktree") {
                         c.from_input |= set.input;
                         c.trees.push(value());
@@ -354,7 +377,7 @@ impl Judge<'_> {
         }
         for (key, value) in c.rest.iter().zip(c.rest.iter().skip(1)) {
             let Some(key) = key.text.as_deref().map(str::to_ascii_lowercase) else { continue };
-            if let Some(name) = key.strip_prefix("alias.") {
+            if let Some(name) = gitconfig::alias_name(&key) {
                 self.aliases.push((name.to_owned(), value.clone()));
                 return;
             }
@@ -478,8 +501,9 @@ impl Judge<'_> {
         if OWN.contains(&c.sub.as_str()) {
             return false;
         }
-        if c.at.git.config(names_alias) {
-            self.find("ls-git-alias-env", Weight::Unread, format!("git {}: an alias set in the environment is not followed", c.sub));
+        if c.includes || c.at.git.config(names_alias) {
+            let text = format!("git {}: an alias set in the environment or an included file is not followed", c.sub);
+            self.find("ls-git-alias-env", Weight::Unread, text);
             return true;
         }
         let name = c.sub.to_ascii_lowercase();
@@ -525,14 +549,27 @@ impl Judge<'_> {
     /// ones.
     fn git_shell_alias(&mut self, c: &Call<'_>, script: &str) {
         let elsewhere = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"].iter().any(|n| c.at.git.get(n).is_some());
-        if elsewhere || c.git_dir.is_some() || c.work_tree.is_some() {
+        let elsewhere = elsewhere || c.git_dir.is_some() || c.work_tree.is_some() || !c.trees.is_empty();
+        let mut tops = Vec::new();
+        let mut moved = self.git_unread_settings(c).is_some();
+        for dir in &c.at.cwds {
+            let top = gitconfig::top(dir).unwrap_or_else(|| dir.clone());
+            // A submodule's configuration names the folder it is in.
+            let same = |t: &String| path::real(t).is_some_and(|t| Some(t) == path::real(&top));
+            moved |= gitconfig::trees(dir, None).is_none_or(|t| !t.named.iter().all(same));
+            tops.push(top);
+        }
+        if elsewhere || moved {
             let text = format!("git {}: which folder its alias runs in is not known; run the command itself", c.sub);
             self.find("ls-git-alias-dir", Weight::Unread, text);
             return;
         }
-        let tops = c.at.cwds.iter().map(|c| gitconfig::top(c).unwrap_or_else(|| c.clone())).collect();
         let words: String = c.rest.iter().map(|v| format!(" {}", shell_word(v))).collect();
+        // git hands each `-c` on to what the script runs.
+        let before = self.aliases.len();
+        self.aliases.extend(c.aliases.iter().cloned());
         self.script(&format!("{script}{words}"), tops);
+        self.aliases.truncate(before);
     }
 }
 

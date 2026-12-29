@@ -478,10 +478,11 @@ struct Run<'s> {
     /// The directories before a `cd` of this list that may not have happened.
     before_cd: Option<Vec<String>>,
     /// What `pushd` left, for `popd`.
-    pushed: Vec<Vec<String>>,
+    pushed: Vec<(Vec<String>, bool)>,
     reads_only: bool,
-    /// The last `cd` went to what a list named.
+    /// The last `cd` went to what a list named, and the one before it.
     to_input: bool,
+    was_input: bool,
     /// After `exec >/dev/null` or `exec <<E`: what the commands in these subshells have from it.
     exec: Option<(Vec<Scope>, Outer)>,
 }
@@ -555,6 +556,7 @@ impl Judge<'_> {
             pushed: Vec::new(),
             reads_only: true,
             to_input: false,
+            was_input: false,
             exec: None,
         };
         for (i, cmd) in script.cmds.iter().enumerate() {
@@ -702,7 +704,7 @@ impl Judge<'_> {
             }
             "pushd" => match vals.get(1..) {
                 Some([dir]) if !dir.starts("-") && !dir.starts("+") => {
-                    run.pushed.push(run.cwds.clone());
+                    run.pushed.push((run.cwds.clone(), run.to_input));
                     run.cd(cmd, Some(dir), false, self.places);
                 }
                 _ => {
@@ -728,7 +730,9 @@ impl Judge<'_> {
                 }
             }
             "popd" => {
-                let back = run.pushed.pop().filter(|_| vals.len() == 1 && cmd.scope.is_empty() && !cmd.piped_in && !cmd.piped_out);
+                let back = run.pushed.pop();
+                run.to_input = back.as_ref().is_some_and(|(_, input)| *input);
+                let back = back.map(|(b, _)| b).filter(|_| vals.len() == 1 && cmd.scope.is_empty() && !cmd.piped_in && !cmd.piped_out);
                 match (back, run.cwds.clone()) {
                     // After a `pushd` that failed it goes nowhere or further back.
                     (Some(b), now) => {
@@ -867,8 +871,16 @@ impl Run<'_> {
 
     fn cd(&mut self, cmd: &Cmd, target: Option<&Val>, physical: bool, places: &Places) {
         let before = self.cwds.clone();
-        // A relative one goes on from where it is.
-        self.to_input = target.is_some_and(|v| v.input) || self.to_input && !target.is_none_or(|v| v.starts("/"));
+        let to_input = match target {
+            Some(v) if v.is("-") => self.was_input,
+            // A name in it goes on from where it is. `..` leaves it, and so does a variable, most often.
+            Some(v) => {
+                let below = |t: &str| !t.starts_with('/') && t.split('/').any(|p| !matches!(p, "" | "." | ".."));
+                v.input || self.to_input && (v.is(".") || v.text.as_deref().is_some_and(below))
+            }
+            None => false,
+        };
+        self.was_input = std::mem::replace(&mut self.to_input, to_input);
         let text = match target {
             None if self.names.blind || self.names.count.contains_key("HOME") => self.lookup("HOME", places).text,
             None => Some(places.home.clone()),

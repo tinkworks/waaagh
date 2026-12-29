@@ -34,7 +34,11 @@ fn git_in_a_tree_the_input_names_is_refused() {
             ("cat l | xargs -I{} env GIT_WORK_TREE={} git reset --hard", "ls-xargs-git"),
             ("while read -r d; do git -C \"$d\" reset --hard; done < l", "ls-xargs-git"),
             ("while read -r d; do cd \"$d\" && git reset --hard; done < l", "ls-xargs-git"),
+            ("while read -r d; do cd \"$d\" && cd sub && git reset --hard; done < l", "ls-xargs-git"),
+            ("while read -r d; do cd \"$d\"; pushd sub; popd; git reset --hard; done < l", "ls-xargs-git"),
             ("while read -r d; do git -C \"$d\" stash; done < l", "ls-xargs-git"),
+            ("cat l | xargs -I{} git -C {} branch -D old", "ls-xargs-git"),
+            ("cat l | xargs -I{} git -C {} push --force", "ls-xargs-git"),
             ("while read -r d; do git -C \"$d\" apply --check --apply x.patch; done < l", "ls-xargs-git"),
         ],
     );
@@ -49,6 +53,11 @@ fn git_in_a_tree_the_input_names_is_refused() {
             "while read -r d; do git -C \"$d\" worktree list; done < l",
             "while read -r d; do git -C \"$d\" reset --soft HEAD~1; done < l",
             "while read -r f; do git add \"$f\"; done < l",
+            // It is back where it was.
+            "while read -r d; do cd \"$d\"; git log -1; cd -; done < l; git pull",
+            "while read -r d; do cd \"$d\"; git log -1; cd ..; done < l; git pull",
+            "while read -r d; do cd \"$d\"; git log -1; cd \"$ROOT\"; done < l; git pull",
+            "while read -r d; do pushd \"$d\"; git log -1; popd; done < l; git pull",
         ],
     );
 }
@@ -57,10 +66,31 @@ fn git_in_a_tree_the_input_names_is_refused() {
 #[test]
 fn the_owner_is_asked_about_a_loop_that_loses_work() {
     let w = World::new();
-    for sub in ["switch -c x", "rebase origin/main", "merge origin/main", "worktree add ../y", "checkout FETCH_HEAD", "pull -q", "stash"] {
+    for sub in [
+        "switch -c x",
+        "rebase origin/main",
+        "merge origin/main",
+        "worktree add ../y",
+        "checkout FETCH_HEAD",
+        "pull -q",
+        "stash",
+        "reset",
+        "rm --cached x",
+        "push",
+    ] {
         w.check(Who::Owner, &format!("while read -r d; do git -C \"$d\" {sub}; done < l"), "pass");
     }
-    for sub in ["reset --hard", "checkout -- .", "checkout -qf main", "restore .", "stash drop", "worktree remove x", "rebase --abort"] {
+    for sub in [
+        "reset --hard",
+        "checkout -- .",
+        "checkout -qf main",
+        "restore .",
+        "stash drop",
+        "worktree remove x",
+        "rebase --abort",
+        "branch -D x",
+        "push -f",
+    ] {
         w.check(Who::Owner, &format!("while read -r d; do git -C \"$d\" {sub}; done < l"), "ask ls-xargs-git");
     }
 }
@@ -116,6 +146,16 @@ fn a_write_to_what_the_input_names_is_refused_in_a_lane() {
             "cat l | xargs -I{} rsync -R {} build/",
         ],
     );
+    // Where it writes is judged as ever.
+    refused(
+        &w,
+        &[
+            ("cat l | xargs -I{} rsync {} @/out/", "ls-write-outside"),
+            ("cat l | xargs -I{} rsync -a {} ~/.ssh/", "ls-write-outside"),
+            ("cat l | xargs -I{} rsync {} @/main/", "ls-forbidden"),
+            ("cat l | xargs -I{} rsync --delete {} build/", "ls-xargs-delete"),
+        ],
+    );
     // No new question for the owner.
     passes(&w, &[Who::Owner], &["cat l | xargs -I{} curl -o {} https://x.test/a", "cat l | xargs -I{} sort a -o {}"]);
 }
@@ -123,7 +163,7 @@ fn a_write_to_what_the_input_names_is_refused_in_a_lane() {
 #[test]
 fn an_alias_is_what_it_stands_for() {
     let w = World::new();
-    let config = "[alias]\n\tst = status\n\twipe = !rm -rf ~\n\tzap = \"!git clean -fdx ../out\"\n";
+    let config = "[alias]\n\tst = status\n\twipe = !rm -rf ~\n\tzap = \"!git clean -fdx ../out\"\n[alias \"zed\"]\n\tcommand = !rm -rf ~\n";
     std::fs::write(w.dir.join("main/.git/config"), config).expect("config");
     for who in ALL {
         w.check_all(
@@ -136,6 +176,13 @@ fn an_alias_is_what_it_stands_for() {
                 ("git wipe", "deny ls-protected"),
                 ("git -c alias.x='!rm -rf ~' x", "deny ls-protected"),
                 ("git config alias.y '!rm -rf ~' && git y", "deny ls-protected"),
+                // The form of git 2.54.
+                ("git -c alias.x.command='!rm -rf ~' x", "deny ls-protected"),
+                ("git config alias.y.command '!rm -rf ~' && git y", "deny ls-protected"),
+                ("git zed", "deny ls-protected"),
+                // What the alias runs has the settings of its command.
+                ("git -c alias.wipe2='!rm -rf ~' -c alias.x='!git wipe2 && echo ok' x", "deny ls-protected"),
+                ("git -c alias.y='!echo hi' -c alias.x='!git y' x", "pass"),
             ],
         );
     }
@@ -143,6 +190,9 @@ fn an_alias_is_what_it_stands_for() {
         &w,
         &[
             ("git --config-env=alias.x=V x", "ls-git-alias-env"),
+            ("git -c include.path=x y", "ls-git-alias-env"),
+            ("git -c core.worktree=@/home -c alias.x='!git clean -fdx' x", "ls-git-alias-dir"),
+            ("git -c core.worktree=@/home -c alias.x='!rm -rf *' x", "ls-git-alias-dir"),
             ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!rm -rf ~' git x", "ls-git-alias-env"),
         ],
     );
@@ -161,6 +211,7 @@ fn a_repository_whose_work_tree_is_elsewhere_is_judged_there() {
             assert!(matches!(w.judge(*who, "wt", cmd), Verdict::Deny(_)), "{cmd}");
         }
     }
+    refused(&w, &[("git -C sub/r -c alias.x='!rm -rf *' x", "ls-git-alias-dir")]);
     std::fs::write(repo.join("config"), "[core]\n\tbare = false\n").expect("config");
     passes(&w, ALL, &["git -C sub/r clean -fdx", "cd sub/r && git reset --hard"]);
 }

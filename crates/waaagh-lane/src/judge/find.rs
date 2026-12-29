@@ -258,12 +258,14 @@ impl Judge<'_> {
                     format!("xargs {name}: it deletes the paths read from its input; list them and delete literal paths"),
                 );
             }
-            // Into a folder that is named, and nothing deleted.
-            "rsync"
-                if inner.last().is_some_and(|v| v.text.is_some() && !input(v))
-                    && replace.is_some()
-                    && !args.iter().any(|v| v.starts("--del") || v.starts("--remove")) => {}
-            "rsync" | "find" | "fd" if !tools::reads(inner) => {
+            // Into a folder that is named, and nothing deleted, it is judged as any `rsync`.
+            "rsync" | "find" | "fd"
+                if !(tools::reads(inner)
+                    || name == "rsync"
+                        && replace.is_some()
+                        && inner.last().is_some_and(|v| v.text.is_some() && !input(v))
+                        && !args.iter().any(|v| v.starts("--del") || v.starts("--remove"))) =>
+            {
                 self.find("ls-xargs-delete", Weight::Unread, format!("xargs {name}: it may delete the paths read from its input"));
             }
             "tee" | "truncate" | "dd" | "touch" if self.places.lane.is_none() => {}

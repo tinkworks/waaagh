@@ -577,10 +577,11 @@ and the binary follows; the rest are commands that cannot be read.
   or an expansion the hook does not follow what the search found.
 
 - **git is judged by its configuration too** (`gitconfig.rs`): the hook follows an alias, from `-c`, from `git config` earlier in the
-  command or from the repository's files, and reads `core.worktree`. An alias given by the environment is refused in a lane.
+  command or from the repository's files, and reads `core.worktree`. An alias given by the environment or an included
+  file is refused in a lane, and so is a shell alias when a setting may move the folder it runs in.
 - **A loop over a list** (`while` with `read`, or `xargs`) that changes the repositories it names with git is refused in a lane.
-  The owner is asked only when it can lose work (a hard reset, `clean`, `restore`, a checkout over changed files, a dropped stash), not for a
-  `switch`, a `rebase` or a new worktree.
+  The owner is asked only when it can lose work (a hard reset, `clean`, `restore`, a checkout over changed files, a dropped stash, a forced
+  push or a deleted branch), not for a `switch`, a `rebase` or a new worktree. A `commit` or a `fetch` there is refused to no one.
 
 Known differences, on purpose. The binary allows an `eval` of what `ssh-agent` and its like print beside a command that writes, an alias of git that
 holds a control character, and long interpreter code under `xargs` that only reads. It refuses `case`, `function`, `select`

@@ -139,6 +139,12 @@ impl Code {
     fn at(&self, i: usize) -> Option<char> {
         self.0.get(i).copied()
     }
+    /// From the start of its line or statement to `end`.
+    fn statement(&self, end: usize) -> String {
+        let before = self.0.get(..end).unwrap_or_default();
+        let start = before.iter().rposition(|c| matches!(c, ';' | ':' | '\n' | '\r')).map_or(0, |i| i.saturating_add(1));
+        self.text(start, end)
+    }
     fn before(&self, i: usize) -> Option<char> {
         i.checked_sub(1).and_then(|i| self.at(i))
     }
@@ -198,15 +204,15 @@ fn name_writes(c: &Code, all: &[Name], i: usize, lang: Lang) -> bool {
                     && c.called(m.end)
             });
             let of_module = c.called(n.end) && dotted(1).is_some_and(|p| p.text == "copy" && outer(p));
-            !(module || of_module || imported(&c.text(0, n.start)))
+            !(module || of_module || imported(&c.statement(n.start)))
         }
         t => writing(t),
     }
 }
 
-/// `before`, up to a module's name, begins its import: `import json, `, `from `.
+/// `before`, a statement up to a module's name, begins its import: `import json, `, `from `.
 fn imported(before: &str) -> bool {
-    let line = before.rsplit([';', ':', '\n', '\r']).next().unwrap_or_default().trim_start_matches([' ', '\t']);
+    let line = before.trim_start_matches([' ', '\t']);
     let blank = |t: &str| !t.is_empty() && t.chars().all(|c| c == ' ' || c == '\t');
     if line.strip_prefix("from").is_some_and(blank) {
         return true;
@@ -426,9 +432,9 @@ impl Unquote<'_> {
         self.depth = self.depth.checked_add(1).filter(|d| *d <= 16)?;
         let fields = self.has_fields();
         let quote = self.c.at(self.at)?;
-        let three = |at: usize| (0..3).all(|k| at.checked_add(k).and_then(|i| self.c.at(i)) == Some(quote));
+        let code = self.c;
+        let three = |at: usize| (0..3).all(|k| at.checked_add(k).and_then(|i| code.at(i)) == Some(quote));
         let long = three(self.at);
-        let ends: Vec<bool> = if long { (0..=self.c.0.len()).map(three).collect() } else { Vec::new() };
         self.out.push(quote);
         self.at = self.at.saturating_add(if long { 3 } else { 1 });
         loop {
@@ -442,7 +448,7 @@ impl Unquote<'_> {
                     }
                 }
                 '\n' | '\r' if !long => return None,
-                q if q == quote && (!long || ends.get(self.at) == Some(&true)) => {
+                q if q == quote && (!long || three(self.at)) => {
                     self.at = self.at.saturating_add(if long { 3 } else { 1 });
                     break;
                 }
@@ -644,6 +650,12 @@ mod tests {
     /// Each code that is not judged as `want`.
     fn wrong<'a>(program: &str, want: bool, codes: &[&'a str]) -> Vec<&'a str> {
         codes.iter().filter(|c| writes(program, c) != want).copied().collect()
+    }
+
+    /// Quadratic, this takes minutes.
+    #[test]
+    fn many_long_strings_are_read_in_one_pass() {
+        assert!(!writes("python3", &"x = \"\"\"a\"\"\"\n".repeat(40_000)));
     }
 
     #[test]

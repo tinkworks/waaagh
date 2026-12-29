@@ -100,6 +100,9 @@ pub(super) fn names_tar_dir(args: &[Val], replace: Option<&str>) -> bool {
         if let Some(long) = t.strip_prefix("--directory") {
             return long.strip_prefix('=').map_or_else(|| long.is_empty() && next(), holds);
         }
+        if let Some(top) = t.strip_prefix("--one-top-level=") {
+            return holds(top);
+        }
         let short = t.starts_with('-') && !t.starts_with("--");
         short && (t.ends_with('C') && next() || t.strip_prefix("-C").is_some_and(|d| !d.is_empty() && holds(d)))
     })
@@ -313,6 +316,7 @@ mod tests {
             ("-xf a -C out/{}", Some("{}"), true),
             ("--directory={} -xf a", Some("{}"), true),
             ("-xf", None, false),
+            ("xf a.tar --one-top-level={}", Some("{}"), true),
         ] {
             assert_eq!(names_tar_dir(&vals(line), replace), want, "tar {line} {replace:?}");
         }

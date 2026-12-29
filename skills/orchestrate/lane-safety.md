@@ -578,11 +578,12 @@ and the binary follows; the rest are commands that cannot be read.
 
 - **git is judged by its configuration too** (`gitconfig.rs`): the hook follows an alias, from `-c`, from `git config` earlier in the
   command or from the repository's files, and reads `core.worktree`. An alias given by the environment is refused in a lane.
-- **A loop over a list** (`while read -r d; do git -C "$d" ...`, `xargs git -C`) that changes the repositories it names is refused in a lane.
-  The owner is asked only when it can lose work (`reset --hard`, `clean`, `restore`, `checkout --`, `stash drop`), not for a `switch`, `rebase` or `worktree add`.
+- **A loop over a list** (`while` with `read`, or `xargs`) that changes the repositories it names with git is refused in a lane.
+  The owner is asked only when it can lose work (a hard reset, `clean`, `restore`, a checkout over changed files, a dropped stash), not for a
+  `switch`, a `rebase` or a new worktree.
 
-Known differences, on purpose. The binary allows `eval "$(ssh-agent -s)"` and its like beside a command that writes, `git NAME` when the alias
-`NAME` holds a control character, and interpreter code under `xargs` that only reads, however long. It refuses `case`, `function`, `select`
+Known differences, on purpose. The binary allows an `eval` of what `ssh-agent` and its like print beside a command that writes, an alias of git that
+holds a control character, and long interpreter code under `xargs` that only reads. It refuses `case`, `function`, `select`
 and zsh's globs in a lane, which its reader does not follow.
 
 Not seen: a write to a path the hook cannot spell out, which passes as it does in the script. That is a variable the

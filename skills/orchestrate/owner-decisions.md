@@ -69,13 +69,42 @@ for a line without an id, or `--all` when the decision settles every one. Withou
 refuses and lists them. It ticks only that line, and `needs-decision` stays while another is open.
 When the decision answers none of the open questions, also when there is only one, say `--none`: it
 ticks nothing and `needs-decision` stays.
-Then `record`, and `answer` below, list the issues in the line's "blocks" field (and `--blocks`),
-each with the unblock to propose: remove `blocked`, or add the `blocked_by` link the answer implies.
-They change no link and no `blocked`: that waits for the owner's yes.
-They do label each open one `from-decision`, and say which they could not label (the repository may
+Then `record`, and `answer` below, link the issues in the line's "blocks" field (and `--blocks`), in
+other repositories too (#848), and print what holds now for each:
+
+- It becomes a sub-issue of the decision's issue. One that has a parent keeps it; it is then linked by
+  `blocked_by` if the decision's issue is closed, because a link to an open one would hold the work back.
+- It is marked blocked by the decision's issue while another open question there names it, or while
+  part of an answer there is open (`--open`). That part stays open, and `needs-decision` with it, until the
+  rest is recorded under the same id: `answer --id rN` with the new words, or `record --id rN`.
+- An answer that holds the work back ("not yet, after the release") needs `--keep-blocked`, on `record` or
+  `answer`: the script can't tell it from a "go". The issue keeps `blocked`, or gets it, and stays held whatever
+  else is answered. The decision's own issue, while it is open, is held the same way: it gets `blocked` before
+  `needs-decision` goes. When the owner lets it start, record that on the same issue with `--lift-hold`; the
+  decision's own issue goes free with the last of the others.
+- Otherwise the answer unblocks it. `blocked` comes off when no open question names it and
+  `open-blockers.sh` finds nothing else. A `blocked_by` link to the decision's issue comes off when that
+  issue is only the decision (titled "decision: …", or labelled `decided`) or the script made the link.
+  Questions of every repository in the state folder count, because one may block another repository's issue.
+  A question that `decision-queue.sh` holds and nobody has asked yet counts as open: `--queue FILE` names the
+  queue, and the ones issue-triage keeps in the state folder are read without it.
+  `blocked` also stays when the issue's body, or a comment that counts, says "Blocked by" something that is no
+  issue of its repository, such as an upstream release. The line quotes it: edit the text when it is over.
+  A link to an issue with work of its own stays, and `blocked` with it: the line says so, for you to judge.
+
+Run the same command again when a line says so: it changes only what is missing. A link that GitHub refused
+for good (a decision's issue holds at most 100 sub-issues) is named with the reason instead.
+
+A decision without an issue (a default taken with no `--issue`, or one the owner gave in chat) gets one:
+`record --new-issue --text "<decision>" [--question "<question>"] [--blocks "<issues>"]`. It is titled
+"decision: …", labelled `decided` and closed, because it records an answer and holds no work. It is as
+public as its repository. Without `--question` only the text tells two decisions apart: the same words use the
+first one's issue again, and `record` says so.
+
+They also label each open one `from-decision`, and say which they could not label (the repository may
 lack the label: issue-triage makes it, `../issue-triage/taxonomy.md`, which also has the mapping for a
 repository with its own label file). `decided` is another label: it marks the decision's own issue,
-kept open as the record until its work is done. `from-decision` marks the work, and a lane carries it
+kept open as the record until its work is done (closed at once when `--new-issue` made it). `from-decision` marks the work, and a lane carries it
 from the issue to its pull request.
 
 ### The line that names the decision
@@ -113,7 +142,7 @@ if scripts in a cloud session must see it.
 
 The record is what `issue-close.sh --as completed` accepts as the owner's yes under `owner-only`, so
 record only an actual yes-to-close as a closing decision; a "not yet" is recorded too, with the
-condition, and the issue stays open.
+condition and `--keep-blocked`, and the issue stays open.
 
 `decisions.md` keeps one line per open question, with the recommendation in its own field:
 
@@ -177,7 +206,7 @@ the name you expect; `answer` refuses any other:
 
 ```bash
 "$SCRIPTS/decision.sh" answer --id rN --from "<session>" --said "<owner's exact words>" \
-  --covers "<scope>" [--open "<what is still open>"] [--date YYYY-MM-DD]
+  --covers "<scope>" [--open "<what is still open>"] [--keep-blocked] [--date YYYY-MM-DD]
 "$SCRIPTS/decision.sh" answer --id rN --from "<session>" --chose "<option>" --covers "<scope>"   # no exact words
 ```
 
@@ -205,7 +234,7 @@ people, sessions and private repositories.
   says that an id is on more than one line of `decisions.md`, nobody can tell which question was
   answered: ask the owner here, then `record --question`.
 - **Contradictions go back to the owner.** `answer` refuses a second, different answer and prints
-  both. It also lists earlier decisions on the same issue: if the new one conflicts with any of
+  both. (After an answer with `--open` it takes the next one as the rest and prints the earlier part.) It also lists earlier decisions on the same issue: if the new one conflicts with any of
   them, apply neither and show the owner both.
 - **The session can be gone.** When `relay.sh check` reports a question without an `ACK`, look
   whether the session still exists. If it is busy, wait; don't send again. If it is gone, run
@@ -264,8 +293,8 @@ and the answer is often "carry on", the same as doing nothing.
   (a question at the end of a turn that otherwise finished its work), so ticks keep firing.
 - **The next report lists every default taken.** `decision.sh defaults` prints one
   `- #N question → default (taken DATE)` line per open one; they go in the tick report's owner part
-  (`reporting.md`) until the owner answers. `decision.sh record` ticks the line; tick an issue-less
-  line by hand.
+  (`reporting.md`) until the owner answers. `decision.sh record` ticks the line; for one without an
+  issue, `record --new-issue --question "<question>"`.
 - **No safe default → one blocking question, at most one at a time.** Only when every option could
   do harm the owner must weigh (delete data, spend money, publish, force-push a shared branch) is a
   blocking question right, and never several open at once: queue the rest with `default`, or in
@@ -294,7 +323,7 @@ when one is available, otherwise as one message.
 
 On "apply all", launch one agent (hygiene-bot rights plus `decision.sh record` and
 `issue-close.sh --as completed`) that records each decision, with `record --question "<question>"`
-as the list has it, so that the right line is ticked when an issue has several, files any follow-up
+as the list has it (and `--new-issue` for one without an issue), so that the right line is ticked when an issue has several, files any follow-up
 issues first (a physical-device check left after an emulator pass), then closes what the policy now
 allows, and returns the owner steps.
 

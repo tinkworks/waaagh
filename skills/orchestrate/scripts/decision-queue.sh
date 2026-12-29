@@ -6,6 +6,7 @@
 # Usage: decision-queue.sh add --file PATH --repo OWNER/REPO --question Q --option "NAME: COST"
 #                              --option "NAME: COST"... --blocks REFS [--issue N] [--meanwhile TEXT]
 #        decision-queue.sh list --file PATH
+#        decision-queue.sh waits --file PATH
 #        decision-queue.sh ask --file PATH [--here]
 #        decision-queue.sh mark --file PATH --id qN (--answered | --dropped --why TEXT) [--date YYYY-MM-DD]
 #   add   queues one decision. The first --option is the recommended default. REFS are the issues
@@ -15,6 +16,9 @@
 #         mark aside), or the repository's decisions.md (<state root>/OWNER__REPO/decisions.md) has
 #         it: "already STATE: ..." and exit 0.
 #   list  one line per decision in queue order: "qN<TAB>STATE<TAB>RANK<TAB>OWNER/REPO#N<TAB>QUESTION".
+#   waits one line per issue that a pending or asked decision blocks: "OWNER/REPO#N<TAB>OWNER/REPO#M<TAB>qN",
+#         M the issue the question goes on. Not for one that decisions.md has as answered or withdrawn.
+#         decision.sh record and answer read it, so that such an issue keeps `blocked`.
 #   ask   asks the top pending decision: through `decision.sh send` to the decision session the
 #         owner named, and marks it asked with the relay id; with --here through `decision.sh send
 #         --here`, which writes its decisions.md line and prints the question for this chat, and
@@ -102,8 +106,7 @@ case "$cmd" in
       for r in $refs; do [[ "$r" != \#* ]] || { issue=${r#\#}; break; }; done
       [[ -n "$issue" ]] || { echo "decision-queue.sh: no issue of $repo in --blocks; say which one the question goes on: --issue N" >&2; exit 2; }
     fi ;;
-  list) ;;
-  ask) ;;
+  list | waits | ask) ;;
   mark) [[ "$id" =~ ^q[0-9]+$ && -n "$how" ]] || usage
     [[ "$how" == answered || -n "$why" ]] || usage
     [[ -z "$why" ]] || field_ok "$why" || usage ;;
@@ -229,6 +232,19 @@ list() {
   printf '%s\n' "$recs" | awk -F'\t' '{ print $1 "\t" $2 "\t" $10 "\t" $3 "#" $4 "\t" $5 }'
 }
 
+waits() {
+  local r st rp n q bl l b
+  load
+  while IFS=$'\t' read -r r st rp n q _ bl _; do
+    case "$st" in pending | asked) ;; *) continue ;; esac
+    if l=$(in_decisions "$rp" "$q") && [[ "$l" == "- [x] "* ]]; then continue; fi
+    for b in $bl; do
+      [[ "$b" != \#* ]] || b=$rp$b
+      printf '%s\t%s#%s\t%s\n' "$b" "$rp" "$n" "$r"
+    done
+  done <<<"$recs"
+}
+
 # set_rec ID STATE STATUS: the record ID with that state and STATUS appended.
 set_rec() {
   recs=$(printf '%s\n' "$recs" | I="$1" S="$2" A="$3" awk -F'\t' -v OFS='\t' 'NF {
@@ -236,7 +252,7 @@ set_rec() {
 }
 
 ask() {
-  local top r st rp n q opts bl mw out rc=0 rid o l hint="; with no decision session, ask here: --here"
+  local top r st rp n q opts bl mw out rc=0 rid o l qfile hint="; with no decision session, ask here: --here"
   load
   r=$(printf '%s\n' "$recs" | awk -F'\t' '$2 == "asked" { print $1 "\t" $3 "#" $4 "\t" $5; exit }')
   [[ -z "$r" ]] || refuse "one at a time: ${r//$'\t'/ } is asked and not answered yet (decision-queue.sh mark --id ${r%%$'\t'*} --answered once it is recorded)"
@@ -265,9 +281,11 @@ ask() {
   set_rec "$r" asked "asked ($date, $rid)"
   store
   if [[ "$rid" == here ]]; then
+    qfile=$(cd "$dir" && pwd)/${file##*/}
     printf '%s asked here; ask the owner this, then record their words with:\n' "$r"
-    printf '%q ' decision.sh record --repo "$rp" --issue "$n" --question "$q" --text
+    printf '%q ' decision.sh record --repo "$rp" --issue "$n" --question "$q" --queue "$qfile" --text
     printf '"<the owner'"'"'s words>"\n'
+    echo 'When the answer holds the work back ("not yet"), add --keep-blocked.'
     printf '%s\n' "${out#*$'\n'}"
     return 0
   fi
@@ -293,6 +311,7 @@ dir=$(dirname "$file")
 case "$cmd" in
   add) ledger_locked "$dir" add ;;
   list) list ;;
+  waits) waits ;;
   ask) ledger_locked "$dir" ask ;;
   mark) ledger_locked "$dir" mark ;;
 esac

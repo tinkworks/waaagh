@@ -492,6 +492,8 @@ US=$'\037' OP=$'\002'
 # and the decision's reason before it is printed.
 # RG is the reverse: an unquoted zsh numeric range's `<` (`<1-10>`, `<->`), which the tokenizer keeps
 # in its word instead of reading a redirection, so zsh_glob refuses it (#389).
+# MKBR, BR: a quoted {} as marked, and plain. Bash 3.2 keeps the quotes of "${x//.../'{}'}", so both are variables.
+MKBR=$'\021\022' BR='{}'
 MK=$'\021\022\023\024\025\026\027\030\031' MKB=$'\021\022\023' RG=$'\032'
 um=""
 unmark() {
@@ -2223,7 +2225,7 @@ dir_then() {
 }
 dir_word() { expand "$1" "$base" || { d=$(subst_var "$1") && expand "$d" "$base"; }; }
 ln_varies() {
-  if [[ $via_xargs == yes ]]; then [[ "${1//$'\021\022'/'{}'}" == *"${xrepl//$'\021\022'/'{}'}"* ]]; return; fi
+  if [[ $via_xargs == yes ]]; then [[ "${1//$MKBR/$BR}" == *"${xrepl//$MKBR/$BR}"* ]]; return; fi
   [[ "$1" == *['$`']* ]] && ! subst_word "$1" "$base" && ! subst_var "$1" >/dev/null
 }
 # xargs_refuse TOOL: `xargs rm` (without -r) or `xargs unlink` deletes the paths it reads from its
@@ -2234,10 +2236,10 @@ xargs_refuse() {
 # xin_holds WORD: WORD comes from xargs's input (#609): it holds the -I replace string under xargs,
 # or xin (an xargs sh -c script's input, xargs_sh). Dynamic scope: via_xargs xrepl.
 # Quoted braces arrive marked, so `-I {}` and '{}' are compared spelled back.
-xin_holds() { [[ "$1" == *"$xin"* ]] || [[ $via_xargs == yes && -n "$xrepl" && "${1//$'\021\022'/'{}'}" == *"${xrepl//$'\021\022'/'{}'}"* ]]; }
+xin_holds() { [[ "$1" == *"$xin"* ]] || [[ $via_xargs == yes && -n "$xrepl" && "${1//$MKBR/$BR}" == *"${xrepl//$MKBR/$BR}"* ]]; }
 # xin_leads WORD: WORD starts with xargs's input, so the input decides where it leads (#768). One with
 # a literal directory first (`build/{}`) does not count.
-xin_leads() { [[ "$1" == "$xin"* ]] || [[ $via_xargs == yes && -n "$xrepl" && "${1//$'\021\022'/'{}'}" == "${xrepl//$'\021\022'/'{}'}"* ]]; }
+xin_leads() { [[ "$1" == "$xin"* ]] || [[ $via_xargs == yes && -n "$xrepl" && "${1//$MKBR/$BR}" == "${xrepl//$MKBR/$BR}"* ]]; }
 # xin_out LETTERS OTHERS LONGS WORD...: an option that names an output (a letter of LETTERS, a word
 # of LONGS) has its value from xargs's input: it starts with it, or is missing at the end, where xargs
 # appends the input. OTHERS: the other letters that take a value, which end a cluster (#768).
@@ -2605,7 +2607,7 @@ git_moved() {
   done
   top=""
   [[ "$gc_found" != */.git ]] || top=$(phys "${gc_found%/.git}")
-  for v in "${wts[@]}"; do
+  for v in ${wts[@]+"${wts[@]}"}; do
     [[ -n "$v" && "$v" != "$w" ]] || continue
     t=$(expand "$v" "$base") || continue
     [[ "$(phys "$t")" != "$top" ]] || continue
@@ -5278,7 +5280,7 @@ find_sh() {
   # A find in the script can delete or run rm itself (-delete, -exec rm): the symlink pass too.
   local rfd=$re_find
   for ((k = $1 + 1; k < n; k++)); do
-    ht=${a[k]//$'\021\022'/'{}'}
+    ht=${a[k]//$MKBR/$BR}
     case "$ht" in
       ';') break ;;
       +) ((${#hw[@]} == 0)) || [[ "${hw[${#hw[@]}-1]}" != '{}' ]] || break ;;
@@ -5596,7 +5598,7 @@ find_words() {
       um=${t//'{}'/}
       [[ "$um" != *['*?[{']* ]] || xun=yes fpr=yes
       [[ "$t" != ';' ]] || inx=no xun=no
-      [[ "$t" != + || "${prev//$'\021\022'/'{}'}" != '{}' ]] || inx=no xun=no
+      [[ "$t" != + || "${prev//$MKBR/$BR}" != '{}' ]] || inx=no xun=no
       if [[ $xun == yes && "$t" =~ ^-(exec|execdir|ok|okdir|delete|rm|fprint0?|fprintf|fls)$ ]]; then glob_refuse ls-cmd-expansion "find $t" "$act_why"; fi
       prev=$t; continue
     fi
@@ -5700,7 +5702,7 @@ find_starts() {
   for w; do
     if [[ $inx == yes ]]; then
       [[ "$w" != ';' ]] || inx=no
-      [[ "$w" != + || "${prev//$'\021\022'/'{}'}" != '{}' ]] || inx=no
+      [[ "$w" != + || "${prev//$MKBR/$BR}" != '{}' ]] || inx=no
       prev=$w; continue
     fi
     if [[ $take == int ]]; then
@@ -5761,11 +5763,11 @@ find_starts() {
 # word. That counts only where each word before it is certain, and for no test that some find reads as an
 # option or another primary (-D, -S; -fPATH).
 xin_start() {
-  local k t rs=${xrepl//$'\021\022'/'{}'} inx=no prev="" skip=0 sure=yes
+  local k t rs=${xrepl//$MKBR/$BR} inx=no prev="" skip=0 sure=yes
   [[ -n "$rs" ]] || return 0
   [[ $fw_wide == no ]] || sure=no
   for ((k = 0; k < n; k++)); do
-    t=${a[k]//$'\021\022'/'{}'}
+    t=${a[k]//$MKBR/$BR}
     if [[ "$t" == *"$rs"* ]]; then
       [[ $inx == no && $sure == yes && "$prev" =~ ^$re_findval$ && ! "$prev" =~ ^-[DSf] ]] || return 0
       # Unquoted braces, a glob or an expansion in this word may make more words of it (`{a,%}`).
@@ -6165,9 +6167,9 @@ find_excl() {
     # Under xargs -I the replace string may be any text, so it is read as a `*` (#902): with that input
     # `find . -name % -delete` empties the start.
     rs=""
-    [[ ${via_xargs:-no} != yes ]] || rs=${xrepl//$'\021\022'/'{}'}
-    if [[ -n "$rs" && "${w//$'\021\022'/'{}'}" == *"$rs"* ]]; then
-      w=${w//$'\021\022'/'{}'} w=${w//"$rs"/$'\001'}
+    [[ ${via_xargs:-no} != yes ]] || rs=${xrepl//$MKBR/$BR}
+    if [[ -n "$rs" && "${w//$MKBR/$BR}" == *"$rs"* ]]; then
+      w=${w//$MKBR/$BR} w=${w//"$rs"/$'\001'}
     else rs=""; fi
     # The input in an xargs sh -c script may be any text too (#768).
     w=${w//"$xin"/$'\001'}
@@ -6435,7 +6437,8 @@ analyze_simple() {
         '<<' | '0<<' | '<<-' | '0<<-') sin=$target ;;
         '<<<' | '0<<<') if [[ "${tok_x:ti-1:1}" == 1 ]]; then sin=$'\001'HX$target; else sin=$'\001'HL$target; fi ;;
         # `< <(CMD)` reads CMD's output: its target is the substitution's own `<` (#890).
-        [1-9]'<<<') if [[ "${tok_x:ti-1:1}" == 1 ]]; then fdt+=("${t%%<*}:"$'\001'HX"$target"); else fdt+=("${t%%<*}:"$'\001'HL"$target"); fi ;;
+        # By way of a variable: bash 3.2 doubles a \001 written in an array's word.
+        [1-9]'<<<') if [[ "${tok_x:ti-1:1}" == 1 ]]; then v=$'\001'HX$target; else v=$'\001'HL$target; fi; fdt+=("${t%%<*}:$v") ;;
         [1-9]'<<' | [1-9]'<<-') fdt+=("${t%%<*}:$target") ;;
         '<&' | '0<&') fd_text "$target" || true ;;
         # `< /dev/stdin` is the stdin it already has (#768).
@@ -6959,7 +6962,7 @@ analyze_simple() {
         fi
         if [[ $inx == yes ]]; then
           [[ "${a[k]}" != ';' ]] || inx=no
-          [[ "${a[k]}" != + || "${a[k-1]//$'\021\022'/'{}'}" != '{}' ]] || inx=no
+          [[ "${a[k]}" != + || "${a[k-1]//$MKBR/$BR}" != '{}' ]] || inx=no
           continue
         fi
         [[ $inx == yes || ! "${a[k]}" =~ ^($re_findval|$re_findarg)$ ]] || av=1
@@ -6967,7 +6970,7 @@ analyze_simple() {
         # The file -fprint and the like write (#902).
         case "${a[k]}" in -fprint | -fprint0 | -fprintf | -fls)
           t=${a[k+1]:-}
-          [[ $via_xargs == no ]] || { [[ -n "$xrepl" && "${t//$'\021\022'/'{}'}" != *"${xrepl//$'\021\022'/'{}'}"* ]] || [[ -z "$xrepl" && -n "$t" ]]; } || t=$xin
+          [[ $via_xargs == no ]] || { [[ -n "$xrepl" && "${t//$MKBR/$BR}" != *"${xrepl//$MKBR/$BR}"* ]] || [[ -z "$xrepl" && -n "$t" ]]; } || t=$xin
           more=yes check_write "$t" "$base" "find ${a[k]}" ;;
         esac
         case "${a[k]}" in -exclude | -o | -or | '!' | -not | , | '(' | ')' | $'\024'* | $'\025'*) fcx=yes ;; esac
@@ -7030,7 +7033,7 @@ analyze_simple() {
               # time -o F writes F (#580): a {} in it, or a relative F under -execdir, names a path
               # the hook cannot know.
               for xv in ${wout[@]+"${wout[@]}"}; do
-                xv=${xv//$'\021\022'/'{}'}
+                xv=${xv//$MKBR/$BR}
                 if [[ "$xv" == *'{}'* ]] || { [[ "${a[j]}" == -execdir || "${a[j]}" == -okdir ]] && [[ "$xv" != /* ]]; }; then
                   glob_refuse ls-find-time-o "find ${a[j]} time -o $xv" "it writes a file named from each match, or in its directory; name an absolute literal path"
                 else check_write "$xv" "$base" "find ${a[j]} time -o"; fi
@@ -7085,7 +7088,7 @@ analyze_simple() {
         fi
         for ((k = xi; k < n; k++)); do
           # A quoted {} arrives marked (MK): '{}' is \021\022.
-          t=${a[k]//$'\021\022'/'{}'}
+          t=${a[k]//$MKBR/$BR}
           case "$t" in
             ';') break ;;
             +) [[ "${xa[${#xa[@]}-1]:-}" != '{}' ]] || break ;;

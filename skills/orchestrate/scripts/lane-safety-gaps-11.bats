@@ -447,3 +447,22 @@ each() {
     'eval "$(ssh-agent -t 3600 x)"' 'eval "$(ssh-agent -st 3600 x)"' 'eval "$(gpg-agent --daemon --homedir x sh)"'
   done_
 }
+
+@test "under bash 3.2 everyday git in a lane passes, and what only it misread is refused (#768)" {
+  local c HOOK_BASH
+  if ! HOOK_BASH=$(old_bash); then
+    [ "${BASH32_REQUIRED:-}" != 1 ] || { echo "BASH32_REQUIRED=1 but BASH32=${BASH32:-} is not a bash before 4.4"; false; }
+    skip "no bash before 4.4 (set BASH32 to one)"
+  fi
+  # An empty list of core.worktree values was unbound under set -u, and the hook failed.
+  for c in 'git checkout -b x' 'git checkout main' 'git checkout -- src/a.rs' 'git reset --hard' 'git restore .' 'git switch -c y' 'git stash' 'git stash pop' \
+    'cd . && git reset --hard' 'eval "$(ssh-agent -s)"' "ls *.json | xargs -I '{}' python3 -c \"open('{}').read()\"" 'cat <<<x'; do
+    expect allow "$c" "$LANE"
+  done
+  expect deny 'cat l | xargs -I{} git -C {} reset --hard' "$LANE"
+  # The quotes of "${x//.../'{}'}" stayed in the replace string, and a \001 in an array's word was doubled.
+  for c in "cat l | xargs -I '{}' /bin/{} x" "cat l | xargs -I '{}' cp a.txt {}" "bash /dev/fd/3 3<<<'rm -rf ~'" "source /dev/fd/4 4<<<'rm -rf ~'" "sh 3<<<'rm -rf ~' <&3"; do
+    expect deny "$c" "$LANE"
+  done
+  done_
+}

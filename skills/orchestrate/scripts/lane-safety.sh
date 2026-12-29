@@ -4659,21 +4659,22 @@ fd_text() {
 # grp_ds): one that ends a group, a loop, an if or a subshell with a redirection. A shell in it that
 # read its script from the stdin it was given (rd_sh, from grp_rd on) reads this one, and a destructive
 # command in it (from grp_ds on) is silenced. A call of a function the line defines gives its shells
-# this stdin too (#768).
+# this stdin too (#768). One command may end several (`esac fi`): grp_rd and grp_ds are then the last
+# one's, the outermost, as grp_words pops one group for each word (#1023).
 rd_sh=()
+re_ends='^((\}|done|fi|esac)( (\}|done|fi|esac))*)?$'
 group_end() {
   local w=${args[*]:-} n=${#rd_sh[@]} k=$grp_rd e re
   [[ -n "$sin" || $silenced == yes || $in_pipe == yes ]] || return 0
-  case "$w" in
-    "" | '}' | "done" | fi | 'esac')
-      [[ $silenced == no ]] || group_silenced "$grp_ds"
-      [[ -n "$sin" ]] || return 0 ;;
-    *)
-      ((n)) && [[ "${args[0]}" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || return 0
-      re="(^|[^A-Za-z0-9_-])(${args[0]}[[:space:]]*\\([[:space:]]*\\)|function[[:space:]]+${args[0]}([^A-Za-z0-9_-]|\$))"
-      [[ "$vars_text" =~ $re ]] || return 0
-      k=0 ;;
-  esac
+  if [[ "$w" =~ $re_ends ]]; then
+    [[ $silenced == no ]] || group_silenced "$grp_ds"
+    [[ -n "$sin" ]] || return 0
+  else
+    ((n)) && [[ "${args[0]}" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || return 0
+    re="(^|[^A-Za-z0-9_-])(${args[0]}[[:space:]]*\\([[:space:]]*\\)|function[[:space:]]+${args[0]}([^A-Za-z0-9_-]|\$))"
+    [[ "$vars_text" =~ $re ]] || return 0
+    k=0
+  fi
   for ((; k < n; k++)); do
     e=${rd_sh[k]}
     base=${e#*"$US"} stdin_script "${e%%"$US"*}" no

@@ -430,6 +430,23 @@ each() {
   done_
 }
 
+@test "a redirection after a run of closing words covers the group the last one closes (#1023)" {
+  local c
+  for c in 'if x; then case $s in a) rm -rf ~/y;; esac fi 2>/dev/null' 'if x; then case $s in a) rm -rf ~/y;; esac; fi 2>/dev/null' \
+    'if x; then rm -rf ~/y; case $s in a) ls;; esac fi 2>/dev/null' '{ if x; then rm -rf ~/y; fi } >/dev/null' 'for i in 1; do { rm -rf ~/y; } done 2>/dev/null' \
+    'while x; do if y; then case $s in a) rm -rf ~/y;; esac fi done 2>/dev/null'; do
+    expect ask "$c" "$MAIN" "[ls-silenced]"
+  done
+  for c in 'rm -rf ~/y; if x; then case $s in a) ls;; esac fi 2>/dev/null' 'if x; then rm -rf ~/y; fi; { if x; then ls; fi } 2>/dev/null' \
+    'if x; then case $s in a) rm -rf ~/y;; esac fi' 'rm -rf ~/y; echo esac fi 2>/dev/null'; do
+    expect allow "$c" "$MAIN"
+  done
+  # A shell in the group reads the stdin given after the run.
+  expect deny "if x; then case \$s in a) sh;; esac fi <<<'rm -rf ~'" "$LANE"
+  expect allow "if x; then case \$s in a) cat;; esac fi <<<'rm -rf ~'" "$LANE"
+  done_
+}
+
 @test "a closing word closes the group its own word opened, after time, function, coproc and zsh's forms too (#768)" {
   local c
   for c in 'rm -rf ~/y; time { ls; } 2>/dev/null' 'rm -rf ~/y; time -p { ls; } 2>/dev/null' 'rm -rf ~/y; function f { ls; } 2>/dev/null' 'rm -rf ~/y; coproc { ls; } 2>/dev/null' \

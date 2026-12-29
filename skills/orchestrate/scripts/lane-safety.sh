@@ -6278,45 +6278,107 @@ interp_rest() {
 # removesuffix, copyright, executable? and symlink? are none of them. An `open(` is judged by its mode
 # instead (code_opens). re_codedyn: python that can look a name up in a string, or run one; then
 # re_codeany, any part of a word, counts in its strings too.
-re_codew='(^|[^A-Za-z0-9_])(rmtree|(unlink|rmdir|rename|truncate|chmod|chown|symlink|move|remove|copy|copyFile|rm|cp|write)Sync|unlink(at)?|remove(dirs|xattr|_dir|_file|_tree|_entry|_entry_secure)?|rmdirs?|renames?|f?truncate|system|popen[0-9]?|(posix_)?spawn[a-z]*|exec([vl]p?e?|File|FileSync|Sync)?|((instance|class|module)_)?eval|[A-Za-z_]*subprocess[A-Za-z_]*|make_archive|unpack_archive|([a-z_]*_)?(f|gz|sys|bin|p)?write[A-Za-z0-9_]*|createWriteStream|file_put_contents|[lf]?chmod(_R)?|[lf]?chown(_R)?|symlink(_to)?|copy(2|file|fileobj|tree|mode|stat|File|_file|_stream|_entry)?|move(_uploaded_file)?|FileUtils)([^A-Za-z0-9_?]|$)|(^|[^A-Za-z0-9_])rm *\(|os\.replace|`'
+re_codew='(^|[^A-Za-z0-9_])(rmtree|(unlink|rmdir|rename|truncate|chmod|chown|symlink|move|remove|copy|copyFile|rm|cp|write)Sync|unlink(at)?|remove(dirs|xattr|_dir|_file|_tree|_entry|_entry_secure)?|rmdirs?|renames?|f?truncate|system|popen[0-9]?|(posix_)?spawn[a-z]*|exec([vl]p?e?|File|FileSync|Sync)?|((instance|class|module)_)?eval|[A-Za-z_]*subprocess[A-Za-z_]*|make_archive|unpack_archive|([a-z_]*_)?(f|gz|sys|bin|p)?write[A-Za-z0-9_]*|createWriteStream|appendFile(Sync)?|file_put_contents|[lf]?chmod(_R)?|[lf]?chown(_R)?|symlink(_to)?|copy(2|file|fileobj|tree|mode|stat|File|_file|_stream|_entry)?|move(_uploaded_file)?|FileUtils)([^A-Za-z0-9_?]|$)|(^|[^A-Za-z0-9_])rm *\(|os\.replace|`'
 re_codeany='rmtree|unlink|remove|rmdir|rename|truncate|system|popen|spawn|exec|eval|subprocess|shutil|[Ww]rite|chmod|chown|symlink|copy|move|os\.replace'
 re_codedyn='getattr|__import__|import_module|__dict__|__builtins__|vars|globals|locals|attrgetter|methodcaller|runpy|FunctionType|timeit|[Pp]rofile|Interpreter|pdb|doctest'
 # re_stdw: a write to stdout or stderr, which changes no file: sys.stdout.write(, process.stderr.write(.
 re_stdw='(^|[^A-Za-z0-9_])((sys\.|process\.|\$)?(stdout|stderr)|STDOUT|STDERR)(\.buffer)?\.write *\('
 re_open='open(Sync)?[^A-Za-z0-9_]*\('
+# re_jsexec: `.exec(` on a regular expression literal, which only matches (#995): the literal starts
+# where a value can (group 1) and ends right before the dot, so `cp.exec(` and `re.exec(` are none.
+re_jsexec=$'(^|[(,=:!&|?{};>+[]|return )( *)/([^]/*\\\\[\n\r\035]|\\\\[^\n\r\035]|\\[([^]\\\\\n\r\035]|\\\\[^\n\r\035])*\\])([^]/\\\\[\n\r\035]|\\\\[^\n\r\035]|\\[([^]\\\\\n\r\035]|\\\\[^\n\r\035])*\\])*/[a-z]*\\.exec *\\('
+# re_jstag: a template literal may be a command: $`rm x`, or code that names zx or execa.
+re_jstag='\$`|(^|[^A-Za-z0-9_])(zx|execa)([^A-Za-z0-9_]|$)'
+# re_rbkey: ruby's x['name'], a lookup by a quoted key (#995). Not ['name'], an array.
+re_rbkey="([]A-Za-z0-9_)?!])\\[ *('[A-Za-z0-9_ -]+'|\"[A-Za-z0-9_ -]+\") *\\]"
+# re_rbdel: ruby's File.delete and Dir.delete, by name or through method(:delete) and send; re_rbdelany:
+# any delete, which counts in code that names Pathname. Else a delete is a string's or a hash's.
+re_rbdel=$'(^|[^A-Za-z0-9_])(File|Dir)[ \t\r\n\035]*(\\.|::)[ \t\r\n\035]*((method|send|public_send|__send__)[^A-Za-z0-9_]+)?delete([^A-Za-z0-9_?!]|$)'
+re_rbdelany='[^A-Za-z0-9_]delete([^A-Za-z0-9_?!]|$)'
+# re_pycopy: python's copy module where it is imported, or its copy( and deepcopy( called by its name
+# (#995). Another copy keeps its name in the code: `from shutil import copy`, `import shutil as copy`.
+re_pycopy=$'(^|[;:\n\r\035])([ \t]*import[ \t]+([A-Za-z0-9_., \t]*,[ \t]*)?|[ \t]*from[ \t]+)copy([^A-Za-z0-9_]|$)'
+re_pycopycall='(^|[^A-Za-z0-9_.])copy\.(deep)?copy *\('
+# put_match TEXT: TEXT in place of what the last =~ on s matched, in s (code_writes, dynamic scope). Not
+# ${s/x/y}, where bash 5.2 reads a & in y as the match.
+put_match() { local m=${BASH_REMATCH[0]}; s=${s%%"$m"*}$1${s#*"$m"}; }
 # code_writes INTERPRETER CODE: CODE may write, delete or run something (re_codew, code_opens).
+# At most 20 harmless uses are taken out (n), as each reads all of CODE; one past them counts.
 code_writes() {
-  local s=$2
+  local s=$2 n=0
   while [[ "$s" =~ $re_stdw ]]; do s=${s/"${BASH_REMATCH[0]}"/ (}; done
   if [[ "$1" == python* ]]; then
     # ast.literal_eval reads a literal and runs nothing; platform.system names the system; a copy()
     # with no argument copies a list or a dict.
     s=${s//literal_eval/} s=${s//platform.system/} s=${s//.copy()/}
     if [[ "$s" =~ $re_codedyn ]]; then [[ ! "$s" =~ $re_codeany ]] || return 0
-    else py_unquote "$s"; s=$REPLY; fi
+    else
+      # The input is a name to py_unquote, or `{}` would be a field of an f-string.
+      if [[ $via_xargs == yes && -n "$xrepl" ]]; then unmark "$xrepl"; [[ "$um" != '{}' ]] || s=${s//"$um"/x}; fi
+      py_unquote "$s"; s=$REPLY
+      while ((n++ < 20)) && [[ "$s" =~ $re_pycopy ]]; do put_match "${BASH_REMATCH[1]}${BASH_REMATCH[2]} ${BASH_REMATCH[4]}"; done
+      while ((n++ < 20)) && [[ "$s" =~ $re_pycopycall ]]; do put_match "${BASH_REMATCH[1]}("; done
+    fi
+  elif [[ "$1" == node* ]]; then
+    # A backquote is a template literal, whose text and ${...} are judged as the rest; zx and execa
+    # run one as a command.
+    [[ "$s" != *'`'* || ! "$s" =~ $re_jstag ]] || return 0
+    s=${s//'`'/ }
+    # A comment could end where the literal seems to.
+    if [[ "$s" != *'/*'* ]]; then
+      while ((n++ < 20)) && [[ "$s" =~ $re_jsexec ]]; do put_match "${BASH_REMATCH[1]} ("; done
+    fi
+  elif [[ "$1" == ruby ]]; then
+    [[ ! "$s" =~ $re_rbdel ]] || return 0
+    [[ "$s" != *Pathname* || ! "$s" =~ $re_rbdelany ]] || return 0
+    while ((n++ < 20)) && [[ "$s" =~ $re_rbkey ]]; do put_match "${BASH_REMATCH[1]}[]"; done
   fi
   [[ ! "$s" =~ $re_codew ]] || return 0
   [[ "$2" =~ $re_open ]] || return 1
   code_opens "$1" "$2"
 }
 # py_unquote CODE: python CODE without its comments and what its strings say, in REPLY: a string names
-# nothing that runs (`compile(x, y, 'exec')`). All of CODE when it holds an f-string, whose text can be
-# code, or a string that does not end.
+# nothing that runs (`compile(x, y, 'exec')`). Of an f-string the code in its {...} stays, in
+# parentheses (#995). All of CODE when it holds a string or a field this cannot follow to its end.
 py_unquote() {
   REPLY=$(LC_ALL=C awk 'BEGIN { RS = "\001"; q = "\047" }
+    # isf(): the quote at p opens an f-string or a t-string.
+    function isf(   i) {
+      i = p; while (i > 1 && substr(code, i - 1, 1) ~ /[A-Za-z0-9_]/) i--
+      return substr(code, i, p - i) ~ /^([fFtT][rR]?|[rR][fFtT])$/ }
+    # str(F): the string whose quote is at p; p ends on its last quote. F: it has fields.
+    function str(f,   ch, c, three) {
+      ch = substr(code, p, 1); three = substr(code, p, 3) == ch ch ch; if (three) p += 2
+      out = out ch
+      for (p++; ; p++) { if (p > n) exit 1
+        c = substr(code, p, 1)
+        # A backslash does not escape the brace of a field.
+        if (c == "\\") { if (!f || substr(code, p + 1, 1) !~ /[{}]/) p++; continue }
+        if (!three && c ~ /[\r\n\035]/) exit 1
+        if (c == ch && (!three || substr(code, p, 3) == ch ch ch)) { if (three) p += 2; break }
+        if (f && c == "{") { if (substr(code, p + 1, 1) == "{") p++; else field() } }
+      out = out ch }
+    # field(): the {...} at p; p ends on its brace. After a colon outside brackets comes the format,
+    # where a quote is text: with one there, give up.
+    function field(   c, d, spec) {
+      out = out "("; d = 0; spec = 0
+      for (p++; ; p++) { if (p > n) exit 1
+        c = substr(code, p, 1)
+        if (c == "\\" || (c == "#" && !spec)) exit 1
+        if (c == "\"" || c == q) { if (spec) exit 1; str(isf()); continue }
+        if (spec && c == "{") { field(); continue }
+        if (c == "}" && d == 0) break
+        if (!spec) {
+          if (c ~ /[[({]/) d++
+          else if (c ~ /[])}]/) { if (d == 0) exit 1; d-- }
+          else if (c == ":" && d == 0) spec = 1 }
+        out = out c }
+      out = out ")" }
     { code = $0; n = length(code); out = ""
       for (p = 1; p <= n; p++) { ch = substr(code, p, 1)
         if (ch == "#") { while (p < n && substr(code, p + 1, 1) !~ /[\r\n\035]/) p++; continue }
         if (ch != "\"" && ch != q) { out = out ch; continue }
-        i = p; while (i > 1 && substr(code, i - 1, 1) ~ /[A-Za-z0-9_]/) i--
-        if (substr(code, i, p - i) ~ /^([fFtT][rR]?|[rR][fFtT])$/) exit 1
-        three = substr(code, p, 3) == ch ch ch; if (three) p += 2
-        for (p++; ; p++) { if (p > n) exit 1
-          c = substr(code, p, 1)
-          if (c == "\\") { p++; continue }
-          if (!three && c ~ /[\r\n\035]/) exit 1
-          if (c == ch && (!three || substr(code, p, 3) == ch ch ch)) { if (three) p += 2; break } }
-        out = out ch ch }
+        str(isf()) }
       printf "%s", out }' <<<"$1") || REPLY=$1
 }
 # code_opens INTERPRETER CODE: an `open(` in CODE that may write or run something: its mode writes or is

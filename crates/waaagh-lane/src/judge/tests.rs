@@ -1,3 +1,5 @@
+mod inherited;
+
 use super::*;
 use crate::session;
 use waaagh_testkit::Scratch;

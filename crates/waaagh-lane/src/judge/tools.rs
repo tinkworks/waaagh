@@ -1,6 +1,6 @@
 //! What each command does with its operands.
 
-use super::{At, Finding, Judge, Val, Weight, guard_reads, guardable};
+use super::{At, Finding, Judge, Outer, Val, Weight, git, guard_reads, guardable, input};
 use crate::{path, shell};
 
 /// Commands that change nothing, whatever their operands.
@@ -11,64 +11,18 @@ const READ_ONLY: &[&str] = &[
     "true", "type", "uname", "uniq", "wait", "wc", "which", "xxd",
 ];
 
-/// git subcommands that change a work tree or a branch.
-const GIT_MUTATES: &[&str] = &[
-    "add",
-    "am",
-    "apply",
-    "checkout",
-    "cherry-pick",
-    "clean",
-    "commit",
-    "merge",
-    "mv",
-    "pull",
-    "rebase",
-    "reset",
-    "restore",
-    "revert",
-    "rm",
-    "stash",
-    "switch",
-];
-
-/// Commands whose output, given to `eval`, sets up an environment.
-const ENV_SETUP: &[&str] = &[
-    "brew",
-    "conda",
-    "dircolors",
-    "direnv",
-    "fnm",
-    "goenv",
-    "gpg-agent",
-    "jenv",
-    "keychain",
-    "luarocks",
-    "mise",
-    "nodenv",
-    "opam",
-    "path_helper",
-    "plenv",
-    "pyenv",
-    "rbenv",
-    "rtx",
-    "ssh-agent",
-    "starship",
-    "zoxide",
-];
-
 pub(super) fn is_shell(name: &str) -> bool {
     matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh")
 }
 
 /// Languages whose program reads code from its stdin or a file: `python3.12`, `perl`.
-fn interprets(name: &str) -> bool {
+pub(super) fn interprets(name: &str) -> bool {
     matches!(name, "node" | "ruby" | "php" | "perl")
         || name.strip_prefix("python").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
 /// The letters that give a language its code or name a module, and its options that take a value.
-fn code_flags(name: &str) -> (&'static [char], &'static [&'static str]) {
+pub(super) fn code_flags(name: &str) -> (&'static [char], &'static [&'static str]) {
     match name {
         "perl" => (&['e', 'E'], &["-M", "-m", "-I"]),
         "ruby" => (&['e'], &["-r", "-I", "-C", "-E", "--encoding"]),
@@ -197,12 +151,12 @@ pub(super) fn reads(vals: &[Val]) -> bool {
         }),
         "sort" => !rest.iter().any(|v| v.starts("-o") || v.starts("--o")),
         "git" => {
-            let sub = rest
-                .iter()
-                .enumerate()
-                .find(|(i, v)| !v.starts("-") && !i.checked_sub(1).and_then(|p| rest.get(p)).is_some_and(|p| p.is("-C")))
-                .and_then(|(_, v)| v.text.as_deref());
-            matches!(
+            let at = (0..rest.len()).find(|i| {
+                !rest.get(*i).is_some_and(|v| v.starts("-")) && !i.checked_sub(1).and_then(|p| rest.get(p)).is_some_and(|p| p.is("-C"))
+            });
+            let sub = at.and_then(|i| rest.get(i)).and_then(|v| v.text.as_deref());
+            let words = at.and_then(|i| rest.get(i.saturating_add(1)..)).unwrap_or_default();
+            (matches!(
                 sub,
                 Some(
                     "show"
@@ -220,7 +174,8 @@ pub(super) fn reads(vals: &[Val]) -> bool {
                         | "describe"
                         | "show-ref"
                 )
-            ) && !rest.iter().any(|v| v.is("-c") || v.starts("--output"))
+            ) || sub.is_some_and(|s| git::reads(s, words)))
+                && !rest.iter().any(|v| v.is("-c") || v.starts("--output"))
         }
         n => READ_ONLY.contains(&n),
     }
@@ -248,7 +203,7 @@ pub(super) fn unwrap_simple(vals: &[Val]) -> &[Val] {
 struct Unwrapped<'v> {
     rest: &'v [Val],
     /// `env GIT_DIR=...`.
-    git_env: bool,
+    git: Vec<(String, Val)>,
     /// `time -o FILE`.
     writes: Vec<&'v Val>,
     /// `env` changes a variable the deletion guard reads.
@@ -312,7 +267,7 @@ const WRAPPERS: &[Wrapper] = &[
 
 /// Past every wrapper in front of the command, or the rule and reason it cannot be followed by.
 fn unwrap(vals: &[Val]) -> Result<Unwrapped<'_>, (&'static str, String)> {
-    let mut out = Unwrapped { rest: vals, git_env: false, writes: Vec::new(), guard_env: false, sudo: false };
+    let mut out = Unwrapped { rest: vals, git: Vec::new(), writes: Vec::new(), guard_env: false, sudo: false };
     loop {
         let Some(w) = out.rest.first().and_then(name).and_then(|n| WRAPPERS.iter().find(|w| w.name == n)) else { return Ok(out) };
         out.sudo |= matches!(w.name, "sudo" | "doas");
@@ -321,15 +276,21 @@ fn unwrap(vals: &[Val]) -> Result<Unwrapped<'_>, (&'static str, String)> {
         while let Some(v) = rest.first() {
             // `env X="$Y" CMD`: a variable whose value is not known.
             let sets = |t: &str| t.split_once('=').is_some_and(|(n, _)| shell::is_name(n));
+            let given = v.text.as_deref().unwrap_or(&v.show);
+            if w.name == "env"
+                && let Some((name, _)) = given.split_once('=').filter(|_| given.starts_with("GIT_"))
+            {
+                let value = |t: &str| t.split_once('=').map_or_else(String::new, |(_, v)| v.to_owned());
+                let val = Val { text: v.text.as_deref().map(value), show: value(&v.show), ..v.clone() };
+                out.git.push((name.to_owned(), val));
+            }
             if w.name == "env" && v.text.is_none() && sets(&v.show) {
-                out.git_env |= v.show.starts_with("GIT_");
                 out.guard_env |= v.show.split('=').next().is_some_and(guard_reads);
                 rest = rest.get(1..).unwrap_or_default();
                 continue;
             }
             let Some(t) = v.text.as_deref() else { break };
             if w.name == "env" && t.contains('=') && !t.starts_with('-') {
-                out.git_env |= t.starts_with("GIT_");
                 out.guard_env |= t.split('=').next().is_some_and(guard_reads);
             } else if ended || !t.starts_with('-') || (t == "-" && w.name != "env") {
                 break;
@@ -363,7 +324,7 @@ fn unwrap(vals: &[Val]) -> Result<Unwrapped<'_>, (&'static str, String)> {
 }
 
 /// The operands of a command: its options left out, with the values of `valued` ones.
-fn operands<'v>(args: &'v [Val], valued: &[&str]) -> Vec<&'v Val> {
+pub(super) fn operands<'v>(args: &'v [Val], valued: &[&str]) -> Vec<&'v Val> {
     let mut out = Vec::new();
     let mut i = 0;
     let mut ended = false;
@@ -387,7 +348,7 @@ fn operands<'v>(args: &'v [Val], valued: &[&str]) -> Vec<&'v Val> {
 }
 
 /// The value of `-t DIR`, `-tDIR`, `--target-directory=DIR`.
-fn target_dir(args: &[Val]) -> Option<Val> {
+pub(super) fn target_dir(args: &[Val]) -> Option<Val> {
     args.iter().enumerate().find_map(|(i, v)| {
         let t = v.text.as_deref()?;
         let next = || args.get(i.saturating_add(1)).cloned();
@@ -406,7 +367,7 @@ fn target_dir(args: &[Val]) -> Option<Val> {
 impl Judge<'_> {
     /// Judges one command, its wrappers first.
     #[expect(clippy::too_many_lines, reason = "one arm per command the rules name")]
-    pub(crate) fn command(&mut self, vals: &[Val], at: &At, git_env: bool) {
+    pub(crate) fn command(&mut self, vals: &[Val], at: &At) {
         let un = match unwrap(vals) {
             Ok(u) => u,
             Err((rule, why)) => {
@@ -417,7 +378,6 @@ impl Judge<'_> {
         for w in &un.writes {
             self.write(w, at, "time -o");
         }
-        let git_env = git_env || un.git_env;
         self.guard_env |= un.guard_env;
         let vals = un.rest;
         // Root's environment is not the one the guard reads.
@@ -425,6 +385,9 @@ impl Judge<'_> {
         // What another user deletes is nobody's to lose quietly.
         let mut own = at.clone();
         own.errors_only &= !un.sudo;
+        for (name, val) in un.git {
+            own.git.add(&name, val);
+        }
         let at = &own;
         let Some(first) = vals.first() else { return };
         let Some(cmd) = name(first) else {
@@ -438,8 +401,9 @@ impl Judge<'_> {
         let args = vals.get(1..).unwrap_or_default();
         let has = |t: &str| args.iter().any(|v| v.is(t));
         // A script this command holds inherits them.
-        let outer = std::mem::replace(&mut self.git_env, git_env);
-        let fed = std::mem::replace(&mut self.fed, at.piped_in);
+        let gives =
+            Outer { git: at.git.clone(), fed: at.piped_in, stdin: at.stdin.clone(), silent: at.silent, errors_only: at.errors_only };
+        let outer = std::mem::replace(&mut self.outer, gives);
         match cmd.as_str() {
             "pkill" => self.find("ls-kill-name", Weight::Deny, "pkill: kill only the PIDs you recorded, by number"),
             "killall" if args.iter().any(|v| v.starts("Simulator")) => {
@@ -488,7 +452,7 @@ impl Judge<'_> {
             }
             "xcrun" => {
                 let skip = args.iter().position(|v| !v.starts("-")).unwrap_or(args.len());
-                self.command(args.get(skip..).unwrap_or_default(), at, git_env);
+                self.command(args.get(skip..).unwrap_or_default(), at);
             }
             "simctl" => {
                 let sub = args.first().and_then(|v| v.text.as_deref()).unwrap_or_default();
@@ -559,7 +523,7 @@ impl Judge<'_> {
             }
             "cp" | "mv" | "install" | "ln" => self.copy(&cmd, args, at),
             "link" => self.copy("ln", args, at),
-            "waaagh" => self.waaagh(args, at, git_env),
+            "waaagh" => self.waaagh(args, at),
             "ditto" => {
                 if let [.., last] = operands(args, &["--arch", "--bom"]).as_slice() {
                     self.write(last, at, "ditto");
@@ -567,7 +531,7 @@ impl Judge<'_> {
             }
             "rsync" => self.rsync(args, at),
             "sed" => self.in_place(&cmd, args, at),
-            "find" | "bfs" => self.find_command(args, at, git_env),
+            "find" | "bfs" => self.find_command(args, at),
             "fd" if args
                 .iter()
                 .position(|v| ["-x", "-X", "--exec"].iter().any(|f| v.starts(f)))
@@ -575,11 +539,13 @@ impl Judge<'_> {
             {
                 self.find("ls-find-sh", Weight::Unread, "fd -x: what it runs on each match is not followed");
             }
-            "xargs" => self.xargs(args, at, git_env),
-            "git" => self.git(args, at, git_env),
+            "xargs" => self.xargs(args, at),
+            "git" => self.git(args, at),
             "eval" => self.eval(args, at),
             "trap" => {
                 if let Some(t) = args.first().and_then(|v| v.text.clone()).filter(|t| t.contains(' ')) {
+                    // What `trap` prints is not what the handler does.
+                    self.outer.silent = false;
                     self.script(&t, at.cwds.clone());
                 }
             }
@@ -591,29 +557,13 @@ impl Judge<'_> {
                 _ => {}
             },
             "parallel" | "gparallel" => self.find("ls-parallel-opt", Weight::Unread, "parallel: what it runs is not followed; use a loop"),
-            "watch" | "gwatch"
-                if args.iter().take_while(|v| v.starts("-")).any(|v| {
-                    v.text.as_deref().is_some_and(|t| !t.starts_with("--") && t.contains(|c: char| !"-bcdegnptwx0123456789.".contains(c)))
-                }) =>
-            {
-                self.find("ls-wrap-opt", Weight::Unread, "watch: an option the hook does not know");
-            }
-            "watch" | "gwatch" => {
-                let words = args
-                    .iter()
-                    .skip_while(|v| v.starts("-") || v.text.as_deref().is_some_and(|t| t.parse::<f64>().is_ok()))
-                    .collect::<Vec<_>>();
-                match words.iter().map(|v| v.text.as_deref()).collect::<Option<Vec<_>>>() {
-                    Some(w) => self.script(&w.join(" "), at.cwds.clone()),
-                    None => self.find("ls-unspelled", Weight::Unread, "watch: its command holds an expansion"),
-                }
-            }
+            "watch" | "gwatch" => self.watch(args, at),
             "direnv" if has("exec") => {
                 self.find("ls-direnv", Weight::Unread, "direnv exec: what it runs is not followed; run the command itself");
             }
             "mise" | "rtx" if has("exec") || has("x") => match args.iter().position(|v| v.is("--")) {
                 Some(p) if !args.iter().take(p).any(|v| v.starts("-C") || v.starts("--cd") || v.starts("-c")) => {
-                    self.command(args.get(p.saturating_add(1)..).unwrap_or_default(), at, git_env);
+                    self.command(args.get(p.saturating_add(1)..).unwrap_or_default(), at);
                 }
                 _ => self.find("ls-mise-opt", Weight::Unread, "mise exec: write -- before the command"),
             },
@@ -632,12 +582,11 @@ impl Judge<'_> {
             }
             _ => {}
         }
-        self.git_env = outer;
-        self.fed = fed;
+        self.outer = outer;
     }
 
     /// This program: its guard runs a command, its scheduler too, and its records are the owner's.
-    fn waaagh(&mut self, args: &[Val], at: &At, git_env: bool) {
+    fn waaagh(&mut self, args: &[Val], at: &At) {
         let texts: Vec<Option<&str>> = args.iter().map(|v| v.text.as_deref()).collect();
         match texts.as_slice() {
             [Some("lane"), Some("guard"), Some("--profile")] => {}
@@ -667,7 +616,7 @@ impl Judge<'_> {
             }
             [Some("build"), Some("run"), rest @ ..] => {
                 if let Some(p) = rest.iter().position(|t| *t == Some("--")) {
-                    self.command(args.get(p.saturating_add(3)..).unwrap_or_default(), at, git_env);
+                    self.command(args.get(p.saturating_add(3)..).unwrap_or_default(), at);
                 }
             }
             _ => {}
@@ -688,20 +637,37 @@ impl Judge<'_> {
     }
 
     /// `rm PATH 2>/dev/null`: PATH, written out, is strictly below a temp dir, the state root or the
-    /// worktree, or a level or more below a lane's worktree root.
+    /// worktree, or a level or more below the worktree of a live lane, and not in its `.git`.
     fn quiet_target(&self, v: &Val) -> bool {
         let Some(t) = v.text.as_deref().filter(|t| v.literal && t.starts_with('/')) else { return false };
         let dir = if v.glob { t.rfind('/').and_then(|s| t.get(..s)).unwrap_or_default() } else { t };
         let home = path::real(&self.places.home).unwrap_or_default();
         let lanes = |p: &str| {
-            ["worktrees.noindex", "worktrees"]
-                .iter()
-                .any(|d| p.strip_prefix(&format!("{home}/{d}/")).is_some_and(|r| r.split('/').filter(|s| !s.is_empty()).count() > 2))
+            ["worktrees.noindex", "worktrees"].iter().any(|d| {
+                let Some(rest) = p.strip_prefix(&format!("{home}/{d}/")) else { return false };
+                let parts: Vec<&str> = rest.split('/').collect();
+                matches!(parts.as_slice(), [repo, name, first, ..] if *first != ".git" && self.places.lanes.contains(&format!("{home}/{d}/{repo}/{name}")))
+            })
         };
-        let temps = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"].map(str::to_owned);
+        let users = |r: &str| matches!(r, "/var/folders" | "/private/var/folders");
+        // A user's temp dir there is X/Y/T.
+        let temp = |p: &str| {
+            let rest = p.strip_prefix("/private").unwrap_or(p).strip_prefix("/var/folders/")?;
+            let parts: Vec<&str> = rest.split('/').collect();
+            let [x, y, "T", _, ..] = parts.as_slice() else { return None };
+            Some(format!("/private/var/folders/{x}/{y}/T"))
+        };
+        let temps = ["/tmp", "/private/tmp"].map(str::to_owned);
         !dir.contains(['*', '?', '['])
             && path::entry(&path::norm(dir, "/")).is_some_and(|p| {
-                lanes(&p) || self.places.deletable().iter().chain(&temps).any(|r| path::below(&p, r) && !path::inside(&home, r))
+                lanes(&p)
+                    || temp(&p).is_some_and(|r| !path::inside(&home, &r))
+                    || self
+                        .places
+                        .deletable()
+                        .iter()
+                        .chain(&temps)
+                        .any(|r| !users(r) && path::below(&p, r) && (!path::inside(&home, r) || !path::inside(&p, &home)))
             })
     }
 
@@ -970,104 +936,17 @@ impl Judge<'_> {
         }
     }
 
-    fn git(&mut self, args: &[Val], at: &At, git_env: bool) {
-        let mut dirs = at.clone();
-        let mut i = 0;
-        let mut elsewhere = git_env;
-        let mut named = Vec::new();
-        while let Some(v) = args.get(i) {
-            let next = args.get(i.saturating_add(1));
-            match v.text.as_deref() {
-                Some("-C") => {
-                    dirs.cwds = match next.and_then(|n| n.text.as_deref()) {
-                        Some(d) if d.starts_with('/') => vec![path::norm(d, "/")],
-                        Some(d) => dirs.cwds.iter().filter_map(|c| path::walk(d, c)).collect(),
-                        None => Vec::new(),
-                    };
-                    i = i.saturating_add(2);
-                }
-                Some("-c" | "--config-env") => {
-                    if next.is_some_and(|n| n.text.as_deref().is_none_or(|t| t.to_lowercase().starts_with("alias."))) {
-                        self.find(
-                            "ls-unspelled",
-                            Weight::Unread,
-                            "git -c: an alias, whose command is not followed; run the command itself",
-                        );
-                    }
-                    elsewhere |= next.is_some_and(|n| n.text.as_deref().is_some_and(|t| t.to_lowercase().starts_with("core.worktree")));
-                    i = i.saturating_add(2);
-                }
-                Some(t) if t.starts_with("--git-dir") || t.starts_with("--work-tree") || t.starts_with("--namespace") => {
-                    elsewhere = true;
-                    named.extend(t.split_once('=').map(|(_, d)| d).or_else(|| next.and_then(|n| n.text.as_deref())).map(str::to_owned));
-                    i = i.saturating_add(if t.contains('=') { 1 } else { 2 });
-                }
-                Some(t) if t.starts_with('-') => i = i.saturating_add(1),
-                _ => break,
-            }
-        }
-        let Some(sub) = args.get(i).and_then(|v| v.text.clone()) else { return };
-        let rest = args.get(i.saturating_add(1)..).unwrap_or_default();
-        let has = |names: &[&str]| rest.iter().any(|v| v.text.as_deref().is_some_and(|t| names.contains(&t)));
-        let mutates = GIT_MUTATES.contains(&sub.as_str())
-            || sub == "branch"
-                && rest
-                    .iter()
-                    .any(|v| ["-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force"].iter().any(|f| v.is(f)))
-            || sub == "worktree" && has(&["remove", "move"]);
-        if mutates && !(sub == "stash" && has(&["list", "show"])) && !self.places.forbidden.is_empty() {
-            let named = named.iter().flat_map(|n| dirs.cwds.iter().filter_map(|c| path::walk(n, c)));
-            for c in dirs.cwds.iter().cloned().chain(named).collect::<Vec<_>>() {
-                if let Some(f) = self.places.forbidden(&c) {
-                    self.find(
-                        "ls-forbidden",
-                        Weight::Deny,
-                        format!("git {sub}: {c} is in the orchestrator's checkout {f}; work in your own worktree"),
-                    );
-                }
-            }
-        }
-        if sub == "worktree" && has(&["remove"]) {
-            self.quiet(at, "git worktree remove", false);
-        }
-        let dry = rest.iter().any(|v| {
-            v.is("--dry-run")
-                || v.text
-                    .as_deref()
-                    .is_some_and(|t| t.starts_with('-') && !t.starts_with("--") && t.split('e').next().is_some_and(|t| t.contains('n')))
-        });
-        if sub == "clean" && !dry {
-            if elsewhere || dirs.cwds.is_empty() {
-                self.find(
-                    "ls-git-clean-tree",
-                    Weight::Unread,
-                    "git clean: which work tree it cleans is not known; run it with -C DIR alone",
-                );
-                return;
-            }
-            let paths = operands(rest, &["-e", "--exclude"]);
-            if paths.is_empty() {
-                self.delete_in(&Val::known("."), "", &dirs, true, "git clean");
-            }
-            for p in paths {
-                // The top of the tree itself stays.
-                if ["./", ":/"].iter().any(|t| p.text.as_deref().is_some_and(|p| p.trim_end_matches('/') == t.trim_end_matches('/'))) {
-                    self.delete_in(&Val::known("."), "", &dirs, true, "git clean");
-                } else {
-                    self.delete(p, &dirs, true, "git clean");
-                }
-            }
-        }
-    }
-
     fn eval(&mut self, args: &[Val], at: &At) {
         if let Some(words) = args.iter().map(|v| v.text.as_deref()).collect::<Option<Vec<_>>>() {
             self.script(&words.join(" "), at.cwds.clone());
             return;
         }
         // `eval "$(brew shellenv)"`: its output is not seen, but it prints settings.
-        let setup = args.len() == 1 && args.iter().any(|v| v.output && ENV_SETUP.iter().any(|s| v.runs.as_deref() == Some(s)));
-        if setup {
+        let words = match args {
+            [one] => one.runs.as_deref().and_then(|w| w.split_first()),
+            _ => None,
+        };
+        if words.is_some_and(|(name, args)| input::prints_settings(&known(name), args)) {
             return;
         }
         if args.iter().any(|v| v.output) {
@@ -1111,6 +990,9 @@ impl Judge<'_> {
             return;
         };
         if script {
+            if matches!(sh, "sh" | "dash") && v.text.as_deref().is_some_and(plain_shell_runs) {
+                self.find("ls-cmd-expansion", Weight::Unread, format!("{sh} -c: in a plain shell (( and [[ run commands; use [ ] or bash"));
+            }
             match &v.text {
                 Some(t) => self.script(&t.clone(), at.cwds.clone()),
                 None if v.output => self.find("ls-unspelled", Weight::Code, format!("{sh} -c: it runs a command's output as code")),
@@ -1127,8 +1009,64 @@ impl Judge<'_> {
         }
     }
 
+    /// `watch`, whose words a shell runs, joined.
+    fn watch(&mut self, args: &[Val], at: &At) {
+        let mut i = 0;
+        while let Some(v) = args.get(i) {
+            let t = v.text.as_deref().unwrap_or(&v.show);
+            if !t.starts_with('-') || t.len() < 2 {
+                break;
+            }
+            i = i.saturating_add(1);
+            let next = args.get(i);
+            match t.split('=').next().unwrap_or_default() {
+                "--" => break,
+                "--help" | "--version" => return,
+                "--interval" | "--equexit" => i = i.saturating_add(usize::from(!t.contains('='))),
+                "--shotsdir" => {
+                    let glued = t.split_once('=').map(|(_, d)| Val { text: v.text.as_ref().map(|_| d.to_owned()), ..v.clone() });
+                    i = i.saturating_add(usize::from(glued.is_none()));
+                    if let Some(d) = glued.as_ref().or(next) {
+                        self.write(d, at, "watch --shotsdir");
+                    }
+                }
+                "--beep" | "--chgexit" | "--color" | "--differences" | "--errexit" | "--exec" | "--no-color" | "--no-linewrap"
+                | "--no-rerun" | "--no-title" | "--no-wrap" | "--precise" => {}
+                o if o.starts_with("--") => return self.watch_option(t),
+                _ => {
+                    // A letter with a value takes the rest of the cluster, or the next word.
+                    let Some((at_value, c)) = t.char_indices().skip(1).find(|(_, c)| !"bcCegprtwx".contains(*c)) else { continue };
+                    let glued = t.get(at_value.saturating_add(1)..).filter(|r| !r.is_empty());
+                    match c {
+                        'h' | 'v' => return,
+                        'd' => {}
+                        'n' | 'q' => i = i.saturating_add(usize::from(glued.is_none())),
+                        's' => {
+                            i = i.saturating_add(usize::from(glued.is_none()));
+                            if let Some(d) = glued.map(Val::known).as_ref().or(next) {
+                                self.write(d, at, "watch -s");
+                            }
+                        }
+                        _ => return self.watch_option(t),
+                    }
+                }
+            }
+        }
+        let words = args.get(i..).unwrap_or_default();
+        match words.iter().map(|v| v.text.as_deref()).collect::<Option<Vec<_>>>() {
+            Some(w) => self.script(&w.join(" "), at.cwds.clone()),
+            None => self.find("ls-unspelled", Weight::Unread, "watch: its command holds an expansion"),
+        }
+    }
+
+    fn watch_option(&mut self, t: &str) {
+        self.find("ls-wrap-opt", Weight::Unread, format!("watch {t}: an option the hook does not know"));
+    }
+
     /// A shell that reads its script from stdin.
     pub(super) fn stdin_script(&mut self, sh: &str, at: &At) {
+        // The script has read it.
+        self.outer.stdin = None;
         match &at.stdin {
             Some(Val { text: Some(t), .. }) => self.script(&t.clone(), at.cwds.clone()),
             Some(v) if v.output => self.find("ls-stdin-procsub", Weight::Code, format!("{sh}: it runs a command's output as code")),
@@ -1137,6 +1075,18 @@ impl Judge<'_> {
             None => {}
         }
     }
+}
+
+/// `text` has a program named by a path with a glob where bash and zsh read arithmetic or a condition:
+/// `((/bin/r? x))`. A plain shell runs it.
+fn plain_shell_runs(text: &str) -> bool {
+    let after = |mark: &str| text.match_indices(mark).filter_map(|(i, m)| text.get(i.saturating_add(m.len())..)).collect::<Vec<_>>();
+    let program = |t: &&str| {
+        let word = t.trim_start_matches([' ', '(']).split([' ', ')', ';', '&', '|']).next().unwrap_or_default();
+        word.starts_with('/') && word.contains(['*', '?', '['])
+    };
+    let opens = after("((").iter().any(program);
+    opens || text.contains("[[") && ["||", "&&"].iter().any(|m| after(m).iter().any(program))
 }
 
 /// The commands `AppleScript` gives to `do shell script`; `None` for one that is not a single literal.

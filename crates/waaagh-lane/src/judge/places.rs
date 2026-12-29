@@ -18,6 +18,8 @@ pub struct Places {
     /// A subagent, `$WAAAGH_LANE_ROOT`, or a worktree with a live row in `lanes.tsv`.
     pub known_lane: bool,
     pub agent: bool,
+    /// The worktrees with a live row in a `lanes.tsv`, also resolved.
+    pub lanes: Vec<String>,
     /// Checkouts nobody but the orchestrator changes.
     pub forbidden: Vec<String>,
     /// Temp dirs, the state root and `$WAAAGH_LANE_ALLOW`.
@@ -254,6 +256,9 @@ impl Judge<'_> {
 
     /// A file a shell command writes.
     pub(crate) fn write(&mut self, v: &Val, at: &At, what: &str) {
+        if let Some(t) = v.text.iter().chain(&v.maybe).find(|t| git_file(t)) {
+            self.git_made = Some(format!("the write of {t}"));
+        }
         if v.text.as_deref().is_some_and(|t| t.is_empty() || device(t)) {
             return;
         }
@@ -505,6 +510,16 @@ impl Judge<'_> {
                 Some(real),
             );
         }
+    }
+}
+
+/// A file that says where a repository is, or which work tree it has.
+fn git_file(t: &str) -> bool {
+    let mut parts = t.rsplit('/');
+    match parts.next() {
+        Some(".git" | "commondir") => true,
+        Some("config" | "config.worktree") => parts.next() == Some(".git"),
+        _ => false,
     }
 }
 

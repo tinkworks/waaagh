@@ -576,6 +576,15 @@ and the binary follows; the rest are commands that cannot be read.
 - **A kill beside a process search** in one command needs a number, `$!`, or `$(cat FILE)` when nothing the command writes may hold the search: by an array, a function
   or an expansion the hook does not follow what the search found.
 
+- **git is judged by its configuration too** (`gitconfig.rs`): the hook follows an alias, from `-c`, from `git config` earlier in the
+  command or from the repository's files, and reads `core.worktree`. An alias given by the environment is refused in a lane.
+- **A loop over a list** (`while read -r d; do git -C "$d" ...`, `xargs git -C`) that changes the repositories it names is refused in a lane.
+  The owner is asked only when it can lose work (`reset --hard`, `clean`, `restore`, `checkout --`, `stash drop`), not for a `switch`, `rebase` or `worktree add`.
+
+Known differences, on purpose. The binary allows `eval "$(ssh-agent -s)"` and its like beside a command that writes, `git NAME` when the alias
+`NAME` holds a control character, and interpreter code under `xargs` that only reads, however long. It refuses `case`, `function`, `select`
+and zsh's globs in a lane, which its reader does not follow.
+
 Not seen: a write to a path the hook cannot spell out, which passes as it does in the script. That is a variable the
 command never sets, an array, a function's operand, `$(...)` in the path, braces with one of these in them, or an expansion that changes a value. What a plain
 assignment or a `for` list gives a variable is judged, up to 32 texts.

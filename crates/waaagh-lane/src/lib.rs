@@ -6,7 +6,9 @@
 //! kernel sandbox profile under which it can run, so a deletion the reader could not see is stopped
 //! by the system at the path it really reaches.
 
+mod code;
 pub mod explain;
+mod gitconfig;
 pub mod guard;
 pub mod judge;
 pub mod path;

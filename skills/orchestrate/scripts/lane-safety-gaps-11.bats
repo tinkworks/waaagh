@@ -366,6 +366,9 @@ each() {
     "$x node -e 'a = 1 / cp.exec(\"{}\")'" "$x node -e '/x/.exec(\"a\"); cp.exec(\"{}\")'" "$x node -e '/x/.exec(fs.unlinkSync(\"{}\"))'"
   # A division is no literal: its "flags" name what runs (#1026).
   each deny "[ls-xargs-code]" "$x node -e 'i++/2/cp.exec(\"rm {}\")'" "$x node -e '({})/2/cp.exec(\"rm {}\")'"
+  # Nor when the variable is named like a flag (#1030).
+  each deny "[ls-xargs-code]" "$x node -e 'i++/2/s.exec(\"rm {}\")'" "$x node -e 'i++ /2/s.exec(\"rm {}\")'" "$x node -e 'x = {}/2/s.exec(\"rm {}\")'"
+  each allow "" "$x node -p '\"v\"+/v(\d+)/.exec(\"{}\")'" "$x node -p '1 + +/v(\d+)/s.exec(\"{}\")[1]'" "$x node -p '+/(\d+)/.exec(\"{}\")[1]'"
   each allow "" "$x node -p '/v(\d+)/dgimsuy.exec(\"{}\")'" "$x node -p '/v(\d+)/v.exec(\"{}\")'"
   done_
 }
@@ -394,6 +397,16 @@ each() {
   each deny "[ls-xargs-code]" "$x ruby -e 'puts %x[rm {}]'" "$x ruby -e '%x(rm {})'" "$x ruby -e '%x{rm {}}'" "$x ruby -e '%x<rm {}>'" \
     "$x ruby -e '%x_rm {}_'" "$x ruby -e '%x|rm {}|'" "$x ruby -e '%x\"rm {}\"'" "$x ruby -e '%x rm\\ {} '" "$x ruby -e \"puts %x['{}']\"" "$x ruby -e \"puts %x['rm'], '{}'\""
   each allow "" "$x ruby -e 'puts %w[a {}]'" "$x ruby -e 'puts 7 %x1, \"{}\"'" "$x ruby -e 'puts \"%08x\" % File.size(\"{}\")'"
+  done_
+}
+
+@test "perl code under xargs: qx runs a command, as a backquote does (#1030)" {
+  local x='ls | xargs -I{}'
+  each deny "[ls-xargs-code]" "$x perl -e 'print qx(rm {})'" "$x perl -e 'qx{rm {}}'" "$x perl -e 'qx/rm {}/'" "$x perl -e 'print qx (rm {})'" \
+    "$x perl -e 'print qx  xrm {}x'" "$x perl -E 'say qx#rm {}#'" "$x perl -e \"print qx'rm {}'\"" "$x perl -e \$'print qx\\n(rm {})'" "$x perl -e 'print 7 %qx(rm {})'" \
+    "$x perl -e 'print \"@{[qx(rm {})]}\"'"
+  each allow "" "$x perl -e 'print \"{}\"'" "$x perl -e '\$qx = \"{}\"; print \$qx'" "$x perl -e '@qx = (\"{}\"); print @qx'" "$x perl -e 'print qq(a {}), q(b)'" \
+    "$x perl -e 'print \"{}\" =~ /aqx (.)/'" "$x perl -e 'print qxa => \"{}\"'"
   done_
 }
 

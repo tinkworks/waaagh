@@ -6287,14 +6287,17 @@ re_stdw='(^|[^A-Za-z0-9_])((sys\.|process\.|\$)?(stdout|stderr)|STDOUT|STDERR)(\
 re_open='open(Sync)?[^A-Za-z0-9_]*\('
 # re_jsexec: `.exec(` on a regular expression literal, which only matches (#995): the literal starts
 # where a value can (group 1) and ends right before the dot, so `cp.exec(` and `re.exec(` are none.
-# Only a literal's flags stand between, so the division `i++/2/cp.exec(` is none (#1026).
-re_jsexec=$'(^|[(,=:!&|?{};>+[]|return )( *)/([^]/*\\\\[\n\r\035]|\\\\[^\n\r\035]|\\[([^]\\\\\n\r\035]|\\\\[^\n\r\035])*\\])([^]/\\\\[\n\r\035]|\\\\[^\n\r\035]|\\[([^]\\\\\n\r\035]|\\\\[^\n\r\035])*\\])*/[dgimsuvy]*\\.exec *\\('
+# Only a literal's flags stand between, so the division `i++/2/cp.exec(` is none (#1026). None starts
+# after a `++` or a `}`, which can end a value: `i++/2/s.exec(` divides by s (#1030).
+re_jsexec=$'(^|[(,=:!&|?{;>[]|(^|[^+])[+]|return )( *)/([^]/*\\\\[\n\r\035]|\\\\[^\n\r\035]|\\[([^]\\\\\n\r\035]|\\\\[^\n\r\035])*\\])([^]/\\\\[\n\r\035]|\\\\[^\n\r\035]|\\[([^]\\\\\n\r\035]|\\\\[^\n\r\035])*\\])*/[dgimsuvy]*\\.exec *\\('
 # re_jstag: a template literal may be a command: $`rm x`, or code that names zx or execa.
 re_jstag='\$`|(^|[^A-Za-z0-9_])(zx|execa)([^A-Za-z0-9_]|$)'
 # re_rbkey: ruby's x['name'], a lookup by a quoted key (#995). Not ['name'], an array.
 re_rbkey="([]A-Za-z0-9_)?!])\\[ *('[A-Za-z0-9_ -]+'|\"[A-Za-z0-9_ -]+\") *\\]"
 # re_rbcmd: ruby's %x and its delimiter, any character but a letter or a digit: a backquote (#1026).
 re_rbcmd='%x[^A-Za-z0-9]'
+# re_plcmd: perl's qx, a backquote too, and its delimiter (#1030). Not the variable $qx or @qx.
+re_plcmd='(^|[^A-Za-z0-9_$@])qx[^A-Za-z0-9_]'
 # re_rbdel: ruby's File.delete and Dir.delete, by name or through method(:delete) and send; re_rbdelany:
 # any delete, which counts in code that names Pathname. Else a delete is a string's or a hash's.
 re_rbdel=$'(^|[^A-Za-z0-9_])(File|Dir)[ \t\r\n\035]*(\\.|::)[ \t\r\n\035]*((method|send|public_send|__send__)[^A-Za-z0-9_]+)?delete([^A-Za-z0-9_?!]|$)'
@@ -6332,6 +6335,8 @@ code_writes() {
     if [[ "$s" != *'/*'* ]]; then
       while ((n++ < 20)) && [[ "$s" =~ $re_jsexec ]]; do put_match "${BASH_REMATCH[1]} ("; done
     fi
+  elif [[ "$1" == perl* ]]; then
+    [[ ! "$s" =~ $re_plcmd ]] || return 0
   elif [[ "$1" == ruby ]]; then
     # Before re_rbkey, to which %x['rm'] is a lookup by key.
     [[ ! "$s" =~ $re_rbcmd ]] || return 0

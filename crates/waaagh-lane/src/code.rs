@@ -139,11 +139,16 @@ impl Code {
     fn at(&self, i: usize) -> Option<char> {
         self.0.get(i).copied()
     }
-    /// From the start of its line or statement to `end`.
+    /// From the start of its line or statement to `end`; nothing when that is too far away.
     fn statement(&self, end: usize) -> String {
-        let before = self.0.get(..end).unwrap_or_default();
-        let start = before.iter().rposition(|c| matches!(c, ';' | ':' | '\n' | '\r')).map_or(0, |i| i.saturating_add(1));
-        self.text(start, end)
+        const MOST: usize = 500;
+        let from = end.saturating_sub(MOST);
+        let near = self.0.get(from..end).unwrap_or_default();
+        match near.iter().rposition(|c| matches!(c, ';' | ':' | '\n' | '\r')) {
+            Some(i) => self.text(from.saturating_add(i).saturating_add(1), end),
+            None if from == 0 => self.text(0, end),
+            None => String::new(),
+        }
     }
     fn before(&self, i: usize) -> Option<char> {
         i.checked_sub(1).and_then(|i| self.at(i))
@@ -656,6 +661,7 @@ mod tests {
     #[test]
     fn many_long_strings_are_read_in_one_pass() {
         assert!(!writes("python3", &"x = \"\"\"a\"\"\"\n".repeat(40_000)));
+        assert!(writes("python3", &format!("import {}json", "copy, ".repeat(40_000))));
     }
 
     #[test]

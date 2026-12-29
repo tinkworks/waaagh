@@ -211,11 +211,11 @@ fn loses_work(sub: &str, rest: &[Val]) -> bool {
     match sub {
         "reset" => rewrites(sub, rest),
         "rm" => !rest.iter().any(|v| v.is("--cached")),
-        "checkout" | "switch" | "submodule" => forced(),
+        "checkout" | "switch" | "submodule" => forced() || rest.iter().any(|v| v.is("-B") || v.is("-C") || v.is("--force-create")),
         "worktree" => rest.iter().any(|v| v.is("remove")),
         "stash" => rest.iter().any(|v| v.is("drop") || v.is("clear")),
         "am" | "cherry-pick" | "merge" | "rebase" | "revert" => rest.iter().any(|v| v.is("--abort") || v.is("--skip")),
-        "pull" | "update-index" => false,
+        "pull" | "sparse-checkout" | "update-index" => false,
         _ => true,
     }
 }
@@ -223,11 +223,20 @@ fn loses_work(sub: &str, rest: &[Val]) -> bool {
 /// `git SUB REST` drops commits, here or at the remote, that no branch may hold after it.
 fn drops_commits(sub: &str, rest: &[Val]) -> bool {
     let has = |names: &[&str]| rest.iter().any(|v| names.iter().any(|n| v.is(n)));
+    // Alone or in a cluster: `-uf`.
+    let short = |letters: &[char]| {
+        rest.iter().filter_map(|v| v.text.as_deref()).any(|t| t.starts_with('-') && !t.starts_with("--") && t.contains(letters))
+    };
     match sub {
-        "branch" => has(&["-D", "-M", "-f", "--force"]),
-        "push" => has(&["-f", "--force", "-d", "--delete", "--mirror", "--prune"]) || rest.iter().any(|v| v.starts("+") || v.starts(":")),
+        "branch" => short(&['D', 'M', 'C', 'f']) || has(&["--force"]),
+        "push" => {
+            short(&['f', 'd'])
+                || has(&["--delete", "--mirror", "--prune"])
+                || rest.iter().any(|v| v.starts("--force"))
+                || rest.iter().any(|v| v.starts("+") || v.starts(":"))
+        }
         "gc" => rest.iter().any(|v| v.starts("--prune")),
-        "update-ref" => has(&["-d", "--stdin"]),
+        "update-ref" => short(&['d']) || has(&["--stdin"]),
         "reflog" => has(&["expire", "delete"]),
         "filter-branch" | "filter-repo" => true,
         _ => false,
@@ -252,7 +261,9 @@ impl Judge<'_> {
         let soft = sub == "reset" && rest.iter().any(|v| v.is("--soft"));
         let bound = self.places.known_lane || self.places.agent;
         let changes = CHANGES_TREE.contains(&sub) && !soft && !reads(sub, rest) && (bound || loses_work(sub, rest));
-        if in_lane && call.from_input && (changes || drops_commits(sub, rest)) {
+        // The owner's push that checks the remote first needs no question.
+        let drops = drops_commits(sub, rest) && (bound || !rest.iter().any(|v| v.starts("--force-with-lease")));
+        if in_lane && call.from_input && (changes || drops) {
             let text = format!("git {sub}: it changes the repositories read from the input; name each literal path");
             self.find("ls-xargs-git", Weight::Lane, text);
             return;

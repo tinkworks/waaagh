@@ -39,6 +39,17 @@ fn git_in_a_tree_the_input_names_is_refused() {
             ("while read -r d; do git -C \"$d\" stash; done < l", "ls-xargs-git"),
             ("cat l | xargs -I{} git -C {} branch -D old", "ls-xargs-git"),
             ("cat l | xargs -I{} git -C {} push --force", "ls-xargs-git"),
+            ("cat l | xargs -I{} git -C {} push --force-with-lease", "ls-xargs-git"),
+            ("cat l | xargs -I{} git -C {} push -uf origin x", "ls-xargs-git"),
+            ("cat l | xargs -I{} git -C {} branch -Dq old", "ls-xargs-git"),
+            // Each of these is still in the listed folder.
+            ("while read -r d; do cd \"$d\"; (cd /tmp; ls); git reset --hard; done < l", "ls-xargs-git"),
+            ("while read -r d; do cd \"$d\"; top=$(cd .. && pwd); git reset --hard; done < l", "ls-xargs-git"),
+            ("while read -r d; do cd \"$d\"; cd \"$(git rev-parse --show-toplevel)\"; git reset --hard; done < l", "ls-xargs-git"),
+            ("while read -r d; do cd \"$d\"; popd; git reset --hard; done < l", "ls-xargs-git"),
+            ("while read -r d; do cd \"$d\"; cd ./; git reset --hard; done < l", "ls-xargs-git"),
+            ("while read -r d; do cd \"$d\"; cd \"$PWD\"; git reset --hard; done < l", "ls-xargs-git"),
+            ("while read -r d; do cd \"$d\"; cd sub; cd ..; git reset --hard; done < l", "ls-xargs-git"),
             ("while read -r d; do git -C \"$d\" apply --check --apply x.patch; done < l", "ls-xargs-git"),
         ],
     );
@@ -80,6 +91,9 @@ fn the_owner_is_asked_about_a_loop_that_loses_work() {
     ] {
         w.check(Who::Owner, &format!("while read -r d; do git -C \"$d\" {sub}; done < l"), "pass");
     }
+    for sub in ["push -q --force-with-lease", "sparse-checkout set .github"] {
+        w.check(Who::Owner, &format!("while read -r d; do git -C \"$d\" {sub}; done < l"), "pass");
+    }
     for sub in [
         "reset --hard",
         "checkout -- .",
@@ -90,6 +104,7 @@ fn the_owner_is_asked_about_a_loop_that_loses_work() {
         "rebase --abort",
         "branch -D x",
         "push -f",
+        "switch -C main x",
     ] {
         w.check(Who::Owner, &format!("while read -r d; do git -C \"$d\" {sub}; done < l"), "ask ls-xargs-git");
     }
@@ -144,6 +159,7 @@ fn a_write_to_what_the_input_names_is_refused_in_a_lane() {
             "cat l | xargs -I{} curl -o build/{} https://x.test/{}",
             "cat l | xargs -I{} tar tf {}",
             "cat l | xargs -I{} rsync -R {} build/",
+            "cat l | xargs -I{} rsync -a {} build/ --exclude .git",
         ],
     );
     // Where it writes is judged as ever.
@@ -154,6 +170,12 @@ fn a_write_to_what_the_input_names_is_refused_in_a_lane() {
             ("cat l | xargs -I{} rsync -a {} ~/.ssh/", "ls-write-outside"),
             ("cat l | xargs -I{} rsync {} @/main/", "ls-forbidden"),
             ("cat l | xargs -I{} rsync --delete {} build/", "ls-xargs-delete"),
+            ("cat l | xargs -I{} rsync -a src/ {} -v", "ls-xargs-delete"),
+            ("cat l | xargs -I{} rsync -a src/ {} --exclude=.git", "ls-xargs-delete"),
+            ("cat l | xargs -I{} rsync -a src/ {}/ --exclude node_modules", "ls-xargs-delete"),
+            ("cat l | xargs -I{} rsync -a src/ {} --chmod u+w", "ls-xargs-delete"),
+            ("cat l | xargs -I{} rsync -a --backup-dir={} src/ build/", "ls-xargs-delete"),
+            ("cat l | xargs -I{} rsync -a --log-file {} src/ build/", "ls-xargs-delete"),
         ],
     );
     // No new question for the owner.

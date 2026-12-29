@@ -259,13 +259,7 @@ impl Judge<'_> {
                 );
             }
             // Into a folder that is named, and nothing deleted, it is judged as any `rsync`.
-            "rsync" | "find" | "fd"
-                if !(tools::reads(inner)
-                    || name == "rsync"
-                        && replace.is_some()
-                        && inner.last().is_some_and(|v| v.text.is_some() && !input(v))
-                        && !args.iter().any(|v| v.starts("--del") || v.starts("--remove"))) =>
-            {
+            "rsync" | "find" | "fd" if !(tools::reads(inner) || name == "rsync" && replace.is_some() && copies_to_a_name(args)) => {
                 self.find("ls-xargs-delete", Weight::Unread, format!("xargs {name}: it may delete the paths read from its input"));
             }
             "tee" | "truncate" | "dd" | "touch" if self.places.lane.is_none() => {}
@@ -320,6 +314,17 @@ impl Judge<'_> {
             }
         }
     }
+}
+
+/// `rsync ARGS` under `xargs` deletes nothing, writes only to its last operand, and has its input only
+/// as what is copied.
+fn copies_to_a_name(args: &[Val]) -> bool {
+    let also = ["--backup-dir", "--del", "--log-file", "--only-write", "--partial-dir", "--remove", "--temp-dir", "--write-batch", "-T"];
+    let ops = tools::operands(args, tools::RSYNC_VALUES);
+    let given = args.iter().filter(|v| v.input).count();
+    ops.last().is_some_and(|v| v.text.is_some() && !v.input)
+        && given == ops.iter().filter(|v| v.input).count()
+        && !args.iter().any(|v| also.iter().any(|o| v.starts(o)))
 }
 
 /// Under `xargs` the interpreter `name` runs code that is its input, or that its input is put into and

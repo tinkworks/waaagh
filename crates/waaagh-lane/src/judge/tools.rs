@@ -323,6 +323,69 @@ fn unwrap(vals: &[Val]) -> Result<Unwrapped<'_>, (&'static str, String)> {
     }
 }
 
+/// The options of `rsync` whose value can be the next word.
+pub(super) const RSYNC_VALUES: &[&str] = &[
+    "--address",
+    "--backup-dir",
+    "--block-size",
+    "--bwlimit",
+    "--checksum-choice",
+    "--checksum-seed",
+    "--chmod",
+    "--chown",
+    "--compare-dest",
+    "--compress-choice",
+    "--compress-level",
+    "--contimeout",
+    "--copy-as",
+    "--copy-dest",
+    "--debug",
+    "--early-input",
+    "--exclude",
+    "--exclude-from",
+    "--files-from",
+    "--filter",
+    "--groupmap",
+    "--iconv",
+    "--include",
+    "--include-from",
+    "--info",
+    "--link-dest",
+    "--log-file",
+    "--log-file-format",
+    "--max-alloc",
+    "--max-delete",
+    "--max-size",
+    "--min-size",
+    "--modify-window",
+    "--only-write-batch",
+    "--out-format",
+    "--outbuf",
+    "--partial-dir",
+    "--password-file",
+    "--port",
+    "--protocol",
+    "--read-batch",
+    "--remote-option",
+    "--rsh",
+    "--rsync-path",
+    "--skip-compress",
+    "--sockopts",
+    "--stop-after",
+    "--stop-at",
+    "--suffix",
+    "--temp-dir",
+    "--timeout",
+    "--usermap",
+    "--write-batch",
+    "-@",
+    "-B",
+    "-M",
+    "-T",
+    "-e",
+    "-f",
+];
+
 /// The operands of a command: its options left out, with the values of `valued` ones.
 pub(super) fn operands<'v>(args: &'v [Val], valued: &[&str]) -> Vec<&'v Val> {
     let mut out = Vec::new();
@@ -876,23 +939,7 @@ impl Judge<'_> {
     }
 
     fn rsync(&mut self, args: &[Val], at: &At) {
-        let ops = operands(
-            args,
-            &[
-                "-e",
-                "-f",
-                "-B",
-                "-T",
-                "-M",
-                "--exclude",
-                "--include",
-                "--rsh",
-                "--filter",
-                "--exclude-from",
-                "--include-from",
-                "--files-from",
-            ],
-        );
+        let ops = operands(args, RSYNC_VALUES);
         let [sources @ .., dest] = ops.as_slice() else { return };
         let remote = |v: &Val| v.text.as_deref().is_some_and(|t| t.split('/').next().is_some_and(|h| h.contains(':')));
         if args.iter().any(|v| v.is("-n") || v.is("--dry-run")) || sources.is_empty() {

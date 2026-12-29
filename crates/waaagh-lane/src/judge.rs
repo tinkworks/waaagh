@@ -469,7 +469,7 @@ struct Run<'s> {
     /// Set before the script, to anything: `$X` of the calling shell.
     cwds: Vec<String>,
     /// The scopes entered, each with the directories at its start.
-    stack: Vec<(Scope, Vec<String>)>,
+    stack: Vec<(Scope, Vec<String>, Option<usize>)>,
     list: usize,
     /// Where the script changes directory.
     cds: Vec<usize>,
@@ -478,11 +478,11 @@ struct Run<'s> {
     /// The directories before a `cd` of this list that may not have happened.
     before_cd: Option<Vec<String>>,
     /// What `pushd` left, for `popd`.
-    pushed: Vec<(Vec<String>, bool)>,
+    pushed: Vec<(Vec<String>, Option<usize>)>,
     reads_only: bool,
-    /// The last `cd` went to what a list named, and the one before it.
-    to_input: bool,
-    was_input: bool,
+    /// How far below a folder that a list named the last `cd` went, when it is in one, and the one before.
+    to_input: Option<usize>,
+    was_input: Option<usize>,
     /// After `exec >/dev/null` or `exec <<E`: what the commands in these subshells have from it.
     exec: Option<(Vec<Scope>, Outer)>,
 }
@@ -555,8 +555,8 @@ impl Judge<'_> {
             before_cd: None,
             pushed: Vec::new(),
             reads_only: true,
-            to_input: false,
-            was_input: false,
+            to_input: None,
+            was_input: None,
             exec: None,
         };
         for (i, cmd) in script.cmds.iter().enumerate() {
@@ -581,7 +581,7 @@ impl Judge<'_> {
             top: cmd.scope.is_empty() && !cmd.piped_in && !cmd.piped_out,
             reads_before: run.reads_only && !cmd.after_or && !cmd.piped_out,
             stdin: cmd.herestring.as_ref().map(|w| run.value(w, self.places)),
-            lost_to_input: run.to_input && run.cwds.is_empty(),
+            lost_to_input: run.to_input.is_some() && run.cwds.is_empty(),
             git: self.outer.git.clone(),
             ..At::default()
         };
@@ -731,7 +731,8 @@ impl Judge<'_> {
             }
             "popd" => {
                 let back = run.pushed.pop();
-                run.to_input = back.as_ref().is_some_and(|(_, input)| *input);
+                // With nothing pushed it goes nowhere.
+                run.to_input = back.as_ref().map_or(run.to_input, |(_, input)| *input);
                 let back = back.map(|(b, _)| b).filter(|_| vals.len() == 1 && cmd.scope.is_empty() && !cmd.piped_in && !cmd.piped_out);
                 match (back, run.cwds.clone()) {
                     // After a `pushd` that failed it goes nowhere or further back.
@@ -770,15 +771,20 @@ impl Run<'_> {
                 self.either(before);
             }
         }
-        let common = self.stack.iter().zip(&cmd.scope).take_while(|((a, _), b)| a == *b).count();
+        let common = self.stack.iter().zip(&cmd.scope).take_while(|((a, ..), b)| a == *b).count();
         while self.stack.len() > common {
-            if let Some((scope, before)) = self.stack.pop() {
+            if let Some((scope, before, input)) = self.stack.pop() {
                 // A subshell's `cd` ends with it; a loop's or condition's may not have happened.
-                if scope.sub { self.cwds = before } else { self.either(before) }
+                if scope.sub {
+                    self.cwds = before;
+                    self.to_input = input;
+                } else {
+                    self.either(before);
+                }
             }
         }
         for (depth, s) in cmd.scope.iter().enumerate().skip(common) {
-            self.stack.push((*s, self.cwds.clone()));
+            self.stack.push((*s, self.cwds.clone(), self.to_input));
             if s.runs != Runs::Here {
                 let around = cmd.scope.get(..depth).unwrap_or_default();
                 self.cwds = Self::also(self.cwds.clone(), self.moves(i, around, Some(*s), places));
@@ -872,13 +878,21 @@ impl Run<'_> {
     fn cd(&mut self, cmd: &Cmd, target: Option<&Val>, physical: bool, places: &Places) {
         let before = self.cwds.clone();
         let to_input = match target {
+            Some(v) if v.input => Some(0),
             Some(v) if v.is("-") => self.was_input,
-            // A name in it goes on from where it is. `..` leaves it, and so does a variable, most often.
-            Some(v) => {
-                let below = |t: &str| !t.starts_with('/') && t.split('/').any(|p| !matches!(p, "" | "." | ".."));
-                v.input || self.to_input && (v.is(".") || v.text.as_deref().is_some_and(below))
+            // `cd "$PWD"`, or to the top of the repository.
+            Some(v) if v.lost || v.runs.as_deref().is_some_and(|w| w.starts_with(&["git".to_owned(), "rev-parse".to_owned()])) => {
+                self.to_input
             }
-            None => false,
+            // `..` can leave it. A variable does, most often.
+            Some(v) => v.text.as_deref().filter(|t| !t.starts_with('/')).and_then(|t| {
+                t.split('/').try_fold(self.to_input?, |below, part| match part {
+                    "" | "." => Some(below),
+                    ".." => below.checked_sub(1),
+                    _ => below.checked_add(1),
+                })
+            }),
+            None => None,
         };
         self.was_input = std::mem::replace(&mut self.to_input, to_input);
         let text = match target {
@@ -941,7 +955,7 @@ impl Run<'_> {
             return Val { moved: self.names.count.contains_key(name), search, ..Val::default() };
         }
         if let Some(v) = self.vars.get(name) {
-            let here = self.stack.iter().map(|(s, _)| *s);
+            let here = self.stack.iter().map(|(s, ..)| *s);
             // Outside the subshell that set it, it has another value.
             if v.scope.iter().copied().filter(|s| s.sub).all(|s| here.clone().any(|h| h == s)) {
                 return v.val.clone();

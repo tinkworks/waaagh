@@ -22,6 +22,12 @@ WAAAGH_INTERNAL_ADDR = "[::]:9091"
 # Applies pending migrations before it listens. Without DATABASE_URL it warns and starts anyway.
 WAAAGH_MIGRATE_ON_BOOT = "true"
 
+# A deploy starts a new machine beside the old one, moves traffic once its check passes, then stops the
+# old one. A new machine that never becomes healthy leaves the old one serving. Both run for a moment,
+# and it works only while there is no volume (docs/hosting.md, "Deploys").
+[deploy]
+strategy = "bluegreen"
+
 [http_service]
 internal_port = 8080
 force_https = true

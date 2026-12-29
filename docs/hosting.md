@@ -124,7 +124,22 @@ limited to chosen ones, allow `superfly/flyctl-actions`, `tinkworks/ci-setup` an
 ## Deploys
 
 A push to main runs CI; when it passes, `deploy.yml` deploys that commit, waits for Fly's health
-check, then asks the public address. Without `FLY_API_TOKEN` it says it deployed nothing and passes.
+check, then asks the public address.
+
+A deploy takes nothing down (`strategy = "bluegreen"` in fly.toml): Fly starts a second machine with
+the new image, waits for its health check, sends it the traffic, and only then stops and destroys the
+old one. A new machine that never gets healthy (a failed migration, say) leaves the old one serving.
+`scripts/ci/watch-public.sh` asks `/healthz` every half second while the deploy runs and for 20 s
+after it, and the run fails if one request fails. Before this, a `rolling` deploy stopped the one
+machine first: 2.5 s from its SIGTERM to the new server listening (2026-12-29, `fly logs --app waaagh`).
+
+Both machines run for a moment, so:
+
+- A migration must leave the running version working, as for a rollback.
+- Nothing may live only in a machine's memory or on its disk. Fly also refuses `bluegreen` for a
+  machine with a volume.
+- A deploy that is interrupted can leave two machines. `fly machines list --app waaagh` shows them;
+  destroy the one with the image that shouldn't be live. Without `FLY_API_TOKEN` it says it deployed nothing and passes.
 
 A pull request, from a fork or not, can't deploy or read the token: CI has no secret, `deploy.yml`
 runs only after a push to this repository's main, and the `production` environment refuses every

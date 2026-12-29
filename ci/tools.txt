@@ -26,3 +26,4 @@ cargo-shear            1.14.1
 tla2tools              1.7.4     -
 kani-verifier          0.68.0    -
 ci-verdict             0.4.3     -
+nagz                   0.1.0     -

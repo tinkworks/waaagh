@@ -74,7 +74,8 @@ orchestrator holds that authority.
 ## Report (under 350 words)
 STATUS (complete / partial / stopped: reason); premise check; files changed; behaviour change in
 two sentences; before/after test evidence (the failing-first output and the passing run);
-verification commands and results with their receipt paths; judgment calls beyond the issue; what
+verification commands and results with their receipt paths; the first line for the pull request
+body, `Fixes #N` when this finishes the issue, else `Part of #N` and what is left; judgment calls beyond the issue; what
 needs a device to confirm; the model as run.
 Work you split off for a cloud lane that depends on output captured on a device: put every fixture
 under `{{STATE}}/handoff/<issue>/` with a `MANIFEST` and name it in the report, so the orchestrator

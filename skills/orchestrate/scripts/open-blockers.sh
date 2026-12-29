@@ -4,8 +4,13 @@
 # comments by an owner or member of the repository or its GitHub App, and looks up each referenced issue's state.
 # Read-only; every read goes through gh-read.sh.
 #
-# Usage: open-blockers.sh [--repo OWNER/REPO] <issue>...
+# Usage: open-blockers.sh [--repo OWNER/REPO] [--unnamed] <issue>...
 #   <issue>  an issue number (a leading # is accepted)
+#   --unnamed  after the line of an issue that could be read, also print what it says it is "blocked by"
+#            without an issue number of this repository ("Blocked by the upstream 2.0 release",
+#            OWNER/REPO#N), which no lookup here covers: "<n> names no issue: TEXT", one line each. From the
+#            body and the comments that count, and from those whose author is unclear. Under a "Blocked by"
+#            heading it is the next line, whatever it names. "none" and "nothing" are no blocker. The exit code stays the same.
 # Sources, per issue:
 #   GET repos/{o}/{r}/issues/{n}/dependencies/blocked_by   open entries (other repositories too)
 #   body lines containing "blocked by" (any case, "Blocked by: #12, #13" too): each #N, or
@@ -35,10 +40,11 @@ caller_priority=${GH_BUDGET_PRIORITY:-}
 orch_gh_priority normal
 [[ -z "$caller_priority" ]] || orch_gh_priority "$caller_priority"
 
-repo="" issues=()
+repo="" unnamed=no issues=()
 while (($#)); do
   case "$1" in
     --repo) repo=$2; shift 2 ;;
+    --unnamed) unnamed=yes; shift ;;
     -h | --help) orch_usage; exit 0 ;;
     -*) echo "open-blockers.sh: unknown argument: $1" >&2; exit 2 ;;
     *) n=${1#\#}
@@ -67,18 +73,28 @@ state_of() {
   echo "$s"
 }
 
+# The jq rules for a "Blocked by" line. unnegated: "no longer blocked by #N" (or "not", or the contraction)
+# states no blocker; anything less clear blocks. own_refs($re): the issues of the repository $re it names.
+BLOCKED_JQ='def unnegated: gsub("\\b(no longer|not|isn.t)\\s+blocked\\s+by\\b([:\\s]*(issues?\\b)?[:\\s]*#?[0-9]+(\\s*(,|and|&)\\s*#?[0-9]+)*|[:\\s]*\\S*)"; ""; "i");
+  def blocked_by: select(test("\\bblocked\\s+by\\b"; "i")) | sub("^.*?\\bblocked\\s+by\\b"; ""; "i");
+  def own_refs($re): [scan("(?:^|[^\\w/])#(\\d+)\\b") | .[0]] + [scan("github\\.com/" + $re + "/issues/(\\d+)"; "i") | .[0]];'
+
 # refs_in N <<< JSON array of texts -> the issues of this repository the "Blocked by" lines name, but N.
 refs_in() {
-  jq -r --arg repo "$repo" --argjson self "$1" '
+  jq -r --arg repo "$repo" --argjson self "$1" "$BLOCKED_JQ"'
   ($repo | gsub("\\."; "\\.")) as $re
-  # "no longer blocked by #N" (or "not", or the contraction) states no blocker; anything less clear blocks.
-  | [.[] | split("\n")[]
-     | gsub("\\b(no longer|not|isn.t)\\s+blocked\\s+by\\b([:\\s]*(issues?\\b)?[:\\s]*#?[0-9]+(\\s*(,|and|&)\\s*#?[0-9]+)*|[:\\s]*\\S*)"; ""; "i")
-     | select(test("\\bblocked\\s+by\\b"; "i"))
-     | sub("^.*?\\bblocked\\s+by\\b"; ""; "i") as $rest
-     | ([$rest | scan("(?:^|[^\\w/])#(\\d+)\\b") | .[0]]
-        + [$rest | scan("github\\.com/" + $re + "/issues/(\\d+)"; "i") | .[0]])[]
+  | [.[] | split("\n")[] | unnegated | blocked_by | own_refs($re)[]
      | tonumber | select(. != $self)] | unique | .[]'
+}
+
+# unnamed_in <<< JSON array of texts -> what their "Blocked by" lines name that refs_in can't look up.
+unnamed_in() {
+  jq -r --arg repo "$repo" "$BLOCKED_JQ"'
+  ($repo | gsub("\\."; "\\.")) as $re
+  | [.[] | gsub("<!--[\\s\\S]*?-->"; "") | split("\n") as $l | range($l | length) as $i | $l[$i] | unnegated | blocked_by
+     | if test("\\w") then select(own_refs($re) == []) else first($l[$i + 1:][] | select(test("\\w"))) end
+     | gsub("[\\t\\r]"; " ") | gsub("^[\\s:*_>-]+|\\s+$"; "")
+     | select(test("^(none|nothing|nobody|no one|no issues?|n/a)\\b"; "i") | not) | .[0:80]] | unique | .[]'
 }
 
 # others_lines: the comments in $comments that say "blocked by" but whose author doesn't count, one JSON object a line.
@@ -139,6 +155,8 @@ for n in "${issues[@]}"; do
   elif ((rc == 5)); then echo "$n unreadable comments ($(orch_pages_why 5))"; any_unreadable=yes
   elif [[ -n "$unclear" ]]; then echo "$n unreadable $unclear"; any_unreadable=yes
   else echo "$n clear"; fi
+  [[ "$unnamed" == no ]] || jq -c --argjson t "$texts" --arg app "$blocker_app" "$ORCH_BY_OWNER_JQ"'
+    $t + [.[]? | select((trusted_author($app) | not) and unclear_author) | .body // ""]' <<<"$comments" | unnamed_in | sed "s/^/$n names no issue: /"
 done
 if [[ "$any_unreadable" == yes ]]; then exit 4; fi
 if [[ "$any_blocked" == yes ]]; then exit 3; fi

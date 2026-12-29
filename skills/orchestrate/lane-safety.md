@@ -182,19 +182,19 @@ needs.
   is judged as code: `xargs -I{} python3 -c 'print(f"copy {len(open("{}").read())}")'`.
 
 Refused: node's `appendFile` and `appendFileSync`; ruby's `File.delete` and `Dir.delete`, as in
-`xargs -I{} ruby -e 'File.delete("{}")'`, and any `delete` in code that names `Pathname`. JavaScript's
+`xargs -I{} ruby -e 'File.delete("{}")'`, any `delete` in code that names `Pathname`, and `%x`; perl's `qx`. JavaScript's
 `delete`, and ruby's on a string or a hash, are allowed.
 
 Still refused although it only reads:
 - node: `.exec(` on a regular expression in a variable (`re.exec(s)`), or on a literal in code that
-  holds `/*`; a listed word in a string or a template's text; a template literal right after a `$`, or
+  holds `/*` or right after a `++` or a `}`; a listed word in a string or a template's text; a template literal right after a `$`, or
   in code that names `zx` or `execa`.
 - ruby: a listed word in any other string or symbol (`fetch("system")`, `h[:system]`); a string's
-  `delete` in code that names `Pathname`; backquotes.
+  `delete` in code that names `Pathname`; backquotes and `%x`, also where `%x` is a number's format.
 - python: a bare `copy(x)` after `from copy import copy`, or `c.copy(x)` after `import copy as c`; a
   listed word in any string when an f-string cannot be followed (a quote in its format, a backslash or
   a comment in its braces) or the code can look a name up.
-- perl and php: a listed word anywhere.
+- perl and php: a listed word anywhere, and perl's `qx` but in `$qx` and `@qx`.
 - any: more than 20 of the allowed uses in one piece of code.
 
 A session is "in a lane" when its working directory is inside a linked git worktree, or when

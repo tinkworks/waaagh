@@ -58,7 +58,7 @@ Every session starts from this template (fill N, the branch and the issue link):
 > - Write tests that fail without the fix and pass with it.
 > - CI is the gate, not your sandbox: your sandbox cannot run the git hooks or view rendered
 >   screenshots and goldens, so do not claim either was checked.
-> - Open the PR with `Closes #N`. Never merge, never force-push.
+> - Start the PR body with `Fixes #N`, or `Part of #N` when it leaves some of the issue undone. Never merge, never force-push.
 > - If #N has the label `from-decision` (or the repository's own name for it), add it to the PR.
 > - Put this in the PR's body, each line alone: `Decision: <id>`. (Fill in what `decision-line.sh of-issue
 >   --issue N` prints; leave this rule out when it prints nothing.)

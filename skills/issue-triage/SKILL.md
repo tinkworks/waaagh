@@ -84,7 +84,8 @@ first, both sides of a link included, and skips what a person has changed since 
   checked, until the other one lands. "Related" and "follow-up to" are neither. Two issues for the same
   work in two repositories: choose the one that owns it, and block the other on it.
 - **`blocked` with no open blocker.** If the blocker closed, remove the label. If it waits for something
-  without an issue, such as an upstream release, keep it and say what in a comment.
+  without an issue, such as an upstream release, keep it and say what in a comment, in the words "Blocked by
+  <what>": `decision.sh` reads them, and leaves the label on.
 - **Decisions.** The body offers options and chooses none, says the owner picks, or contradicts another
   issue: `needs-decision`. If the question has no issue, propose one, "decision: …", with the recommended
   default.
@@ -191,21 +192,23 @@ are asked the same way, after the queue's top one if it unblocks more.
 - **Through the decision session**, when the user named one: `"$D/decision-queue.sh" ask --file
   "$STATE/decisions-queue.md"` sends the top one with `decision.sh send` and marks it asked. The next
   waits until this one is answered. Relay the owner's own words with `decision.sh answer --id rN
-  --from SESSION --said "WORDS"`, quoted exactly, as the session passed them on: never a paraphrase
+  --from SESSION --said "WORDS" --covers "SCOPE" --queue "$STATE/decisions-queue.md"`, quoted exactly, as the session passed them on: never a paraphrase
   or a summary, and `--chose` only when the session says the owner picked an option without words of
-  their own. A relayed answer is not the owner's yes to close an issue.
+  their own. Add `--keep-blocked` when the answer holds the work back ("not yet"). A relayed answer is not the owner's yes to close an issue.
 - **Here**, when no session is named: `ask --here` marks it asked, writes its `decisions.md` line,
   and prints the question and the `decision.sh record` command for it. Run that command with what
-  the user said, in the user's words, for `<the owner's words>`.
+  the user said, in the user's words, for `<the owner's words>`, and with `--keep-blocked` for a "not yet".
 
 `ask` refuses a question that `decisions.md` has already, on any issue: it was asked another way
 since it was queued. If it is the same decision, drop it from the queue (`mark --dropped`).
 
 Then `"$D/decision-queue.sh" mark --file "$STATE/decisions-queue.md" --id qN --answered`, or
-`--dropped --why TEXT` for one nobody needs answered. `record` and `answer` list the issues that wait
-on the decision, each with the unblock to propose: remove `blocked` once nothing else blocks it, or
-add the `blocked_by` link the answer implies. They only add `from-decision` and the line `Decision: <id>`
-(`../orchestrate/owner-decisions.md`) to them: put the unblocks in the next plan, and apply it only with a yes.
+`--dropped --why TEXT` for one nobody needs answered. `record` and `answer` link the issues that waited
+to the decision's issue, add `from-decision` and the line `Decision: <id>` to them, and take `blocked` off where
+nothing else blocks them (`../orchestrate/owner-decisions.md`). With `--queue` they also read the decisions that
+are queued and not answered yet: an issue one of them names keeps `blocked`. After a `--dropped`, run the last
+`record` or `answer` for its issues again: it takes off what only that one held. They print one line per issue: run the command again
+where a line says so, and put what it leaves to you (a parent it kept, a link that may mean more) in the next plan.
 
 ## Rules
 

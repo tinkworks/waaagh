@@ -245,7 +245,7 @@ comment() { # login body [author_association]
 @test "usage: no issue or a non-number exits 2 without calling gh" {
   run ob
   [ "$status" -eq 2 ]
-  [[ "$output" == *"open-blockers.sh [--repo OWNER/REPO] <issue>..."* ]]
+  [[ "$output" == *"open-blockers.sh [--repo OWNER/REPO] [--unnamed] <issue>..."* ]]
   run ob abc
   [ "$status" -eq 2 ]
   run ob --help
@@ -330,4 +330,21 @@ JSON
   [ "${lines[3]}" = "93 BLOCKED by #85" ]
   [ "${lines[4]}" = "94 BLOCKED by #85" ]
   [ "${lines[5]}" = "95 BLOCKED by #3" ]
+}
+
+@test "--unnamed also prints what an issue is blocked by without an issue number here, and changes no exit code (#848)" {
+  issue 10 open $'Blocked by the upstream 2.0 release\r\nBlocked by #85 and more\n<!-- Blocked by: what? -->\nNo longer blocked by the parser'
+  issue 11 open $'## Blocked by\n\n- #85\n\nBlocked by x/y#5'
+  issue 12 open $'Blocked by: none\n## Blocked by\n\nNothing\n\nBlocked by:'
+  issue 85 closed
+  run ob 10 11 12
+  [ "$output" = $'10 clear\n11 clear\n12 clear' ]
+  run ob --unnamed 10 11 12
+  [ "$status" -eq 0 ]
+  [ "$output" = $'10 clear\n10 names no issue: the upstream 2.0 release\n11 clear\n11 names no issue: #85\n11 names no issue: x/y#5\n12 clear' ]
+  # A comment counts from an owner, a member or an unclear author, not from a stranger.
+  issue 13 open; jq '.comments = 3' "$FX/issue-13.json" >"$FX/t" && mv "$FX/t" "$FX/issue-13.json"
+  { comment a "Blocked by a vendor" OWNER; comment b "Blocked by a permit" CONTRIBUTOR; comment c "Blocked by spam" NONE; } | jq -s . >"$FX/comments-13.json"
+  run ob --unnamed 13
+  [ "$output" = $'13 clear\n13 names no issue: a permit\n13 names no issue: a vendor' ]
 }

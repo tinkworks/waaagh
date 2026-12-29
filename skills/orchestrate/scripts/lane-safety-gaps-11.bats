@@ -364,6 +364,12 @@ each() {
     "$x node -e 'console.log(\`\${fs.unlinkSync(\"{}\")}\`)'" "$x node -e 'fs[\`unlinkSync\`](\"{}\")'" "$x node -e 'cp.execSync(\`rm {}\`)'" \
     "$x node -e '\$\`rm {}\`'" "$x node -e 'import(\"zx\").then(z => z.\$({})\`rm {}\`)'" "$x node -e 'cp/**/.exec(\"{}\")'" "$x node -e 'cp /* =/a*/.exec(\"{}\")'" \
     "$x node -e 'a = 1 / cp.exec(\"{}\")'" "$x node -e '/x/.exec(\"a\"); cp.exec(\"{}\")'" "$x node -e '/x/.exec(fs.unlinkSync(\"{}\"))'"
+  # A division is no literal: its "flags" name what runs (#1026).
+  each deny "[ls-xargs-code]" "$x node -e 'i++/2/cp.exec(\"rm {}\")'" "$x node -e '({})/2/cp.exec(\"rm {}\")'"
+  # Nor when the variable is named like a flag (#1030).
+  each deny "[ls-xargs-code]" "$x node -e 'i++/2/s.exec(\"rm {}\")'" "$x node -e 'i++ /2/s.exec(\"rm {}\")'" "$x node -e 'x = {}/2/s.exec(\"rm {}\")'"
+  each allow "" "$x node -p '\"v\"+/v(\d+)/.exec(\"{}\")'" "$x node -p '1 + +/v(\d+)/s.exec(\"{}\")[1]'" "$x node -p '+/(\d+)/.exec(\"{}\")[1]'"
+  each allow "" "$x node -p '/v(\d+)/dgimsuy.exec(\"{}\")'" "$x node -p '/v(\d+)/v.exec(\"{}\")'"
   done_
 }
 
@@ -383,6 +389,24 @@ each() {
     "$x ruby -e \"Dir['{}/*'].each(&File.method(:delete))\"" "$x ruby -e \"File.send(:delete, '{}')\"" "$x ruby -rpathname -e \"Pathname.new('{}').delete\"" \
     "$x ruby -rpathname -e \"Pathname('{}').children.each(&:delete)\"" "$x ruby -e 'puts \`rm {}\`'" "$x ruby -e \"send('system', '{}')\"" "$x ruby -e \"send(*['system', '{}'])\"" \
     "$x ruby -e \"send ['system'][0], '{}'\"" "$x ruby -e \"a['system']; system('{}')\""
+  done_
+}
+
+@test "ruby code under xargs: %x runs a command, as a backquote does (#1026)" {
+  local x='ls | xargs -I{}'
+  each deny "[ls-xargs-code]" "$x ruby -e 'puts %x[rm {}]'" "$x ruby -e '%x(rm {})'" "$x ruby -e '%x{rm {}}'" "$x ruby -e '%x<rm {}>'" \
+    "$x ruby -e '%x_rm {}_'" "$x ruby -e '%x|rm {}|'" "$x ruby -e '%x\"rm {}\"'" "$x ruby -e '%x rm\\ {} '" "$x ruby -e \"puts %x['{}']\"" "$x ruby -e \"puts %x['rm'], '{}'\""
+  each allow "" "$x ruby -e 'puts %w[a {}]'" "$x ruby -e 'puts 7 %x1, \"{}\"'" "$x ruby -e 'puts \"%08x\" % File.size(\"{}\")'"
+  done_
+}
+
+@test "perl code under xargs: qx runs a command, as a backquote does (#1030)" {
+  local x='ls | xargs -I{}'
+  each deny "[ls-xargs-code]" "$x perl -e 'print qx(rm {})'" "$x perl -e 'qx{rm {}}'" "$x perl -e 'qx/rm {}/'" "$x perl -e 'print qx (rm {})'" \
+    "$x perl -e 'print qx  xrm {}x'" "$x perl -E 'say qx#rm {}#'" "$x perl -e \"print qx'rm {}'\"" "$x perl -e \$'print qx\\n(rm {})'" "$x perl -e 'print 7 %qx(rm {})'" \
+    "$x perl -e 'print \"@{[qx(rm {})]}\"'"
+  each allow "" "$x perl -e 'print \"{}\"'" "$x perl -e '\$qx = \"{}\"; print \$qx'" "$x perl -e '@qx = (\"{}\"); print @qx'" "$x perl -e 'print qq(a {}), q(b)'" \
+    "$x perl -e 'print \"{}\" =~ /aqx (.)/'" "$x perl -e 'print qxa => \"{}\"'"
   done_
 }
 
@@ -427,6 +451,23 @@ each() {
     '{ x=(case a in b); rm -rf ~/y; } 2>/dev/null' '{ echo @(case a in b); rm -rf ~/y; } 2>/dev/null'; do
     expect ask "$c" "$MAIN" "[ls-silenced]"
   done
+  done_
+}
+
+@test "a redirection after a run of closing words covers the group the last one closes (#1023)" {
+  local c
+  for c in 'if x; then case $s in a) rm -rf ~/y;; esac fi 2>/dev/null' 'if x; then case $s in a) rm -rf ~/y;; esac; fi 2>/dev/null' \
+    'if x; then rm -rf ~/y; case $s in a) ls;; esac fi 2>/dev/null' '{ if x; then rm -rf ~/y; fi } >/dev/null' 'for i in 1; do { rm -rf ~/y; } done 2>/dev/null' \
+    'while x; do if y; then case $s in a) rm -rf ~/y;; esac fi done 2>/dev/null'; do
+    expect ask "$c" "$MAIN" "[ls-silenced]"
+  done
+  for c in 'rm -rf ~/y; if x; then case $s in a) ls;; esac fi 2>/dev/null' 'if x; then rm -rf ~/y; fi; { if x; then ls; fi } 2>/dev/null' \
+    'if x; then case $s in a) rm -rf ~/y;; esac fi' 'rm -rf ~/y; echo esac fi 2>/dev/null'; do
+    expect allow "$c" "$MAIN"
+  done
+  # A shell in the group reads the stdin given after the run.
+  expect deny "if x; then case \$s in a) sh;; esac fi <<<'rm -rf ~'" "$LANE"
+  expect allow "if x; then case \$s in a) cat;; esac fi <<<'rm -rf ~'" "$LANE"
   done_
 }
 

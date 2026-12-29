@@ -254,7 +254,7 @@ finish() {
   release
   [[ -z "$owner_lines" ]] || printf '%s' "$owner_lines" |
     sed -E "s|^(pr-ignored open PR #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|; s|^(not mergeable #([0-9]+))|\\1 https://github.com/$repo/pull/\\2|" |
-    awk '/^(thread-(unclear|unknown|request)|not mergeable|gave up (review|repair)) / { hold[++h] = $0; next }
+    awk '/^(thread-(unclear|unknown|request)|not mergeable|gave up (review|repair|triage)) / { hold[++h] = $0; next }
       / may be a member whose membership / { maybe[++m] = $0; next } { rest[++r] = $0 }
       END { print "for the owner:"; n = h + m + r
         for (i = 1; i <= n && i <= 20; i++) print (i <= h ? hold[i] : i <= h + m ? maybe[i - h] : rest[i - h - m])
@@ -454,7 +454,8 @@ fi
 
 # --- 2b schedules ----------------------------------------------------------------------------------
 # main-health.sh reads push runs: a red nightly would be seen by nobody. One issue per workflow, since each has a
-# cause and a fix of its own; its title is what finds it again. worker-triage reads the run, as for a red main.
+# cause and a fix of its own; a hidden marker in its body finds it again, or its title. worker-triage reads the run,
+# as for a red main.
 schedules_at=$(awk -F'\t' '$3 == "schedules" { t = $1 } END { print t }' "$sdir/journal.tsv" 2>/dev/null || true)
 if [[ "$op" == run ]] && ((schedule_h > 0)) && [[ ! "$schedules_at" > "$(orch_iso $((now - schedule_h * 3600)))" ]]; then
   keep_lease
@@ -464,7 +465,7 @@ if [[ "$op" == run ]] && ((schedule_h > 0)) && [[ ! "$schedules_at" > "$(orch_is
   # An unreadable issue list is not "no issue": that would file a second one.
   open='[]'
   if ((rc == 1)); then
-    open=$(orch_run gh-issues.sh issues --repo "$repo" --label schedule-red --fields number,title,labels --limit 100 2>/dev/null | jq -ce 'arrays') || rc=2
+    open=$(orch_run gh-issues.sh issues --repo "$repo" --label schedule-red --fields number,title,body,labels --limit 100 2>/dev/null | jq -ce 'arrays') || rc=2
   fi
   say "$(tail -n 1 <<<"$schedules")"
   if ((rc > 1)); then say "schedules: unreadable; the next pass tries again"
@@ -476,14 +477,28 @@ if [[ "$op" == run ]] && ((schedule_h > 0)) && [[ ! "$schedules_at" > "$(orch_is
     title="Scheduled workflow is red: $name ($file)"
     text=$(printf 'A scheduled workflow failed on the default branch (schedule-health.sh, traveling mode). The branch itself may be green, and no pull request waits for this.\n\nWorkflow: %s (%s)\nRed runs (%s, %s):\n- https://github.com/%s/actions/runs/%s\n\nworker-triage reads this run and comments with a diagnosis. This issue is for this workflow alone. Its fix closes it.' \
       "$name" "$file" "$conclusion" "$at" "$repo" "$run")
-    issue=$(jq -r --arg f " ($file)" '[.[] | select((.title // "") | endswith($f))] | sort_by(.number) | first // empty | .number' <<<"$open")
+    # The marker survives an edited title; an issue from before it has only the title.
+    marker=$(jq -rn --arg f "$file" --arg n "$name" '"<!-- waaagh:schedule-red file=\($f | @uri) name=\($n | @uri) -->"')
+    issue=$(jq -r --arg f " ($file)" --arg m "${marker% name=*} " '[.[] | select(((.title // "") | endswith($f)) or ((.body // "") | contains($m)))] | sort_by(.number) | first // empty | .number' <<<"$open")
+    if [[ -z "$issue" ]]; then
+      # A renamed file: the issue of a workflow of this name whose own file is gone (two workflows can share a name).
+      while IFS=$'\t' read -r n old; do
+        gone=0; read_json "repos/$repo/contents/.github/workflows/$old" >/dev/null </dev/null || gone=$?
+        case "$gone" in
+          0) ;;
+          3) issue=$n; break ;;
+          *) say "schedule-red: whether $old was renamed to $file is unreadable; the next look tries again"; continue 2 ;;
+        esac
+      done < <(jq -r --arg n "${marker##* name=}" 'sort_by(.number)[] | .number as $i | (.body // "")
+        | capture("<!-- waaagh:schedule-red file=(?<f>[A-Za-z0-9._~%-]+) name=(?<n>[^ ]* -->)") | select(.n == $n) | "\($i)\t\(.f)"' <<<"$open")
+    fi
     if [[ -z "$issue" ]]; then
       # Not a run that had its issue already, nor one older than the end of this workflow's last issue: a run of the
       # night before the fix merged says nothing about the fix.
       ! awk -F'\t' -v r="run=$run" '$3 == "schedule-red" && $4 ~ (" " r "$") { f = 1 } END { exit !f }' "$sdir/journal.tsv" 2>/dev/null || continue
       [[ -n "$closed" ]] || closed=$(read_json "repos/$repo/issues?state=closed&labels=schedule-red&sort=updated&direction=desc&per_page=100" | jq -ce 'arrays') ||
         { say "schedules: the closed schedule-red issues are unreadable; the next look tries again"; break; }
-      ! jq -e --arg f " ($file)" --arg at "$at" 'any(.[]; ((.title // "") | endswith($f)) and (.closed_at // "") >= $at)' <<<"$closed" >/dev/null || continue
+      ! jq -e --arg f " ($file)" --arg m "${marker% name=*} " --arg at "$at" 'any(.[]; (((.title // "") | endswith($f)) or ((.body // "") | contains($m))) and (.closed_at // "") >= $at)' <<<"$closed" >/dev/null || continue
     else
       ! jq -e --argjson n "$issue" '.[] | select(.number == $n) | any(.labels[]?.name | ascii_downcase; IN("cloud-ready", "cloud-dispatch", "cloud-dispatched",
         "cloud-triage", "cloud-triaging", "hold", "hive-ready", "hive: in progress", "needs-decision", "needs-human", "route:parked") or startswith("needs-local:"))' <<<"$open" >/dev/null || continue
@@ -507,8 +522,10 @@ if [[ "$op" == run ]] && ((schedule_h > 0)) && [[ ! "$schedules_at" > "$(orch_is
     if [[ "$dry" == yes ]]; then say "would ${issue:+comment on #$issue and }file or label the schedule-red issue for run $run ($name)"; continue; fi
     if [[ -z "$issue" ]]; then
       # cloud-triage on its own, after the issue exists: see main-red.
-      issue=$(gh api -X POST "repos/$repo/issues" -f title="$title" -f body="$text" -f "labels[]=schedule-red" --jq .number 2>/dev/null || true)
-    elif [[ "$last" == *" "* ]]; then
+      issue=$(gh api -X POST "repos/$repo/issues" -f title="$title" -f body="$text"$'\n\n'"$marker" -f "labels[]=schedule-red" --jq .number 2>/dev/null || true)
+    elif [[ "$last" == *" "* ]] || { [[ "$last" == stale ]] &&
+      ! awk -F'\t' -v r="issue=$issue run=$run" '$3 == "schedule-red" && $4 == r { f = 1 } END { exit !f }' "$sdir/journal.tsv" 2>/dev/null; }; then
+      # Triage reads the runs the issue names: one it does not name yet, also after a triage that died.
       gh api -X POST "repos/$repo/issues/$issue/comments" -f body="$text" >/dev/null 2>&1 || true
     fi
     if [[ ! "$issue" =~ ^[0-9]+$ ]]; then say "schedule-red: the issue for $name could not be filed; the next look tries again"; continue; fi

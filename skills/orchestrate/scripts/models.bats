@@ -8,6 +8,7 @@ setup() {
   BATS_TEST_TMPDIR=$(cd "$BATS_TEST_TMPDIR" && pwd -P)
   load test_helper
   hermetic_git
+  unset TLALA TLALA_WORKERS
   SCRIPTS="$(cd "$(dirname "$BATS_TEST_FILENAME")" && pwd)"
   REPO="$(cd "$SCRIPTS/../../.." && pwd)"
   T=$BATS_TEST_TMPDIR

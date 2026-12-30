@@ -102,6 +102,7 @@ paths = [
     "ci/tools.sha256",
     "ci/tools.txt",
     "docs/verification/**",
+    "scripts/ci/pinned-binary.sh",
     "scripts/verify.sh",
 ]
 

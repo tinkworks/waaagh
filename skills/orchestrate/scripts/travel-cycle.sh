@@ -98,8 +98,9 @@
 #               them, no open blocker (open-blockers.sh), no `hold` label and not held by another engine
 #               (`hive: in progress`, hive-ready, an active lanes.tsv row, a cloud-sessions.tsv
 #               dispatch of the last 24 hours): add cloud-dispatched, then cloud-dispatch, until
-#               --workers are in flight or --busy labels are live. In flight: every issue with either
-#               label, but not one whose open PR's dispatch is over --stale-hours old
+#               --workers are in flight, or those and the PRs with a worker label are --busy. In flight:
+#               every issue with either label, but not one whose open PR's dispatch is over
+#               --stale-hours old
 #               An issue whose last worker opened no PR and commented instead waits for a newer comment: see answer()
 #   7b route    fewer than --route-low dispatchable --ready-label issues left after step 7 (no worker
 #               label, no open PR closing them, not found blocked): ask worker-triage to route the
@@ -926,7 +927,6 @@ marked=$(ORCHESTRATE_APP_LOGIN="$app" orch_mark_outside "$repo" <<<"$issues") ||
   say "dispatch and routing: whose issues are trusted could not be read (../outside-issues.md): nothing started"
 }
 issues=$marked
-live=$((live + $(jq '[.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name == "cloud-dispatched"))] | length' <<<"$issues")))
 closed_by=$(jq -r '[.[] | .closingIssuesReferences[]?.number] | unique | .[]' <<<"$pr_ours")
 [[ "$prs_all" == yes ]] || busy=0
 # The refill routine is alive: dispatch and routing are its work (#666).
@@ -957,7 +957,9 @@ done < <(jq -r '.[] | select(any(.labels[]?; .name == "cloud-dispatch" or .name 
 in_flight=$inflight
 # slots: how many more workers may start now; room: how many of them --target leaves for issues other than main-red.
 slots=$((wlimit - inflight))
-((slots <= busy - live)) || slots=$((busy - live))
+# --busy: the labelled PRs and the issues in flight. A dispatched issue whose worker is over doesn't count: PRs that
+# nobody moves kept their issues cloud-dispatched, ten of them in one repository, and nothing more started there.
+((slots <= busy - live - inflight)) || slots=$((busy - live - inflight))
 ((slots >= 0)) || slots=0
 room=$slots
 [[ "$op" == run ]] || ((room <= target - pipeline)) || room=$((target - pipeline))

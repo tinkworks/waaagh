@@ -44,6 +44,22 @@ label() { # N LABEL: issue N gets LABEL
   [ "$status" -eq 2 ]
 }
 
+@test "--busy: a dispatched issue whose worker is over takes none of it" {
+  # 1 and 2 keep cloud-dispatched for PRs that nobody moves, dispatched 40 minutes past --stale-hours.
+  ready_issues 1 9
+  label 1 cloud-dispatched; label 2 cloud-dispatched
+  pr 50 "" work/1-auto; pr 51 cloud-repairing work/2-auto
+  local n
+  for n in 1 2; do
+    echo '[{"event": "labeled", "label": {"name": "cloud-dispatch"}, "created_at": "2026-11-20T15:00:00Z"}]' >"$FX/events-$n.json"
+  done
+  export ORCHESTRATE_NOW=1795200000   # 2026-11-20T18:40:00Z
+  run cyc --dry-run --busy 3 --workers 8
+  [ "$status" -eq 0 ]
+  # The one labelled PR is all that is live: two more may start.
+  [[ "$output" == *"workers: limit 8, 0 in flight; this pass could start 2, "* ]] || { echo "$output"; false; }
+}
+
 @test "--dry-run: the workers line keeps to --busy, which counts reviews and repairs too" {
   ready_issues 1 9
   pr 50 cloud-reviewing; pr 51 cloud-repairing

@@ -200,7 +200,7 @@ At most **3** implement workers are in flight in one repository. The one setting
 store's `<owner>__<repo>/workers` file (`#` starts a comment; `0` dispatches nothing; `--workers`
 overrides it for one run). `travel.sh` carries the file between the host and the store. In flight means
 dispatched, claimed or running. `cloud-dispatched` outlives its worker, so an issue whose PR is open
-stops counting 3 hours after its dispatch: PRs that wait for the owner don't use up these 3 (they do count to the 10 below). The
+stops counting 3 hours after its dispatch: PRs that wait for the owner don't use up these 3, nor the 10 below. The
 caps on repairs (4 a pass) and reviews (6 a pass), and the 10 live worker labels in all, are unchanged.
 The `main-red` issue is dispatched before any other.
 

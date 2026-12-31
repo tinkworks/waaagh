@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check every TLA+ configuration under models/ against models/expected.tsv (#487).
+# Check every TLA+ configuration under models/ and docs/spec-review/ against models/expected.tsv (#487).
 # Usage: check-all.sh [--tier ci|all] [--timeout SECONDS] [--root DIR] [--dir D] [--max-seconds N]
 #   --tier ci      the configurations whose tier is `ci` (default)
 #   --tier all     also the `slow` ones (a manual or occasional run)
@@ -82,7 +82,10 @@ while IFS=$'\t' read -r path expected rtier rinv rsecs _note || [[ -n "${path:-}
   rows+=("$path"$'\t'"$expected"$'\t'"$rtier"$'\t'"$rinv"$'\t'"$rsecs")
 done <"$table"
 
-(cd "$root" && find models -name '*.cfg' | LC_ALL=C sort) >"$work/cfgs"
+# The reviewed specs kept under docs/spec-review/ (#480) have rows too; a tree may have none.
+dirs=(models)
+[[ ! -d "$root/docs/spec-review" ]] || dirs+=(docs/spec-review)
+(cd "$root" && find "${dirs[@]}" -name '*.cfg' | LC_ALL=C sort) >"$work/cfgs"
 while IFS= read -r cfg; do
   [[ -n "${seen[$cfg]:-}" ]] || { echo "check-all.sh: $cfg has no row in models/expected.tsv" >&2; errors=$((errors + 1)); }
 done <"$work/cfgs"

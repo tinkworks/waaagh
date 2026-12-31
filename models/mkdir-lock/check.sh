@@ -2,7 +2,8 @@
 # Run tlala on one config and print the result; a counterexample comes out one line per step.
 # Usage: check.sh [CONFIG.cfg]   (default MkdirLock.cfg; a bare name is looked up next to this
 #   script, a path is taken as given, so ../device-lock/DeviceLock.cfg works too). The spec is the
-#   .tla next to the config, named by the config's name up to its first _.
+#   .tla next to the config, named by the config's name up to its first _; with no such file, the
+#   directory's only .tla (docs/spec-review/blind-main-sync, whose configs are named by their question).
 # TLALA: the tlala to run (default: the pinned one, downloaded once; ../tlala.sh).
 # TLALA_WORKERS: its threads (default: one for each core).
 # Exit: 0 no violation | 1 an invariant or property is violated | 2 the check failed to run: no tlala, or
@@ -12,8 +13,13 @@ case "$0" in /*/*) here=${0%/*} ;; */*) here=$PWD/${0%/*} ;; *) here=$PWD ;; esa
 cfg=${1:-MkdirLock.cfg}
 case "$cfg" in /*) ;; */*) cfg=$PWD/$cfg ;; *) cfg=$here/$cfg ;; esac
 [[ -r "$cfg" ]] || { echo "check.sh: no config at $cfg" >&2; exit 2; }
-# The spec is the config's name up to the first _ (MkdirLock_round2.cfg -> MkdirLock.tla).
+# The spec is the config's name up to the first _ (MkdirLock_round2.cfg -> MkdirLock.tla), else the
+# only .tla beside the config (Base.cfg -> MainSyncLock.tla).
 spec=${cfg##*/}; spec=${spec%%_*}; spec=${spec%.cfg}.tla
+if [[ ! -e ${cfg%/*}/$spec ]]; then
+  only=("${cfg%/*}"/*.tla)
+  [[ ${#only[@]} == 1 && -e ${only[0]} ]] && spec=${only[0]##*/}
+fi
 tlala=$("$here/../tlala.sh") || { echo "check.sh: no tlala to check with" >&2; exit 2; }
 args=(check --no-deadlock --config "$cfg")
 [[ -z "${TLALA_WORKERS:-}" ]] || args+=(--workers "$TLALA_WORKERS")

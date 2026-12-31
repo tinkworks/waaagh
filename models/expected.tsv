@@ -1,5 +1,5 @@
 # One row per .cfg under models/ (tab separated; checked by models/check-all.sh, #487):
-# path from the repo root | expected: pass (no property violated) or violation (a counterexample is found) | tier: ci or slow | invariant a violation row must violate (- for pass; check-all.sh matches tlala's "Invariant X is violated") | seconds: one check, measured 2026-12-29 with `TLALA_WORKERS=4 models/check-all.sh --tier all`, tlala 0.1.7, on an Apple M3 Max in use by other builds (dev/pre-push.sh runs rows of 30 or less) | note
+# path from the repo root | expected: pass (no property violated) or violation (a counterexample is found) | tier: ci or slow | invariant a violation row must violate (- for pass; check-all.sh matches tlala's "Invariant X is violated") | seconds: one check, measured 2026-12-29 with `TLALA_WORKERS=4 models/check-all.sh --tier all`, tlala 0.1.7, on an Apple M3 Max in use by other builds (dev/pre-push.sh runs rows of 30 or less; the docs/spec-review/ rows 2026-12-31) | note
 # Tier slow: over about 3 minutes with 4 workers; none today.
 models/mkdir-lock/MkdirLock.cfg	violation	ci	MutualExclusion	0	before #475: MutualExclusion, the SESSEE trace (36 states)
 models/mkdir-lock/MkdirLock_fixed.cfg	pass	ci	-	1	#475, nobody stalls 30 s (46,559 states)
@@ -96,3 +96,11 @@ models/approval-refresh-rollback/ApprovalRollback_rolledback.cfg	violation	ci	Ne
 models/approval-refresh-rollback/ApprovalRollback_refused.cfg	violation	ci	NeverRefused	0	#491 reachability: reset --keep refuses on a lane's edit of a file the merge changed (12 states)
 models/approval-refresh-rollback/ApprovalRollback_committed.cfg	violation	ci	NeverCommitted	0	#491 reachability: a run succeeds and next: commits the approvals paths (12 states)
 models/approval-refresh-rollback/ApprovalRollback_kept.cfg	violation	ci	NeverKept	0	#491 reachability: approvals_fp sees a lane's edit and the rollback keeps the approvals paths (13 states)
+docs/spec-review/blind-main-sync/Base.cfg	violation	ci	HolderOwnsLock	1	blind review of the pre-#475 lock: the read race, bounded stalls
+docs/spec-review/blind-main-sync/CrashReuse.cfg	violation	ci	DeadLockRecognisable	0	blind review: a kill and PID reuse leave a lock that is never reclaimed
+docs/spec-review/blind-main-sync/NoTime.cfg	violation	ci	MutualExclusion	0	blind review: the read race with no clock, kills or stalls
+docs/spec-review/blind-main-sync/Stall.cfg	violation	ci	MutualExclusion	0	blind review: unbounded stalls
+docs/spec-review/blind-main-sync/WhatIfAtomicCrash.cfg	pass	ci	-	1	blind review, what-if atomic lock_stale: one kill
+docs/spec-review/blind-main-sync/WhatIfAtomicCrash2.cfg	violation	ci	HolderOwnsLock	5	blind review, what-if atomic: the abandoned-mutex rmdir race
+docs/spec-review/blind-main-sync/WhatIfAtomicNoFault.cfg	pass	ci	-	0	blind review, what-if atomic: no kills
+docs/spec-review/blind-main-sync/WhatIfAtomicStall.cfg	violation	ci	HolderOwnsLock	0	blind review, what-if atomic: unbounded stalls

@@ -164,7 +164,8 @@ jobs:
 
   models:
     runs-on: ubuntu-latest
-    # 41 s on an Apple M3 Max; not measured on a runner yet (models.yml).
+    # All 103 configurations took 79 s on a runner (2026-12-31, this job's run 52984038966). A laptop's
+    # figure is in models/README.md.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

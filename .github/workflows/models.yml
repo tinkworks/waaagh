@@ -44,7 +44,7 @@ jobs:
   models:
     runs-on: ubuntu-latest
     # All 103 configurations took 57 s with 4 workers on an Apple M3 Max (2026-12-31, models/README.md). The
-    # limits are from before tlala: not measured on a runner yet.
+    # limits are from before tlala: a runner took 76 s (2026-12-31, this job's run 52989847712).
     timeout-minutes: ${{ github.event.inputs.tier == 'all' && 45 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

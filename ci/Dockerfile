@@ -2,7 +2,7 @@
 # Multi-stage build with BuildKit cache mounts: the cargo registry, git checkouts and target dir
 # persist between builds, so a source-only change recompiles just the workspace crates.
 
-FROM rust:1.100.1-slim-bookworm AS build
+FROM rust:1.100.1-slim-trixie AS build
 # `dist` (thin LTO, 1 CGU) is the smallest; `--build-arg PROFILE=release` builds faster.
 # fly.toml sets both of these for the deployed image.
 ARG PROFILE=dist
@@ -12,10 +12,10 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,id=waaagh-trixie-target,target=/src/target \
     cargo build --locked --profile "$PROFILE" -p waaagh --features "$FEATURES" && cp "target/$PROFILE/waaagh" /waaagh
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /waaagh /waaagh
 EXPOSE 8080
 ENV WAAAGH_ADDR=0.0.0.0:8080

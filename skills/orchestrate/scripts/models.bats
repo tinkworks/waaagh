@@ -420,6 +420,28 @@ two_dirs() {
   [[ "$output" == *"Other.cfg"* && "$output" != *"Good.cfg"* ]]
 }
 
+@test "check-all: --dir selects a directory under docs/spec-review/ by its path" {
+  two_dirs
+  mkdir -p "$A/docs/spec-review/r"
+  printf '0\n' >"$A/docs/spec-review/r/Review.cfg"
+  printf 'docs/spec-review/r/Review.cfg\tpass\tci\t-\t1\tholds\n' >>"$A/models/expected.tsv"
+  local d
+  for d in docs/spec-review/r docs/spec-review/r/; do
+    all --dir "$d"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"docs/spec-review/r/Review.cfg"*"PASS: 1 run, 1 ok"*"docs/spec-review/r)"* ]]
+  done
+  # A bare name is still one under models/, and the prefix alone names no directory.
+  all --dir r
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"no configuration under models/r/"* ]]
+  for d in docs/spec-review docs/spec-review/ docs/spec-review/r/x docs/other/r; do
+    all --dir "$d"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--dir names one model directory"* ]]
+  done
+}
+
 @test "check-all: --dir with no rows, or not one directory name, exits 2; the whole table is still checked" {
   two_dirs
   all --dir none

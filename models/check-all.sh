@@ -6,8 +6,9 @@
 #   --timeout N    seconds one configuration may run before it is killed and counted as a
 #                  failure (default 600)
 #   --root DIR     the repository root holding models/ (default: the one this script is in)
-#   --dir D        only the configurations under one model directory (`hold-lock` or
-#                  `models/hold-lock`); the whole table is still checked. No row there: exit 2
+#   --dir D        only the configurations under one model directory (`hold-lock`,
+#                  `models/hold-lock` or `docs/spec-review/blind-main-sync`); the whole table is
+#                  still checked. No row there: exit 2
 #   --max-seconds N  only the rows whose measured seconds are at most N; the others print a
 #                  `skip` line ending in their path, are counted as skipped and do not fail the
 #                  run (dev/pre-push.sh leaves them to CI, #642)
@@ -42,8 +43,9 @@ done
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo "check-all.sh: --timeout needs a positive number of seconds" >&2; exit 2; }
 [[ -z "$max_seconds" || "$max_seconds" =~ ^[0-9]+$ ]] || { echo "check-all.sh: --max-seconds needs a whole number of seconds" >&2; exit 2; }
 if [[ -n "$only" ]]; then
-  only=${only%/}; only=models/${only#models/}
-  [[ "$only" =~ ^models/[A-Za-z0-9._-]+$ ]] || { echo "check-all.sh: --dir names one model directory, such as hold-lock" >&2; exit 2; }
+  only=${only%/}
+  [[ "$only" == models/* || "$only" == docs/spec-review/* ]] || only=models/$only
+  [[ "$only" =~ ^(models|docs/spec-review)/[A-Za-z0-9._-]+$ ]] || { echo "check-all.sh: --dir names one model directory, such as hold-lock or docs/spec-review/blind-main-sync" >&2; exit 2; }
 fi
 [[ -d "$root/models" ]] || { echo "check-all.sh: no models/ under $root" >&2; exit 2; }
 root=$(cd "$root" && pwd)

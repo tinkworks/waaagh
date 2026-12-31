@@ -8,15 +8,15 @@ language (#485), checked with [tlala](#the-checker-tlala); the Quint twin of the
 | File | What |
 |---|---|
 | `expected.tsv` | one row per `.cfg` under `models/` and `docs/spec-review/`: path from the repo root, `pass` or `violation`, tier `ci` or `slow`, the invariant or property a `violation` row must violate (`-` for `pass`), the seconds one check took when measured (a whole number), a note. `pass` is a design that must hold; `violation` is an old design (or a documented residual) whose counterexample is the evidence |
-| `check-all.sh` | `check-all.sh [--tier ci\|all] [--timeout SECONDS] [--dir D] [--max-seconds N]`: `--dir` keeps one model directory, `--max-seconds` skips the rows measured over N seconds (a `skip` line each; `dev/pre-push.sh` uses `--max-seconds 30` and leaves the rest to CI, #642); runs `mkdir-lock/check.sh` on each row of the tier, compares its exit code (0 for `pass`, 1 for `violation`; 2, a timeout or any other mismatch fails) and, for `violation`, the `Invariant X is violated` line against the row's invariant (a different one, TypeOK included, fails), prints one line per configuration and a summary. A `.cfg` with no row or a row with no `.cfg` fails before anything runs. `MODELS_CHECK_CMD` replaces the checker (the bats suite stubs it); the default timeout is 600 s a configuration |
+| `check-all.sh` | `check-all.sh [--tier ci\|all] [--timeout SECONDS] [--dir D] [--max-seconds N]`: `--dir` keeps one model directory (`hold-lock`, `models/hold-lock` or `docs/spec-review/blind-main-sync`), `--max-seconds` skips the rows measured over N seconds (a `skip` line each; `dev/pre-push.sh` uses `--max-seconds 30` and leaves the rest to CI, #642); runs `mkdir-lock/check.sh` on each row of the tier, compares its exit code (0 for `pass`, 1 for `violation`; 2, a timeout or any other mismatch fails) and, for `violation`, the `Invariant X is violated` line against the row's invariant (a different one, TypeOK included, fails), prints one line per configuration and a summary. A `.cfg` with no row or a row with no `.cfg` fails before anything runs. `MODELS_CHECK_CMD` replaces the checker (the bats suite stubs it); the default timeout is 600 s a configuration |
 | `parse-all.sh` | runs `tlala parse` on every `.tla` under `models/` and `docs/`, those without a configuration too (#840); any exit code but 0 fails |
 | `tlala.sh` | prints the path of the pinned tlala, downloaded once (see below) |
 | `coverage.tsv` | model directory to the scripts it models |
 | `stale-guard.sh` | `stale-guard.sh --base REF --head REF [--body-file FILE]`: fails (exit 1) when a script in `coverage.tsv` changed in `base...head` while nothing under its model directory did, or when the body says `invariant-changed: yes` and a model file it lists did not change (#496) |
 
 Tiers: `ci` is every configuration that finishes in under about 3 minutes with 4 workers; `slow`
-is the rest, none today. All 95 took 41 s with `TLALA_WORKERS=4 models/check-all.sh --tier all` (tlala 0.1.7,
-2026-12-29, an Apple M3 Max in use by other builds), none over 6 s. CI runs `ci` on pushes to main and on PRs that touch `models/`,
+is the rest, none today. All 103 took 57 s with `TLALA_WORKERS=4 models/check-all.sh --tier all` (tlala 0.1.7,
+2026-12-31, an Apple M3 Max); no row in `expected.tsv` is over 6 s. CI runs `ci` on pushes to main and on PRs that touch `models/`, `docs/spec-review/`,
 a covered script or the workflow; `--tier all` is the workflow's manual run (`workflow_dispatch`).
 The stale-model guard is its own workflow, `model-guard.yml`, on every PR, re-run when the body is edited. Adding a configuration
 means adding its row to `expected.tsv`.

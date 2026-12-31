@@ -43,7 +43,7 @@ concurrency:
 jobs:
   models:
     runs-on: ubuntu-latest
-    # Every configuration took 41 s with 4 workers on an Apple M3 Max (2026-12-29, models/README.md). The
+    # All 103 configurations took 57 s with 4 workers on an Apple M3 Max (2026-12-31, models/README.md). The
     # limits are from before tlala: not measured on a runner yet.
     timeout-minutes: ${{ github.event.inputs.tier == 'all' && 45 || 30 }}
     steps:

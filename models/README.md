@@ -7,7 +7,7 @@ language (#485), checked with [tlala](#the-checker-tlala); the Quint twin of the
 
 | File | What |
 |---|---|
-| `expected.tsv` | one row per `.cfg` under `models/`: path from the repo root, `pass` or `violation`, tier `ci` or `slow`, the invariant or property a `violation` row must violate (`-` for `pass`), the seconds one check took when measured (a whole number), a note. `pass` is a design that must hold; `violation` is an old design (or a documented residual) whose counterexample is the evidence |
+| `expected.tsv` | one row per `.cfg` under `models/` and `docs/spec-review/`: path from the repo root, `pass` or `violation`, tier `ci` or `slow`, the invariant or property a `violation` row must violate (`-` for `pass`), the seconds one check took when measured (a whole number), a note. `pass` is a design that must hold; `violation` is an old design (or a documented residual) whose counterexample is the evidence |
 | `check-all.sh` | `check-all.sh [--tier ci\|all] [--timeout SECONDS] [--dir D] [--max-seconds N]`: `--dir` keeps one model directory, `--max-seconds` skips the rows measured over N seconds (a `skip` line each; `dev/pre-push.sh` uses `--max-seconds 30` and leaves the rest to CI, #642); runs `mkdir-lock/check.sh` on each row of the tier, compares its exit code (0 for `pass`, 1 for `violation`; 2, a timeout or any other mismatch fails) and, for `violation`, the `Invariant X is violated` line against the row's invariant (a different one, TypeOK included, fails), prints one line per configuration and a summary. A `.cfg` with no row or a row with no `.cfg` fails before anything runs. `MODELS_CHECK_CMD` replaces the checker (the bats suite stubs it); the default timeout is 600 s a configuration |
 | `parse-all.sh` | runs `tlala parse` on every `.tla` under `models/` and `docs/`, those without a configuration too (#840); any exit code but 0 fails |
 | `tlala.sh` | prints the path of the pinned tlala, downloaded once (see below) |
@@ -20,6 +20,10 @@ is the rest, none today. All 95 took 41 s with `TLALA_WORKERS=4 models/check-all
 a covered script or the workflow; `--tier all` is the workflow's manual run (`workflow_dispatch`).
 The stale-model guard is its own workflow, `model-guard.yml`, on every PR, re-run when the body is edited. Adding a configuration
 means adding its row to `expected.tsv`.
+
+`docs/spec-review/blind-main-sync/` is the record of a review ([`docs/spec-review.md`](../docs/spec-review.md)): its
+configurations have rows so that the verdicts it reports keep holding, six of them violations of the script as it was
+before #475. Its `REPORT.md` is kept as the lane wrote it with TLC.
 
 The escape for the stale-model guard: a line in the PR body, `model-unaffected: <reason>`, with a
 reason that says why the change cannot affect what the model models. The line may be indented or

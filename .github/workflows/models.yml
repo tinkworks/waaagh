@@ -1,6 +1,6 @@
 name: Models
 
-# The TLA+ models under models/ as a gate (#487): every configuration is checked with tlala against
+# The TLA+ models under models/ and docs/spec-review/ as a gate (#487): every configuration is checked with tlala against
 # the result models/expected.tsv promises (the `ci` tier on every run, all of them by hand). The
 # stale-model guard (a covered script changed without its model) is model-guard.yml.
 on:
@@ -9,6 +9,7 @@ on:
     paths:
       - 'models/**'
       - 'docs/**/*.tla'
+      - 'docs/spec-review/**/*.cfg'
       - 'ci/tools.sha256'
       - 'ci/tools.txt'
       - 'scripts/ci/pinned-binary.sh'

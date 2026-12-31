@@ -250,6 +250,18 @@ STUB
 
 all() { run "$REPO/models/check-all.sh" --root "$A" "$@"; }
 
+@test "check-all: a cfg under docs/spec-review needs a row, and its row is run" {
+  all_repo; mkdir -p "$A/docs/spec-review/s"
+  printf '0\n' >"$A/docs/spec-review/s/Base.cfg"
+  all
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"docs/spec-review/s/Base.cfg has no row"* ]]
+  printf 'docs/spec-review/s/Base.cfg\tpass\tci\t-\t5\tx\n' >>"$A/models/expected.tsv"
+  all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"docs/spec-review/s/Base.cfg"* && "$output" == *"3 run, 3 ok"* ]]
+}
+
 @test "check-all: every run matches its expectation: passes and prints a summary" {
   all_repo
   all
@@ -519,6 +531,13 @@ STUB
   chmod +x "$T/tlala"
 }
 check() { SAY=$1 CODE=$2 TLALA=$T/tlala run "$REPO/models/mkdir-lock/check.sh" "$C/M_one.cfg"; }
+
+@test "check.sh: a config not named after its spec is of the directory's only spec" {
+  check_root; touch "$C/Base.cfg"
+  SAY='No error has been found.' CODE=0 TLALA=$T/tlala run "$REPO/models/mkdir-lock/check.sh" "$C/Base.cfg"
+  [ "$status" -eq 0 ]
+  [[ "$(cat "$T/tlala.args")" == *" $C/M.tla" ]]
+}
 
 @test "check.sh: no error is 0, and tlala gets the spec, the config and no deadlock check" {
   check_root

@@ -1,4 +1,4 @@
-# One row per .cfg under models/ (tab separated; checked by models/check-all.sh, #487):
+# One row per .cfg under models/ and docs/spec-review/ (tab separated; checked by models/check-all.sh, #487):
 # path from the repo root | expected: pass (no property violated) or violation (a counterexample is found) | tier: ci or slow | invariant a violation row must violate (- for pass; check-all.sh matches tlala's "Invariant X is violated") | seconds: one check, measured 2026-12-29 with `TLALA_WORKERS=4 models/check-all.sh --tier all`, tlala 0.1.7, on an Apple M3 Max in use by other builds (dev/pre-push.sh runs rows of 30 or less; the docs/spec-review/ rows 2026-12-31) | note
 # Tier slow: over about 3 minutes with 4 workers; none today.
 models/mkdir-lock/MkdirLock.cfg	violation	ci	MutualExclusion	0	before #475: MutualExclusion, the SESSEE trace (36 states)

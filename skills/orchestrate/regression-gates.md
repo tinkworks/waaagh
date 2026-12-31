@@ -136,7 +136,7 @@ blocked one, and `scripts/approval-refresh.sh` clears it.
 
 ## 5. Models are checked in CI
 
-The TLA+ models under `models/` (#478) are a gate, in `.github/workflows/models.yml` (#487):
+The TLA+ models under `models/` and `docs/spec-review/` (#478) are a gate, in `.github/workflows/models.yml` (#487):
 
 - **Every configuration is checked.** `models/check-all.sh` runs [tlala](https://github.com/tinkworks/tlala)
   (pinned in `ci/tools.txt`, checksum checked) on each `.cfg` and compares the result with `models/expected.tsv`: `pass` for
@@ -144,7 +144,7 @@ The TLA+ models under `models/` (#478) are a gate, in `.github/workflows/models.
   `violation` for the old designs whose counterexample is the evidence. A `violation` row names
   the invariant it must violate, and a different one (TypeOK included) fails. A configuration
   that passes when a violation was expected is as much a failure as the reverse. Rows are in tier
-  `ci` (pushes to main, and PRs that touch `models/`, a covered script or the workflow) or `slow`
+  `ci` (pushes to main, and PRs that touch `models/`, `docs/spec-review/`, a covered script or the workflow) or `slow`
   (`--tier all`, the workflow's manual run). A `.cfg` with no row, or a row with no `.cfg`, fails
   the job.
 - **Every spec parses** (#840), those without a configuration too. `models/parse-all.sh` runs

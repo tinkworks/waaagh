@@ -128,7 +128,7 @@ impl Summary {
         s.waited = waits.iter().filter(|w| **w > WAITED_S).count();
         s.not_ended = open.len();
         let ran = s.grants.saturating_add(s.ungranted);
-        s.ungranted_pct = (ran > 0).then(|| 100.0 * s.ungranted as f64 / ran as f64);
+        s.ungranted_pct = (ran > 0).then_some(100.0 * s.ungranted as f64 / ran as f64);
         let of = |field: &str| load.get(field).and_then(|xs| mean(xs));
         (s.busy, s.busy_pct, s.used, s.granted, s.outside) = (of("busy"), of("busy_pct"), of("used"), of("granted"), of("outside"));
         s
